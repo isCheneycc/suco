@@ -1,5 +1,5 @@
-// Manual smoke test against the real CLIs (not part of `pnpm test`): `node src/harnesses/smoke.ts [claude|codex]`.
-// Uses the cheapest models and tiny turns per provider: a plain reply, an image to describe, a denied file write
+// Manual smoke test against Codex (not part of `pnpm test`): `node src/harnesses/smoke.ts [codex]`.
+// Uses a lightweight model and short turns: a plain reply, an image to describe, a denied file write
 // and `/compact`, plus a one-shot title where the provider has one.
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -7,13 +7,11 @@ import type { ModelSelection, PermissionMode } from "@suco/protocol";
 import { makeTempDir } from "../temp.ts";
 import { ProcessSupervisor } from "../processes/supervisor.ts";
 import { openDatabase } from "../storage/db.ts";
-import { ClaudeAdapter } from "./claude/adapter.ts";
 import { CodexAdapter } from "./codex/adapter.ts";
 import type { HarnessAdapter, HarnessEvent, SessionRuntime, TurnAttachment } from "./contract.ts";
 import { loginShellPath } from "./environment.ts";
 
 const CHEAP: Record<string, ModelSelection> = {
-  claude: { provider: "claude", model: "claude-haiku-5-5", effort: "low", speed: null, ultracode: false },
   codex: { provider: "codex", model: "gpt-6-luna", effort: "low", speed: null, ultracode: false },
 };
 
@@ -22,7 +20,6 @@ const processes = new ProcessSupervisor(openDatabase(":memory:"), log);
 let pathPromise: Promise<string> | null = null;
 const path = () => (pathPromise ??= loginShellPath(processes));
 const adapters: Record<string, () => HarnessAdapter> = {
-  claude: () => new ClaudeAdapter({ processes, log, path }),
   codex: () => new CodexAdapter({ processes, log, path, clientVersion: "0.0.0-smoke" }),
 };
 
@@ -74,6 +71,7 @@ async function turn(
 }
 
 async function smoke(name: string) {
+  if (!Object.hasOwn(adapters, name)) throw new Error("Expected codex");
   const adapter = adapters[name]!();
   console.log(`\n=== ${name}`);
   const status = await adapter.detect();
@@ -89,7 +87,7 @@ async function smoke(name: string) {
       )
       .join("; "),
   );
-  console.log("commands:", discovery.commands.length, "plugins:", discovery.plugins?.length ?? "unknown");
+  console.log("commands:", discovery.commands?.length ?? "unknown", "plugins:", discovery.plugins?.length ?? "unknown");
   console.log("quota:", redact(await adapter.readQuota()));
 
   const cwd = makeTempDir(`suco-smoke-${name}-`);
@@ -134,6 +132,6 @@ async function smoke(name: string) {
   }
 }
 
-for (const name of process.argv.slice(2).length ? process.argv.slice(2) : ["claude", "codex"]) await smoke(name);
+for (const name of process.argv.slice(2).length ? process.argv.slice(2) : ["codex"]) await smoke(name);
 await processes.stopAll();
 console.log("\nleft running:", processes.runningCount);

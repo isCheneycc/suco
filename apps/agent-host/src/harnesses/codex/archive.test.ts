@@ -31,7 +31,7 @@ const input: OpenSessionInput = {
   onEvent() {},
 };
 const fork = { nativeThreadId: "a", cwd: "/w", upTo: { nativeTurnId: "n", anchor: null } };
-const side = { ...input, resume: null, side: { mainNativeId: "a", preface: null, pendingMessage: null } };
+const side = { ...input, resume: null, side: { mainNativeId: "a", preface: null } };
 type Params = Record<string, unknown>;
 
 /** Real adapter and event store, only the stdio peer is scripted. */

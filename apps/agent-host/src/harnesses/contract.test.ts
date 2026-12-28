@@ -69,8 +69,8 @@ test("pickLightweightModel prefers lightweight model tokens and falls back to th
     "gemini-4-hydrogen",
   );
   assert.equal(
-    pickLightweightModel([model("claude-opus-5-5", "Opus 5.5"), model("claude-haiku-4-5", "Haiku 4.5")])?.id,
-    "claude-haiku-4-5",
+    pickLightweightModel([model("gemini-flash", "Gemini Flash"), model("gemini-pro", "Gemini Pro")])?.id,
+    "gemini-flash",
   );
   assert.equal(
     pickLightweightModel([model("gpt-6-minimal-test", "Minimal Test"), model("gpt-5-mini", "GPT-5 Mini")])?.id,

@@ -18,8 +18,6 @@ import { StructuredHostError } from "../errors.ts";
 import type { Log } from "../log.ts";
 import { mergeRuleFiles } from "../rules/files.ts";
 import { SkillCatalog } from "../skills/catalog.ts";
-import type { SkillDescriptor, SkillDiscovery } from "../skills/contract.ts";
-import { hashNativeSkillIdentity } from "../skills/identity.ts";
 import { SkillResolver } from "../skills/resolver.ts";
 import { inspectExternal } from "../runtimes/cliUpdate.ts";
 import type {
@@ -263,26 +261,6 @@ export class ProviderRegistry {
       this.#adapters.set(adapter.provider, adapter);
       if (adapter.skillDiscovery) {
         this.skills.register(adapter.skillDiscovery);
-      } else if (adapter.commandsForDirectory) {
-        const discover = adapter.commandsForDirectory.bind(adapter);
-        const fallbackDiscovery: SkillDiscovery<null> = {
-          provider: adapter.provider,
-          requiresWorkspace: false,
-          async discoverWorkspace(ctx) {
-            const res = await discover(ctx.cwd, ctx.nativeThreadId);
-            const skills: SkillDescriptor<null>[] = res.commands.map((cmd) => ({
-              name: cmd.name,
-              description: cmd.description,
-              argumentHint: cmd.argumentHint,
-              kind: cmd.kind,
-              source: cmd.source,
-              identity: cmd.identity ?? hashNativeSkillIdentity(adapter.provider, cmd.source, cmd.name),
-              handle: null,
-            }));
-            return { skills, error: res.error };
-          },
-        };
-        this.skills.register(fallbackDiscovery);
       }
       this.#snapshots.set(adapter.provider, {
         provider: adapter.provider,

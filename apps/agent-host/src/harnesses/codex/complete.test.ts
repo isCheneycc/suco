@@ -23,6 +23,7 @@ interface FakeCodexBehavior {
     | "server_request_then_complete"
     | "turn_failed"
     | "hold_plugins"
+    | "failed_skills"
     | "late_skills"
     | "empty_reply"
     | "hang"
@@ -105,6 +106,7 @@ rl.on("line", (line) => {
         ],
       });
     case "skills/list": {
+      if (readMode() === "failed_skills") return send({ id: msg.id, error: { code: -1, message: "skills unavailable" } });
       const cwd = msg.params.cwds[0] ?? "/launch";
       if (readMode() === "late_skills") {
         finishPending = () => reply({ data: [{ cwd, skills: [{ name: "stale", scope: "user", path: "/fake/user/stale/SKILL.md" }] }] });
@@ -291,6 +293,31 @@ test("Codex publishes only global skills while plugin discovery is still pending
   }
 });
 
+test("cold Codex session keeps auto effort and raw text when skills/list fails", async () => {
+  const { adapter, readLog } = setupFakeCodex({ mode: "failed_skills" });
+  assert.equal((await adapter.detect()).state, "ready");
+  const session = await adapter.openSession({
+    threadId: "cold",
+    cwd: process.cwd(),
+    resume: null,
+    permissionMode: "ask",
+    suco: null,
+    onEvent: () => {},
+    selection: { provider: "codex", model: "gpt-6.2-sol", effort: null, speed: null, ultracode: false },
+  });
+  await session.startTurn({
+    inputId: "m",
+    text: "use $shared",
+    skills: [{ start: 4, end: 11, name: "shared" }],
+    attachments: [],
+  });
+  const turn = readLog().find((r) => r.method === "turn/start");
+  assert.equal(turn?.params.effort, "high");
+  assert.deepEqual(turn?.params.input, [{ type: "text", text: "use $shared", text_elements: [] }]);
+  assert.equal((await adapter.discover()).commands, null);
+  await session.close();
+});
+
 test("late skills from failed discovery cannot overwrite a successful retry", async () => {
   const { adapter, setMode } = setupFakeCodex({ mode: "late_skills" });
   assert.equal((await adapter.detect()).state, "ready");
@@ -310,21 +337,21 @@ test("late skills from failed discovery cannot overwrite a successful retry", as
 test("Codex scopes repository skills to a directory without changing global discovery", async () => {
   const { adapter } = setupFakeCodex({ mode: "delta_and_completed" });
   assert.equal((await adapter.detect()).state, "ready");
-  const a = await adapter.commandsForDirectory("/a");
-  const b = await adapter.commandsForDirectory("/b");
+  const a = await adapter.skillDiscovery.discover({ cwd: "/a" });
+  const b = await adapter.skillDiscovery.discover({ cwd: "/b" });
   assert.equal(a.error, null);
   assert.match(b.error ?? "", /bad\/SKILL.md: missing name/);
   assert.deepEqual(
-    a.commands.map((c) => [c.name, c.source, c.description]),
+    a.skills.map((c) => [c.name, c.source, c.description]),
     [
       ["local", "repo", "/a"],
       ["shared", "user", ""],
       ["local", "user", ""],
     ],
   );
-  assert.equal(b.commands.find((c) => c.name === "local")?.description, "/b");
+  assert.equal(b.skills.find((c) => c.name === "local")?.description, "/b");
   assert.deepEqual(
-    (await adapter.discover()).commands.map((c) => c.source),
+    (await adapter.discover()).commands?.map((c) => c.source),
     ["user", "user"],
   );
 });

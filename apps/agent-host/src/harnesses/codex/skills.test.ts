@@ -1,3 +1,4 @@
+import { toNativeCommand } from "../../skills/contract.ts";
 import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -7,10 +8,10 @@ import { ProcessSupervisor } from "../../processes/supervisor.ts";
 import { SkillCatalog } from "../../skills/catalog.ts";
 import type { InputPart } from "../../skills/contract.ts";
 import { hashSkillRealPath } from "../../skills/identity.ts";
-import { SkillResolutionError, SkillResolver, splitInputParts } from "../../skills/resolver.ts";
+import { resolveMentionsWithDiscovery, SkillResolver, splitInputParts } from "../../skills/resolver.ts";
 import { openDatabase } from "../../storage/db.ts";
 import { makeTempDir } from "../../temp.ts";
-import { type HarnessEvent, SteerRejected } from "../contract.ts";
+import { type HarnessEvent } from "../contract.ts";
 import { CodexAdapter, CodexSession } from "./adapter.ts";
 import { CodexInputCompiler, CodexSkillDiscovery, type CodexSkillHandle, parseCodexSkillsList } from "./skills.ts";
 
@@ -147,25 +148,25 @@ test("Codex startTurn and steerTurn compile verified structured skill items whil
   assert.deepEqual(plainReq?.params.input, [{ type: "text", text: "hand-typed $deploy", text_elements: [] }]);
 });
 
-test("Codex startTurn rejects pre-dispatch resolution failures without calling turn/start or authorize", async () => {
+test("Codex startTurn rejects malformed spans before dispatch or authorization", async () => {
   let authorized = false;
-  const { session, requests } = makeSession(async () => {
-    throw new Error("skills/list failed");
-  });
+  const { session, requests } = makeSession((cwd, text, skills) =>
+    resolveMentionsWithDiscovery(undefined, { cwd }, text, skills),
+  );
   await assert.rejects(
     () =>
       session.startTurn(
         {
           inputId: "in-fail",
           text: "$deploy",
-          skills: [{ start: 0, end: 7, name: "deploy" }],
+          skills: [{ start: 0, end: 8, name: "deploy" }],
           attachments: [],
         },
         () => {
           authorized = true;
         },
       ),
-    /skills\/list failed/,
+    /exceeds text length/,
   );
   assert.equal(authorized, false, "must fail before authorization/dispatch");
   assert.equal(requests.length, 0, "must not send turn/start when resolution fails");
@@ -234,7 +235,8 @@ rl.on("line", (line) => {
   assert.equal(status.state, "ready");
 
   // 1. Delayed dedup keeps BOTH repo and user skills (repo ordered first) without leaking raw path
-  const listed = await realAdapter.commandsForDirectory(dir);
+  const { skills, error } = await realAdapter.skillDiscovery.discover({ cwd: dir });
+  const listed = { commands: skills.map(toNativeCommand), error };
   assert.equal(listed.error, null);
   const deployCmds = listed.commands.filter((c) => c.name === "deploy");
   assert.equal(deployCmds.length, 2, "delayed dedup preserves both repo and user same-name skills");
@@ -265,20 +267,16 @@ rl.on("line", (line) => {
     { type: "skill", name: "deploy", path: userSkill },
   ]);
 
-  // 3. Identity mismatch rejects cleanly instead of substituting
-  await assert.rejects(
-    () =>
-      realAdapter.resolveTurnParts(dir, "$deploy", [
-        { start: 0, end: 7, name: "deploy", identity: `file:${"f".repeat(32)}` },
-      ]),
-    /source does not match/,
+  // Neither a mismatched file nor a disabled skill can be promoted.
+  assert.deepEqual(
+    await realAdapter.resolveTurnParts(dir, "$deploy", [
+      { start: 0, end: 7, name: "deploy", identity: "file:" + "f".repeat(32) },
+    ]),
+    [{ kind: "text", text: "$deploy" }],
   );
-
-  // 4. Disabled / missing skill rejects cleanly
-  await assert.rejects(
-    () => realAdapter.resolveTurnParts(dir, "$off", [{ start: 0, end: 4, name: "off" }]),
-    /unavailable or disabled/,
-  );
+  assert.deepEqual(await realAdapter.resolveTurnParts(dir, "$off", [{ start: 0, end: 4, name: "off" }]), [
+    { kind: "text", text: "$off" },
+  ]);
 
   // R1-14: Codex entries without a file path are excluded at discovery time so catalog and compiler never diverge
   const parsedList = await parseCodexSkillsList([
@@ -291,44 +289,32 @@ rl.on("line", (line) => {
   );
 });
 
-test("Codex steerTurn distinguishes SkillResolutionError(skill_unavailable) from discovery failure (skill_check_failed)", async () => {
-  const { session, requests } = makeSession(async () => {
-    throw new SkillResolutionError('Skill "deploy" is unavailable', "skill_unavailable");
-  });
+test("Codex steerTurn preserves the full text on discovery failure", async () => {
+  const { session, requests } = makeSession((cwd, text, skills) =>
+    resolveMentionsWithDiscovery(
+      {
+        provider: "codex",
+        async discover() {
+          throw new Error("skills/list failed");
+        },
+      },
+      { cwd },
+      text,
+      skills,
+    ),
+  );
   session.handle({
     method: "turn/started",
     params: { threadId: "codex-thread-1", turn: { id: "turn-1", status: "inProgress", items: [], error: null } },
   } as never);
-  await assert.rejects(
-    () =>
-      session.steerTurn({
-        inputId: "steer-bad",
-        text: "$deploy",
-        skills: [{ start: 0, end: 7, name: "deploy" }],
-        attachments: [],
-      }),
-    (err: unknown) => err instanceof SteerRejected && err.pauseReason === "skill_unavailable",
-  );
-  assert.equal(requests.length, 0, "turn/steer must not be sent when resolution fails");
-
-  const { session: errSession, requests: errRequests } = makeSession(async () => {
-    throw new Error("codex skills/list transport failure");
+  await session.steerTurn({
+    inputId: "steer",
+    text: "$deploy",
+    skills: [{ start: 0, end: 7, name: "deploy" }],
+    attachments: [],
   });
-  errSession.handle({
-    method: "turn/started",
-    params: { threadId: "codex-thread-1", turn: { id: "turn-1", status: "inProgress", items: [], error: null } },
-  } as never);
-  await assert.rejects(
-    () =>
-      errSession.steerTurn({
-        inputId: "steer-err",
-        text: "$deploy",
-        skills: [{ start: 0, end: 7, name: "deploy" }],
-        attachments: [],
-      }),
-    (err: unknown) => err instanceof SteerRejected && err.pauseReason === "skill_check_failed",
-  );
-  assert.equal(errRequests.length, 0);
+  assert.equal(requests[0]?.method, "turn/steer");
+  assert.deepEqual(requests[0]?.params.input, [{ type: "text", text: "$deploy", text_elements: [] }]);
 });
 
 test("R1-16: CodexSkillDiscovery + SkillCatalog redacts backticks, file:/// URIs, and quoted paths with spaces", async () => {
@@ -392,7 +378,7 @@ test("R1-16: CodexSkillDiscovery + SkillCatalog redacts backticks, file:/// URIs
   );
 });
 
-test("R1-15: pinned project file identity missing under discovery error classifies as skill_check_failed even when same-name user skill exists", async () => {
+test("a missing pinned project file stays plain text on partial discovery despite a same-name user skill", async () => {
   const projId = hashSkillRealPath("/work/repo/.agents/skills/shared/SKILL.md");
   const userPath = "/fake/user/shared/SKILL.md";
   const discovery = new CodexSkillDiscovery(async (cwd) => ({
@@ -410,31 +396,24 @@ test("R1-15: pinned project file identity missing under discovery error classifi
   const res = await resolver.resolveMentions("codex", { cwd: "/work/repo", fresh: true }, "run $shared", [
     { start: 4, end: 11, name: "shared", identity: projId, source: "repo" },
   ]);
-  assert.equal(res.ok, false);
-  if (!res.ok) {
-    assert.equal(res.failureKind, "skill_check_failed");
-    assert.match(res.error, /permission denied/);
-  }
+  assert.deepEqual(res, [{ kind: "text", text: "run $shared" }]);
 });
 
-test("Codex /goal with explicitly selected skills rejects pre-dispatch without calling thread/goal/set", async () => {
+test("Codex /goal keeps skill names in the authorized objective", async () => {
   let authorized = false;
-  const { session, requests } = makeSession(async () => []);
-  await assert.rejects(
-    () =>
-      session.startTurn(
-        {
-          inputId: "goal-skill",
-          text: "/goal $deploy",
-          skills: [{ start: 6, end: 13, name: "deploy" }],
-          attachments: [],
-        },
-        () => {
-          authorized = true;
-        },
-      ),
-    /\/goal cannot invoke explicitly selected skills/,
+  const { session, requests } = makeSession(async () => assert.fail("goals are text"));
+  await session.startTurn(
+    {
+      inputId: "goal-skill",
+      text: "/goal $deploy",
+      skills: [{ start: 6, end: 13, name: "deploy" }],
+      attachments: [],
+    },
+    () => {
+      authorized = true;
+    },
   );
-  assert.equal(authorized, false);
-  assert.equal(requests.length, 0);
+  assert.equal(authorized, true);
+  assert.equal(requests.find((r) => r.method === "thread/goal/set")?.params.objective, "$deploy");
+  await session.close();
 });

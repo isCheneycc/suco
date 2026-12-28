@@ -15,30 +15,28 @@ export interface SkillDescriptor<H = unknown> {
   identity: string;
   /** Provider-private handle (e.g. canonical path, relative external link, disable-model-invocation flag). */
   handle: H;
+  /** Adapter-defined priority for legacy unpinned selections. Equal priorities remain ambiguous. */
+  precedence?: number;
 }
 
-export interface SkillDiscoveryContext {
-  /** Workspace root path, or `null` for global/no-project discovery. */
+export interface SkillTarget {
+  /** A null cwd is a global preview. A scratch path does not imply a project or an existing directory. */
   cwd: string | null;
-  /** Active provider-native thread/session id when bound. */
+  scratch?: boolean;
   nativeThreadId?: string;
-  /** Override home directory in tests. */
+  runtimeInstanceId?: string;
   home?: string;
-  /** Bypass short TTL cache and re-probe immediately. */
+}
+
+export interface SkillDiscoveryContext extends SkillTarget {
   fresh?: boolean;
-  /**
-   * When true and the provider implements `readSessionOverlay`, require a live non-null session overlay at merge
-   * time (throwing instead of silently falling back to disk-only baseline if the session closed/exited mid-scan).
-   */
-  requireSessionOverlay?: boolean;
 }
 
 export interface SkillDiscoveryResult<H = unknown> {
   skills: SkillDescriptor<H>[];
-  /** User-safe redacted error summary (no absolute host paths). */
   error: string | null;
-  /** Optional directory stat fingerprint used by `SkillCatalog` for fast cache invalidation. */
-  fingerprint?: string | null;
+  /** The menu may gain more commands once the session is ready. */
+  pendingSession?: boolean;
 }
 
 export interface SkillInvalidationScope {
@@ -52,34 +50,7 @@ export interface SkillInvalidationScope {
  */
 export interface SkillDiscovery<H = unknown> {
   readonly provider: ProviderId;
-  /** When true, discovery requires a concrete `cwd` (e.g. Codex `skills/list`). */
-  readonly requiresWorkspace?: boolean;
-  /** Workspace (or global when `cwd === null`) baseline discovery. */
-  discoverWorkspace(ctx: SkillDiscoveryContext): Promise<SkillDiscoveryResult<H>>;
-  /**
-   * Optional fast filesystem fingerprint for `cwd` so cached snapshots invalidate immediately on disk changes
-   * without waiting out TTL.
-   */
-  fingerprintWorkspace?(ctx: Pick<SkillDiscoveryContext, "cwd" | "home">): Promise<string | null>;
-  /**
-   * Optional synchronous session-level overlay (e.g. Antigravity ACP `available_commands_update`).
-   * Returning `null` means no session overlay is active yet; returning `[]` means active and explicitly empty.
-   */
-  readSessionOverlay?(cwd: string | null, nativeThreadId: string): readonly SkillDescriptor<H>[] | null;
-  /**
-   * Optional bounded wait for an open session's initial live overlay (e.g. Antigravity ACP
-   * `available_commands_update`) to arrive before queue preparation decides whether a skill is available.
-   * Returns `true` once the overlay is ready (including an explicit empty list `[]`), or `false` on timeout/close.
-   */
-  waitForSessionOverlay?(cwd: string | null, nativeThreadId: string, timeoutMs: number): Promise<boolean>;
-  /**
-   * Optional merge rule combining workspace baseline descriptors with an active session overlay.
-   * Defaults to overlay-first while preserving unshadowed baseline skills with matching names/identities.
-   */
-  mergeSessionOverlay?(
-    baseline: readonly SkillDescriptor<H>[],
-    overlay: readonly SkillDescriptor<H>[],
-  ): SkillDescriptor<H>[];
+  discover(ctx: SkillDiscoveryContext): Promise<SkillDiscoveryResult<H>>;
   /** Optional invalidation subscription fired when the provider's catalog or session commands change. */
   onInvalidate?(listener: (scope: SkillInvalidationScope) => void): () => void;
 }

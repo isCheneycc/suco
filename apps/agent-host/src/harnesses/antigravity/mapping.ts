@@ -128,7 +128,7 @@ export function parseLoginStatus(stdout: string, stderr = ""): ParsedLoginStatus
 
 /**
  * Parses `agy models` stdout into Suco `ModelInfo[]`.
- * Strictly keeps first-party Gemini models (`id.startsWith("gemini-")`) and never exposes third-party `claude-*` / `gpt-*` models.
+ * Strictly keeps first-party Gemini models (`id.startsWith("gemini-")`) and excludes third-party models.
  * Aggregates `-low`/`-medium`/`-high`/`-xhigh`/`-max`/`-ultra` suffixes into base models with `efforts[]`.
  */
 export function parseModelsOutput(stdout: string): ModelInfo[] {

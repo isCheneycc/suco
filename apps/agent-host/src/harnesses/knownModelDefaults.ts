@@ -7,7 +7,7 @@ import type { Effort, ProviderId } from "@suco/protocol";
  * Verified sources:
  * - Antigravity (`antigravity.google/docs/models.md`, 2026-12-16):
  *   `gemini-4-neon` -> `"medium"`, `gemini-4-carbon` -> `"medium"`, `gemini-4-hydrogen` -> `"medium"`.
- * - Codex reports native `defaultReasoningEffort` via `model/list`; Claude remains unspecified (`null`).
+ * - Codex reports native `defaultReasoningEffort` via `model/list`.
  */
 export const KNOWN_MODEL_DEFAULT_EFFORTS: Readonly<Record<string, Effort>> = {
   "antigravity/gemini-4-neon": "medium",

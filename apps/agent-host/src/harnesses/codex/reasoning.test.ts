@@ -16,8 +16,8 @@ test("every way a thread starts asks for reasoning summaries: thread/start, resu
   const common = codexThreadParams({ cwd: "/w", permissionMode: "ask", suco: null }, SETTINGS);
   assert.deepEqual(common.config, { model_reasoning_effort: "low", model_reasoning_summary: "auto" });
   assert.equal(CODEX_REASONING_SUMMARY, "auto");
-  const fork = codexSideRequest({ mainNativeId: "main-1", preface: null, pendingMessage: null }, common);
-  const fresh = codexSideRequest({ mainNativeId: null, preface: null, pendingMessage: null }, common);
+  const fork = codexSideRequest({ mainNativeId: "main-1", preface: null }, common);
+  const fresh = codexSideRequest({ mainNativeId: null, preface: null }, common);
   assert.equal(obj(fork.params.config).model_reasoning_summary, "auto");
   assert.equal(obj(fresh.params.config).model_reasoning_summary, "auto");
   // Next to Suco's server, which still goes in the same config.

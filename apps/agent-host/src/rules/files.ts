@@ -3,13 +3,9 @@
 // the results across all registered adapters in stable order (project files first, then user files).
 // Only files that exist are listed; nothing is read.
 import { readdir, stat } from "node:fs/promises";
-import { dirname, join, parse } from "node:path";
+import { dirname, join } from "node:path";
 import type { RuleFile } from "@suco/protocol";
 
-/** Folders above the working folder looked at for ancestor-walking providers, at most. */
-const MAX_PARENTS = 8;
-
-const CLAUDE_FILES = ["CLAUDE.md", "CLAUDE.local.md", join(".claude", "CLAUDE.md")];
 /** In order of precedence: the first that exists is the one Codex reads. */
 const CODEX_FILES = ["AGENTS.override.md", "AGENTS.md"];
 const ANTIGRAVITY_PROJECT_FILES = [
@@ -32,17 +28,6 @@ async function exists(path: string, kind: "file" | "any" = "file"): Promise<bool
   } catch {
     return false;
   }
-}
-
-/** `dir` and its parents, outermost first, stopping before `home` and after `MAX_PARENTS`. */
-function folders(dir: string, home: string): string[] {
-  const out: string[] = [];
-  for (let i = 0; i <= MAX_PARENTS && dir !== home; i++) {
-    out.unshift(dir);
-    if (dir === parse(dir).root) break;
-    dir = dirname(dir);
-  }
-  return out;
 }
 
 /** The nearest folder at or above `dir` that holds `.git`, `null` when none does. */
@@ -68,22 +53,6 @@ function between(top: string, dir: string): string[] {
 async function firstExisting(dir: string, names: readonly string[]): Promise<string | null> {
   for (const name of names) if (await exists(join(dir, name))) return join(dir, name);
   return null;
-}
-
-/** Claude Code's instruction files: `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md` up to home, plus `~/.claude/CLAUDE.md`. */
-export async function claudeRuleFiles({ cwd, home }: { cwd: string | null; home: string }): Promise<RuleFile[]> {
-  const out: RuleFile[] = [];
-  if (cwd !== null) {
-    for (const dir of folders(cwd, home)) {
-      for (const name of CLAUDE_FILES) {
-        const path = join(dir, name);
-        if (await exists(path)) out.push({ path, scope: "project", providers: ["claude"] });
-      }
-    }
-  }
-  const user = join(home, ".claude", "CLAUDE.md");
-  if (await exists(user)) out.push({ path: user, scope: "user", providers: ["claude"] });
-  return out;
 }
 
 /** Codex's instruction files: one per folder from repo top down to `cwd` (`AGENTS.override.md` over `AGENTS.md`), plus `codexHome`. */

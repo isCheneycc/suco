@@ -1,5 +1,5 @@
 // The subset of the `codex app-server` protocol Suco uses, written from the types that
-// `codex app-server generate-ts --experimental` produced for codex-cli 0.172.0. Inbound frames are
+// `codex app-server generate-ts` produced (updated through codex-cli 0.180.0). Inbound frames are
 // parsed defensively (fields read with fallbacks), so a newer CLI that adds fields does not break the adapter.
 
 export type AskForApproval =
@@ -66,3 +66,108 @@ export const INVALID_REQUEST = -32600;
 export const METHOD_NOT_FOUND = -32601;
 /** JSON-RPC error code when method parameters are rejected (e.g. unsupported `marketplaceKinds` filter). */
 export const INVALID_PARAMS = -32602;
+
+/** Status enums for Codex `ThreadItem` variants that carry an explicit wire `status` field (codex-cli 0.180.0). */
+export type CommandExecutionStatus = "inProgress" | "completed" | "failed" | "declined";
+export type PatchApplyStatus = "inProgress" | "completed" | "failed" | "declined";
+export type McpToolCallStatus = "inProgress" | "completed" | "failed";
+export type CollabAgentToolCallStatus = "inProgress" | "completed" | "failed" | "interrupted";
+export type SubAgentActivityKind = "started" | "interacted" | "completed" | "interrupted";
+
+export type CodexCommandExecutionItem = {
+  type: "commandExecution";
+  id?: string;
+  command?: string;
+  cwd?: string | null;
+  processId?: string | null;
+  source?: string;
+  status?: CommandExecutionStatus;
+  commandActions?: unknown;
+  aggregatedOutput?: string | null;
+  exitCode?: number | null;
+};
+
+export type CodexFileChangeItem = {
+  type: "fileChange";
+  id?: string;
+  changes?: unknown;
+  status?: PatchApplyStatus;
+};
+
+export type CodexMcpToolCallItem = {
+  type: "mcpToolCall";
+  id?: string;
+  server?: string;
+  tool?: string;
+  status?: McpToolCallStatus;
+  arguments?: unknown;
+  result?: unknown;
+  error?: unknown;
+};
+
+export type CodexWebSearchItem = {
+  type: "webSearch";
+  id?: string;
+  query?: string;
+  action?: unknown;
+  results?: unknown;
+};
+
+export type CodexImageViewItem = {
+  type: "imageView";
+  id?: string;
+  path?: string;
+};
+
+export type CodexImageGenerationItem = {
+  type: "imageGeneration";
+  id?: string;
+  status?: string;
+  revisedPrompt?: string | null;
+  failure?: unknown;
+  savedPath?: string | null;
+  result?: string | null;
+};
+
+export type CodexCollabAgentToolCallItem = {
+  type: "collabAgentToolCall";
+  id?: string;
+  tool?: string;
+  status?: CollabAgentToolCallStatus;
+  prompt?: string | null;
+  model?: string | null;
+  reasoningEffort?: string | null;
+  receiverThreadIds?: unknown;
+  agentsStates?: unknown;
+  startedAtMs?: number | null;
+  completedAtMs?: number | null;
+};
+
+export type CodexSubAgentActivityItem = {
+  type: "subAgentActivity";
+  id?: string;
+  kind?: SubAgentActivityKind;
+  agentThreadId?: string;
+  agentPath?: string;
+  model?: string | null;
+  reasoningEffort?: string | null;
+  startedAtMs?: number | null;
+  completedAtMs?: number | null;
+};
+
+/**
+ * Narrow discriminated union of the Codex `ThreadItem` variants Suco maps into `ToolCall` items.
+ * Variants without a wire `status` field (`webSearch`, `imageView`, `subAgentActivity`) intentionally omit `status`
+ * so codecs cannot accidentally read a non-existent property.
+ */
+export type CodexToolItem =
+  | CodexCommandExecutionItem
+  | CodexFileChangeItem
+  | CodexMcpToolCallItem
+  | CodexWebSearchItem
+  | CodexImageViewItem
+  | CodexImageGenerationItem
+  | CodexCollabAgentToolCallItem
+  | CodexSubAgentActivityItem;
+
+export type CodexToolItemType = CodexToolItem["type"];

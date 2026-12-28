@@ -1,17 +1,13 @@
 import { antigravityRuntime } from "../runtimeSpecs.ts";
 // Antigravity harness adapter over one shared `agy acp` process.
 import type { DetectionResult } from "../detection.ts";
-import {
-  antigravityCommands,
-  AntigravityInputCompiler,
-  AntigravitySkillDiscovery,
-  type AntigravitySkillHandle,
-} from "./skills.ts";
+import { AntigravityInputCompiler, AntigravitySkillDiscovery, type AntigravitySkillHandle } from "./skills.ts";
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import type { InputPart } from "../../skills/contract.ts";
-import { resolveMentionsWithDiscovery, SkillResolutionError } from "../../skills/resolver.ts";
+import { toNativeCommand } from "../../skills/contract.ts";
+import { resolveMentionsWithDiscovery } from "../../skills/resolver.ts";
 import {
   Effort,
   type EffortSource,
@@ -226,10 +222,6 @@ export class AntigravityAdapter implements HarnessAdapter {
         const session = this.#sessions.get(nativeThreadId);
         return session && session.cwd === cwd ? session.commands : null;
       },
-      waitSessionCommands: (cwd, nativeThreadId, timeoutMs) => {
-        const session = this.#sessions.get(nativeThreadId);
-        return session && session.cwd === cwd ? session.waitForAvailableCommands(timeoutMs) : Promise.resolve(false);
-      },
     });
   }
 
@@ -306,14 +298,19 @@ export class AntigravityAdapter implements HarnessAdapter {
     if (!executable) throw new Error("antigravity is not available (run detect first)");
     const epoch = ++this.discoverEpoch;
     // Publish passive global user skills immediately without waiting for slow `agy models` / `agy plugin list`.
-    const passivePromise = antigravityCommands(null, () => null, this.#options.home)
-      .then((res) => {
+    const passivePromise = this.skillDiscovery
+      .discover({ cwd: null })
+      .then(({ skills }) => {
+        const commands = skills.map(toNativeCommand);
         if (this.discoverEpoch === epoch) {
-          for (const listener of this.commandListeners) listener(res.commands);
+          for (const listener of this.commandListeners) listener(commands);
         }
-        return res.commands;
+        return commands;
       })
-      .catch(() => [] as NativeCommand[]);
+      .catch((err: unknown) => {
+        this.#options.log("Antigravity global skill preview failed", err);
+        return null;
+      });
     const [discovery, passiveCommands] = await Promise.all([
       discoverAntigravity(
         {
@@ -330,18 +327,6 @@ export class AntigravityAdapter implements HarnessAdapter {
     return { ...discovery, commands: passiveCommands };
   }
 
-  async commandsForDirectory(cwd: string | null, nativeThreadId?: string) {
-    return antigravityCommands(
-      cwd,
-      () => {
-        // ACP can announce, replace or clear the session's catalog while metadata is being read.
-        const session = nativeThreadId ? this.#sessions.get(nativeThreadId) : undefined;
-        return session && session.cwd === cwd ? session.commands : null;
-      },
-      this.#options.home,
-    );
-  }
-
   /**
    * Resolves explicitly selected skill mentions against Antigravity's live workspace + ACP session catalog
    * into ordered `InputPart<AntigravitySkillHandle>[]` for `AntigravityInputCompiler`.
@@ -352,14 +337,12 @@ export class AntigravityAdapter implements HarnessAdapter {
     text: string,
     mentions: readonly MessageSkillMention[] | undefined,
   ): Promise<InputPart<AntigravitySkillHandle>[]> {
-    const resolved = await resolveMentionsWithDiscovery<AntigravitySkillHandle>(
+    return resolveMentionsWithDiscovery<AntigravitySkillHandle>(
       this.skillDiscovery,
       { cwd, nativeThreadId, home: this.#options.home, fresh: true },
       text,
       mentions,
     );
-    if (!resolved.ok) throw new SkillResolutionError(resolved.error, resolved.failureKind);
-    return resolved.parts;
   }
 
   async readQuota(): Promise<Quota> {
@@ -909,7 +892,6 @@ export class AntigravitySession implements SessionRuntime {
   #appliedModel: string | null = null;
   #appliedEffort: Effort | null = null;
   #lastResolvedEffort: { effort: Effort | null; source: EffortSource } | null = null;
-  readonly #commandsWaiters = new Set<(ready: boolean) => void>();
 
   constructor(
     adapter: AntigravityAdapter,
@@ -932,29 +914,6 @@ export class AntigravitySession implements SessionRuntime {
 
   get commands(): NativeCommand[] | null {
     return this.#mapper.availableCommands;
-  }
-
-  /** Resolves `true` once ACP delivers `available_commands_update` (including empty `[]`), or `false` on close/timeout. */
-  waitForAvailableCommands(timeoutMs: number): Promise<boolean> {
-    if (this.#mapper.availableCommands !== null) return Promise.resolve(true);
-    if (this.#closed) return Promise.resolve(false);
-    return new Promise((resolve) => {
-      const done = (ready: boolean) => {
-        clearTimeout(timer);
-        this.#commandsWaiters.delete(done);
-        resolve(ready);
-      };
-      const timer = setTimeout(() => done(false), Math.max(0, timeoutMs));
-      timer.unref?.();
-      this.#commandsWaiters.add(done);
-    });
-  }
-
-  #resolveCommandsWaiters(ready: boolean): void {
-    for (const waiter of this.#commandsWaiters) {
-      waiter(ready);
-    }
-    this.#commandsWaiters.clear();
   }
 
   get client(): AntigravityAcpClient {
@@ -995,9 +954,6 @@ export class AntigravitySession implements SessionRuntime {
       this.#emit(event);
     }
     if (update?.sessionUpdate === "available_commands_update") {
-      if (this.#mapper.availableCommands !== null) {
-        this.#resolveCommandsWaiters(true);
-      }
       this.#adapter.notifySessionCommandsChanged(this.cwd, this.nativeThreadId);
     }
   }
@@ -1179,10 +1135,7 @@ export class AntigravitySession implements SessionRuntime {
     try {
       parts = await this.#resolveParts(input);
     } catch (error) {
-      throw new SteerRejected(
-        error instanceof Error ? error.message : String(error),
-        error instanceof SkillResolutionError ? error.failureKind : "skill_check_failed",
-      );
+      throw new SteerRejected(error instanceof Error ? error.message : String(error));
     }
     const blocks = this.#buildPromptBlocks(input, parts, { includePreface: false });
     if (this.#closed || this.#activeTurn !== turn || turn.settled) throw new SteerRejected();
@@ -1498,14 +1451,12 @@ export class AntigravitySession implements SessionRuntime {
     }
     this.#emit({ type: "session.failed", message: reason });
     this.#closed = true;
-    this.#resolveCommandsWaiters(false);
     this.#adapter.forget(this.nativeThreadId);
   }
 
   close(): Promise<void> {
     if (this.#closed) return Promise.resolve();
     this.#closed = true;
-    this.#resolveCommandsWaiters(false);
     this.#adapter.forget(this.nativeThreadId);
     const done = this.#stop();
     this.#adapter.closing(this.nativeThreadId, done);

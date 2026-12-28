@@ -1,27 +1,28 @@
+import {
+  discoverAntigravityPluginSkillRoots,
+  expandSkillsJson,
+  isSafeRelativeSkillPath,
+  readSkillFrontmatter,
+  scanSkillRoot,
+} from "../harnesses/antigravity/scanner.ts";
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { makeTempDir } from "../temp.ts";
 import {
-  discoverAntigravityPluginSkillRoots,
-  expandSkillsJson,
   hashNativeSkillIdentity,
   hashSessionSkillIdentity,
   hashSkillRealPath,
   isIdentityDowngrade,
-  isSafeRelativeSkillPath,
   matchSkillDescriptor,
   parseSkillIdentityTier,
-  readSkillFrontmatter,
   redactSkillPaths,
-  scanSkillRoot,
   SkillCatalog,
   type SkillDescriptor,
   type SkillDiscovery,
   SkillResolver,
   splitInputParts,
-  statFingerprint,
   toNativeCommand,
 } from "./index.ts";
 
@@ -52,6 +53,23 @@ test("identity tiers prevent silent downgrade and redact host paths", () => {
   assert.ok(!redacted.includes("/Users/alice"));
   assert.ok(!redacted.includes("/private/tmp"));
   assert.match(redacted, /<path>/);
+});
+
+test("skill metadata truncation keeps Unicode intact", (t) => {
+  const root = makeTempDir("suco-skill-unicode-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "SKILL.md");
+  const description = "a".repeat(1023);
+  const hint = "b".repeat(255);
+  writeFileSync(
+    path,
+    ["---", "name: demo", "description: " + description + "🚀", "argument-hint: " + hint + "🚀", "---", "body"].join(
+      "\n",
+    ),
+  );
+  const metadata = readSkillFrontmatter(path);
+  assert.equal(metadata?.description, description);
+  assert.equal(metadata?.argumentHint, hint);
 });
 
 test("scanner parses frontmatter, follows symlinks pragmatically, expands skills.json, and discovers enabled plugins", async (t) => {
@@ -157,14 +175,12 @@ test("scanner parses frontmatter, follows symlinks pragmatically, expands skills
   const pluginRes = await discoverAntigravityPluginSkillRoots(pluginsRoot, configPath, home);
   assert.equal(pluginRes.roots.length, 1);
   assert.equal(pluginRes.roots[0]?.source, "plugin:figma");
-  const fp = await statFingerprint(pluginRes.watchedPaths);
-  assert.ok(fp.length > 0);
 });
 
-test("SkillCatalog caches baseline with TTL + fingerprint + single-flight and overlays session commands without leaking handles", async () => {
+test("SkillCatalog isolates session results with TTL, single-flight and explicit invalidation without leaking handles", async () => {
   let now = 1000;
   let calls = 0;
-  let fingerprint = "fp-1";
+
   let overlay: SkillDescriptor<{ secretPath: string }>[] | null = null;
   let invalidateFn: ((scope: { cwd?: string | null }) => void) | undefined;
 
@@ -180,16 +196,10 @@ test("SkillCatalog caches baseline with TTL + fingerprint + single-flight and ov
 
   const discovery: SkillDiscovery<{ secretPath: string }> = {
     provider: "antigravity",
-    async discoverWorkspace() {
+    async discover(ctx) {
       calls++;
       await new Promise((r) => setTimeout(r, 15));
-      return { skills: [baseSkill], error: null, fingerprint };
-    },
-    async fingerprintWorkspace() {
-      return fingerprint;
-    },
-    readSessionOverlay() {
-      return overlay;
+      return { skills: ctx.nativeThreadId && overlay !== null ? overlay : [baseSkill], error: null };
     },
     onInvalidate(listener) {
       invalidateFn = listener;
@@ -202,7 +212,7 @@ test("SkillCatalog caches baseline with TTL + fingerprint + single-flight and ov
   const catalog = new SkillCatalog({ ttlMs: 5_000, now: () => now });
   catalog.register(discovery);
 
-  // Single-flight: concurrent calls share one discoverWorkspace invocation
+  // Single-flight: concurrent calls share one discover invocation
   const [r1, r2] = await Promise.all([
     catalog.list("antigravity", { cwd: "/repo" }),
     catalog.list("antigravity", { cwd: "/repo" }),
@@ -213,13 +223,13 @@ test("SkillCatalog caches baseline with TTL + fingerprint + single-flight and ov
   assert.ok(!JSON.stringify(r1.commands).includes("secretPath"), "handle must never leak to NativeCommand");
   assert.deepEqual(r1.commands[0], toNativeCommand(baseSkill));
 
-  // Within TTL and same fingerprint -> cached
+  // Within TTL and no invalidation -> cached
   now += 1_000;
   await catalog.list("antigravity", { cwd: "/repo" });
   assert.equal(calls, 1);
 
-  // Fingerprint change -> immediate re-probe even within TTL
-  fingerprint = "fp-2";
+  // Adapter notification -> immediate re-probe even within TTL
+  invalidateFn?.({ cwd: "/repo" });
   await catalog.list("antigravity", { cwd: "/repo" });
   assert.equal(calls, 2);
 
@@ -242,7 +252,7 @@ test("SkillCatalog caches baseline with TTL + fingerprint + single-flight and ov
   assert.equal(stillBaseline.commands.length, 1);
 });
 
-test("SkillResolver matches by identity without downgrade, splits InputPart[], and resolves drafts in batch", async () => {
+test("SkillResolver splits only confirmed mentions and keeps unmatched text intact", async () => {
   const repoId = hashSkillRealPath("/repo/.agents/skills/deploy/SKILL.md");
   const userId = hashSkillRealPath("/home/user/.codex/skills/deploy/SKILL.md");
   const nativeId = hashNativeSkillIdentity("antigravity", "antigravity", "deploy");
@@ -250,6 +260,7 @@ test("SkillResolver matches by identity without downgrade, splits InputPart[], a
   const repoDesc: SkillDescriptor<string> = {
     name: "deploy",
     description: "Repo deploy",
+    precedence: 1,
     argumentHint: null,
     kind: "skill",
     source: "repo",
@@ -259,6 +270,7 @@ test("SkillResolver matches by identity without downgrade, splits InputPart[], a
   const userDesc: SkillDescriptor<string> = {
     name: "deploy",
     description: "User deploy",
+    precedence: 2,
     argumentHint: null,
     kind: "skill",
     source: "user",
@@ -276,21 +288,20 @@ test("SkillResolver matches by identity without downgrade, splits InputPart[], a
   };
 
   // Same-name disambiguation by identity
-  assert.equal(matchSkillDescriptor({ name: "deploy", identity: userId }, [repoDesc, userDesc]).status, "resolved");
   const pickedUser = matchSkillDescriptor({ name: "deploy", identity: userId }, [repoDesc, userDesc]);
-  assert.equal(pickedUser.status === "resolved" ? pickedUser.descriptor.source : null, "user");
+  assert.equal(pickedUser?.source, "user");
 
   // Name-only precedence picks repo over user
   const pickedDefault = matchSkillDescriptor({ name: "deploy" }, [userDesc, repoDesc]);
-  assert.equal(pickedDefault.status === "resolved" ? pickedDefault.descriptor.source : null, "repo");
+  assert.equal(pickedDefault?.source, "repo");
 
   // Anti-downgrade: file identity never silently matches native-only entry
-  assert.equal(matchSkillDescriptor({ name: "deploy", identity: repoId }, [nativeDesc]).status, "ambiguous");
+  assert.equal(matchSkillDescriptor({ name: "deploy", identity: repoId }, [nativeDesc]), undefined);
 
   const catalog = new SkillCatalog();
   catalog.register({
     provider: "codex",
-    async discoverWorkspace() {
+    async discover() {
       return { skills: [repoDesc, userDesc], error: null };
     },
   });
@@ -300,25 +311,27 @@ test("SkillResolver matches by identity without downgrade, splits InputPart[], a
   const resolved = await resolver.resolveMentions<string>("codex", { cwd: "/repo" }, text, [
     { start: 11, end: 18, name: "deploy", identity: repoId },
   ]);
-  assert.equal(resolved.ok, true);
-  if (resolved.ok) {
-    assert.deepEqual(
-      resolved.parts.map((p) => (p.kind === "text" ? p.text : `SKILL:${p.descriptor.source}`)),
-      ["Please run ", "SKILL:repo", " now"],
-    );
-  }
+  assert.deepEqual(
+    resolved.map((p) => (p.kind === "text" ? p.text : p.descriptor.source)),
+    ["Please run ", "repo", " now"],
+  );
 
-  // Batch draft resolution
-  const draft = await resolver.resolveDraft("codex", { cwd: "/repo" }, [
-    { name: "deploy", identity: repoId },
-    { name: "deploy", identity: `file:${"f".repeat(32)}` },
-    { name: "missing-one" },
+  const mixed = "$other  $deploy, $deploy!";
+  const partsMixed = await resolver.resolveMentions("codex", { cwd: null }, mixed, [
+    { name: "other", start: 0, end: 6 },
+    { name: "deploy", start: 8, end: 15, identity: repoId },
+    { name: "deploy", start: 17, end: 24, identity: nativeId },
   ]);
   assert.deepEqual(
-    draft.results.map((r) => r.status),
-    ["resolved", "ambiguous", "missing"],
+    partsMixed.map((p) => (p.kind === "text" ? p.text : p.descriptor.source)),
+    ["$other  ", "repo", ", $deploy!"],
   );
-  assert.equal(draft.results[0]?.command?.source, "repo");
+  const mention = { name: "deploy", start: 0, end: 7 };
+  assert.deepEqual(await resolver.resolveMentions("unknown", { cwd: null }, "$deploy", [mention]), [
+    { kind: "text", text: "$deploy" },
+  ]);
+  await assert.rejects(resolver.resolveMentions("unknown", { cwd: null }, "invalid", [mention]));
+  assert.equal(matchSkillDescriptor(mention, [userDesc, { ...repoDesc, precedence: userDesc.precedence }]), undefined);
 
   // splitInputParts standalone check
   const parts = splitInputParts("$deploy", [
@@ -421,7 +434,7 @@ test("R1-13 & R1-16: SkillCatalog invalidation prevents stale concurrent overwri
   const catalog = new SkillCatalog({ ttlMs: 10_000 });
   catalog.register<string>({
     provider: "codex",
-    async discoverWorkspace(ctx) {
+    async discover(ctx) {
       calls++;
       if (ctx.cwd === "/secret/user/repo-err") {
         throw new Error(`failed reading /secret/user/repo-err/.agents/skills`);
@@ -498,7 +511,7 @@ test("R1-13 & R1-16: SkillCatalog invalidation prevents stale concurrent overwri
 
   catalog.register<string>({
     provider: "antigravity",
-    async discoverWorkspace() {
+    async discover() {
       return {
         skills: [],
         error: "/data/shared/foo/SKILL.md: invalid frontmatter",
@@ -790,7 +803,7 @@ test("external links require valid frontmatter, allow valid dir/renamed-file sym
   const catalog = new SkillCatalog({ ttlMs: 0 });
   catalog.register<string>({
     provider: "antigravity",
-    async discoverWorkspace(ctx) {
+    async discover(ctx) {
       const projectRes = await scanSkillRoot(
         { root: skillsDir, workspace: ctx.cwd, source: "project", allowExternalLinks: true },
         { home: ctx.home ?? home },
@@ -838,11 +851,9 @@ test("external links require valid frontmatter, allow valid dir/renamed-file sym
     "Run $review",
     [pinnedMention],
   );
-  assert.equal(initial.ok, true);
-  if (initial.ok) {
-    assert.equal(initial.resolved[0]?.descriptor.identity, reviewExt.identity);
-    assert.equal(initial.resolved[0]?.descriptor.source, "project");
-  }
+  assert.ok(initial[1]?.kind === "skill");
+  assert.equal(initial[1].descriptor.identity, reviewExt.identity);
+  assert.equal(initial[1].descriptor.source, "project");
 
   // Case 1: External target loses its frontmatter -> skipped by scanner, global same-name skill must NOT substitute
   writeFileSync(renamedTarget, "# plain markdown without frontmatter\n");
@@ -852,17 +863,7 @@ test("external links require valid frontmatter, allow valid dir/renamed-file sym
     "Run $review",
     [pinnedMention],
   );
-  assert.equal(afterInvalidated.ok, false);
-  if (!afterInvalidated.ok) {
-    assert.equal(afterInvalidated.failureKind, "skill_unavailable");
-    assert.equal(afterInvalidated.issues[0]?.reason, "ambiguous");
-    assert.equal(afterInvalidated.issues[0]?.pinnedIdentityMissing, true);
-  }
-  const draftAfterInvalidated = await resolver.resolveDraft("antigravity", { cwd: workspace, home, fresh: true }, [
-    { name: "review", identity: reviewExt.identity, source: "project" },
-  ]);
-  assert.equal(draftAfterInvalidated.results[0]?.status, "ambiguous");
-
+  assert.deepEqual(afterInvalidated, [{ kind: "text", text: "Run $review" }]);
   // Case 2: External target is deleted -> dangling symlink skipped, global same-name skill must NOT substitute
   rmSync(renamedTarget);
   const afterDeleted = await resolver.resolveMentions<string>(
@@ -871,10 +872,36 @@ test("external links require valid frontmatter, allow valid dir/renamed-file sym
     "Run $review",
     [pinnedMention],
   );
-  assert.equal(afterDeleted.ok, false);
-  if (!afterDeleted.ok) {
-    assert.equal(afterDeleted.failureKind, "skill_unavailable");
-    assert.equal(afterDeleted.issues[0]?.reason, "ambiguous");
-    assert.equal(afterDeleted.issues[0]?.pinnedIdentityMissing, true);
-  }
+  assert.deepEqual(afterDeleted, [{ kind: "text", text: "Run $review" }]);
+});
+
+test("session readiness, invalidation and runtime replacement are scoped to their target", async () => {
+  const catalog = new SkillCatalog();
+  let reads = 0;
+  let ready = false;
+  catalog.register({
+    provider: "remote",
+    async discover() {
+      reads++;
+      return { skills: [], pendingSession: !ready, error: null };
+    },
+  });
+  const a = { cwd: null, nativeThreadId: "a", runtimeInstanceId: "1" };
+  const b = { ...a, nativeThreadId: "b" };
+  const resolver = new SkillResolver(catalog);
+  assert.equal((await catalog.list("remote", a)).pendingSession, true);
+  ready = true;
+  assert.ok(!(await catalog.list("remote", a)).pendingSession);
+  await catalog.list("remote", b);
+  await catalog.list("remote", a);
+  assert.equal(reads, 3);
+  catalog.invalidate("remote", { nativeThreadId: "a" });
+  await catalog.list("remote", b);
+  await catalog.list("remote", a);
+  assert.equal(reads, 4);
+  await catalog.list("remote", { ...a, runtimeInstanceId: "2" });
+  assert.equal(reads, 5);
+  await resolver.resolveMentions("remote", a, "$example", [{ name: "example", start: 0, end: 8 }]);
+  assert.equal(reads, 6);
+  catalog.close();
 });

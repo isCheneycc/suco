@@ -1,15 +1,28 @@
+import type { NativeCommand } from "@suco/protocol";
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { makeTempDir } from "../../temp.ts";
 import {
-  antigravityCommands,
+  AntigravitySkillDiscovery,
   AntigravityInputCompiler,
   discoverAntigravityWorkspaceSkills,
   type AntigravitySkillHandle,
 } from "./skills.ts";
-import type { SkillDescriptor } from "../../skills/contract.ts";
+import { toNativeCommand, type SkillDescriptor } from "../../skills/contract.ts";
+import { hashSkillRealPath, SkillCatalog, SkillResolver } from "../../skills/index.ts";
+
+async function antigravityCommands(
+  cwd: string | null,
+  currentCommands: () => readonly NativeCommand[] | null,
+  home: string,
+): Promise<{ commands: NativeCommand[]; error: string | null }> {
+  const discovery = new AntigravitySkillDiscovery({ home, readSessionCommands: currentCommands });
+  const baseline = await discovery.discover({ cwd, nativeThreadId: "preview" });
+  const skills = baseline.skills;
+  return { commands: skills.map(toNativeCommand), error: baseline.error };
+}
 
 function add(folder: string, header: string) {
   mkdirSync(folder, { recursive: true });
@@ -85,9 +98,9 @@ test("passive discovery keeps project/skills.json/user/plugin precedence and hid
   ]);
   assert.equal(global.error, null);
 
-  // Empty ACP overlay [] hides native slash commands while keeping unshadowed external project symlinks
+  // An empty command announcement cannot hide newly installed disk skills
   const empty = await antigravityCommands(workspace, () => [], home);
-  assert.deepEqual(empty.commands.map((c) => c.name).toSorted(), ["linked-skill", "vue-best-practices"]);
+  assert.deepEqual(empty.commands, internal.skills.map(toNativeCommand));
 
   const advertised = {
     name: "linked-skill",
@@ -98,7 +111,9 @@ test("passive discovery keeps project/skills.json/user/plugin precedence and hid
   };
   const active = await antigravityCommands(workspace, () => [advertised, advertised], home);
   assert.deepEqual(
-    active.commands.map((c) => [c.name, c.kind, c.description]),
+    active.commands
+      .filter((c) => c.name === "linked-skill" || c.name === "vue-best-practices")
+      .map((c) => [c.name, c.kind, c.description]),
     [
       ["linked-skill", "skill", "ACP"],
       ["vue-best-practices", "skill", "Vue best practices"],
@@ -477,4 +492,77 @@ test("AntigravityInputCompiler preserves command and external-link boundaries ac
       text: "=== Suco context (applies to the request above) ===\n=== Side ===\n\n=== Handoff ===\n\nprior context\n\n=== End Handoff ===",
     },
   ]);
+});
+
+test("before ACP announces commands, only confirmed files receive native handling", async (t) => {
+  const home = makeTempDir("suco-acp-draft-");
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const codexOnly = join(home, ".codex/skills/review");
+  add(codexOnly, "name: review");
+  add(join(home, ".gemini/skills/deploy"), "name: deploy");
+  const catalog = new SkillCatalog();
+  t.after(() => catalog.close());
+  catalog.register(new AntigravitySkillDiscovery({ home, readSessionCommands: () => null }));
+  const parts = await new SkillResolver(catalog).resolveMentions("antigravity", { cwd: null }, "$review $deploy", [
+    {
+      name: "review",
+      start: 0,
+      end: 7,
+      identity: hashSkillRealPath(realpathSync(join(codexOnly, "SKILL.md"))),
+      source: "user",
+    },
+    {
+      name: "deploy",
+      start: 8,
+      end: 15,
+      identity: hashSkillRealPath(realpathSync(join(home, ".gemini/skills/deploy/SKILL.md"))),
+    },
+  ]);
+  assert.deepEqual(
+    parts.map((p) => (p.kind === "text" ? p.text : p.descriptor.name)),
+    ["$review ", "deploy"],
+  );
+});
+
+test("execution rechecks the selected link when a symlink changes after menu preview", async (t) => {
+  const home = makeTempDir("suco-acp-link-");
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const cwd = join(home, "repo");
+  const dir = join(cwd, ".agents/skills");
+  const link = join(dir, "review");
+  mkdirSync(dir, { recursive: true });
+  for (const name of ["first", "second"]) add(join(home, name), "name: review");
+  symlinkSync(join(home, "first"), link);
+  const catalog = new SkillCatalog();
+  t.after(() => catalog.close());
+  catalog.register(new AntigravitySkillDiscovery({ home, readSessionCommands: () => null }));
+  const target = { cwd, nativeThreadId: "opening" };
+  const preview = await catalog.list<AntigravitySkillHandle>("antigravity", target);
+  assert.equal(preview.skills[0]?.handle.kind, "external_link");
+  rmSync(link);
+  symlinkSync(join(home, "second"), link);
+  const result = await new SkillResolver(catalog).resolveMentions("antigravity", target, "$review", [
+    { name: "review", identity: preview.skills[0]!.identity, start: 0, end: 7 },
+  ]);
+  assert.deepEqual(result, [{ kind: "text", text: "$review" }]);
+});
+
+test("an existing ACP session discovers skills added via a configured root without a new announcement", async (t) => {
+  const home = makeTempDir("suco-acp-refresh-");
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const root = join(home, "catalog");
+  mkdirSync(join(home, ".gemini/config"), { recursive: true });
+  mkdirSync(root);
+  writeFileSync(join(home, ".gemini/config/skills.json"), JSON.stringify({ entries: [{ path: root }] }));
+  const discovery = new AntigravitySkillDiscovery({ home, readSessionCommands: () => [] });
+  const target = { cwd: join(home, "absent"), scratch: true, nativeThreadId: "unchanged", fresh: true };
+  assert.deepEqual((await discovery.discover(target)).skills, []);
+  add(join(root, "new-skill"), "name: new-skill");
+  const result = await discovery.discover(target);
+  assert.deepEqual(
+    result.skills.map((s) => s.name),
+    ["new-skill"],
+  );
+  rmSync(join(root, "new-skill"), { recursive: true });
+  assert.deepEqual((await discovery.discover(target)).skills, []);
 });

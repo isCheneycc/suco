@@ -11,16 +11,9 @@ import {
   type SkillDiscoveryContext,
   type SkillDiscoveryResult,
   type SkillInvalidationScope,
-  toNativeCommand,
 } from "../../skills/contract.ts";
 import { hashNativeSkillIdentity } from "../../skills/identity.ts";
-import {
-  discoverAntigravityPluginSkillRoots,
-  expandSkillsJson,
-  scanSkillRoot,
-  type ScanRootSpec,
-  statFingerprint,
-} from "../../skills/scanner.ts";
+import { discoverAntigravityPluginSkillRoots, expandSkillsJson, scanSkillRoot, type ScanRootSpec } from "./scanner.ts";
 import { numberedImages, renderHandoff, withFileAttachments, withHandoff, withSidePreface } from "../contract.ts";
 import type { AcpPromptContentBlock } from "./protocol.ts";
 
@@ -41,17 +34,14 @@ async function collectAntigravityRoots(
   globalNative: ScanRootSpec[];
   pluginRoots: ScanRootSpec[];
   globalJson: ScanRootSpec[];
-  watchedPaths: string[];
   errors: string[];
 }> {
   const workspace = cwd ? await realpath(cwd) : null;
-  const watchedPaths: string[] = [];
   const errors: string[] = [];
 
   const projectNative: ScanRootSpec[] = workspace
     ? PROJECT_DOT_DIRS.map((dot) => {
         const root = join(workspace, dot, "skills");
-        watchedPaths.push(root);
         return { root, workspace, source: "project", allowExternalLinks: true };
       })
     : [];
@@ -62,14 +52,12 @@ async function collectAntigravityRoots(
       const jsonPath = join(workspace, dot, "skills.json");
       const expanded = await expandSkillsJson(jsonPath, { workspace, home, source: "project" });
       projectJson.push(...expanded.roots);
-      watchedPaths.push(...expanded.watchedPaths);
       errors.push(...expanded.errors);
     }
   }
 
   const globalNative: ScanRootSpec[] = GLOBAL_SKILL_DIRS.map((rel) => {
     const root = join(home, rel);
-    watchedPaths.push(root);
     return { root, workspace: null, source: "user", allowExternalLinks: false };
   });
 
@@ -78,7 +66,6 @@ async function collectAntigravityRoots(
     join(home, ".gemini/config/config.json"),
     home,
   );
-  watchedPaths.push(...plugins.watchedPaths);
   errors.push(...plugins.errors);
 
   const globalJsonExpanded = await expandSkillsJson(join(home, ".gemini/config/skills.json"), {
@@ -86,7 +73,6 @@ async function collectAntigravityRoots(
     home,
     source: "user",
   });
-  watchedPaths.push(...globalJsonExpanded.watchedPaths);
   errors.push(...globalJsonExpanded.errors);
 
   return {
@@ -95,7 +81,6 @@ async function collectAntigravityRoots(
     globalNative,
     pluginRoots: plugins.roots,
     globalJson: globalJsonExpanded.roots,
-    watchedPaths,
     errors,
   };
 }
@@ -112,8 +97,10 @@ export async function discoverAntigravityWorkspaceSkills(
   cwd: string | null,
   home = homedir(),
 ): Promise<SkillDiscoveryResult<AntigravitySkillHandle>> {
-  const { projectNative, projectJson, globalNative, pluginRoots, globalJson, watchedPaths, errors } =
-    await collectAntigravityRoots(cwd, home);
+  const { projectNative, projectJson, globalNative, pluginRoots, globalJson, errors } = await collectAntigravityRoots(
+    cwd,
+    home,
+  );
 
   const nativeSkills = new Map<string, SkillDescriptor<AntigravitySkillHandle>>();
   const externalLinks = new Map<string, SkillDescriptor<AntigravitySkillHandle>>();
@@ -177,17 +164,15 @@ export async function discoverAntigravityWorkspaceSkills(
     }
   }
 
-  const fingerprint = await statFingerprint(watchedPaths);
   return {
     skills: [...combined.values()],
     error: errors.length > 0 ? errors.slice(0, 8).join("\n") : null,
-    fingerprint,
   };
 }
 
 /**
  * Merges ACP's live `available_commands_update` session overlay on top of passive workspace/global discovery.
- * - ACP list (including `[]`) is authoritative for which native slash commands exist in the active session.
+ * - ACP lists session commands. agy 1.6.4 can invoke a newly installed skill before advertising it.
  * - Unshadowed external project symlinks remain available with their `external_link` handle and `file:` identity.
  * - When ACP announces a skill whose name matches a native disk-scanned skill in this workspace/user/plugin root,
  *   the merged descriptor retains the disk skill's `file:` identity (enabling seamless cross-provider auto-resolution
@@ -236,9 +221,9 @@ export function mergeAntigravityOverlay(
     });
   }
 
-  // Keep unshadowed external project symlinks usable via `@<relativePath>`.
-  for (const [name, link] of linksByName) {
-    if (!merged.has(name)) merged.set(name, link);
+  // Never use an older slash-command announcement as a denylist for current disk skills.
+  for (const skill of baseline) {
+    if (!merged.has(skill.name)) merged.set(skill.name, skill);
   }
 
   return [...merged.values()];
@@ -260,22 +245,16 @@ export function acpCommandsToDescriptors(
 
 export class AntigravitySkillDiscovery implements SkillDiscovery<AntigravitySkillHandle> {
   readonly provider = "antigravity" as const;
-  readonly requiresWorkspace = false;
   readonly #home: string | undefined;
   readonly #readSessionCommands: (cwd: string | null, nativeThreadId: string) => readonly NativeCommand[] | null;
-  readonly #waitSessionCommands:
-    | ((cwd: string | null, nativeThreadId: string, timeoutMs: number) => Promise<boolean>)
-    | undefined;
   readonly #listeners = new Set<(scope: SkillInvalidationScope) => void>();
 
   constructor(options: {
     home?: string;
     readSessionCommands: (cwd: string | null, nativeThreadId: string) => readonly NativeCommand[] | null;
-    waitSessionCommands?: (cwd: string | null, nativeThreadId: string, timeoutMs: number) => Promise<boolean>;
   }) {
     this.#home = options.home;
     this.#readSessionCommands = options.readSessionCommands;
-    this.#waitSessionCommands = options.waitSessionCommands;
   }
 
   notifyInvalidated(scope: SkillInvalidationScope = {}): void {
@@ -287,50 +266,18 @@ export class AntigravitySkillDiscovery implements SkillDiscovery<AntigravitySkil
     return () => this.#listeners.delete(listener);
   }
 
-  async discoverWorkspace(ctx: SkillDiscoveryContext): Promise<SkillDiscoveryResult<AntigravitySkillHandle>> {
-    return discoverAntigravityWorkspaceSkills(ctx.cwd, ctx.home ?? this.#home);
+  async discover(ctx: SkillDiscoveryContext): Promise<SkillDiscoveryResult<AntigravitySkillHandle>> {
+    const { cwd, nativeThreadId: id } = ctx;
+    const baseline = await discoverAntigravityWorkspaceSkills(ctx.scratch ? null : cwd, ctx.home ?? this.#home);
+    // Read after IO without waiting for ACP. An explicit [] differs from no announcement.
+    const commands = id ? this.#readSessionCommands(cwd, id) : null;
+    // ACP only announces slash commands. A disk match is required to classify one as a skill.
+    if (commands === null) return { ...baseline, pendingSession: true };
+    return {
+      skills: mergeAntigravityOverlay(baseline.skills, acpCommandsToDescriptors(commands)),
+      error: baseline.error,
+    };
   }
-
-  async fingerprintWorkspace(ctx: Pick<SkillDiscoveryContext, "cwd" | "home">): Promise<string | null> {
-    const home = ctx.home ?? this.#home ?? homedir();
-    const { watchedPaths } = await collectAntigravityRoots(ctx.cwd, home);
-    return statFingerprint(watchedPaths);
-  }
-
-  readSessionOverlay(
-    cwd: string | null,
-    nativeThreadId: string,
-  ): readonly SkillDescriptor<AntigravitySkillHandle>[] | null {
-    const native = this.#readSessionCommands(cwd, nativeThreadId);
-    if (native === null) return null;
-    return acpCommandsToDescriptors(native);
-  }
-
-  async waitForSessionOverlay(cwd: string | null, nativeThreadId: string, timeoutMs: number): Promise<boolean> {
-    if (this.readSessionOverlay(cwd, nativeThreadId) !== null) return true;
-    if (!this.#waitSessionCommands) return false;
-    return this.#waitSessionCommands(cwd, nativeThreadId, timeoutMs);
-  }
-
-  mergeSessionOverlay(
-    baseline: readonly SkillDescriptor<AntigravitySkillHandle>[],
-    overlay: readonly SkillDescriptor<AntigravitySkillHandle>[],
-  ): SkillDescriptor<AntigravitySkillHandle>[] {
-    return mergeAntigravityOverlay(baseline, overlay);
-  }
-}
-
-/** Backwards-friendly helper returning wire-safe `NativeCommand[]` for Antigravity workspace + optional session commands. */
-export async function antigravityCommands(
-  cwd: string | null,
-  currentCommands: () => readonly NativeCommand[] | null,
-  home = homedir(),
-): Promise<{ commands: NativeCommand[]; error: string | null }> {
-  const baseline = await discoverAntigravityWorkspaceSkills(cwd, home);
-  const overlay = currentCommands();
-  const skills =
-    overlay === null ? baseline.skills : mergeAntigravityOverlay(baseline.skills, acpCommandsToDescriptors(overlay));
-  return { commands: skills.map(toNativeCommand), error: baseline.error };
 }
 
 /**

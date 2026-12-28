@@ -850,7 +850,7 @@ describe("AntigravityAdapter integration with mock ACP", () => {
       selection: HYDROGEN_LOW,
       permissionMode: "plan",
       suco: null,
-      side: { mainNativeId: "main-1", preface: "Side chat preface.", pendingMessage: null },
+      side: { mainNativeId: "main-1", preface: "Side chat preface." },
       onEvent: (e) => events.push(e),
     });
     assert.equal(sideSession.nativeThreadId, "forked-99");
@@ -868,7 +868,7 @@ describe("AntigravityAdapter integration with mock ACP", () => {
           selection: HYDROGEN_LOW,
           permissionMode: "plan",
           suco: null,
-          side: { mainNativeId: "gone", preface: null, pendingMessage: null },
+          side: { mainNativeId: "gone", preface: null },
           onEvent: () => {},
         }),
       ResumeUnavailable,
@@ -1587,7 +1587,8 @@ exit 0
         },
       });
     }
-    const names = async (id: string) => (await adapter.commandsForDirectory(cwd, id)).commands.map((c) => c.name);
+    const names = async (id: string) =>
+      (await adapter.skillDiscovery.discover({ cwd: cwd, nativeThreadId: id })).skills.map((c) => c.name);
     const update = (id: string, availableCommands: unknown) =>
       fake.instances[0]!.sendNotification("session/update", {
         sessionId: id,
@@ -1598,12 +1599,12 @@ exit 0
     update("sess-2", [{ name: "other" }]);
     update("unknown", [{ name: "unbound" }]);
     await new Promise((r) => setImmediate(r));
-    const first = await adapter.commandsForDirectory(cwd, "sess-1");
+    const first = await adapter.skillDiscovery.discover({ cwd: cwd, nativeThreadId: "sess-1" });
     assert.deepEqual(
-      first.commands.map((c) => [c.name, c.argumentHint]),
+      first.skills.map((c) => [c.name, c.argumentHint]),
       [["review", "<branch>"]],
     );
-    first.commands.length = 0;
+    first.skills.length = 0;
     for (const invalid of [null, undefined, [{}], [{ name: "/" }]]) update("sess-1", invalid);
     await new Promise((r) => setImmediate(r));
     assert.deepEqual(await names("sess-1"), ["review"]);
@@ -2093,7 +2094,7 @@ describe("AntigravitySession update_steps permissions and steer tracking", () =>
         selection: HYDROGEN_LOW,
         permissionMode: mode,
         suco: null,
-        ...(side ? { side: { mainNativeId: null, preface: null, pendingMessage: null } } : {}),
+        ...(side ? { side: { mainNativeId: null, preface: null } } : {}),
         onEvent: (e) => events.push(e),
       });
       await session.startTurn({ inputId: "in-1", text: "go", attachments: [] });
@@ -2351,7 +2352,7 @@ test("leading slash skill chains stay in block 0 while side preface, handoff, an
     selection: HYDROGEN_LOW,
     permissionMode: "plan",
     suco: null,
-    side: { mainNativeId: null, preface: "=== Side read-only preface ===", pendingMessage: null },
+    side: { mainNativeId: null, preface: "=== Side read-only preface ===" },
     onEvent: (e) => events.push(e),
   });
 
@@ -2397,7 +2398,7 @@ test("R1-8: indented hand-typed slash text preserves leading spaces and is not r
     selection: HYDROGEN_LOW,
     permissionMode: "plan",
     suco: null,
-    side: { mainNativeId: null, preface: "=== Side ===", pendingMessage: null },
+    side: { mainNativeId: null, preface: "=== Side ===" },
     onEvent: (e) => events.push(e),
   });
   await session.startTurn({
@@ -2412,7 +2413,7 @@ test("R1-8: indented hand-typed slash text preserves leading spaces and is not r
   assert.ok(!(blocks[0]!.text ?? "").startsWith("/foo"), "indented code must not be stripped to column 0");
 });
 
-test("R1-4: Antigravity outbound dispatch rejects retargeted external skill symlink before sending session/prompt", async (t) => {
+test("Antigravity sends text only after an external skill symlink is retargeted", async (t) => {
   const { mkdirSync, symlinkSync, unlinkSync } = await import("node:fs");
   const root = makeTempDir("suco-agy-outbound-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -2436,8 +2437,8 @@ test("R1-4: Antigravity outbound dispatch rejects retargeted external skill syml
     { home: root },
   );
 
-  const initial = await adapter.commandsForDirectory(workspace);
-  const extCmd = initial.commands.find((c) => c.kind === "skill" && c.name === "ext");
+  const initial = await adapter.skillDiscovery.discover({ cwd: workspace });
+  const extCmd = initial.skills.find((c) => c.kind === "skill" && c.name === "ext");
   assert.ok(extCmd && extCmd.identity);
 
   const session = await adapter.openSession({
@@ -2455,27 +2456,25 @@ test("R1-4: Antigravity outbound dispatch rejects retargeted external skill syml
   symlinkSync(join(root, "hub-b"), join(linkDir, "ext"));
 
   const text = "$ext run this";
-  await assert.rejects(
-    () =>
-      session.startTurn({
-        inputId: "m-retarget",
-        text,
-        skills: [
-          {
-            start: 0,
-            end: 4,
-            name: "ext",
-            identity: extCmd.identity,
-          },
-        ],
-        attachments: [],
-      }),
-    /source does not match/,
-  );
-  assert.equal(seenPrompts.length, 0, "must not dispatch session/prompt after symlink retarget");
+  await session.startTurn({
+    inputId: "m-retarget",
+    text,
+    skills: [
+      {
+        start: 0,
+        end: 4,
+        name: "ext",
+        identity: extCmd.identity,
+      },
+    ],
+    attachments: [],
+  });
+  await waitFor(() => seenPrompts.length === 1);
+  assert.deepEqual(seenPrompts[0]!.prompt, [{ type: "text", text }]);
+  await session.close();
 });
 
-test("R1-4: nested checkout symlink retarget rejects before session/prompt", async (t) => {
+test("a retargeted nested checkout never substitutes a different skill into session/prompt", async (t) => {
   const { mkdirSync, symlinkSync, unlinkSync } = await import("node:fs");
   const root = makeTempDir("suco-agy-nested-retarget-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -2504,8 +2503,8 @@ test("R1-4: nested checkout symlink retarget rejects before session/prompt", asy
     { home: root },
   );
 
-  const initial = await adapter.commandsForDirectory(workspace);
-  const demoCmd = initial.commands.find((c) => c.kind === "skill" && c.name === "demo");
+  const initial = await adapter.skillDiscovery.discover({ cwd: workspace });
+  const demoCmd = initial.skills.find((c) => c.kind === "skill" && c.name === "demo");
   assert.ok(demoCmd && demoCmd.identity);
   assert.equal(demoCmd.description, "");
 
@@ -2519,28 +2518,26 @@ test("R1-4: nested checkout symlink retarget rejects before session/prompt", asy
     onEvent: () => {},
   });
 
-  // Retargeting nested checkout symlink from sub-a to sub-b is rejected before dispatch
+  // Retarget from sub-a to sub-b between menu selection and dispatch
   const text = "$demo run";
   unlinkSync(join(linkDir, "demo"));
   symlinkSync(join(nestedB, "demo"), join(linkDir, "demo"));
-  await assert.rejects(
-    () =>
-      session.startTurn({
-        inputId: "m-nested-retarget",
-        text,
-        skills: [
-          {
-            start: 0,
-            end: 5,
-            name: "demo",
-            identity: demoCmd.identity,
-          },
-        ],
-        attachments: [],
-      }),
-    /source does not match/,
-  );
-  assert.equal(seenPrompts.length, 0, "must not dispatch session/prompt for retargeted nested symlink");
+  await session.startTurn({
+    inputId: "m-nested-retarget",
+    text,
+    skills: [
+      {
+        start: 0,
+        end: 5,
+        name: "demo",
+        identity: demoCmd.identity,
+      },
+    ],
+    attachments: [],
+  });
+  await waitFor(() => seenPrompts.length === 1);
+  assert.deepEqual(seenPrompts[0]!.prompt, [{ type: "text", text }]);
+  await session.close();
 });
 
 test("Antigravity compiles leading and mid-sentence canonical $name skills natively without leading_only blocking", async (t) => {
@@ -2580,8 +2577,8 @@ test("Antigravity compiles leading and mid-sentence canonical $name skills nativ
     },
   });
   await waitFor(async () => {
-    const listed = await adapter.commandsForDirectory(workspace, session.nativeThreadId);
-    return listed.commands.some((c) => c.name === "quick-note") && listed.commands.some((c) => c.name === "local-demo");
+    const listed = await adapter.skillDiscovery.discover({ cwd: workspace, nativeThreadId: session.nativeThreadId });
+    return listed.skills.some((c) => c.name === "quick-note") && listed.skills.some((c) => c.name === "local-demo");
   });
 
   // 1. Leading canonical `$quick-note $local-demo 检查` -> single block `/quick-note /local-demo 检查`

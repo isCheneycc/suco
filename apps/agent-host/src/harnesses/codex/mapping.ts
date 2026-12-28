@@ -20,7 +20,16 @@ import {
 } from "@suco/protocol";
 import type { CodexCollabPayload } from "@suco/shared";
 import { type HarnessEvent, type HarnessGoal, tail, type ToolImage, toolImages } from "../contract.ts";
-import type { Notification, ServerRequest } from "./protocol.ts";
+import type {
+  CodexToolItem,
+  CodexToolItemType,
+  CollabAgentToolCallStatus,
+  CommandExecutionStatus,
+  McpToolCallStatus,
+  Notification,
+  PatchApplyStatus,
+  ServerRequest,
+} from "./protocol.ts";
 
 /** Official codex 0.177.1 TUI non-blocking request timeout: 60s grace + 60s countdown. */
 export const CODEX_NON_BLOCKING_TIMEOUT_MS = 120_000;
@@ -221,10 +230,65 @@ export function parseCodexMessageQuestions(
   return parsed.data;
 }
 
-/** The tool call an item stands for, or `null` for items that are not tools (messages, reasoning…). */
-export function toolOf(item: Obj): ToolCall | null {
-  switch (item.type) {
-    case "commandExecution": {
+type CodexToolItemOf<T extends CodexToolItemType> = Extract<CodexToolItem, { type: T }>;
+type CodexStandardItemStatus =
+  | CommandExecutionStatus
+  | PatchApplyStatus
+  | McpToolCallStatus
+  | CollabAgentToolCallStatus;
+
+export interface CodexToolStatusContext {
+  readonly log?: (...parts: unknown[]) => void;
+  readonly threadId?: string;
+}
+
+/**
+ * Complete anti-corruption codec for one Codex `ThreadItem` tool variant.
+ * Keeping `toTool`, `toStatus`, `toOutput`, and `toImages` together per variant prevents adding a new tool
+ * variant without declaring its terminal status semantics.
+ */
+export interface CodexToolCodec<T extends CodexToolItemType> {
+  readonly toTool: (item: CodexToolItemOf<T>) => ToolCall;
+  readonly toStatus: (item: CodexToolItemOf<T>, ctx?: CodexToolStatusContext) => ToolStatus;
+  readonly toOutput?: (item: CodexToolItemOf<T>, streamed: string) => string | null;
+  readonly toImages?: (item: CodexToolItemOf<T>) => ToolImage[];
+}
+
+export type CodexToolCodecRegistry = {
+  readonly [K in CodexToolItemType]: CodexToolCodec<K>;
+};
+
+function parseCodexStatus(rawStatus: unknown): ToolStatus | null {
+  switch (str(rawStatus)) {
+    case "completed":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "declined":
+      return "declined";
+    case "inProgress":
+    case "interrupted":
+      return "interrupted";
+    default:
+      return null;
+  }
+}
+
+function mapCodexStatus(
+  itemType: CodexToolItemType,
+  rawStatus: CodexStandardItemStatus | undefined,
+  ctx?: CodexToolStatusContext,
+): ToolStatus {
+  const parsed = parseCodexStatus(rawStatus);
+  if (parsed !== null) return parsed;
+  ctx?.log?.(`codex thread ${ctx.threadId ?? "?"}: unexpected ${itemType} completion status "${String(rawStatus)}"`);
+  return "interrupted";
+}
+
+/** Single registry defining how every supported Codex tool item maps across `item/started` and `item/completed`. */
+export const CODEX_TOOL_CODECS: CodexToolCodecRegistry = {
+  commandExecution: {
+    toTool(item) {
       const actions = commandActionsOf(item.commandActions);
       return {
         kind: "command",
@@ -232,8 +296,26 @@ export function toolOf(item: Obj): ToolCall | null {
         cwd: str(item.cwd),
         ...(actions ? { actions } : {}),
       };
-    }
-    case "fileChange": {
+    },
+    toStatus(item, ctx) {
+      const parsed = parseCodexStatus(item.status);
+      const exitCode = num(item.exitCode);
+      if (parsed === "completed") {
+        return exitCode !== null && exitCode !== 0 ? "failed" : "completed";
+      }
+      if (parsed !== null) return parsed;
+      ctx?.log?.(
+        `codex thread ${ctx.threadId ?? "?"}: unexpected commandExecution completion status "${String(item.status)}"`,
+      );
+      return exitCode !== null && exitCode !== 0 ? "failed" : "interrupted";
+    },
+    toOutput(item, streamed) {
+      const text = str(item.aggregatedOutput) ?? streamed;
+      return text ? tail(text) : null;
+    },
+  },
+  fileChange: {
+    toTool(item) {
       const changes = Array.isArray(item.changes) ? item.changes.map(obj) : [];
       return {
         kind: "file_change",
@@ -242,10 +324,35 @@ export function toolOf(item: Obj): ToolCall | null {
           return { path: str(c.path) ?? "", change: (FILE_CHANGE_KINDS.has(kind) ? kind : "modify") as never };
         }),
       };
-    }
-    case "mcpToolCall":
+    },
+    toStatus(item, ctx) {
+      return mapCodexStatus("fileChange", item.status, ctx);
+    },
+  },
+  mcpToolCall: {
+    toTool(item) {
       return { kind: "mcp", server: str(item.server) ?? "", tool: str(item.tool) ?? "", input: item.arguments ?? null };
-    case "webSearch": {
+    },
+    toStatus(item, ctx) {
+      const parsed = parseCodexStatus(item.status);
+      if (parsed !== null) return parsed;
+      ctx?.log?.(
+        `codex thread ${ctx.threadId ?? "?"}: unexpected mcpToolCall completion status "${String(item.status)}"`,
+      );
+      return item.error ? "failed" : "interrupted";
+    },
+    toOutput(item) {
+      const error = item.error ? JSON.stringify(item.error) : null;
+      const content = Array.isArray(obj(item.result).content) ? (obj(item.result).content as unknown[]).map(obj) : [];
+      const text = content.flatMap((c) => str(c.text) ?? []).join("\n");
+      return tail(error ?? text) || null;
+    },
+    toImages(item) {
+      return toolImages(obj(item.result).content);
+    },
+  },
+  webSearch: {
+    toTool(item) {
       const action = obj(item.action);
       if (action.type === "openPage") {
         const url = str(action.url) ?? str(item.query) ?? "";
@@ -257,15 +364,49 @@ export function toolOf(item: Obj): ToolCall | null {
         return { kind: "other", name: "find_in_page", input: { url, pattern }, category: "web" };
       }
       return { kind: "web_search", query: str(item.query) ?? str(action.query) ?? "" };
-    }
-    // The agent looked at an image file (`view_image`): shown with the image.
-    case "imageView":
+    },
+    // Codex `WebSearchItem` carries no wire `status` field: completion on `item/completed` means it finished.
+    toStatus: () => "completed",
+  },
+  // The agent looked at an image file (`view_image`): shown with the image.
+  imageView: {
+    toTool(item) {
       return { kind: "other", name: "view_image", input: { path: str(item.path) ?? "" }, category: "image" };
-    // Codex's own image generation: shown with what it made.
-    case "imageGeneration":
+    },
+    // Codex `imageView` has no wire `status` field: done once it is there.
+    toStatus: () => "completed",
+    toImages(item) {
+      const path = str(item.path);
+      return path ? [{ kind: "file", path }] : [];
+    },
+  },
+  // Codex's own image generation: shown with what it made.
+  imageGeneration: {
+    toTool(item) {
       return { kind: "other", name: "image_generation", input: { prompt: str(item.revisedPrompt) }, category: "image" };
-    // Codex's own sub-agents: `spawnAgent` starts one; `wait`, `sendInput`… talk to it.
-    case "collabAgentToolCall": {
+    },
+    toStatus(item, ctx) {
+      const status = str(item.status);
+      if (item.failure || status === "failed") return "failed";
+      if (status === "completed") return "completed";
+      if (status === "incomplete" || status === "in_progress" || status === "generating") return "interrupted";
+      ctx?.log?.(
+        `codex thread ${ctx.threadId ?? "?"}: unexpected imageGeneration completion status "${String(item.status)}"`,
+      );
+      return "interrupted";
+    },
+    toImages(item) {
+      if (item.failure || str(item.status) === "failed") return [];
+      // Where Codex saved it, the image itself (base64) should the file not be there; else the image alone.
+      const saved = str(item.savedPath);
+      const result = str(item.result) || undefined;
+      if (saved) return [{ kind: "file", path: saved, ...(result ? { base64: result } : {}) }];
+      return result ? [{ kind: "bytes", base64: result }] : [];
+    },
+  },
+  // Codex's own sub-agents: `spawnAgent` starts one; `wait`, `sendInput`… talk to it.
+  collabAgentToolCall: {
+    toTool(item) {
       const tool = str(item.tool) ?? "unknown";
       return {
         kind: "other",
@@ -273,68 +414,73 @@ export function toolOf(item: Obj): ToolCall | null {
         // `agentsStates`: the last known state of each agent it talks to, by its thread id (the overview's status).
         input: collabInput(item),
       };
-    }
-    // Codex 0.179+ native sub-agent lifecycle events (`started` creates the sub-agent; `interacted` / `completed` /
-    // `interrupted` report follow-up and terminal updates for the same `agentThreadId`).
-    case "subAgentActivity": {
+    },
+    toStatus(item, ctx) {
+      return mapCodexStatus("collabAgentToolCall", item.status, ctx);
+    },
+  },
+  // Codex 0.179+ native sub-agent lifecycle events (`started` creates the sub-agent; `interacted` / `completed` /
+  // `interrupted` report follow-up and terminal updates for the same `agentThreadId`).
+  subAgentActivity: {
+    toTool(item) {
       const kind = str(item.kind) ?? "unknown";
       return {
         kind: "other",
         name: kind === "started" ? "spawn_agent" : `collab_${kind}`,
         input: subAgentActivityInput(item),
       };
+    },
+    toStatus(item, ctx) {
+      switch (str(item.kind)) {
+        case "started":
+        case "interacted":
+        case "completed":
+          return "completed";
+        case "interrupted":
+          return "interrupted";
+        default:
+          ctx?.log?.(`codex thread ${ctx.threadId ?? "?"}: unexpected subAgentActivity kind "${String(item.kind)}"`);
+          return "interrupted";
+      }
+    },
+  },
+};
+
+export function isCodexToolItemType(type: unknown): type is CodexToolItemType {
+  return typeof type === "string" && Object.hasOwn(CODEX_TOOL_CODECS, type);
+}
+
+/** The tool call an item stands for, or `null` for items that are not tools (messages, reasoning…). */
+export function toolOf(item: Obj): ToolCall | null {
+  if (!isCodexToolItemType(item.type)) return null;
+  const codec = CODEX_TOOL_CODECS[item.type] as CodexToolCodec<CodexToolItemType>;
+  return codec.toTool(item as CodexToolItem);
+}
+
+function completeCodexTool(
+  item: Obj,
+  fallback: { type: CodexToolItemType; tool: ToolCall; output: string } | undefined,
+  ctx?: CodexToolStatusContext,
+): { tool: ToolCall; status: ToolStatus; output: string | null; images: ToolImage[] } | null {
+  const hasExplicitType = item.type !== undefined && item.type !== null;
+  const recognizedType = isCodexToolItemType(item.type) ? item.type : null;
+  if (hasExplicitType && recognizedType === null) {
+    if (fallback) {
+      ctx?.log?.(
+        `codex thread ${ctx.threadId ?? "?"}: ignoring item/completed with unrecognized type "${String(item.type)}" for open ${fallback.type} item`,
+      );
     }
-    default:
-      return null;
+    return null;
   }
-}
-
-function toolStatus(item: Obj): ToolStatus {
-  if (item.type === "imageView") return "completed"; // it has no status: done once it is there
-  if (item.type === "subAgentActivity") return item.kind === "interrupted" ? "interrupted" : "completed";
-  if (item.type === "imageGeneration") return item.failure ? "failed" : "completed";
-  switch (item.status) {
-    case "completed":
-      return item.type === "commandExecution" && num(item.exitCode) !== null && item.exitCode !== 0
-        ? "failed"
-        : "completed";
-    case "declined":
-      return "declined";
-    case "inProgress":
-    case "interrupted":
-      return "interrupted";
-    default:
-      return "failed";
-  }
-}
-
-/** The images a finished tool item has: an MCP tool's result, the file `view_image` looked at, a generated image. */
-function itemImages(item: Obj): ToolImage[] {
-  if (item.type === "mcpToolCall") return toolImages(obj(item.result).content);
-  if (item.type === "imageGeneration") {
-    if (item.failure) return [];
-    // Where Codex saved it, the image itself (base64) should the file not be there; else the image alone.
-    const saved = str(item.savedPath);
-    const result = str(item.result) || undefined;
-    if (saved) return [{ kind: "file", path: saved, ...(result ? { base64: result } : {}) }];
-    return result ? [{ kind: "bytes", base64: result }] : [];
-  }
-  const path = item.type === "imageView" ? str(item.path) : null;
-  return path ? [{ kind: "file", path }] : [];
-}
-
-function toolOutput(item: Obj, streamed: string): string | null {
-  if (item.type === "commandExecution") {
-    const text = str(item.aggregatedOutput) ?? streamed;
-    return text ? tail(text) : null;
-  }
-  if (item.type === "mcpToolCall") {
-    const error = item.error ? JSON.stringify(item.error) : null;
-    const content = Array.isArray(obj(item.result).content) ? (obj(item.result).content as unknown[]).map(obj) : [];
-    const text = content.flatMap((c) => str(c.text) ?? []).join("\n");
-    return tail(error ?? text) || null;
-  }
-  return null;
+  const matchedType = recognizedType ?? fallback?.type;
+  if (!matchedType) return null;
+  const codec = CODEX_TOOL_CODECS[matchedType] as CodexToolCodec<CodexToolItemType>;
+  const typed = item as CodexToolItem;
+  const tool = recognizedType !== null ? codec.toTool(typed) : fallback!.tool;
+  const status = codec.toStatus(typed, ctx);
+  const output = codec.toOutput ? codec.toOutput(typed, fallback?.output ?? "") : null;
+  const images = codec.toImages ? codec.toImages(typed) : [];
+  return { tool, status, output, images };
 }
 
 const MCP_STATES: Record<string, McpServer["state"]> = {
@@ -385,7 +531,10 @@ export class CodexThreadMapper {
   #steeredInputIds: string[] = [];
   /** Targeted message-question replies awaiting exact `(clientId, turnId)` confirmation (never confirmed by FIFO). */
   readonly #targetedSteers = new Map<string, string>();
-  readonly #openTools = new Map<string, { tool: ToolCall; output: string; terminalStart: boolean }>();
+  readonly #openTools = new Map<
+    string,
+    { type: CodexToolItemType; tool: ToolCall; output: string; terminalStart: boolean }
+  >();
   /** fileChange items by id: their approval request carries only the item id. */
   readonly #fileChanges = new Map<string, ToolCall>();
   readonly #mcp = new Map<string, McpServer>();
@@ -476,16 +625,17 @@ export class CodexThreadMapper {
     // never collide with or delete `#openTools` / `#fileChanges` entries belonging to the active turn.
     if (isAsyncSubAgentTerminal && about !== this.#turnId) {
       const itemId = str(completedSubAgent.id);
-      const tool = toolOf(completedSubAgent);
-      if (!itemId || !tool) return [];
+      const completed = completeCodexTool(completedSubAgent, undefined, this.#statusContext());
+      if (!itemId || !completed) return [];
       return [
         {
           type: "tool.completed",
           turnId: about,
           itemId,
-          tool,
-          status: toolStatus(completedSubAgent),
-          output: null,
+          tool: completed.tool,
+          status: completed.status,
+          output: completed.output,
+          ...(completed.images.length > 0 ? { images: completed.images } : {}),
         },
       ];
     }
@@ -736,10 +886,15 @@ export class CodexThreadMapper {
       if (phase) this.#messagePhases.set(itemId, phase);
       return [];
     }
-    const tool = toolOf(item);
-    if (!tool) return [];
+    if (item.type === "contextCompaction") {
+      return [{ type: "compaction.started", turnId: turnId ?? this.#turnId ?? "", itemId }];
+    }
+    if (!isCodexToolItemType(item.type)) return [];
+    const codec = CODEX_TOOL_CODECS[item.type] as CodexToolCodec<CodexToolItemType>;
+    const tool = codec.toTool(item as CodexToolItem);
     if (tool.kind === "file_change") this.#fileChanges.set(itemId, tool);
     this.#openTools.set(itemId, {
+      type: item.type,
       tool,
       output: "",
       terminalStart: item.type === "commandExecution" && item.source === "unifiedExecStartup" && !!str(item.processId),
@@ -778,26 +933,31 @@ export class CodexThreadMapper {
           .join("\n\n");
         return summary ? [{ type: "reasoning.completed", turnId: turn, itemId, text: summary }] : [];
       }
+      case "contextCompaction":
+        return [{ type: "compaction.completed", turnId: turn, itemId }];
       default: {
         const open = this.#openTools.get(itemId);
-        const tool = toolOf(item) ?? open?.tool;
-        if (!tool) return [];
+        const completed = completeCodexTool(item, open, this.#statusContext());
+        if (!completed) return [];
         this.#openTools.delete(itemId);
         this.#fileChanges.delete(itemId);
-        const images = itemImages(item);
         return [
           {
             type: "tool.completed",
             turnId: turn,
             itemId,
-            tool,
-            status: toolStatus(item),
-            output: toolOutput(item, open?.output ?? ""),
-            ...(images.length > 0 ? { images } : {}),
+            tool: completed.tool,
+            status: completed.status,
+            output: completed.output,
+            ...(completed.images.length > 0 ? { images: completed.images } : {}),
           },
         ];
       }
     }
+  }
+
+  #statusContext(): CodexToolStatusContext {
+    return { log: this.#log, threadId: this.threadId };
   }
 
   #planUpdated(p: Obj): HarnessEvent[] {

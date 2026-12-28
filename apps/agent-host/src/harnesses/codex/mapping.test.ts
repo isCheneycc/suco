@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { HarnessEvent } from "../contract.ts";
-import { CodexThreadMapper, collabInput } from "./mapping.ts";
-import type { Notification, ServerRequest } from "./protocol.ts";
+import { CODEX_TOOL_CODECS, CodexThreadMapper, collabInput } from "./mapping.ts";
+import type { CodexToolItem, CodexToolItemType, Notification, ServerRequest } from "./protocol.ts";
 
 // Frames recorded from codex-cli 0.172.0 (paths sanitized).
 type Frame = { id?: number; method: string; params: Record<string, unknown> };
@@ -773,6 +773,81 @@ test("webSearch maps openPage and findInPage actions to category=web page visits
     itemId: "ws-search",
     tool: { kind: "web_search", query: "nsh list" },
   });
+
+  // Codex `WebSearchItem` carries no wire `status` field: item/completed must map to "completed", never "failed".
+  const openCompleted = mapper.map({
+    method: "item/completed",
+    params: {
+      threadId: "t1",
+      turnId: "turn-1",
+      item: {
+        type: "webSearch",
+        id: "ws-open",
+        query: "",
+        action: { type: "openPage", url: "https://docs.example.com/guide" },
+        results: null,
+      },
+    },
+  } as never)[0];
+  assert.deepEqual(openCompleted, {
+    type: "tool.completed",
+    turnId: "turn-1",
+    itemId: "ws-open",
+    tool: { kind: "other", name: "open_page", input: { url: "https://docs.example.com/guide" }, category: "web" },
+    status: "completed",
+    output: null,
+  });
+
+  const findCompleted = mapper.map({
+    method: "item/completed",
+    params: {
+      threadId: "t1",
+      turnId: "turn-1",
+      item: {
+        type: "webSearch",
+        id: "ws-find",
+        query: "",
+        action: { type: "findInPage", url: "https://docs.example.com/guide", pattern: "hook" },
+        results: null,
+      },
+    },
+  } as never)[0];
+  assert.deepEqual(findCompleted, {
+    type: "tool.completed",
+    turnId: "turn-1",
+    itemId: "ws-find",
+    tool: {
+      kind: "other",
+      name: "find_in_page",
+      input: { url: "https://docs.example.com/guide", pattern: "hook" },
+      category: "web",
+    },
+    status: "completed",
+    output: null,
+  });
+
+  const searchCompleted = mapper.map({
+    method: "item/completed",
+    params: {
+      threadId: "t1",
+      turnId: "turn-1",
+      item: {
+        type: "webSearch",
+        id: "ws-search",
+        query: "nsh list",
+        action: { type: "search", query: "nsh list", queries: ["nsh list"] },
+        results: null,
+      },
+    },
+  } as never)[0];
+  assert.deepEqual(searchCompleted, {
+    type: "tool.completed",
+    turnId: "turn-1",
+    itemId: "ws-search",
+    tool: { kind: "web_search", query: "nsh list" },
+    status: "completed",
+    output: null,
+  });
 });
 
 test("turn/plan/updated maps checklist steps, supports explicit clear, drops malformed/stale frames, and ignores plan items", () => {
@@ -948,4 +1023,579 @@ test("a unified exec launch that outlives a completed turn is not an interruptio
     mapper,
   );
   assert.ok(events.some((e) => e.type === "tool.completed" && e.itemId === "cmd" && e.status === "completed"));
+});
+
+test("Codex contextCompaction maps started/completed, never synthesizes completion on turn/completed, and drops late out-of-turn frames", () => {
+  const mapper = new CodexThreadMapper("t1");
+  mapper.expectTurn("in-1");
+  mapper.map({ method: "turn/started", params: { threadId: "t1", turn: { id: "turn-1" } } } as never);
+
+  assert.deepEqual(
+    mapper.map({
+      method: "item/started",
+      params: { threadId: "t1", turnId: "turn-1", item: { type: "contextCompaction", id: "cmp-1" } },
+    } as never),
+    [{ type: "compaction.started", turnId: "turn-1", itemId: "cmp-1" }],
+  );
+  assert.deepEqual(
+    mapper.map({
+      method: "item/completed",
+      params: { threadId: "t1", turnId: "turn-1", item: { type: "contextCompaction", id: "cmp-1" } },
+    } as never),
+    [{ type: "compaction.completed", turnId: "turn-1", itemId: "cmp-1" }],
+  );
+
+  // Unfinished second compaction when turn ends: mapper MUST NOT fabricate compaction.completed; closeTurn owns finalization.
+  assert.deepEqual(
+    mapper.map({
+      method: "item/started",
+      params: { threadId: "t1", turnId: "turn-1", item: { type: "contextCompaction", id: "cmp-2" } },
+    } as never),
+    [{ type: "compaction.started", turnId: "turn-1", itemId: "cmp-2" }],
+  );
+  const turnEnd = mapper.map({
+    method: "turn/completed",
+    params: { threadId: "t1", turn: { id: "turn-1", status: "failed", error: { message: "boom" } } },
+  } as never);
+  assert.deepEqual(turnEnd, [
+    { type: "turn.completed", turnId: "turn-1", status: "failed", error: "boom", usage: null },
+  ]);
+
+  // Late contextCompaction notification from an older turn while a newer turn runs is ignored.
+  mapper.expectTurn("in-2");
+  mapper.map({ method: "turn/started", params: { threadId: "t1", turn: { id: "turn-2" } } } as never);
+  assert.deepEqual(
+    mapper.map({
+      method: "item/completed",
+      params: { threadId: "t1", turnId: "turn-1", item: { type: "contextCompaction", id: "cmp-2" } },
+    } as never),
+    [],
+  );
+});
+
+test("CODEX_TOOL_CODECS contract: every registered Codex tool variant covers item/started and item/completed", () => {
+  type VariantSample<K extends CodexToolItemType> = {
+    started: Extract<CodexToolItem, { type: K }>;
+    completed: Extract<CodexToolItem, { type: K }>;
+    expectedToolKind: "command" | "file_change" | "mcp" | "web_search" | "other";
+    assertCompleted?: (event: Extract<HarnessEvent, { type: "tool.completed" }>) => void;
+    abnormal?: Array<{
+      label: string;
+      item: Extract<CodexToolItem, { type: K }>;
+      expectedStatus: "failed" | "declined" | "interrupted";
+    }>;
+  };
+
+  // Exhaustive by type AND verified at runtime against Object.keys(CODEX_TOOL_CODECS).
+  const samples: { [K in CodexToolItemType]: VariantSample<K> } = {
+    commandExecution: {
+      started: { type: "commandExecution", id: "c-1", command: "echo ok", cwd: "/repo", status: "inProgress" },
+      completed: {
+        type: "commandExecution",
+        id: "c-1",
+        command: "echo ok",
+        cwd: "/repo",
+        status: "completed",
+        exitCode: 0,
+        aggregatedOutput: "ok\n",
+      },
+      expectedToolKind: "command",
+      assertCompleted(event) {
+        assert.equal(event.output, "ok\n");
+      },
+      abnormal: [
+        {
+          label: "non-zero exitCode on completed",
+          item: {
+            type: "commandExecution",
+            id: "c-2",
+            command: "false",
+            cwd: "/repo",
+            status: "completed",
+            exitCode: 1,
+          },
+          expectedStatus: "failed",
+        },
+        {
+          label: "explicit failed",
+          item: { type: "commandExecution", id: "c-3", command: "bad", cwd: "/repo", status: "failed" },
+          expectedStatus: "failed",
+        },
+        {
+          label: "declined",
+          item: { type: "commandExecution", id: "c-4", command: "rm", cwd: "/repo", status: "declined" },
+          expectedStatus: "declined",
+        },
+        {
+          label: "inProgress on completion stays interrupted even with non-zero exitCode",
+          item: {
+            type: "commandExecution",
+            id: "c-5",
+            command: "sleep 30",
+            cwd: "/repo",
+            status: "inProgress",
+            exitCode: 130,
+          },
+          expectedStatus: "interrupted",
+        },
+      ],
+    },
+    fileChange: {
+      started: {
+        type: "fileChange",
+        id: "f-1",
+        changes: [{ path: "a.ts", kind: { type: "update" } }],
+        status: "inProgress",
+      },
+      completed: {
+        type: "fileChange",
+        id: "f-1",
+        changes: [{ path: "a.ts", kind: { type: "update" } }],
+        status: "completed",
+      },
+      expectedToolKind: "file_change",
+      assertCompleted(event) {
+        assert.deepEqual(event.tool, { kind: "file_change", changes: [{ path: "a.ts", change: "modify" }] });
+      },
+      abnormal: [
+        {
+          label: "failed patch",
+          item: {
+            type: "fileChange",
+            id: "f-2",
+            changes: [{ path: "a.ts", kind: { type: "update" } }],
+            status: "failed",
+          },
+          expectedStatus: "failed",
+        },
+        {
+          label: "declined patch",
+          item: {
+            type: "fileChange",
+            id: "f-3",
+            changes: [{ path: "a.ts", kind: { type: "update" } }],
+            status: "declined",
+          },
+          expectedStatus: "declined",
+        },
+      ],
+    },
+    mcpToolCall: {
+      started: { type: "mcpToolCall", id: "m-1", server: "suco", tool: "ping", status: "inProgress", arguments: {} },
+      completed: {
+        type: "mcpToolCall",
+        id: "m-1",
+        server: "suco",
+        tool: "ping",
+        status: "completed",
+        arguments: {},
+        result: { content: [{ type: "text", text: "pong" }] },
+      },
+      expectedToolKind: "mcp",
+      assertCompleted(event) {
+        assert.equal(event.output, "pong");
+      },
+      abnormal: [
+        {
+          label: "failed MCP call with error",
+          item: {
+            type: "mcpToolCall",
+            id: "m-2",
+            server: "suco",
+            tool: "ping",
+            status: "failed",
+            arguments: {},
+            error: { message: "boom" },
+          },
+          expectedStatus: "failed",
+        },
+        {
+          label: "failed MCP call with tool-level result and null error",
+          item: {
+            type: "mcpToolCall",
+            id: "m-3",
+            server: "suco",
+            tool: "ping",
+            status: "failed",
+            arguments: {},
+            error: null,
+            result: { content: [{ type: "text", text: "tool rejected" }] },
+          },
+          expectedStatus: "failed",
+        },
+      ],
+    },
+    webSearch: {
+      // Standalone web search starts with empty query/action and enriches them on item/completed.
+      started: {
+        type: "webSearch",
+        id: "w-1",
+        query: "",
+        action: null,
+        results: null,
+      },
+      completed: {
+        type: "webSearch",
+        id: "w-1",
+        query: "openui",
+        action: { type: "openPage", url: "https://www.openui.com" },
+        results: null,
+      },
+      expectedToolKind: "web_search",
+      assertCompleted(event) {
+        assert.deepEqual(event.tool, {
+          kind: "other",
+          name: "open_page",
+          input: { url: "https://www.openui.com" },
+          category: "web",
+        });
+        assert.equal(event.output, null);
+      },
+    },
+    imageView: {
+      started: { type: "imageView", id: "iv-1", path: "/tmp/a.png" },
+      completed: { type: "imageView", id: "iv-1", path: "/tmp/a.png" },
+      expectedToolKind: "other",
+      assertCompleted(event) {
+        assert.deepEqual(event.images, [{ kind: "file", path: "/tmp/a.png" }]);
+      },
+    },
+    imageGeneration: {
+      started: {
+        type: "imageGeneration",
+        id: "ig-1",
+        status: "in_progress",
+        revisedPrompt: "cat",
+        failure: null,
+        result: "",
+      },
+      completed: {
+        type: "imageGeneration",
+        id: "ig-1",
+        status: "completed",
+        revisedPrompt: "cat",
+        failure: null,
+        result: "iVBO",
+      },
+      expectedToolKind: "other",
+      assertCompleted(event) {
+        assert.deepEqual(event.images, [{ kind: "bytes", base64: "iVBO" }]);
+      },
+      abnormal: [
+        {
+          label: "failure payload",
+          item: {
+            type: "imageGeneration",
+            id: "ig-2",
+            status: "completed",
+            revisedPrompt: null,
+            failure: { type: "usageLimitExceeded", retryAfterSeconds: 60 },
+            result: "",
+          },
+          expectedStatus: "failed",
+        },
+        {
+          label: "failed status without failure object",
+          item: {
+            type: "imageGeneration",
+            id: "ig-3",
+            status: "failed",
+            revisedPrompt: null,
+            failure: null,
+            result: "",
+          },
+          expectedStatus: "failed",
+        },
+        {
+          label: "incomplete status",
+          item: {
+            type: "imageGeneration",
+            id: "ig-4",
+            status: "incomplete",
+            revisedPrompt: null,
+            failure: null,
+            result: "",
+          },
+          expectedStatus: "interrupted",
+        },
+      ],
+    },
+    collabAgentToolCall: {
+      started: {
+        type: "collabAgentToolCall",
+        id: "ca-1",
+        tool: "spawnAgent",
+        status: "inProgress",
+        receiverThreadIds: ["sub-1"],
+        prompt: "hi",
+        agentsStates: {},
+      },
+      completed: {
+        type: "collabAgentToolCall",
+        id: "ca-1",
+        tool: "spawnAgent",
+        status: "completed",
+        receiverThreadIds: ["sub-1"],
+        prompt: "hi",
+        agentsStates: {},
+      },
+      expectedToolKind: "other",
+      abnormal: [
+        {
+          label: "failed collab",
+          item: {
+            type: "collabAgentToolCall",
+            id: "ca-2",
+            tool: "spawnAgent",
+            status: "failed",
+            receiverThreadIds: [],
+            agentsStates: {},
+          },
+          expectedStatus: "failed",
+        },
+        {
+          label: "interrupted collab",
+          item: {
+            type: "collabAgentToolCall",
+            id: "ca-3",
+            tool: "wait",
+            status: "interrupted",
+            receiverThreadIds: ["sub-1"],
+            agentsStates: {},
+          },
+          expectedStatus: "interrupted",
+        },
+      ],
+    },
+    subAgentActivity: {
+      started: {
+        type: "subAgentActivity",
+        id: "sa-1",
+        kind: "started",
+        agentThreadId: "sub-1",
+        agentPath: "/root/a",
+        model: "gpt-6.3-astra",
+        reasoningEffort: "high",
+      },
+      completed: {
+        type: "subAgentActivity",
+        id: "sa-1",
+        kind: "completed",
+        agentThreadId: "sub-1",
+        agentPath: "/root/a",
+        model: null,
+        reasoningEffort: null,
+      },
+      expectedToolKind: "other",
+      abnormal: [
+        {
+          label: "interrupted subAgentActivity",
+          item: {
+            type: "subAgentActivity",
+            id: "sa-2",
+            kind: "interrupted",
+            agentThreadId: "sub-1",
+            agentPath: "/root/a",
+          },
+          expectedStatus: "interrupted",
+        },
+      ],
+    },
+  };
+
+  assert.deepEqual(Object.keys(samples).toSorted(), Object.keys(CODEX_TOOL_CODECS).toSorted());
+
+  const logs: unknown[][] = [];
+  const mapper = new CodexThreadMapper("t-contract", null, (...parts) => logs.push(parts));
+  mapper.expectTurn("in-1");
+  mapper.map({ method: "turn/started", params: { threadId: "t-contract", turn: { id: "turn-1" } } } as never);
+
+  for (const type of Object.keys(CODEX_TOOL_CODECS) as CodexToolItemType[]) {
+    const sample = samples[type];
+    const startEvents = mapper.map({
+      method: "item/started",
+      params: { threadId: "t-contract", turnId: "turn-1", item: sample.started },
+    } as never);
+    assert.equal(startEvents.length, 1, `${type} item/started should emit 1 event`);
+    assert.equal(startEvents[0]?.type, "tool.started", `${type} item/started should emit tool.started`);
+    if (startEvents[0]?.type === "tool.started") {
+      assert.equal(startEvents[0].tool.kind, sample.expectedToolKind, `${type} started tool kind`);
+    }
+
+    const doneEvents = mapper.map({
+      method: "item/completed",
+      params: { threadId: "t-contract", turnId: "turn-1", item: sample.completed },
+    } as never);
+    assert.equal(doneEvents.length, 1, `${type} item/completed should emit 1 event`);
+    assert.equal(doneEvents[0]?.type, "tool.completed", `${type} item/completed should emit tool.completed`);
+    if (doneEvents[0]?.type === "tool.completed") {
+      assert.equal(doneEvents[0].status, "completed", `${type} normal completion must map to completed`);
+      sample.assertCompleted?.(doneEvents[0]);
+    }
+
+    for (const ab of sample.abnormal ?? []) {
+      const abEvents = mapper.map({
+        method: "item/completed",
+        params: { threadId: "t-contract", turnId: "turn-1", item: ab.item },
+      } as never);
+      assert.equal(abEvents.length, 1, `${type} (${ab.label}) should emit 1 event`);
+      assert.equal(
+        abEvents[0]?.type === "tool.completed" && abEvents[0].status,
+        ab.expectedStatus,
+        `${type} (${ab.label}) status`,
+      );
+    }
+  }
+  assert.equal(logs.length, 0, "valid Codex tool completions should not log unexpected-status warnings");
+
+  // Completing the turn after all tools settled must not synthesize duplicate tool.completed events.
+  const turnEnd = mapper.map({
+    method: "turn/completed",
+    params: { threadId: "t-contract", turn: { id: "turn-1", status: "completed" } },
+  } as never);
+  assert.deepEqual(
+    turnEnd.filter((e) => e.type === "tool.completed"),
+    [],
+  );
+});
+
+test("unexpected wire status logs a diagnostic warning without turning unknown status into success or fabricated failure", () => {
+  const logs: string[] = [];
+  const mapper = new CodexThreadMapper("t-drift", null, (...parts) => logs.push(parts.map(String).join(" ")));
+  mapper.expectTurn("in-1");
+  mapper.map({ method: "turn/started", params: { threadId: "t-drift", turn: { id: "turn-1" } } } as never);
+
+  const complete = (item: Record<string, unknown>) =>
+    mapper.map({ method: "item/completed", params: { threadId: "t-drift", turnId: "turn-1", item } } as never)[0];
+
+  // Legacy/extended commandExecution interrupted status with SIGINT exitCode stays interrupted.
+  const interruptedCmd = complete({
+    type: "commandExecution",
+    id: "c-int",
+    command: "sleep 30",
+    cwd: "/repo",
+    status: "interrupted",
+    exitCode: 130,
+  });
+  assert.equal(interruptedCmd?.type === "tool.completed" && interruptedCmd.status, "interrupted");
+
+  // Unknown future status without explicit failure signal -> interrupted + logged warning (never silent completed).
+  const driftedFile = complete({
+    type: "fileChange",
+    id: "f-drift",
+    changes: [{ path: "a.ts", kind: { type: "update" } }],
+    status: "futureUnknownStatus",
+  });
+  assert.equal(driftedFile?.type === "tool.completed" && driftedFile.status, "interrupted");
+
+  // Unknown command status WITH non-zero exitCode preserves failure.
+  const driftedCmdFail = complete({
+    type: "commandExecution",
+    id: "c-drift-fail",
+    command: "exit 2",
+    cwd: "/repo",
+    status: "futureUnknownStatus",
+    exitCode: 2,
+  });
+  assert.equal(driftedCmdFail?.type === "tool.completed" && driftedCmdFail.status, "failed");
+
+  // Unknown MCP status WITH error payload preserves failure; without error payload -> interrupted.
+  const driftedMcpErr = complete({
+    type: "mcpToolCall",
+    id: "m-drift-err",
+    server: "suco",
+    tool: "x",
+    status: "futureUnknownStatus",
+    error: { message: "bad" },
+  });
+  assert.equal(driftedMcpErr?.type === "tool.completed" && driftedMcpErr.status, "failed");
+
+  const driftedMcpNoErr = complete({
+    type: "mcpToolCall",
+    id: "m-drift-ok",
+    server: "suco",
+    tool: "x",
+    status: "futureUnknownStatus",
+  });
+  assert.equal(driftedMcpNoErr?.type === "tool.completed" && driftedMcpNoErr.status, "interrupted");
+
+  // Unknown or missing imageGeneration status without failure -> interrupted + warning (never silent completed).
+  const driftedImgCancelled = complete({
+    type: "imageGeneration",
+    id: "ig-drift-1",
+    status: "cancelled",
+    revisedPrompt: null,
+    failure: null,
+    result: "",
+  });
+  assert.equal(driftedImgCancelled?.type === "tool.completed" && driftedImgCancelled.status, "interrupted");
+
+  const driftedImgMissing = complete({
+    type: "imageGeneration",
+    id: "ig-drift-2",
+    revisedPrompt: null,
+    failure: null,
+    result: "",
+  });
+  assert.equal(driftedImgMissing?.type === "tool.completed" && driftedImgMissing.status, "interrupted");
+
+  // Unknown subAgentActivity kind -> interrupted + warning.
+  const driftedSub = complete({
+    type: "subAgentActivity",
+    id: "sa-drift",
+    kind: "futureKind",
+    agentThreadId: "sub-1",
+    agentPath: "/root/x",
+  });
+  assert.equal(driftedSub?.type === "tool.completed" && driftedSub.status, "interrupted");
+
+  assert.equal(logs.length, 7);
+  assert.ok(logs.every((line) => line.includes("codex thread t-drift: unexpected")));
+
+  // Partial item/completed missing `type` reuses the open tool's codec and streamed output.
+  mapper.map({
+    method: "item/started",
+    params: {
+      threadId: "t-drift",
+      turnId: "turn-1",
+      item: { type: "commandExecution", id: "c-open", command: "echo hi", cwd: "/repo" },
+    },
+  } as never);
+  mapper.map({
+    method: "item/commandExecution/outputDelta",
+    params: { threadId: "t-drift", turnId: "turn-1", itemId: "c-open", delta: "hi\n" },
+  } as never);
+  const partialDone = complete({ id: "c-open", status: "completed", exitCode: 0 });
+  assert.deepEqual(partialDone, {
+    type: "tool.completed",
+    turnId: "turn-1",
+    itemId: "c-open",
+    tool: { kind: "command", command: "echo hi", cwd: "/repo" },
+    status: "completed",
+    output: "hi\n",
+  });
+
+  // Explicit unrecognized `type` colliding with an open webSearch ID must NOT borrow webSearch's completed codec.
+  mapper.map({
+    method: "item/started",
+    params: {
+      threadId: "t-drift",
+      turnId: "turn-1",
+      item: { type: "webSearch", id: "w-collide", query: "", action: null, results: null },
+    },
+  } as never);
+  const collided = complete({ type: "futureTool", id: "w-collide", status: "failed" });
+  assert.equal(collided, undefined);
+  assert.equal(logs.length, 8);
+  assert.match(logs.at(-1)!, /unrecognized type "futureTool" for open webSearch item/);
+
+  // Because the unrecognized completion was ignored, ending the turn closes the still-open webSearch as interrupted.
+  const turnEnd = mapper.map({
+    method: "turn/completed",
+    params: { threadId: "t-drift", turn: { id: "turn-1", status: "completed" } },
+  } as never);
+  assert.ok(
+    turnEnd.some((e) => e.type === "tool.completed" && e.itemId === "w-collide" && e.status === "interrupted"),
+    "unrecognized item/completed must not falsely complete or evict the open webSearch item",
+  );
 });

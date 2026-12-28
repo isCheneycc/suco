@@ -3,7 +3,7 @@ import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, test } from "node:test";
 import { makeTempDir } from "../temp.ts";
-import { antigravityRuleFiles, claudeRuleFiles, codexRuleFiles, mergeRuleFiles } from "./files.ts";
+import { antigravityRuleFiles, codexRuleFiles, mergeRuleFiles } from "./files.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -20,37 +20,26 @@ function tree(files: string[]): string {
   return root;
 }
 
-test("Codex: the repository's top down, the override over AGENTS.md; Claude: up to home; then user files", async () => {
+test("Codex: the repository's top down, the override over AGENTS.md; then user files", async () => {
   const root = tree([
     "home/AGENTS.md",
-    "home/.claude/CLAUDE.md",
     "home/.codex/AGENTS.md",
     "home/.codex/AGENTS.override.md",
     "home/outside/AGENTS.md",
-    "home/outside/CLAUDE.md",
     "home/outside/repo/.git/HEAD",
     "home/outside/repo/AGENTS.md",
     "home/outside/repo/app/AGENTS.md",
     "home/outside/repo/app/AGENTS.override.md",
-    "home/outside/repo/app/CLAUDE.md",
-    "home/outside/repo/app/.claude/CLAUDE.md",
   ]);
   const home = join(root, "home");
   const cwd = join(home, "outside", "repo", "app");
-  const files = mergeRuleFiles([
-    await codexRuleFiles({ cwd, codexHome: join(home, ".codex") }),
-    await claudeRuleFiles({ cwd, home }),
-  ]);
+  const files = mergeRuleFiles([await codexRuleFiles({ cwd, codexHome: join(home, ".codex") })]);
   assert.deepEqual(
     files.map((f) => [f.path.slice(home.length + 1), f.scope, f.providers.join()]),
     [
       ["outside/repo/AGENTS.md", "project", "codex"],
       ["outside/repo/app/AGENTS.override.md", "project", "codex"],
-      ["outside/CLAUDE.md", "project", "claude"],
-      ["outside/repo/app/CLAUDE.md", "project", "claude"],
-      ["outside/repo/app/.claude/CLAUDE.md", "project", "claude"],
       [".codex/AGENTS.override.md", "user", "codex"],
-      [".claude/CLAUDE.md", "user", "claude"],
     ],
   );
 });
@@ -77,12 +66,9 @@ test("Codex's repository top may be the home folder itself, or far above the wor
 });
 
 test("without a project only user files apply", async () => {
-  const root = tree(["home/.claude/CLAUDE.md"]);
+  const root = tree(["home/.codex/AGENTS.md"]);
   const home = join(root, "home");
-  const files = mergeRuleFiles([
-    await codexRuleFiles({ cwd: null, codexHome: join(home, ".codex") }),
-    await claudeRuleFiles({ cwd: null, home }),
-  ]);
+  const files = mergeRuleFiles([await codexRuleFiles({ cwd: null, codexHome: join(home, ".codex") })]);
   assert.deepEqual(
     files.map((f) => f.scope),
     ["user"],

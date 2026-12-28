@@ -950,7 +950,7 @@ describe("Codex MCP tool_call auto-approval in full mode", () => {
       permissionMode: "plan",
       resume: null,
       suco: null,
-      side: { mainNativeId: mainSession.nativeThreadId, preface: "=== Suco side chat ===", pendingMessage: null },
+      side: { mainNativeId: mainSession.nativeThreadId, preface: "=== Suco side chat ===" },
       onEvent: (e) => sideEvents.push(e),
     });
 

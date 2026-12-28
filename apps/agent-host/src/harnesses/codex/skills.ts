@@ -14,7 +14,7 @@ import { numberedImages, withFileAttachments, withSidePreface } from "../contrac
 import type { UserInput } from "./protocol.ts";
 
 export interface CodexSkillHandle {
-  path: string | null;
+  path: string;
   scope: string | null;
   pluginId: string | null;
 }
@@ -50,7 +50,7 @@ export async function parseCodexSkillsList(skills: Obj[]): Promise<SkillDescript
     scope: string | null;
     pluginId: string | null;
     source: string | null;
-    path: string | null;
+    path: string;
     priority: number;
     index: number;
   }> = [];
@@ -84,7 +84,7 @@ export async function parseCodexSkillsList(skills: Obj[]): Promise<SkillDescript
   const seen = new Set<string>();
   const descriptors: SkillDescriptor<CodexSkillHandle>[] = [];
   for (const item of candidates) {
-    const identity = await skillFileIdentity(item.path!);
+    const identity = await skillFileIdentity(item.path);
     const dedupKey = `${item.name}\0${identity}`;
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
@@ -94,6 +94,7 @@ export async function parseCodexSkillsList(skills: Obj[]): Promise<SkillDescript
       argumentHint: null,
       kind: "skill",
       source: item.source,
+      precedence: item.priority,
       identity,
       handle: {
         path: item.path,
@@ -124,11 +125,10 @@ function formatCodexErrorPath(rawPath: unknown, cwd: string): string {
 
 export class CodexSkillDiscovery implements SkillDiscovery<CodexSkillHandle> {
   readonly provider = "codex" as const;
-  readonly requiresWorkspace = true;
-  readonly #fetchSkills: (cwd: string) => Promise<unknown>;
+  readonly #fetchSkills: (cwd: string | null) => Promise<unknown>;
   readonly #listeners = new Set<(scope: SkillInvalidationScope) => void>();
 
-  constructor(fetchSkills: (cwd: string) => Promise<unknown>) {
+  constructor(fetchSkills: (cwd: string | null) => Promise<unknown>) {
     this.#fetchSkills = fetchSkills;
   }
 
@@ -141,9 +141,9 @@ export class CodexSkillDiscovery implements SkillDiscovery<CodexSkillHandle> {
     return () => this.#listeners.delete(listener);
   }
 
-  async discoverWorkspace(ctx: SkillDiscoveryContext): Promise<SkillDiscoveryResult<CodexSkillHandle>> {
-    if (ctx.cwd === null) throw new Error("Codex workspace required");
-    const cwd = ctx.cwd;
+  async discover(ctx: SkillDiscoveryContext): Promise<SkillDiscoveryResult<CodexSkillHandle>> {
+    // A scratch directory can sit underneath the application's own repository.
+    const cwd = ctx.scratch ? null : ctx.cwd;
     let rawResult: unknown;
     try {
       rawResult = await this.#fetchSkills(cwd);
@@ -152,26 +152,31 @@ export class CodexSkillDiscovery implements SkillDiscovery<CodexSkillHandle> {
       throw new Error(redactSkillPaths(msg, [cwd, ctx.home ?? homedir()]), { cause: error });
     }
     const result = obj(rawResult);
-    const entry = arr(result.data).find((item) => item.cwd === cwd);
-    if (!entry || !Array.isArray(entry.skills)) {
+    if (!Array.isArray(result.data)) throw new Error("Missing Codex skill catalog");
+    const entries = arr(result.data).filter((item) => cwd === null || item.cwd === cwd);
+    if ((cwd !== null && !entries.length) || entries.some((entry) => !Array.isArray(entry.skills))) {
       throw new Error("Codex skills/list returned no skills list for the active workspace");
     }
     const home = ctx.home ?? homedir();
-    const errors = arr(entry.errors).map((e) => {
-      const label = formatCodexErrorPath(e.path, cwd);
-      const rawPath = typeof e.path === "string" && e.path.trim().length > 0 ? e.path.trim() : null;
-      const extraPaths =
-        rawPath && (isAbsolute(rawPath) || rawPath.startsWith("~") || WINDOWS_DRIVE_PATH_RE.test(rawPath))
-          ? [rawPath, `file://${rawPath}`, `file://${encodeURI(rawPath)}`]
-          : [];
-      const detail = redactSkillPaths(typeof e.message === "string" ? e.message : JSON.stringify(e), [
-        cwd,
-        home,
-        ...extraPaths,
-      ]);
-      return `${label}: ${detail}`;
-    });
-    const skills = await parseCodexSkillsList(arr(entry.skills));
+    const errors = entries
+      .flatMap((entry) => arr(entry.errors))
+      .map((e) => {
+        const label = cwd === null ? "<global>" : formatCodexErrorPath(e.path, cwd);
+        const rawPath = typeof e.path === "string" && e.path.trim().length > 0 ? e.path.trim() : null;
+        const extraPaths =
+          rawPath && (isAbsolute(rawPath) || rawPath.startsWith("~") || WINDOWS_DRIVE_PATH_RE.test(rawPath))
+            ? [rawPath, `file://${rawPath}`, `file://${encodeURI(rawPath)}`]
+            : [];
+        const detail = redactSkillPaths(typeof e.message === "string" ? e.message : JSON.stringify(e), [
+          cwd,
+          home,
+          ...extraPaths,
+        ]);
+        return `${label}: ${detail}`;
+      });
+    const skills = await parseCodexSkillsList(
+      entries.flatMap((entry) => arr(entry.skills).filter((skill) => cwd !== null || skill.scope !== "repo")),
+    );
     return {
       skills,
       error: errors.length > 0 ? errors.join("\n") : null,
@@ -207,9 +212,7 @@ export class CodexInputCompiler implements NativeInputCompiler<CodexSkillHandle,
     for (const part of parts) {
       if (part.kind !== "skill") continue;
       const path = part.descriptor.handle.path;
-      if (!path) {
-        throw new Error(`Skill "${part.descriptor.name}" is unavailable in the active Codex workspace`);
-      }
+      if (!path) continue;
       const key = `${part.descriptor.name}\0${path}`;
       if (seen.has(key)) continue;
       seen.add(key);

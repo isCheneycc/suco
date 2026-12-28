@@ -27,8 +27,8 @@ import {
   type RuntimeRequest,
 } from "@suco/protocol";
 import { type InputPart, toNativeCommand } from "../../skills/contract.ts";
-import { resolveMentionsWithDiscovery, SkillResolutionError } from "../../skills/resolver.ts";
-import { CodexInputCompiler, CodexSkillDiscovery, type CodexSkillHandle, parseCodexSkillsList } from "./skills.ts";
+import { resolveMentionsWithDiscovery } from "../../skills/resolver.ts";
+import { CodexInputCompiler, CodexSkillDiscovery, type CodexSkillHandle } from "./skills.ts";
 import { makeTempDir } from "../../temp.ts";
 import type { Log } from "../../log.ts";
 import type { ProcessSupervisor } from "../../processes/supervisor.ts";
@@ -113,7 +113,7 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
 const TERMINAL_TURN_STATUSES = new Set(["completed", "interrupted", "failed"]);
 /**
  * A goal turn that ended with the goal still active: how long Codex has to start the next round itself before the
- * goal's run is taken for ended. The rounds are one turn to Suco, as a Claude goal's are.
+ * goal's run is taken for ended. The rounds are one turn to Suco.
  */
 const GOAL_CONTINUE_WAIT_MS = 10_000;
 /** After `thread/goal/set`, how long Codex has to start working on the goal before probing status. */
@@ -331,7 +331,7 @@ export class CodexAdapter implements HarnessAdapter {
     this.skillDiscovery = new CodexSkillDiscovery((cwd) =>
       this.#withServerOp(async () => {
         const server = await this.#ensureServer();
-        return server.request("skills/list", { cwds: [cwd], forceReload: true });
+        return server.request("skills/list", { cwds: cwd === null ? [] : [cwd], forceReload: true });
       }),
     );
   }
@@ -446,11 +446,6 @@ export class CodexAdapter implements HarnessAdapter {
     return () => this.#commandListeners.delete(listener);
   }
 
-  async commandsForDirectory(cwd: string | null) {
-    const result = await this.skillDiscovery.discoverWorkspace({ cwd, fresh: true });
-    return { commands: result.skills.map(toNativeCommand), error: result.error };
-  }
-
   /**
    * Resolves explicitly selected skill mentions against Codex's own `skills/list` for `cwd` into
    * ordered `InputPart<CodexSkillHandle>[]` for `CodexInputCompiler`.
@@ -460,14 +455,7 @@ export class CodexAdapter implements HarnessAdapter {
     text: string,
     mentions: readonly MessageSkillMention[] | undefined,
   ): Promise<InputPart<CodexSkillHandle>[]> {
-    const resolved = await resolveMentionsWithDiscovery<CodexSkillHandle>(
-      this.skillDiscovery,
-      { cwd, fresh: true },
-      text,
-      mentions,
-    );
-    if (!resolved.ok) throw new SkillResolutionError(resolved.error, resolved.failureKind);
-    return resolved.parts;
+    return resolveMentionsWithDiscovery<CodexSkillHandle>(this.skillDiscovery, { cwd, fresh: true }, text, mentions);
   }
 
   /**
@@ -503,20 +491,21 @@ export class CodexAdapter implements HarnessAdapter {
       try {
         const server = await this.#ensureServer();
         const [commands, modelList, pluginList, features] = await Promise.all([
-          server.request("skills/list", { cwds: [] }).then(async (skillList) => {
-            // Even with cwds: [] the server may include its launch repository. Only publish
-            // global entries, without waiting for model and marketplace discovery.
-            const globalSkills = (
-              await parseCodexSkillsList(
-                arr(obj(skillList).data).flatMap((entry) => arr(entry.skills).filter((s) => s.scope !== "repo")),
-              )
-            ).map(toNativeCommand);
-            // Another request may have failed first, allowing a retry in the same epoch.
-            if (this.#discoverPromise?.promise === promise) {
-              for (const listener of this.#commandListeners) listener(globalSkills);
-            }
-            return globalSkills;
-          }),
+          this.skillDiscovery.discover({ cwd: null, fresh: true }).then(
+            ({ skills }) => {
+              const globalSkills = skills.map(toNativeCommand);
+              // Another request may have failed first, allowing a retry in the same epoch.
+              if (this.#discoverPromise?.promise === promise) {
+                for (const listener of this.#commandListeners) listener(globalSkills);
+              }
+              return globalSkills;
+            },
+            (error: unknown) => {
+              // A failed global preview must not discard the model catalog needed to open a session.
+              this.#options.log("codex global skill preview failed", error);
+              return null;
+            },
+          ),
           server.request("model/list", { includeHidden: false }),
           this.#listInstalledPlugins(server),
           // Whether the account may use each speed tier; without it a tier's availability stays unknown.
@@ -1701,7 +1690,7 @@ export class CodexSession implements SessionRuntime {
   }
 
   /**
-   * `/goal`, written as Claude Code takes it: `/goal <objective>` syncs thread settings then sets the goal
+   * `/goal`: `/goal <objective>` syncs thread settings then sets the goal
    * and Codex starts working on it by itself; `/goal clear` ends it; `/goal` alone reads it (propagating errors).
    */
   async #goal(
@@ -2069,16 +2058,8 @@ export class CodexSession implements SessionRuntime {
     if (this.#closed || this.#turnEpoch !== epoch) {
       throw new Error("turn stopped before dispatch");
     }
-    // Selection can refresh the model catalog asynchronously, including before /goal settings.
-    const hasExplicitSkills =
-      (input.origin ?? "user") === "user" &&
-      Boolean(input.parts?.some((p) => p.kind === "skill") || input.skills?.length);
-    if (hasExplicitSkills && goal) {
-      throw new Error(
-        "Codex /goal cannot invoke explicitly selected skills; remove the skill tag or send a regular message",
-      );
-    }
-    const parts: readonly InputPart<CodexSkillHandle>[] = isCompact ? [] : await this.#resolveParts(input);
+    // /goal accepts an objective string, so any skill references stay in the original text.
+    const parts: readonly InputPart<CodexSkillHandle>[] = isCompact || goal ? [] : await this.#resolveParts(input);
     const compiledInput = isCompact || goal ? [] : this.#compileInput(input, parts, { includePreface: true });
     if (this.#closed || this.#turnEpoch !== epoch) {
       throw new Error("turn stopped before dispatch");
@@ -2175,10 +2156,7 @@ export class CodexSession implements SessionRuntime {
       const parts = await this.#resolveParts(input);
       compiledInput = this.#compileInput(input, parts, { includePreface: false });
     } catch (error) {
-      throw new SteerRejected(
-        message(error),
-        error instanceof SkillResolutionError ? error.failureKind : "skill_check_failed",
-      );
+      throw new SteerRejected(message(error));
     }
     if (this.#closed || this.#mapper.turnId !== turnId) throw new SteerRejected();
     authorize?.();

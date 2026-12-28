@@ -39,7 +39,8 @@ export type HarnessCapabilities = ProviderSnapshot["capabilities"];
 
 export interface ProviderDiscovery {
   models: ModelInfo[];
-  commands: NativeCommand[];
+  /** Optional global preview, not an execution catalog. */
+  commands: NativeCommand[] | null;
   /** `null` when the provider could not list them. */
   plugins: Plugin[] | null;
 }
@@ -64,7 +65,7 @@ export interface CompleteOptions {
   speed?: string | null;
 }
 
-const LIGHTWEIGHT_MODEL_TOKENS = new Set(["mini", "luna", "hydrogen", "flash", "lite", "haiku"]);
+const LIGHTWEIGHT_MODEL_TOKENS = new Set(["mini", "luna", "hydrogen", "flash", "lite"]);
 const EFFORT_LOWEST_ORDER: readonly string[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 export function isLightweightModel(model: ModelInfo): boolean {
@@ -74,7 +75,7 @@ export function isLightweightModel(model: ModelInfo): boolean {
 
 /**
  * Picks a provider's lightweight model for one-off tasks (such as conversation titles): prefers models whose id or
- * label contains a lightweight token (`mini`, `luna`, `hydrogen`, `flash`, `lite`, `haiku`), falling back to the
+ * label contains a lightweight token (`mini`, `luna`, `hydrogen`, `flash`, `lite`), falling back to the
  * last model in the list (typically the smallest when catalogs list flagships first).
  */
 export function pickLightweightModel(models: readonly ModelInfo[]): ModelInfo | null {
@@ -101,7 +102,7 @@ export interface HarnessAdapter {
   readonly runtime?: ProviderRuntimeSpec;
   login?(input: { executable: string; signal: AbortSignal; authorize: () => void }): Promise<void>;
   readonly provider: ProviderId;
-  /** Human-readable provider name shown in the UI (e.g. `"Codex"`, `"Claude"`). */
+  /** Human-readable provider name shown in the UI (e.g. `"Codex"`, `"Antigravity"`). */
   readonly displayName: string;
   /** Optional terminal commands shown during onboarding when the CLI is missing, outdated, or signed out. */
   readonly setup?: ProviderSetup;
@@ -116,17 +117,12 @@ export interface HarnessAdapter {
   detect(options?: CliDetectionOptions): Promise<DetectionResult>;
   /** Models, commands, skills and plugins. Passive. Only called once `detect()` reported `ready`. */
   discover(): Promise<ProviderDiscovery>;
-  /** Passive command and skill list, scoped to this workspace and the bound native session. */
-  commandsForDirectory?(
-    cwd: string | null,
-    nativeThreadId?: string,
-  ): Promise<{ commands: NativeCommand[]; error: string | null }>;
   /** Optional SPI port consumed by Host's `SkillCatalog` and `SkillResolver`. */
   readonly skillDiscovery?: SkillDiscovery<unknown>;
   /** Never throws: failures become `{ state: "unavailable" }`. */
   readQuota(): Promise<Quota>;
   redeemReset?(key: string, requestId: string, authorize: () => void): Promise<ResetOutcome | "changed">;
-  /** Quota pushed by the provider while sessions run (Claude rate_limit_event, Codex rateLimits/updated). */
+  /** Quota pushed by the provider while sessions run (e.g. Codex rateLimits/updated). */
   onQuotaChanged(listener: (quota: Quota) => void): () => void;
   /** Provider-wide updates only. Never publish session commands here. */
   onCommandsChanged?(listener: (commands: NativeCommand[]) => void): () => void;
@@ -144,13 +140,12 @@ export interface HarnessAdapter {
    */
   complete?(prompt: string, options?: CompleteOptions): Promise<string>;
   /**
-   * Whether a turn with this text can carry a handoff package; absent: always. Claude takes the package inline,
-   * which would stop a slash command from running as one.
+   * Whether a turn with this text can carry a handoff package; absent: always. Inline context can disrupt slash commands.
    */
   acceptsHandoff?(text: string): boolean;
   /**
    * A copy of the provider conversation `nativeThreadId` as a new one, cut after a turn (`upTo`), leaving the original as it was (rollback and fork). The adapter cuts at what its provider
-   * keeps: the turn's own id (Codex) or the id of the last entry it left (`anchor`, Claude); it throws when the one it
+   * keeps: the turn's own id (Codex) or the id of the last entry it left (`anchor`); it throws when the one it
    * needs is missing. `anchors`: the copy's ids for the original's entries when the copy renumbers them, `null` when
    * they stay the same. Absent: the provider cannot copy a conversation, which a cut then lets go.
    */
@@ -178,7 +173,7 @@ export interface ForkConversationInput {
   /** The folder the conversation works in. */
   cwd: string;
   /**
-   * Where the copy ends: after this turn (Codex: its turn id; Claude: the last message it left, `anchor`). Always
+   * Where the copy ends: after this turn (its turn id or the last message's `anchor`). Always
    * given, as the conversation may have gone on meanwhile; one the provider cannot cut at fails the copy.
    */
   upTo: { nativeTurnId: string | null; anchor: string | null };
@@ -191,7 +186,6 @@ export interface ForkConversationInput {
 export type ForceStopResult = "stopped" | "restart";
 
 export interface OpenSessionInput {
-  promptSuggestions?: boolean;
   /** Suco thread id, for logs and Suco MCP routing. */
   threadId: string;
   cwd: string;
@@ -234,24 +228,9 @@ export interface SideSessionInput {
   mainNativeId: string | null;
   /** Goes before the first message (what the side chat is, the main turn still running), once. */
   preface: string | null;
-  /**
-   * The main conversation's latest message while its turn runs. Claude keeps a message in the conversation it forks
-   * a moment after it is sent: when the fork does not hold it yet, it goes before the first message too.
-   */
-  pendingMessage: string | null;
-  /** That message's id, as the Host sent it (Claude records it as the transcript entry's uuid). */
-  pendingMessageId?: string | null;
 }
 
-/** What a read-only side chat's tool call is refused with (Claude's `canUseTool`). */
-export const SIDE_READ_ONLY_DENIAL = "只读旁聊不支持修改文件，请切到其他权限或转为子会话";
-
-/** The note for a main-conversation message a side chat's fork does not hold yet (`SideSessionInput.pendingMessage`). */
-export function sidePendingNote(message: string): string {
-  return `The main conversation's latest message is not in this snapshot yet. It reads:\n"""\n${message}\n"""`;
-}
-
-/** The side chat's first message, after its preface and, when the fork lacks it, the pending message's note. */
+/** The side chat's first message, after its preface. */
 export function withSidePreface(text: string, parts: readonly (string | null)[]): string {
   const before = parts.filter((p): p is string => p !== null && p !== "");
   return before.length === 0 ? text : `${before.join("\n\n")}\n\n=== The user's side question ===\n${text}`;
@@ -380,7 +359,7 @@ export function withFileAttachments(text: string, attachments: readonly TurnAtta
   return `${text}${text ? "\n\n" : ""}Attached files (read them from these paths):\n${list}`;
 }
 
-/** Thrown by `steerTurn` when there is no turn to steer (or pre-dispatch skill verification fails). */
+/** Thrown by `steerTurn` when the input cannot be delivered to the running turn. */
 export class SteerRejected extends Error {
   /** Optional pause reason when the steer should stay paused in queue instead of auto-dispatching. */
   readonly pauseReason: PauseReason | undefined;
@@ -445,9 +424,7 @@ export interface SessionRuntime {
   };
   /** On-demand prediction from an already loaded turn. Never start a conversation for it. */
   predictPrompt?(nativeTurnId: string, signal: AbortSignal): Promise<string | null>;
-  /** For providers that push suggestions automatically. */
-  setPromptSuggestions?(enabled: boolean): Promise<void>;
-  /** The provider's id for this conversation (Claude session id, Codex thread id), stored for resume. */
+  /** The provider's id for this conversation (e.g. Codex thread id), stored for resume. */
   readonly nativeThreadId: string;
   /** Starts a turn; resolves once the provider accepted it. Only call when no turn is running.
    * For both start and steer, recheck the device grant after any async preparation, before delivery.
@@ -512,7 +489,7 @@ export interface SessionRuntime {
   clearGoal?(): Promise<void>;
   /**
    * The provider keeps the goal with the conversation (Codex), so it outlives the session; otherwise it lives in the
-   * session (Claude's CLI process) and goes when it closes.
+   * session and goes when it closes.
    */
   readonly goalPersists?: boolean;
   /** Live status of the MCP servers this session sees. */
@@ -533,7 +510,7 @@ export type ToolImage = { kind: "bytes"; base64: string } | { kind: "file"; path
 
 /**
  * The images among a tool result's content blocks, at most `TOOL_IMAGES_MAX`: MCP's (`{ type: "image", data }`) and
- * the Anthropic API's (`{ type: "image", source: { type: "base64", data } }`).
+ * nested base64 blocks (`{ type: "image", source: { type: "base64", data } }`).
  */
 export function toolImages(content: unknown): ToolImage[] {
   if (!Array.isArray(content)) return [];
@@ -560,7 +537,7 @@ export type HarnessEvent =
       status: "completed" | "interrupted" | "failed";
       error: string | null;
       usage: TokenUsage | null;
-      /** The provider's id of the last entry the turn left in the conversation, where a copy keeps it (Claude). */
+      /** The provider's id of the last entry the turn left in the conversation, where a copy keeps it. */
       anchor?: string | null;
     }
   | { type: "message.delta"; turnId: string; itemId: string; text: string; phase?: AssistantMessagePhase }
@@ -588,6 +565,8 @@ export type HarnessEvent =
       /** Images in the result, for the Host to keep and show. */
       images?: ToolImage[];
     }
+  | { type: "compaction.started"; turnId: string; itemId: string }
+  | { type: "compaction.completed"; turnId: string; itemId: string }
   | { type: "input.steered"; turnId: string; inputId: string }
   | { type: "input.steerRejected"; turnId: string; inputId: string }
   | { type: "request.opened"; turnId: string | null; requestId: string; request: RuntimeRequest }
@@ -596,7 +575,6 @@ export type HarnessEvent =
   | { type: "commands.updated"; names: string[] }
   | { type: "plugins.updated"; plugins: Plugin[] }
   | { type: "mcp.loginCompleted"; server: string; success: boolean; error: string | null }
-  | { type: "prompt.suggested"; text: string }
   /** The conversation's goal changed; `null`: none any more (met, cleared). */
   | { type: "goal.updated"; goal: HarnessGoal | null }
   /** Provider-agnostic progress checklist snapshot for the running turn (empty `steps` clears it). */

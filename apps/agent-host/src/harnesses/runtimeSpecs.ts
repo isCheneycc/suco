@@ -1,5 +1,3 @@
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { selfUpdate } from "../runtimes/cliUpdate.ts";
 import { codexUpdate } from "./codex/update.ts";
 import { cleanAntigravityEnv } from "./antigravity/acpClient.ts";
@@ -47,23 +45,6 @@ export function codexRuntime(processes: ProcessSupervisor): ProviderRuntimeSpec 
           platform + "-" + arch,
         )
       : null,
-  };
-}
-
-export function claudeRuntime(processes: ProcessSupervisor): ProviderRuntimeSpec {
-  return {
-    provider: "claude",
-    minimumVersion: MINIMUM_VERSIONS.claude,
-    systemBinaryNames: ["claude"],
-    probeVersion: versionProbe(processes),
-    distribution: null,
-    resolveExternalUpdate(file, resolved) {
-      const home = homedir();
-      return file === join(home, ".local/bin/claude") &&
-        resolved.startsWith(join(home, ".local/share/claude/versions") + "/")
-        ? selfUpdate(processes, file)
-        : {};
-    },
   };
 }
 

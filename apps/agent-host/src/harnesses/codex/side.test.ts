@@ -17,14 +17,14 @@ const COMMON = {
 };
 
 test("forks the main thread as a temporary thread: ephemeral with excludeTurns, the thread's settings passed", () => {
-  assert.deepEqual(codexSideRequest({ mainNativeId: "main-1", preface: null, pendingMessage: null }, COMMON), {
+  assert.deepEqual(codexSideRequest({ mainNativeId: "main-1", preface: null }, COMMON), {
     method: "thread/fork",
     params: { threadId: "main-1", ...COMMON, ephemeral: true, excludeTurns: true },
   });
 });
 
 test("with nothing to fork: a new temporary thread", () => {
-  assert.deepEqual(codexSideRequest({ mainNativeId: null, preface: "P", pendingMessage: null }, COMMON), {
+  assert.deepEqual(codexSideRequest({ mainNativeId: null, preface: "P" }, COMMON), {
     method: "thread/start",
     params: { ...COMMON, ephemeral: true },
   });

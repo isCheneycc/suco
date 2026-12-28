@@ -2,7 +2,7 @@ import type { CommandAction } from "@suco/protocol";
 import { unwrapShellCommand } from "@suco/shared";
 
 // Shared provider-agnostic shell command semantic normalizer used by Host harnesses
-// (Antigravity, Claude Code, future CLI providers) that do not emit structured `commandActions`.
+// (e.g. Antigravity) that do not emit structured `commandActions`.
 // Strictly conservative: any write, redirection, command substitution, or unrecognized command
 // returns `undefined` so the caller falls back to a plain `command` tool call.
 
@@ -51,7 +51,7 @@ const CUT_VALUE_FLAGS = new Set(["-b", "-c", "-d", "-f", "--bytes", "--character
 const SED_PRINT_SEGMENT_RE = /^(?:\d+(?:,\s*(?:\d+|\$))?p|p|\d+q|q)$/;
 
 /**
- * Picks the first clean human-readable command title (e.g. Antigravity `toolSummary`, Claude `description`),
+ * Picks the first clean human-readable command title (e.g. Antigravity `toolSummary`),
  * filtering blanks and titles that merely echo the raw command line.
  */
 export function extractCommandTitle(

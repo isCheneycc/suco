@@ -71,14 +71,14 @@ export interface FakeAdapterOptions {
   restartFailures?: number;
   /** openSession throws ResumeUnavailable for these native ids (a conversation the provider no longer has). */
   unresumable?: string[];
-  /** Like Claude: the handoff goes inline, so a slash command cannot carry one. */
+  /** The handoff goes inline, so a slash command cannot carry one. */
   inlineHandoff?: boolean;
   /** Like Codex: the handoff is injected ahead of the turn (`prepareHandoff`); awaited there when set. */
   injectHandoff?: boolean;
   prepareGate?: () => Promise<void>;
   /**
-   * Like both providers: conversations can be copied (`forkConversation`). `renumber`: the copy's anchors are new
-   * (Claude); otherwise they stay (Codex). `forkError`: the copy fails. `gate`: the copy waits for it.
+   * Like both providers: conversations can be copied (`forkConversation`). `renumber`: the copy gets new anchors.
+   * Otherwise the anchors stay unchanged. `forkError`: the copy fails. `gate`: the copy waits for it.
    */
   fork?: { renumber?: boolean; forkError?: Error; gate?: () => Promise<void> };
   /** A side chat's temporary fork of the main conversation fails (`OpenSessionInput.side.mainNativeId`). */
@@ -132,7 +132,7 @@ export class FakeAdapter implements HarnessAdapter {
       promptSuggestions: false,
       ultracode: false,
       directGoalClear: this.provider === "codex",
-      accent: this.provider === "claude" ? "primary" : "foreground",
+      accent: "foreground",
       mcpStatus: true,
       ...options.capabilities,
     };
@@ -337,7 +337,7 @@ export class FakeSession implements SessionRuntime {
   end(status: "completed" | "interrupted" | "failed", error: string | null = null): void {
     const turnId = this.#requireTurn();
     this.turnId = null;
-    // An anchor of its own, as Claude's last message uuid (`FakeAdapter.forkConversation` renumbers them).
+    // An anchor of its own (`FakeAdapter.forkConversation` renumbers them).
     const anchor = `anchor-${turnId}`;
     this.anchors?.push(anchor);
     this.emit({ type: "turn.completed", turnId, status, error, usage: null, anchor });

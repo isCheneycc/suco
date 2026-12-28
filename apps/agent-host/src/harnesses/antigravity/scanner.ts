@@ -2,11 +2,11 @@ import { readSync, realpathSync } from "node:fs";
 import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { SKILL_SOURCE_MAX_LENGTH } from "@suco/protocol";
+import { cutText, SKILL_DESCRIPTION_MAX_LENGTH, SKILL_SOURCE_MAX_LENGTH } from "@suco/protocol";
 import { parse } from "yaml";
-import { inspectRegular } from "../resources/files.ts";
-import { contains, inWorkspaceCheckout } from "../workspaces/checkoutIdentity.ts";
-import { hashSkillRealPath, redactSkillPaths } from "./identity.ts";
+import { inspectRegular } from "../../resources/files.ts";
+import { contains, inWorkspaceCheckout } from "../../workspaces/checkoutIdentity.ts";
+import { hashSkillRealPath, redactSkillPaths } from "../../skills/identity.ts";
 
 const HEADER_LIMIT = 16 * 1024;
 const MAX_SKILLS_PER_ROOT = 512;
@@ -152,9 +152,10 @@ function parseSkillFrontmatterText(text: string): ParsedFrontmatterFields {
   }
   const name = data.name.trim();
   if (!SKILL_NAME_RE.test(name)) throw new SkillFrontmatterFormatError("invalid skill name");
-  const description = typeof data.description === "string" ? data.description.trim().slice(0, 1024) : "";
+  const description =
+    typeof data.description === "string" ? cutText(data.description.trim(), SKILL_DESCRIPTION_MAX_LENGTH) : "";
   const rawHint = data["argument-hint"] ?? data.argumentHint;
-  const argumentHint = typeof rawHint === "string" && rawHint.trim().length > 0 ? rawHint.trim().slice(0, 256) : null;
+  const argumentHint = typeof rawHint === "string" && rawHint.trim().length > 0 ? cutText(rawHint.trim(), 256) : null;
   const userInvocable = data["user-invocable"] !== false && data.userInvocable !== false;
   const disableModelInvocation = data["disable-model-invocation"] === true || data.disableModelInvocation === true;
   return { name, description, argumentHint, userInvocable, disableModelInvocation };
@@ -400,15 +401,14 @@ export async function expandSkillsJson(
     visited?: Set<string>;
     depth?: number;
   },
-): Promise<{ roots: ScanRootSpec[]; watchedPaths: string[]; errors: string[] }> {
+): Promise<{ roots: ScanRootSpec[]; errors: string[] }> {
   const depth = options.depth ?? 0;
   const visited = options.visited ?? new Set<string>();
   const roots: ScanRootSpec[] = [];
-  const watchedPaths: string[] = [jsonPath];
   const errors: string[] = [];
 
   if (depth > MAX_JSON_INHERIT_DEPTH) {
-    return { roots, watchedPaths, errors };
+    return { roots, errors };
   }
 
   const canonicalHome = canonicalizePath(options.home);
@@ -422,13 +422,13 @@ export async function expandSkillsJson(
     realJsonPath = read.realPath;
   } catch {
     // Missing, dangling, oversized, malformed, or unreadable single skills.json: silently skip.
-    return { roots, watchedPaths, errors };
+    return { roots, errors };
   }
 
-  if (visited.has(realJsonPath)) return { roots, watchedPaths, errors };
+  if (visited.has(realJsonPath)) return { roots, errors };
   visited.add(realJsonPath);
 
-  if (!parsed || typeof parsed !== "object") return { roots, watchedPaths, errors };
+  if (!parsed || typeof parsed !== "object") return { roots, errors };
   // Relative paths resolve against the directory containing the dot-dir (e.g. `.agents/` -> repo root).
   const dotDirParent = dirname(dirname(realJsonPath));
 
@@ -457,7 +457,6 @@ export async function expandSkillsJson(
         visited,
         depth: depth + 1,
       });
-      watchedPaths.push(...child.watchedPaths);
       errors.push(...child.errors);
       for (const r of child.roots) {
         roots.push({
@@ -487,13 +486,9 @@ export async function expandSkillsJson(
           continue;
         }
         inWorkspace = canonicalWorkspace !== null && inWorkspaceCheckout(canonicalWorkspace, join(realDir, "SKILL.md"));
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-          watchedPaths.push(resolvedDir);
-        }
+      } catch {
         continue;
       }
-      watchedPaths.push(realDir);
       roots.push({
         root: realDir,
         workspace: inWorkspace ? canonicalWorkspace : null,
@@ -506,7 +501,7 @@ export async function expandSkillsJson(
     }
   }
 
-  return { roots, watchedPaths, errors };
+  return { roots, errors };
 }
 
 /**
@@ -517,15 +512,13 @@ export async function discoverAntigravityPluginSkillRoots(
   pluginsRoot: string,
   configJsonPath: string | null,
   home: string,
-): Promise<{ roots: ScanRootSpec[]; watchedPaths: string[]; errors: string[] }> {
+): Promise<{ roots: ScanRootSpec[]; errors: string[] }> {
   const roots: ScanRootSpec[] = [];
-  const watchedPaths: string[] = [pluginsRoot];
   const errors: string[] = [];
   const canonicalHome = canonicalizePath(home);
 
   let configOverrides: Record<string, { enabled?: boolean }> = {};
   if (configJsonPath) {
-    watchedPaths.push(configJsonPath);
     try {
       const { data: raw } = readBoundedJsonFile<{ plugins?: Record<string, { enabled?: boolean }> }>(
         configJsonPath,
@@ -544,7 +537,7 @@ export async function discoverAntigravityPluginSkillRoots(
     if (!isIgnorableRootErrno(error)) {
       errors.push(`plugins: ${redactSkillPaths(String(error), [canonicalHome, home, pluginsRoot])}`);
     }
-    return { roots, watchedPaths, errors };
+    return { roots, errors };
   }
 
   for (const entry of dirEntries) {
@@ -566,7 +559,6 @@ export async function discoverAntigravityPluginSkillRoots(
       try {
         const read = readBoundedJsonFile<{ name?: string; disabled?: boolean }>(candidate, "plugin.json");
         manifest = read.data;
-        watchedPaths.push(candidate);
         break;
       } catch {
         // Try next manifest path.
@@ -579,7 +571,6 @@ export async function discoverAntigravityPluginSkillRoots(
     const pluginName = normalizePluginName(manifest.name) ?? normalizePluginName(entry.name);
     if (!pluginName) continue;
     const skillsDir = join(realPluginDir, "skills");
-    watchedPaths.push(skillsDir);
     roots.push({
       root: skillsDir,
       workspace: null,
@@ -588,23 +579,5 @@ export async function discoverAntigravityPluginSkillRoots(
     });
   }
 
-  return { roots, watchedPaths, errors };
-}
-
-/**
- * Computes a lightweight stat fingerprint over watched skill directories/config files so `SkillCatalog`
- * immediately detects filesystem additions, removals, or edits within the short TTL window.
- */
-export async function statFingerprint(paths: readonly string[]): Promise<string> {
-  const unique = [...new Set(paths)].toSorted();
-  const parts: string[] = [];
-  for (const p of unique) {
-    try {
-      const s = await stat(p);
-      parts.push(`${p}:${s.dev}:${s.ino}:${s.mtimeMs}:${s.ctimeMs}:${s.size}`);
-    } catch {
-      parts.push(`${p}:missing`);
-    }
-  }
-  return parts.join("|");
+  return { roots, errors };
 }

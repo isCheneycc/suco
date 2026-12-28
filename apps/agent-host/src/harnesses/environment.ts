@@ -5,8 +5,7 @@ import type { Log } from "../log.ts";
 import type { ProcessSupervisor } from "../processes/supervisor.ts";
 
 /**
- * Fills in who the user is when the app started the Host without it: NSH passes only HOME, LANG, PATH and TMPDIR,
- * and Claude Code finds its keychain credentials by user name, so without USER it reports being signed out.
+ * Fills in who the user is when the app started the Host without it: NSH passes only HOME, LANG, PATH and TMPDIR.
  * Variables already set are kept.
  */
 export function completeUserEnvironment(env: NodeJS.ProcessEnv = process.env): void {

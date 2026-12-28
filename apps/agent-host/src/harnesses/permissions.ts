@@ -3,17 +3,6 @@ import type { PermissionOverrides } from "./codex/protocol.ts";
 
 // Native mappings also cover the internal and persisted read-only plan mode.
 
-/** Claude Agent SDK permission modes. `full` needs the session launched with allowDangerouslySkipPermissions. */
-export type ClaudePermissionMode = "plan" | "default" | "acceptEdits" | "auto" | "bypassPermissions";
-
-export const CLAUDE_PERMISSION_MODES: Record<PermissionMode, ClaudePermissionMode> = {
-  plan: "plan",
-  ask: "default",
-  auto: "acceptEdits",
-  review: "auto",
-  full: "bypassPermissions",
-};
-
 /** When a mode cannot be applied, the closest stricter one (never emulate, fall back stricter). */
 export const STRICTER: Record<PermissionMode, PermissionMode | null> = {
   full: "review",
