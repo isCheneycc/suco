@@ -11,6 +11,14 @@ import { Forbidden, type ViewAuthorizer } from "./view.ts";
 import { identify, type PreviewFile, type FileGrant } from "../resources/previewFile.ts";
 import { normalizePdfViewerLang, pdfAsset, pdfPolicy } from "./pdfAssets.ts";
 import { byteRange, guardedStream } from "./contentStream.ts";
+import {
+  createPreviewSessionPolicy,
+  evaluatePreviewResource,
+  normalizeMediaType,
+  singleHeader,
+  type PreviewPolicyMode,
+  type PreviewSessionPolicy,
+} from "./previewPolicy.ts";
 
 const TTL = 10 * 60 * 1000;
 const secret = () => randomBytes(32).toString("base64url");
@@ -21,8 +29,9 @@ export type PreviewChannel = {
   channelId: string;
   nonceHash: string;
   authVersion: number;
+  policyMode: PreviewPolicyMode;
 };
-type FileChannel = Omit<PreviewChannel, "session"> & {
+type FileChannel = Omit<PreviewChannel, "session" | "policyMode"> & {
   session: Omit<Session, "artifactId" | "revisionId">;
   file: PreviewFile;
   kind: FileGrant["kind"];
@@ -30,67 +39,18 @@ type FileChannel = Omit<PreviewChannel, "session"> & {
   picked: boolean;
   parent?: string;
 };
-type Active = ((PreviewChannel & { file: null }) | FileChannel) & {
-  server: Server;
-  timer: NodeJS.Timeout;
-  policy: string;
-  entryPolicy: string;
-  entryPath: string;
-  framed: boolean;
-};
-
-const hashes = (values: string[]) =>
-  values.map((h) => " 'sha256-" + Buffer.from(h, "hex").toString("base64") + "'").join("");
-
-// Additional hashes apply to this session's verified entry document only. The second CSP
-// intersects the first: even a matching SRI hash must never authorize an off-origin script.
-function policy(frameOrigin?: string, scripts: string[] = [], styles: string[] = []) {
-  const sameOriginOnly =
-    scripts.length || styles.length ? ", script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'" : "";
-  if (frameOrigin !== undefined) {
-    const url = URL.parse(frameOrigin);
-    if (
-      !url ||
-      url.origin !== frameOrigin ||
-      !["https:", "http:"].includes(url.protocol) ||
-      !/^https?:\/\/[a-zA-Z0-9.-]+(?::\d+)?$/.test(frameOrigin)
-    )
-      invalid("invalid frame origin");
-  }
-  return (
-    [
-      "sandbox allow-scripts allow-same-origin",
-      "default-src 'none'",
-      "connect-src 'none'",
-      "form-action 'none'",
-      "object-src 'none'",
-      "base-uri 'none'",
-      "child-src 'none'",
-      "frame-src 'none'",
-      "worker-src 'none'",
-      "frame-ancestors " + (frameOrigin ?? "'none'"),
-      "script-src 'self'" + hashes(scripts),
-      "style-src 'self'" + hashes(styles),
-      "img-src 'self'",
-      "font-src 'self'",
-    ].join("; ") + sameOriginOnly
-  );
-}
-const types = new Set([
-  "text/html",
-  "text/css",
-  "text/javascript",
-  "application/javascript",
-  "application/json",
-  "text/plain",
-  "image/png",
-  "image/jpeg",
-  "image/gif",
-  "image/webp",
-  "font/woff",
-  "font/woff2",
-]);
-const media = (mime: string) => mime.split(";", 1)[0]!.trim().toLowerCase();
+type Active =
+  | (PreviewChannel & {
+      file: null;
+      server: Server;
+      timer: NodeJS.Timeout;
+      policy: PreviewSessionPolicy;
+    })
+  | (FileChannel & {
+      server: Server;
+      timer: NodeJS.Timeout;
+      policy: string;
+    });
 
 type Pending = {
   server: Server;
@@ -135,8 +95,8 @@ export class PreviewServer {
     view: ViewAuthorizer,
     connectionId: string,
   ): Promise<PreviewGrant> {
-    const { artifactId, revisionId, allowedActions = ["read_manifest"], frameOrigin } = params;
-    const csp = policy(frameOrigin);
+    const { artifactId, revisionId, allowedActions = [], frameOrigin } = params;
+    const sessionPolicy = createPreviewSessionPolicy(allowedActions, frameOrigin);
     return this.#start(view, connectionId, (common, nonce) => {
       const { session: base, nonceHash, channelId } = common;
       const { id, origin, expiresAt, createdAt: now } = base;
@@ -144,7 +104,7 @@ export class PreviewServer {
         r = this.#store.revision(artifactId, revisionId),
         m = this.#store.manifest(r.manifestId);
       const ref = reference(a, r, m);
-      if (media(ref.mime) !== "text/html") invalid("preview requires an HTML entry");
+      if (normalizeMediaType(ref.mime) !== "text/html") invalid("preview requires an HTML entry");
       this.#store.read(ref);
       this.#auth.authorize(view, ["read"]);
       const session: Session = { ...base, artifactId, revisionId, allowedActions };
@@ -169,10 +129,8 @@ export class PreviewServer {
         ...common,
         session,
         file: null,
-        policy: csp,
-        entryPolicy: policy(frameOrigin, params.inlineScriptHashes, params.inlineStyleHashes),
-        entryPath: m.entryPath,
-        framed: !!frameOrigin,
+        policyMode: sessionPolicy.mode,
+        policy: sessionPolicy,
       });
       return {
         session,
@@ -205,9 +163,6 @@ export class PreviewServer {
           picked,
           parent,
           policy: "default-src 'none'; sandbox",
-          entryPolicy: "",
-          entryPath: "",
-          framed: false,
         });
         return { id, origin, nonce, expiresAt, ...info };
       },
@@ -331,6 +286,8 @@ export class PreviewServer {
     if (
       !entry ||
       entry.file ||
+      entry.policyMode !== "bridged" ||
+      entry.session.allowedActions.length === 0 ||
       entry.session.sessionId !== view.session.sessionId ||
       entry.authVersion !== view.session.authVersion ||
       !this.#valid(entry)
@@ -389,7 +346,10 @@ export class PreviewServer {
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
     res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
-    res.setHeader("Content-Security-Policy", entry?.policy ?? "default-src 'none'");
+    res.setHeader(
+      "Content-Security-Policy",
+      entry ? (entry.file ? entry.policy : entry.policy.defaultCsp) : "default-src 'none'",
+    );
     if (
       !entry ||
       req.method !== "GET" ||
@@ -439,26 +399,24 @@ export class PreviewServer {
       }
       const file = this.#store.revisionFile(entry.session.artifactId, entry.session.revisionId, path);
       if (!this.#valid(entry)) return fail(403, "inactive preview");
-      const mime = media(file.mime);
-      if (mime === "text/html") {
-        // Browser documents must be sandboxed subframes of the declared ancestor. No direct
-        // navigation, including clients without fetch metadata. Non-navigation reads only return bytes.
-        const destination = req.headers["sec-fetch-dest"],
-          mode = req.headers["sec-fetch-mode"];
-        const frame = entry.framed && destination === "iframe" && mode === "navigate";
-        const read =
-          (destination === undefined || destination === "empty") && (mode === "cors" || mode === "same-origin");
-        if (!frame && !read) return fail(403, "preview requires a trusted frame");
-        if (path === entry.entryPath) res.setHeader("Content-Security-Policy", entry.entryPolicy);
-      }
-      res.setHeader("Content-Type", types.has(mime) ? mime : "application/octet-stream");
-      // A partial HTML/script response must never turn an untrusted substring into an executable document.
+      const decision = evaluatePreviewResource({
+        session: entry.policy,
+        path,
+        mime: file.mime,
+        secFetchDest: singleHeader(req.headers["sec-fetch-dest"]),
+        secFetchMode: singleHeader(req.headers["sec-fetch-mode"]),
+        secFetchSite: singleHeader(req.headers["sec-fetch-site"]),
+      });
+      if (!decision.allow) return fail(decision.status, decision.message);
+      res.setHeader("Content-Security-Policy", decision.csp);
+      res.setHeader("Content-Type", decision.contentType);
+      // A partial HTML/script/SVG response must never turn an untrusted substring into an executable document.
       this.#stream(
         entry,
         req,
         res,
         { size: file.bytes.length, read: (offset, count) => file.bytes.subarray(offset, offset + count) },
-        !["text/html", "text/css", "text/javascript", "application/javascript"].includes(mime),
+        decision.allowRange,
       );
     } catch (error) {
       if (error instanceof Error && "code" in error && error.code === "resource_invalid")

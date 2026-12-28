@@ -23,6 +23,7 @@ import {
   type ArtifactRef,
 } from "@suco/protocol";
 import { PreviewServer, type PreviewServerOptions } from "./previewServer.ts";
+import { STATIC_RESOURCE_CSP, SVG_IMAGE_CSP } from "./previewPolicy.ts";
 import { LocalAuth } from "./auth.ts";
 import { selectedFile } from "../resources/previewFile.ts";
 import { startHost } from "../host.ts";
@@ -130,13 +131,20 @@ const inactive = async (url: string) => {
     if (!(e instanceof TypeError)) throw e;
   }
 };
+function rawGet(origin: string, path?: string, headers?: Record<string, string>) {
+  return new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }>(
+    (resolve, reject) => {
+      get(origin, { ...(path ? { path } : {}), headers }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => resolve({ status: res.statusCode!, headers: res.headers, body: Buffer.concat(chunks) }));
+        res.on("error", reject);
+      }).on("error", reject);
+    },
+  );
+}
 function rawStatus(origin: string, path?: string, headers?: Record<string, string>) {
-  return new Promise<number>((resolve, reject) => {
-    get(origin, { ...(path ? { path } : {}), headers }, (res) => {
-      res.resume();
-      resolve(res.statusCode!);
-    }).on("error", reject);
-  });
+  return rawGet(origin, path, headers).then((res) => res.status);
 }
 test("a loopback origin per preview, one manifest pipeline, exact paths and no control routes", async (t) => {
   const { create, preview, control, revise, host, admin } = await setup(t);
@@ -163,18 +171,28 @@ test("a loopback origin per preview, one manifest pipeline, exact paths and no c
     assert.equal(response.headers.get("content-type"), mime);
     assert.deepEqual(Buffer.from(await response.arrayBuffer()), Buffer.from(bytes));
     const csp = response.headers.get("content-security-policy")!;
-    for (const rule of [
-      "default-src 'none'",
-      "frame-ancestors https://embed.example",
-      "script-src 'self'",
-      "form-action 'none'",
-      "object-src 'none'",
-      "base-uri 'none'",
-      "child-src 'none'",
-      "worker-src 'none'",
-      "connect-src 'none'",
-    ])
-      assert.ok(csp.includes(rule), rule);
+    if (mime === "text/html") {
+      for (const rule of [
+        "sandbox allow-scripts allow-same-origin",
+        "default-src 'none'",
+        "frame-ancestors https://embed.example",
+        "script-src 'self' 'unsafe-inline'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data: blob:",
+        "font-src 'self'",
+        "connect-src 'self'",
+        "form-action 'none'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "child-src 'none'",
+        "frame-src 'none'",
+        "worker-src 'none'",
+      ])
+        assert.ok(csp.includes(rule), rule);
+      assert.ok(!csp.includes("unsafe-eval"));
+    } else {
+      assert.equal(csp, STATIC_RESOURCE_CSP);
+    }
     for (const [key, value] of Object.entries({
       "x-content-type-options": "nosniff",
       "cache-control": "no-store",
@@ -328,9 +346,21 @@ test("purpose-limited capabilities, forced downloads, exact entries, snapshots a
 test("bridge authenticates source, channel, nonce, payload and scopes before acting", async (t) => {
   const { create, preview, admin, host, pair, draft, tick } = await setup(t);
   const ref = await create(html("first"));
-  const g = await preview(ref);
-  const msg = envelope(g);
+  const offline = await preview(ref);
+  assert.deepEqual(offline.session.allowedActions, []);
   const window = {};
+  assert.equal(
+    previewEnvelope(offline, window, {
+      source: window,
+      origin: offline.session.origin,
+      data: envelope(offline).request,
+    }),
+    null,
+  );
+  await assert.rejects(rpc(admin, "preview.bridgeAction", envelope(offline)), /forbidden/);
+
+  const g = await preview(ref, admin, { allowedActions: ["read_manifest"] });
+  const msg = envelope(g);
   assert.equal(previewEnvelope(g, window, { source: {}, origin: msg.origin, data: msg.request }), null);
   assert.deepEqual(previewEnvelope(g, window, { source: window, origin: msg.origin, data: msg.request }), msg);
   assert.equal(
@@ -471,7 +501,7 @@ test("a new instance revokes crash leftovers and cannot reuse an old bridge, lin
   const db = join(dir, "db");
   const first = await setup(t, db);
   const ref = await first.create(html("test"));
-  const grant = await first.preview(ref);
+  const grant = await first.preview(ref, first.admin, { allowedActions: ["read_manifest"] });
   const ticket = await first.ticket(ref, "download");
   // A second, still live DB row represents a Host killed without running close().
   const stale = randomUUID();
@@ -536,30 +566,155 @@ for (const action of ["revoke preview", "revoke device", "downgrade", "clear", "
   });
 }
 
-const hash = (value: string) => "'sha256-" + Buffer.from(digestOf(value), "hex").toString("base64") + "'";
-test("R1-1 the embedder opts in to exact inline hashes on the pinned HTML only", async (t) => {
-  const { admin, create, preview } = await setup(t);
-  const script = "document.title='interactive'",
-    style = "body{color:green}";
-  const source = "<style>" + style + "</style><script>" + script + "</script><script>undeclared()</script>";
-  const ref = await create(html(source));
-  const denied = await preview(ref);
-  assert.ok(!(await fetch(denied.entryUrl)).headers.get("content-security-policy")!.includes(hash(script)));
-  const allowed = await preview(ref, admin, {
-    frameOrigin: "https://embed.example",
-    inlineScriptHashes: [digestOf(script)],
-    inlineStyleHashes: [digestOf(style)],
+test("offline HTML previews enforce mutual exclusion with bridge sessions and serve multi-page bundles and SVG images safely", async (t) => {
+  const { admin, create, preview, ticket } = await setup(t);
+  const manyInline =
+    Array.from({ length: 40 }, (_, i) => `<style>.c${i}{color:#${i}}</style><script>window.s${i}=${i}</script>`).join(
+      "",
+    ) + `<button style="color:green" onclick="run()">Go</button><!-- ${"x".repeat(2 * 1024 * 1024 + 1)} -->`;
+  const subPage = '<!doctype html><style>body{margin:0}</style><button onclick="back()">Back</button>';
+  const svgDoc = '<svg xmlns="http://www.w3.org/2000/svg"><style>.a{fill:red}</style><rect class="a"/></svg>';
+  const commentedSvgDoc = `<!-- ${"c".repeat(20 * 1024)} -->\n${svgDoc}`;
+  const ref = await create(
+    html(manyInline),
+    ["pages/sub.html", "text/html", subPage],
+    ["direct.svg", "image/svg+xml", svgDoc],
+    ["imported.svg", "application/xml", svgDoc],
+    ["commented.svg", "application/xml", commentedSvgDoc],
+    ["ambiguous-xml", "application/xml", svgDoc],
+    ["data.json", "application/json", '{"ok":true}'],
+    ["pixel.png", "image/png", png],
+  );
+
+  // 1. Default offline preview has zero bridge actions and grants consistent offline CSP to entry (>2 MiB, >32 blocks) and subpages.
+  const offline = await preview(ref, admin, { frameOrigin: "https://embed.example" });
+  assert.deepEqual(offline.session.allowedActions, []);
+  await assert.rejects(rpc(admin, "preview.bridgeAction", envelope(offline)), /forbidden/);
+
+  const framedNav = { "sec-fetch-dest": "iframe", "sec-fetch-mode": "navigate" };
+  for (const [relPath, expectedBody] of [
+    [index, manyInline],
+    ["pages/sub.html", subPage],
+  ] as const) {
+    const res = await rawGet(new URL(relPath, offline.entryUrl).href, undefined, framedNav);
+    assert.equal(res.status, 200, relPath);
+    assert.equal(res.headers["content-type"], "text/html");
+    const csp = String(res.headers["content-security-policy"] ?? "");
+    for (const directive of [
+      "sandbox allow-scripts allow-same-origin",
+      "default-src 'none'",
+      "connect-src 'self'",
+      "script-src 'self' 'unsafe-inline'",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: blob:",
+      "font-src 'self'",
+      "form-action 'none'",
+      "object-src 'none'",
+      "base-uri 'none'",
+      "child-src 'none'",
+      "frame-src 'none'",
+      "worker-src 'none'",
+      "frame-ancestors https://embed.example",
+    ]) {
+      assert.ok(csp.includes(directive), `${relPath} missing ${directive}`);
+    }
+    assert.ok(!csp.includes("unsafe-eval"));
+    assert.equal(res.body.toString("utf8"), expectedBody);
+  }
+
+  // Same-bundle JSON data fetch works and gets STATIC_RESOURCE_CSP.
+  const dataRes = await rawGet(new URL("data.json", offline.entryUrl).href, undefined, {
+    "sec-fetch-dest": "empty",
+    "sec-fetch-mode": "same-origin",
   });
-  const response = await fetch(allowed.entryUrl);
-  const csp = response.headers.get("content-security-policy")!;
-  assert.ok(csp.includes("script-src 'self' " + hash(script)));
-  assert.ok(csp.includes("style-src 'self' " + hash(style)));
-  assert.ok(!csp.includes(hash("undeclared()")));
-  const [inline, external] = csp.split(", ");
-  assert.ok(!inline!.includes("unsafe-inline"));
-  assert.match(external!, /^script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'$/);
-  assert.equal(await response.text(), source);
-  await assert.rejects(preview(ref, admin, { inlineScriptHashes: ["'unsafe-inline'"] }), /invalid_params/);
+  assert.equal(dataRes.status, 200);
+  assert.equal(dataRes.headers["content-type"], "application/json");
+  assert.equal(dataRes.headers["content-security-policy"], STATIC_RESOURCE_CSP);
+  assert.equal(dataRes.body.toString("utf8"), '{"ok":true}');
+
+  // 2. Both image/svg+xml and artifact-imported application/xml .svg (even with >16 KiB leading XML comments)
+  // serve image/svg+xml ONLY for same-origin image usage.
+  for (const [svgPath, expectedSvg] of [
+    ["direct.svg", svgDoc],
+    ["imported.svg", svgDoc],
+    ["commented.svg", commentedSvgDoc],
+  ] as const) {
+    const svgUrl = new URL(svgPath, offline.entryUrl).href;
+    const asImage = await rawGet(svgUrl, undefined, {
+      "sec-fetch-dest": "image",
+      "sec-fetch-mode": "no-cors",
+      "sec-fetch-site": "same-origin",
+      range: "bytes=0-3",
+    });
+    assert.equal(asImage.status, 200, `${svgPath} image must ignore range and return full 200`);
+    assert.equal(asImage.headers["content-type"], "image/svg+xml");
+    assert.equal(asImage.headers["content-security-policy"], SVG_IMAGE_CSP);
+    assert.equal(asImage.headers["accept-ranges"], undefined);
+    assert.equal(asImage.body.toString("utf8"), expectedSvg);
+
+    // fetch() data read returns raw octet-stream (never executable image/svg+xml).
+    const asFetch = await rawGet(svgUrl, undefined, {
+      "sec-fetch-dest": "empty",
+      "sec-fetch-mode": "same-origin",
+    });
+    assert.equal(asFetch.status, 200);
+    assert.equal(asFetch.headers["content-type"], "application/octet-stream");
+    assert.equal(asFetch.headers["content-security-policy"], STATIC_RESOURCE_CSP);
+
+    // Direct navigation, iframe navigation, object/embed, cross-site image, and missing metadata are refused (403).
+    const blockedHeaders: Record<string, string>[] = [
+      { "sec-fetch-dest": "document", "sec-fetch-mode": "navigate" },
+      { "sec-fetch-dest": "iframe", "sec-fetch-mode": "navigate" },
+      { "sec-fetch-dest": "object", "sec-fetch-mode": "navigate" },
+      { "sec-fetch-dest": "image", "sec-fetch-mode": "no-cors", "sec-fetch-site": "cross-site" },
+      {},
+    ];
+    for (const headers of blockedHeaders) {
+      assert.equal(await rawStatus(svgUrl, undefined, headers), 403, `${svgPath} ${JSON.stringify(headers)}`);
+    }
+  }
+
+  // Extensionless XML is not guessed as SVG image, and raster images still allow Range.
+  const ambiguousXml = await rawGet(new URL("ambiguous-xml", offline.entryUrl).href, undefined, {
+    "sec-fetch-dest": "image",
+    "sec-fetch-mode": "no-cors",
+    "sec-fetch-site": "same-origin",
+  });
+  assert.equal(ambiguousXml.status, 200);
+  assert.equal(ambiguousXml.headers["content-type"], "application/octet-stream");
+  assert.equal(ambiguousXml.headers["content-security-policy"], STATIC_RESOURCE_CSP);
+  const rangedPng = await rawGet(new URL("pixel.png", offline.entryUrl).href, undefined, { range: "bytes=0-3" });
+  assert.equal(rangedPng.status, 206);
+  assert.equal(rangedPng.headers["content-type"], "image/png");
+
+  // General raster image tickets still reject SVG, and standalone SVG artifacts cannot open HTML preview sessions.
+  await assert.rejects(ticket(ref, "image", "direct.svg"), /not an image/);
+  const standaloneSvg = await create(["only.svg", "application/xml", svgDoc]);
+  await assert.rejects(preview(standaloneSvg), /HTML entry/);
+
+  // 3. Explicit bridged sessions stay strictly locked down (no unsafe-inline, no connect-src 'self', no data:/blob:).
+  const bridged = await preview(ref, admin, {
+    frameOrigin: "https://embed.example",
+    allowedActions: ["read_manifest"],
+  });
+  assert.deepEqual(bridged.session.allowedActions, ["read_manifest"]);
+  assert.equal((await rpc(admin, "preview.bridgeAction", envelope(bridged))).action, "read_manifest");
+  for (const relPath of [index, "pages/sub.html"]) {
+    const res = await rawGet(new URL(relPath, bridged.entryUrl).href, undefined, framedNav);
+    assert.equal(res.status, 200);
+    const csp = String(res.headers["content-security-policy"] ?? "");
+    assert.ok(csp.includes("connect-src 'none'"));
+    assert.ok(csp.includes("script-src 'self'"));
+    assert.ok(csp.includes("style-src 'self'"));
+    assert.ok(csp.includes("img-src 'self'"));
+    assert.ok(!csp.includes("unsafe-inline"));
+    assert.ok(!csp.includes("data:"));
+    assert.ok(!csp.includes("blob:"));
+  }
+
+  // 4. Protocol v50 rejects legacy inline hash parameters.
+  await assert.rejects(preview(ref, admin, { inlineScriptHashes: [digestOf("x")] }), /invalid_params/);
+  await assert.rejects(preview(ref, admin, { inlineStyleHashes: [digestOf("x")] }), /invalid_params/);
 });
 test("R1-2 direct document navigations never receive active preview HTML", async (t) => {
   const { admin, create, preview } = await setup(t);
@@ -659,6 +814,8 @@ test("3B R1-5: large manifest replies are refused without losing the socket", as
       title: "page",
       draft: bundle,
     }),
+    admin,
+    { allowedActions: ["read_manifest"] },
   );
   await assert.rejects(rpc(admin, "preview.bridgeAction", envelope(grant)), /too large/);
   await rpc(admin, "host.ping", {});
@@ -894,7 +1051,7 @@ test("asset batch signs local images, rejects raw paths and staged inputs and ne
   );
 });
 
-test("assets.resolve expands ~/ workspace paths and disambiguates unique bare filenames safely", async (t) => {
+test("assets.resolve expands ~/ workspace paths and requires exact relative paths", async (t) => {
   const { relative } = await import("node:path");
   const { admin, host } = await setup(t);
   const workspace = host.orchestrator.readModel.requireWorkspace(host.orchestrator.readModel.thread("t")!.workspaceId);
@@ -905,16 +1062,17 @@ test("assets.resolve expands ~/ workspace paths and disambiguates unique bare fi
   writeFileSync(join(workspace.path, "a", "dup.pdf"), "%PDF-1.4\n");
   writeFileSync(join(workspace.path, "b", "dup.pdf"), "%PDF-1.4\n");
 
-  const bareResults = await rpc(admin, "assets.resolve", {
+  const results = await rpc(admin, "assets.resolve", {
     threadId: "t",
-    targets: ["report.pdf", "dup.pdf", "missing.pdf"],
+    targets: ["docs/report.pdf", "report.pdf", "dup.pdf", "missing.pdf"],
   });
-  assert.equal(bareResults[0]?.kind, "resolved");
-  if (bareResults[0]?.kind === "resolved" && bareResults[0].ref.kind === "workspace_file") {
-    assert.equal(bareResults[0].ref.repoPath, "docs/report.pdf");
+  assert.equal(results[0]?.kind, "resolved");
+  if (results[0]?.kind === "resolved" && results[0].ref.kind === "workspace_file") {
+    assert.equal(results[0].ref.repoPath, "docs/report.pdf");
   }
-  assert.deepEqual(bareResults[1], { kind: "error", reason: "resource_missing" });
-  assert.deepEqual(bareResults[2], { kind: "error", reason: "resource_missing" });
+  assert.deepEqual(results[1], { kind: "error", reason: "resource_missing" });
+  assert.deepEqual(results[2], { kind: "error", reason: "resource_missing" });
+  assert.deepEqual(results[3], { kind: "error", reason: "resource_missing" });
 
   // Test ~/ expansion inside an isolated temp homeDir (never touching user's real $HOME).
   const fakeHome = realpathSync.native(makeTempDir("suco-home-assets-"));
@@ -971,6 +1129,7 @@ test("websocket disconnect immediately revokes active previews for that connecti
   const second = await TestSocket.resume(host.port, token);
 
   const htmlGrant = await preview(ref, second);
+  const bridgedGrant = await preview(ref, second, { allowedActions: ["read_manifest"] });
   const streamGrant = await preview(largeRef, second);
   const fileGrant = await rpc(second, "preview.openFile", {
     threadId: "t",
@@ -982,6 +1141,7 @@ test("websocket disconnect immediately revokes active previews for that connecti
   const fileUrl = fileGrant.origin + "/p/" + fileGrant.id + "/content";
   const fileHeaders = { authorization: "Bearer " + fileGrant.nonce };
   assert.equal((await fetch(htmlGrant.entryUrl)).status, 200);
+  assert.equal((await rpc(second, "preview.bridgeAction", envelope(bridgedGrant))).action, "read_manifest");
   assert.equal((await fetch(fileUrl, { headers: fileHeaders })).status, 200);
   assert.equal((await fetch(keepGrant.entryUrl)).status, 200);
   assert.equal(
@@ -1017,15 +1177,22 @@ test("websocket disconnect immediately revokes active previews for that connecti
     "number",
   );
   assert.equal(
+    typeof host.db.prepare("SELECT revoked_at FROM preview_sessions WHERE id=?").get(bridgedGrant.session.id)
+      ?.revoked_at,
+    "number",
+  );
+  assert.equal(
     typeof host.db.prepare("SELECT revoked_at FROM preview_sessions WHERE id=?").get(streamGrant.session.id)
       ?.revoked_at,
     "number",
   );
 
   await assert.rejects(fetch(htmlGrant.entryUrl));
+  await assert.rejects(fetch(bridgedGrant.entryUrl));
   await assert.rejects(fetch(streamGrant.entryUrl));
   await assert.rejects(fetch(fileUrl, { headers: fileHeaders }));
   await assert.rejects(rpc(admin, "preview.bridgeAction", envelope(htmlGrant)), /forbidden/);
+  await assert.rejects(rpc(admin, "preview.bridgeAction", envelope(bridgedGrant)), /forbidden/);
 
   // Another open connection on the same device session keeps its preview intact.
   const keepRes = await fetch(keepGrant.entryUrl);

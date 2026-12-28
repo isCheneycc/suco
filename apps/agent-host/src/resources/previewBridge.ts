@@ -29,6 +29,8 @@ export function bridgeAction(
   const channel = previews.channel(previewSessionId, view);
   const { session, nonceHash } = channel;
   if (
+    channel.policyMode !== "bridged" ||
+    session.allowedActions.length === 0 ||
     connectionId !== channel.connectionId ||
     channelId !== channel.channelId ||
     origin !== session.origin ||
