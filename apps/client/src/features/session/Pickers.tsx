@@ -21,6 +21,7 @@ import {
 import { Button, Slider } from "nsh/base";
 import {
   resolveEffectiveDefaultEffort,
+  resolvePermissionMode,
   SelectablePermissionMode,
   type EffectiveDefaultEffortSource,
   type Effort,
@@ -59,7 +60,15 @@ import { orchestration, providers } from "../../stores/host.ts";
 import { modelDisplayName, modelNamePending } from "../../stores/modelNames.ts";
 import { FAVORITES_TAB, resolveModelPickerTab } from "../../stores/modelPickerTab.ts";
 import { effectiveModelProviders } from "../../stores/providerCache.ts";
-import { enabledProviders, isProviderDisabled, providerDisplayName } from "../../stores/providerMeta.ts";
+import {
+  describePermissionRestriction,
+  enabledProviders,
+  formatSupportedPermissionModes,
+  isProviderReadyForWork,
+  isProviderRebindPending,
+  providerDisplayName,
+  providerPendingSwitchDetail,
+} from "../../stores/providerMeta.ts";
 import {
   commitPreviewEffort,
   referenceModelForProvider,
@@ -235,7 +244,8 @@ export function withModel(
   options?: { independentEffort?: boolean },
 ): ModelSelection | null {
   const snapshots = liveOnly ? liveActiveProviders() : activeProviders();
-  const next = snapshots.find((p) => p.provider === provider)?.models?.find((m) => m.id === model);
+  const snap = snapshots.find((p) => p.provider === provider);
+  const next = snap && isProviderReadyForWork(snap) ? snap.models?.find((m) => m.id === model) : undefined;
   if (!next) return null;
   const independentEffort = Boolean(options?.independentEffort);
   const currentInfo = modelInfo(s, liveOnly);
@@ -302,6 +312,12 @@ export async function withSpeed(
 
 /** Why a provider's models cannot be chosen now, or `null` when they can (the onboarding's words for its states). */
 function unavailableReason(snapshot: ProviderSnapshot): { text: string; detail?: string } | null {
+  if (isProviderRebindPending(snapshot)) {
+    return {
+      text: t(snapshot.pendingSwitch!.reason === "account" ? "picker.accountChanged" : "picker.sourceChanged"),
+      detail: providerPendingSwitchDetail(snapshot) ?? undefined,
+    };
+  }
   switch (snapshot.status.state) {
     case "ready":
       if (snapshot.discoveryError !== null)
@@ -782,19 +798,6 @@ const disabledProviders = () => orchestration().settings.disabledProviders;
 const liveActiveProviders = () => enabledProviders(providers(), disabledProviders());
 const activeProviders = () => effectiveModelProviders(providers(), providerCache(), disabledProviders());
 
-/** A provider's models when they can be chosen now (enabled and ready, or cached while connecting/checking unless `liveOnly`). */
-function catalog(provider: ProviderId, liveOnly = false) {
-  if (isProviderDisabled(provider, disabledProviders())) return null;
-  const snapshot = (liveOnly ? liveActiveProviders() : activeProviders()).find((p) => p.provider === provider);
-  return snapshot && unavailableReason(snapshot) === null ? snapshot.models : null;
-}
-
-/** A provider's visible (non-hidden) models for picker and favorite candidate lists. */
-function visibleCatalog(provider: ProviderId, liveOnly = false) {
-  const all = catalog(provider, liveOnly);
-  return all ? visibleModelsForProvider(all, provider, hiddenModels()) : null;
-}
-
 const visibleModelsOf = (snapshot: ProviderSnapshot) =>
   visibleModelsForProvider(snapshot.models, snapshot.provider, hiddenModels());
 
@@ -826,6 +829,8 @@ const newPickerSession = () => ({
  */
 export function ModelPicker(props: {
   selection: ModelSelection;
+  /** The selection only anchors the initial tab until the user chooses a model. */
+  unselected?: boolean;
   onChange: (selection: ModelSelection) => void | Promise<unknown>;
   /** Which side of the trigger the menu opens on (default `"top"` for the bottom composer). */
   placement?: "top" | "bottom";
@@ -836,14 +841,23 @@ export function ModelPicker(props: {
   scopeKey?: string;
   /** Read live Host snapshots only (never SWR cache); used by Settings › 默认模型 (R2-3). */
   liveOnly?: boolean;
+  /** Optional provider filter (e.g. Settings › Title Model excludes providers without title completion). */
+  providerFilter?: (snapshot: ProviderSnapshot) => boolean;
   /** Hide session-only capabilities (`cyber`) that do not apply to one-off completions (e.g. titles). */
   hideExtendedCapabilities?: boolean;
   /** Keep effort changes isolated from global per-provider conversation effort memory. */
   independentEffort?: boolean;
 }) {
   const liveOnly = () => Boolean(props.liveOnly);
-  const pickerProviders = () => (liveOnly() ? liveActiveProviders() : activeProviders());
-  const pickerCatalog = (provider: ProviderId) => visibleCatalog(provider, liveOnly());
+  const pickerProviders = () => {
+    const base = liveOnly() ? liveActiveProviders() : activeProviders();
+    return props.providerFilter ? base.filter(props.providerFilter) : base;
+  };
+  // Favorites and their number shortcuts must respect the same capability filter as the provider tabs.
+  const pickerCatalog = (provider: ProviderId) => {
+    const snapshot = pickerProviders().find((p) => p.provider === provider);
+    return snapshot && unavailableReason(snapshot) === null ? visibleModelsOf(snapshot) : null;
+  };
   const pickerFavorites = () => availableFavorites(favoriteModels(), pickerCatalog);
   const open = signal(false);
   const scrollPanel = signal(false);
@@ -1042,6 +1056,7 @@ export function ModelPicker(props: {
     const tab = resolvedTab();
     if (!tab || pickerProviders().length === 0) return null;
     if (tab === FAVORITES_TAB || tab === props.selection.provider) {
+      if (props.unselected) return null;
       const current = info();
       return current ? { kind: "current", provider: props.selection.provider, model: current } : null;
     }
@@ -1095,7 +1110,7 @@ export function ModelPicker(props: {
   const hasCyber = () => !props.hideExtendedCapabilities && targetCyberPrograms().length > 1;
   const hasCapabilities = () => hasSpeeds() || hasCyber();
   const isCurrent = (provider: ProviderId, model: string) =>
-    props.selection.provider === provider && props.selection.model === model;
+    !props.unselected && props.selection.provider === provider && props.selection.model === model;
   const setOpen = (value: boolean) => {
     if (value && !untracked(open)) requestedSession = newPickerSession();
     open.set(value);
@@ -1272,14 +1287,20 @@ export function ModelPicker(props: {
         <If when={selectedSnapshot()}>
           {(snapshot) => {
             const visibleList = () => visibleModelsOf(snapshot());
+            const permissionRestriction = () => describePermissionRestriction(snapshot().provider, pickerProviders());
             return (
               <>
-                <View class="flex-row items-center justify-between px-2.5 pb-1 pt-0.5">
-                  <Text class="text-xs font-medium text-muted-foreground">
-                    {providerDisplayName(snapshot().provider, pickerProviders())}
-                  </Text>
+                <View class="flex-row items-center justify-between gap-2 px-2.5 pb-1 pt-0.5">
+                  <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+                    <Text class="text-xs font-medium text-muted-foreground">
+                      {providerDisplayName(snapshot().provider, pickerProviders())}
+                    </Text>
+                    <If when={permissionRestriction()}>
+                      {(note) => <Text class="line-clamp-1 text-xs text-warning">{note()}</Text>}
+                    </If>
+                  </View>
                   <If when={unavailableReason(snapshot()) === null}>
-                    <Text class="text-xs text-faint">{String(visibleList().length)}</Text>
+                    <Text class="shrink-0 text-xs text-faint">{String(visibleList().length)}</Text>
                   </If>
                 </View>
                 <If
@@ -1289,12 +1310,15 @@ export function ModelPicker(props: {
                       <View class="pr-2">
                         {/* Echo the active model only when genuinely unlisted in the catalog (never when user-hidden). */}
                         <If
-                          when={shouldShowUnlistedCurrentModel({
-                            selection: props.selection,
-                            provider: snapshot().provider,
-                            catalogModels: snapshot().models,
-                            hidden: hiddenModels(),
-                          })}
+                          when={
+                            !props.unselected &&
+                            shouldShowUnlistedCurrentModel({
+                              selection: props.selection,
+                              provider: snapshot().provider,
+                              catalogModels: snapshot().models,
+                              hidden: hiddenModels(),
+                            })
+                          }
                         >
                           <PanelRow
                             fixedTypography
@@ -1462,9 +1486,21 @@ export function ModelPicker(props: {
         <PickerTrigger
           triggerRef={bind}
           open={open()}
-          text={modelLabelParts(props.selection, liveOnly(), Boolean(props.independentEffort)).name}
-          detail={modelLabelParts(props.selection, liveOnly(), Boolean(props.independentEffort)).detail}
-          badge={modelLabelParts(props.selection, liveOnly(), Boolean(props.independentEffort)).speedIcon}
+          text={
+            props.unselected
+              ? t("picker.selectModel")
+              : modelLabelParts(props.selection, liveOnly(), Boolean(props.independentEffort)).name
+          }
+          detail={
+            props.unselected
+              ? ""
+              : modelLabelParts(props.selection, liveOnly(), Boolean(props.independentEffort)).detail
+          }
+          badge={
+            props.unselected
+              ? null
+              : modelLabelParts(props.selection, liveOnly(), Boolean(props.independentEffort)).speedIcon
+          }
           provider={props.selection.provider}
           loading={!liveOnly() && modelNamePending(props.selection)}
         />
@@ -1506,6 +1542,10 @@ export function PermissionPicker(props: {
   placement?: "top" | "bottom";
   /** Closes an open menu when reused across conversations or hidden. */
   scopeKey?: string;
+  /** Supported modes declared by the active target provider (`null` / `undefined` while loading or unconstrained). */
+  supportedModes?: readonly PermissionMode[] | null;
+  /** Display name of the active target provider for native-support notes when restricted. */
+  providerName?: string | null;
   onChange: (mode: PermissionMode) => void;
 }) {
   const open = signal(false);
@@ -1516,12 +1556,33 @@ export function PermissionPicker(props: {
     lastScope = next;
     if (untracked(open)) open.set(false);
   });
+  const isRestricted = () => {
+    const modes = props.supportedModes;
+    if (!modes) return false;
+    return PERMISSION_ORDER.some((m) => !modes.includes(m));
+  };
+  const modeStatusValue = (m: PermissionMode): string | undefined => {
+    const modes = props.supportedModes;
+    if (!modes || !isRestricted()) return undefined;
+    const res = resolvePermissionMode(m, modes);
+    if (res.kind === "exact") return t("picker.permissionSupported");
+    if (res.kind === "stricter") return t("picker.permissionStricter", { mode: PERMISSION_LABELS[res.mode] });
+    return t("picker.permissionUnsupported");
+  };
+  const nativeHeader = (): string | null => {
+    const modes = props.supportedModes;
+    if (!modes || !isRestricted() || !props.providerName) return null;
+    const formatted = formatSupportedPermissionModes(modes);
+    return formatted
+      ? t("picker.permissionNativeHeader", { name: props.providerName, modes: formatted })
+      : t("provider.permission.noneSupported");
+  };
   return (
     <PopupMenu
       label={t("picker.permissionMode")}
       placement={props.placement ?? "top"}
       wide
-      preferredHeight={360}
+      preferredHeight={380}
       open={open()}
       onOpenChange={open.set}
       trigger={(bind) => (
@@ -1535,11 +1596,19 @@ export function PermissionPicker(props: {
       )}
     >
       <MenuHeader text={t("picker.sessionPermissionsHeader")} />
+      <If when={nativeHeader()}>
+        {(note) => (
+          <View class="px-2.5 pb-1">
+            <Text class={`${uiText("xs")} text-warning`}>{note()}</Text>
+          </View>
+        )}
+      </If>
       <Each of={PERMISSION_ORDER}>
         {(m) => (
           <MenuRow
             label={PERMISSION_LABELS[m()]}
             description={PERMISSION_HINTS[m()]}
+            value={modeStatusValue(m())}
             warning={m() === "full"}
             radio
             checked={props.mode === m()}

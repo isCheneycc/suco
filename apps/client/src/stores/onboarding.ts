@@ -2,13 +2,19 @@
 // Zero NSH/Node imports so both QuickJS client and node:test execute the exact same rules.
 import { z } from "zod";
 import { ProviderId, type ProviderSnapshot } from "@suco/protocol/client";
-import { isProviderDisabled, providerDisplayName } from "./providerMeta.ts";
+import {
+  isProviderDisabled,
+  isProviderReadyForWork,
+  isProviderRebindPending,
+  providerDisplayName,
+  providerPendingSwitchDetail,
+} from "./providerMeta.ts";
 import { currentLocale, tr } from "./i18n.ts";
 
 export type OnboardingMode = "first_launch" | "replay" | "connect";
 export type OnboardingStep = 0 | 1 | 2;
 export type OnboardingDismissAction = "complete" | "later" | "close";
-export type OnboardingProviderIcon = "codex" | "antigravity" | "generic";
+export type OnboardingProviderIcon = "codex" | "antigravity" | "grok" | "generic";
 export type OnboardingProviderState =
   | "checking"
   | "ready"
@@ -21,7 +27,7 @@ export type OnboardingProviderTone = "ready" | "checking" | "warning" | "error" 
 export type OnboardingSummaryKind = "ready" | "login" | "upgrade" | "error" | "disabled" | "checking" | "install";
 
 /** Providers presented and evaluated by onboarding & connect flows. */
-export const ONBOARDING_PROVIDERS: readonly ProviderId[] = ["codex", "antigravity"];
+export const ONBOARDING_PROVIDERS: readonly ProviderId[] = ["codex", "antigravity", "grok"];
 
 export function isOnboardingProvider(provider: ProviderId): boolean {
   return ONBOARDING_PROVIDERS.includes(provider);
@@ -160,6 +166,14 @@ export interface OnboardingStrings {
   replayRowTemplate: string;
 }
 
+export interface OnboardingProviderSetup {
+  action: "install" | "login" | "cancel";
+  label: string;
+  message: string;
+  manual: string;
+  disabled: boolean;
+}
+
 export interface OnboardingWebState {
   locale: "zh-CN" | "en";
   version: string;
@@ -178,13 +192,10 @@ export interface OnboardingWebState {
   summaryKind: OnboardingSummaryKind;
   summaryTitle: string;
   summarySubtitle: string;
-  agySetup?: {
-    action: "install" | "login" | "cancel";
-    label: string;
-    message: string;
-    manual: string;
-    disabled: boolean;
-  } | null;
+  /** Per-provider native setup action (e.g. Antigravity managed install / login, Grok CLI login). */
+  providerSetups?: Partial<Record<ProviderId, OnboardingProviderSetup>>;
+  /** Legacy alias kept for Antigravity callers. */
+  agySetup?: OnboardingProviderSetup | null;
   strings: OnboardingStrings;
 }
 
@@ -202,6 +213,12 @@ const OnboardingWebMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ nonce: NonceSchema, type: z.literal("close") }),
   z.strictObject({ nonce: NonceSchema, type: z.literal("recheck") }),
   z.strictObject({ nonce: NonceSchema, type: z.literal("agySetup"), action: z.enum(["install", "login", "cancel"]) }),
+  z.strictObject({
+    nonce: NonceSchema,
+    type: z.literal("providerSetup"),
+    provider: ProviderId,
+    action: z.enum(["install", "login", "cancel"]),
+  }),
   z.strictObject({ nonce: NonceSchema, type: z.literal("recheckProvider"), provider: ProviderId }),
   z.strictObject({
     nonce: NonceSchema,
@@ -233,11 +250,11 @@ export function parseOnboardingWebMessage(raw: string, expectedNonce: string): O
 }
 
 export function providerIconKind(provider: ProviderId): OnboardingProviderIcon {
-  if (provider === "codex" || provider === "antigravity") return provider;
+  if (provider === "codex" || provider === "antigravity" || provider === "grok") return provider;
   return "generic";
 }
 
-/** True only when Host is connected, snapshots have loaded, and at least one enabled onboarding provider (Codex/Antigravity) is ready. */
+/** True only when Host is connected, snapshots have loaded, and at least one enabled onboarding provider is ready. */
 export function canStartOnboarding(
   snapshots: readonly ProviderSnapshot[] | null | undefined,
   disabledProviders?: readonly ProviderId[] | null,
@@ -246,7 +263,7 @@ export function canStartOnboarding(
   if (!hostReady) return false;
   const scoped = filterOnboardingSnapshots(snapshots);
   if (!scoped) return false;
-  return scoped.some((s) => !isProviderDisabled(s.provider, disabledProviders) && s.status.state === "ready");
+  return scoped.some((s) => !isProviderDisabled(s.provider, disabledProviders) && isProviderReadyForWork(s));
 }
 
 export type FocusRecheckDecision =
@@ -531,6 +548,23 @@ export function deriveOnboardingProviders(
         statusLabel: tr("onboarding.statusError"),
         meta: null,
         detail: refreshError,
+        setupHint: null,
+        setupCommand: null,
+      });
+      continue;
+    }
+
+    if (isProviderRebindPending(snapshot)) {
+      nonReadyRefreshableIds.push(id);
+      items.push({
+        id,
+        name,
+        icon,
+        state: "checking",
+        tone: "warning",
+        statusLabel: tr("settings.providers.statusRebindPending"),
+        meta: null,
+        detail: providerPendingSwitchDetail(snapshot),
         setupHint: null,
         setupCommand: null,
       });

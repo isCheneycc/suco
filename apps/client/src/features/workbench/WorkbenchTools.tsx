@@ -4,8 +4,9 @@ import { Icon, MenuDivider, IconMenuButton, MenuRow, PopupMenu, TooltipText } fr
 import { showTab, panel, showWorkbenchTab } from "../../layouts/panels.ts";
 import { uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
-import { orchestration } from "../../stores/host.ts";
-import { resolveReopenSide, resolveSideTarget } from "../../stores/sideChat.ts";
+import { orchestration, providers } from "../../stores/host.ts";
+import { providerDisplayName } from "../../stores/providerMeta.ts";
+import { resolveSideTarget, resolveWorkbenchSideChatAction } from "../../stores/sideChat.ts";
 import { workbenchRequests, type RequestLink } from "../../stores/workbenchRequests.ts";
 import { visibleConversation, workbench } from "../../stores/workbenchState.ts";
 import { openSideChat } from "../side/sideChat.ts";
@@ -23,19 +24,32 @@ export function QuickOpen(props: { thread: Thread }) {
       ? load.changes.files.filter((file) => file.mine).slice(0, 8)
       : [];
   });
-  const reopenPlan = () => resolveReopenSide(workbench()?.lastSide, orchestration().threads, props.thread.id);
+  const sideAction = () =>
+    resolveWorkbenchSideChatAction(workbench()?.lastSide, orchestration().threads, props.thread, providers());
   const sideMenuLabel = () => {
-    const plan = reopenPlan();
-    if (plan.kind === "reopen" && !plan.isMain) {
-      const target = resolveSideTarget(orchestration(), plan.tab.targetThreadId, props.thread.id);
+    const action = sideAction();
+    if (action.kind === "reopen_last" && !action.isMain) {
+      const target = resolveSideTarget(orchestration(), action.tab.targetThreadId, props.thread.id);
       return t("workbench.sideChatChildTab", { target: target.label });
     }
     return t("workbench.tabSideChat");
   };
+  const sideUnsupported = () => {
+    const action = sideAction();
+    return (
+      action.kind === "open_main" &&
+      action.availability.kind === "unavailable" &&
+      action.availability.reason === "provider_unsupported"
+    );
+  };
+  const sideDisabled = () => {
+    const action = sideAction();
+    return action.kind === "open_main" && action.availability.kind === "unavailable";
+  };
   const reopen = () => {
-    const plan = reopenPlan();
-    if (plan.kind === "reopen") showWorkbenchTab(plan.tab);
-    else void openSideChat(props.thread.id);
+    const action = sideAction();
+    if (action.kind === "reopen_last") showWorkbenchTab(action.tab);
+    else if (action.availability.kind !== "unavailable") void openSideChat(props.thread.id);
   };
   return (
     <View desktop={{ windowDrag: false }}>
@@ -72,7 +86,12 @@ export function QuickOpen(props: { thread: Thread }) {
         <MenuRow
           label={sideMenuLabel()}
           icon="chat"
-          disabled={reopenPlan().kind === "open_main" && props.thread.archivedAt !== null}
+          description={
+            sideUnsupported()
+              ? t("side.unsupportedProvider", { name: providerDisplayName(props.thread.model.provider, providers()) })
+              : undefined
+          }
+          disabled={sideDisabled()}
           onSelect={reopen}
         />
       </IconMenuButton>

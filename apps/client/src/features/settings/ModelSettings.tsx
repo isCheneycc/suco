@@ -25,7 +25,13 @@ import {
 } from "../../stores/effortOverrides.ts";
 import { countVisibleModels, isModelHidden } from "../../stores/hiddenModels.ts";
 import { orchestration, providers } from "../../stores/host.ts";
-import { enabledProviders, providerDisplayName } from "../../stores/providerMeta.ts";
+import {
+  enabledProviders,
+  isProviderReadyForWork,
+  isProviderRebindPending,
+  providerDisplayName,
+  providerPendingSwitchDetail,
+} from "../../stores/providerMeta.ts";
 import { showToast } from "../../stores/toast.ts";
 import { hiddenModels, setModelVisible } from "../../stores/ui.ts";
 import { confirmExtraBilling, rememberSpeed, SpeedChoice } from "../session/SpeedControl.tsx";
@@ -59,6 +65,7 @@ const readOrphanOverrideProviders = () =>
   );
 
 function nonReadyHint(snapshot: ProviderSnapshot): string | null {
+  if (isProviderRebindPending(snapshot)) return providerPendingSwitchDetail(snapshot);
   switch (snapshot.status.state) {
     case "not_logged_in":
       return t("settings.providers.statusNotLoggedIn");
@@ -194,10 +201,11 @@ function ProviderModelsSection(props: { snapshot: ProviderSnapshot }) {
   const key = () => effortOverrideKey(provider());
   const current = () => readEffortOverrides()[key()] ?? null;
   const overrideCount = () => modelOverridesForProvider(readEffortOverrides(), provider()).length;
-  const ready = () => props.snapshot.status.state === "ready";
+  const ready = () => isProviderReadyForWork(props.snapshot);
   const loading = () =>
-    props.snapshot.status.state === "checking" ||
-    (ready() && props.snapshot.models === null && props.snapshot.discoveryError === null);
+    !isProviderRebindPending(props.snapshot) &&
+    (props.snapshot.status.state === "checking" ||
+      (ready() && props.snapshot.models === null && props.snapshot.discoveryError === null));
   const loaded = () => ready() && props.snapshot.models !== null && props.snapshot.discoveryError === null;
   const allModels = () => props.snapshot.models ?? [];
   const showSpeed = () => allModels().some((m) => m.speeds.length > 0);
@@ -363,7 +371,7 @@ export function ModelsSettings() {
               </Each>
             </View>
           </View>
-          <If when={activeModelProviders().some((s) => s.status.state === "ready")}>
+          <If when={activeModelProviders().some((s) => isProviderReadyForWork(s))}>
             <Text class={`border-t border-border pt-3 ${uiText("xs", 400, 18)} text-muted-foreground`}>
               {t("settings.models.effortFooterHint")}
             </Text>

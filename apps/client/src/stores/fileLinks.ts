@@ -13,6 +13,8 @@ export function localPort(url: string): number | null {
 }
 
 export const WEB_ICON_NODE = "web-icon";
+/** Internal attribute stamped on inline custom nodes inside non-body blocks (`h1`–`h6`, `table`, `th`). */
+export const INLINE_BLOCK_ATTR = "__sucoBlock";
 export const FILE_REF_NODE = "file-ref";
 export const ASSET_CARD_NODE = "asset-card";
 export const ASSET_CHIP_NODE = "asset-chip";
@@ -285,7 +287,9 @@ function plainInlineTextWithImages(content: readonly DocInline[]): string {
   return out;
 }
 
-function makeUserImageChip(url: string, label: string): DocInline {
+type NonBodyBlockKind = "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "table" | "th";
+
+function makeUserImageChip(url: string, label: string, blockKind?: NonBodyBlockKind): DocInline {
   const text = label.trim() || fileNameFromUrl(url) || url;
   if (url.startsWith("suco://")) {
     return {
@@ -298,7 +302,7 @@ function makeUserImageChip(url: string, label: string): DocInline {
   const target = linkTarget(url);
   if (target) return makeFileRefNode(text, target, url, true);
   if (isExternalWebUrl(url)) {
-    return withWebIcon({ type: "link", url, content: [{ type: "text", text }] });
+    return withWebIcon({ type: "link", url, content: [{ type: "text", text }] }, blockKind);
   }
   return { type: "text", text };
 }
@@ -315,10 +319,16 @@ function flattenImagesToText(inlines: readonly DocInline[]): DocInline[] {
   });
 }
 
+function stampInlineBlock(node: DocInline, blockKind?: NonBodyBlockKind): DocInline {
+  if (!blockKind || node.type !== "custom") return node;
+  return { ...node, attributes: { ...node.attributes, [INLINE_BLOCK_ATTR]: blockKind } };
+}
+
 // Keep the label in the native link for selection, search, wrapping and the URL menu.
 // An empty decorative node contributes no UTF-16 units to the document.
-function withWebIcon(link: Extract<DocInline, { type: "link" }>): DocInline {
-  return { ...link, content: [{ type: "custom", name: WEB_ICON_NODE, text: "" }, ...link.content] };
+function withWebIcon(link: Extract<DocInline, { type: "link" }>, blockKind?: NonBodyBlockKind): DocInline {
+  const icon = stampInlineBlock({ type: "custom", name: WEB_ICON_NODE, text: "" }, blockKind);
+  return { ...link, content: [icon, ...link.content] };
 }
 
 function transformInlines(
@@ -326,13 +336,16 @@ function transformInlines(
   files: boolean,
   inlineFileLinks: boolean,
   streamingSource?: string,
+  blockKind?: NonBodyBlockKind,
 ): DocInline[] {
   return inlines.map((node, index): DocInline => {
     const end = index === inlines.length - 1 ? streamingSource : undefined;
     switch (node.type) {
+      case "custom":
+        return stampInlineBlock(node, blockKind);
       case "image": {
         if (!inlineFileLinks) return node;
-        return makeUserImageChip(node.src, node.alt ?? "");
+        return stampInlineBlock(makeUserImageChip(node.src, node.alt ?? "", blockKind), blockKind);
       }
       case "link": {
         // Bare autolinks can be recognised before the last digit of a port arrives.
@@ -343,21 +356,24 @@ function transformInlines(
         if (isImageOnlyContent(node.content)) {
           if (!inlineFileLinks) return node;
           const label = plainInlineTextWithImages(node.content);
-          return makeUserImageChip(node.url, label);
+          return stampInlineBlock(makeUserImageChip(node.url, label, blockKind), blockKind);
         }
 
         if (files && !containsImage(node.content)) {
           if (assetLink(node.url))
-            return {
-              type: "custom",
-              name: ASSET_CHIP_NODE,
-              text: plainInlineText(node.content),
-              attributes: { rawUrl: node.url },
-            };
+            return stampInlineBlock(
+              {
+                type: "custom",
+                name: ASSET_CHIP_NODE,
+                text: plainInlineText(node.content),
+                attributes: { rawUrl: node.url },
+              },
+              blockKind,
+            );
           const target = linkTarget(node.url);
           if (target) {
             const label = plainInlineText(node.content) || formatFileTargetPath(target);
-            return makeFileRefNode(label, target, node.url);
+            return stampInlineBlock(makeFileRefNode(label, target, node.url), blockKind);
           }
         }
 
@@ -366,17 +382,20 @@ function transformInlines(
             ? plainInlineTextWithImages(node.content)
             : plainInlineText(node.content);
           if (node.url.startsWith("suco://")) {
-            return {
-              type: "custom",
-              name: ASSET_CHIP_NODE,
-              text: label.trim() || fileNameFromUrl(node.url),
-              attributes: { rawUrl: node.url },
-            };
+            return stampInlineBlock(
+              {
+                type: "custom",
+                name: ASSET_CHIP_NODE,
+                text: label.trim() || fileNameFromUrl(node.url),
+                attributes: { rawUrl: node.url },
+              },
+              blockKind,
+            );
           }
           const target = linkTarget(node.url);
           if (target) {
             const resolvedLabel = label || formatFileTargetPath(target);
-            return makeFileRefNode(resolvedLabel, target, node.url);
+            return stampInlineBlock(makeFileRefNode(resolvedLabel, target, node.url), blockKind);
           }
         }
 
@@ -387,13 +406,16 @@ function transformInlines(
             : node;
         const port = files && !inlineFileLinks ? localPort(link.url) : null;
         if (port !== null)
-          return {
-            type: "custom",
-            name: LOCAL_PORT_NODE,
-            text: plainInlineText(link.content) || link.url,
-            attributes: { rawUrl: link.url, port: String(port) },
-          };
-        return isExternalWebUrl(link.url) && link.content.length ? withWebIcon(link) : link;
+          return stampInlineBlock(
+            {
+              type: "custom",
+              name: LOCAL_PORT_NODE,
+              text: plainInlineText(link.content) || link.url,
+              attributes: { rawUrl: link.url, port: String(port) },
+            },
+            blockKind,
+          );
+        return isExternalWebUrl(link.url) && link.content.length ? withWebIcon(link, blockKind) : link;
       }
       case "strong":
       case "emphasis":
@@ -404,7 +426,7 @@ function transformInlines(
       case "small":
       case "highlight":
       case "textStyle":
-        return { ...node, content: transformInlines(node.content, files, inlineFileLinks, end) };
+        return { ...node, content: transformInlines(node.content, files, inlineFileLinks, end, blockKind) };
       default:
         return node;
     }
@@ -430,8 +452,10 @@ function transformBlocks(
         }
         return { ...block, content };
       }
-      case "heading":
-        return { ...block, content: transformInlines(block.content, files, inlineFileLinks, end) };
+      case "heading": {
+        const level = Math.min(6, Math.max(1, Math.round(block.level || 4))) as 1 | 2 | 3 | 4 | 5 | 6;
+        return { ...block, content: transformInlines(block.content, files, inlineFileLinks, end, `h${level}`) };
+      }
       case "blockquote":
         return { ...block, children: transformBlocks(block.children, files, inlineFileLinks, end) };
       case "list":
@@ -457,6 +481,7 @@ function transformBlocks(
               files,
               inlineFileLinks,
               !block.rows?.length && i === block.head.length - 1 ? end : undefined,
+              "th",
             ),
           })),
           ...(block.rows
@@ -469,6 +494,7 @@ function transformBlocks(
                       files,
                       inlineFileLinks,
                       i === rows.length - 1 && j === row.length - 1 ? end : undefined,
+                      "table",
                     ),
                   })),
                 ),
@@ -635,6 +661,21 @@ function estimateTextWidth(text: string, mono: boolean, fontSize: number): numbe
   return width;
 }
 
+function estimateLineSuffixWidth(lineSuffix: string, mono: boolean, fontSize: number): number {
+  if (mono) return estimateTextWidth(lineSuffix, true, fontSize);
+  // `InlineFileLabel` renders line suffixes at `90%` font size with `tabular-nums`, where every digit (`0`-`9`)
+  // shares a uniform tabular advance (~0.623em in bundled Figtree Regular) and `:` advances ~0.253em.
+  const suffixSize = fontSize * 0.9;
+  let width = 0;
+  for (const ch of lineSuffix) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code >= 0x30 && code <= 0x39) width += suffixSize * 0.63;
+    else if (ch === ":") width += suffixSize * 0.27;
+    else width += estimateCharWidth(ch, false, suffixSize);
+  }
+  return width;
+}
+
 export interface TruncateInlineFileLabelOptions {
   /** Total available width (pt) of the inline attachment box (including icon and horizontal padding). */
   maxWidth: number;
@@ -659,7 +700,7 @@ export function truncateInlineFileLabel(base: string, options: TruncateInlineFil
   if (!base || !Number.isFinite(maxWidth) || maxWidth <= 0 || !Number.isFinite(fontSize) || fontSize <= 0) {
     return base;
   }
-  const suffixWidth = lineSuffix ? estimateTextWidth(lineSuffix, mono, fontSize) : 0;
+  const suffixWidth = lineSuffix ? estimateLineSuffixWidth(lineSuffix, mono, fontSize) : 0;
   const budget = maxWidth - chromeWidth - suffixWidth;
   if (budget <= 0) return base;
   if (estimateTextWidth(base, mono, fontSize) <= budget) return base;

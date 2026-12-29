@@ -21,9 +21,19 @@ import { extractThemeTypography } from "../stores/theme.ts";
 import {
   bodyTextClass,
   codeMetrics,
+  composerHeadingMetrics,
   fontFamilyClass,
+  HOST_LINE_RATIOS,
+  hostTextMetrics,
+  type InlineBlockKind,
+  type InlineHost,
+  type InlineMetrics,
+  inlineMetricsForHost,
+  inlineMonoMetrics,
+  inlineTextClass,
   listMarkerClass,
   orderedListLayout,
+  textBlockMetrics,
   themedTextStyle,
   type TextRole,
   type UiSize,
@@ -49,7 +59,26 @@ const themeFonts = computed(() => extractThemeTypography(customTheme().theme));
 const textStyle = (role: TextRole) => themedTextStyle(role, typography(), themeFonts());
 const uiStyle = computed(() => textStyle("ui"));
 export const replyStyle = computed(() => textStyle("reply"));
+export const composerStyle = computed(() => textStyle("composer"));
 export const codeStyle = computed(() => codeMetrics(typography(), themeFonts()));
+
+export const composerInline = computed(() =>
+  inlineMetricsForHost(hostTextMetrics(composerStyle(), "composer"), "composer"),
+);
+export const messageInline = computed(() => inlineMetricsForHost(hostTextMetrics(replyStyle(), "message"), "prose"));
+export const replyInline = computed(() => inlineMetricsForHost(hostTextMetrics(replyStyle(), "reply"), "prose"));
+
+export function inlineMetrics(host: InlineHost, block: InlineBlockKind = "body"): InlineMetrics {
+  if (host === "composer") return composerInline();
+  if (block === "body") return host === "message" ? messageInline() : replyInline();
+  return inlineMetricsForHost(textBlockMetrics(host, replyStyle(), block), "prose");
+}
+
+export function inlineMonoText(host: InlineHost, block: InlineBlockKind = "body") {
+  return inlineMonoMetrics(inlineMetrics(host, block), codeStyle().size);
+}
+
+export { inlineTextClass };
 
 /** Apply at the window and each detached popup. Leave the family unset for the native system font. */
 export const uiFont = computed(() => {
@@ -106,62 +135,69 @@ export function codeFont(): string {
   return `${face} ${fontSmoothingClass()}`;
 }
 
-const REPLY_LINE_RATIO = 1.7;
-const MESSAGE_LINE_RATIO = 1.6;
-const COMPOSER_LINE_RATIO = 1.5;
-
 /** The replies' body text. Its lines are 1.7 times the size, as the TextView's own (15pt in 25.5pt lines). */
 export function replyText(): string {
-  return bodyTextClass(textStyle("reply"), REPLY_LINE_RATIO);
+  return bodyTextClass(replyStyle(), HOST_LINE_RATIOS.reply);
 }
 
 /** List markers inside replies and Markdown file previews, tracking reply size/leading one weight step bolder. */
 export function replyListMarker(): string {
-  return listMarkerClass(textStyle("reply"), REPLY_LINE_RATIO);
+  return listMarkerClass(replyStyle(), HOST_LINE_RATIOS.reply);
 }
 
 /** A sent message's text: the replies' size and weight, in tighter lines (a bubble's). */
 export function messageText(): string {
-  return bodyTextClass(textStyle("reply"), MESSAGE_LINE_RATIO);
+  return bodyTextClass(replyStyle(), HOST_LINE_RATIOS.message);
 }
 
 /** List markers inside sent message bubbles, tracking message size/leading one weight step bolder. */
 export function messageListMarker(): string {
-  return listMarkerClass(textStyle("reply"), MESSAGE_LINE_RATIO);
+  return listMarkerClass(replyStyle(), HOST_LINE_RATIOS.message);
 }
 
 /**
- * A reply's headings and tables, sized from its text as the TextView's own are from its 15pt: headings of 27, 20 and
- * 17pt (then the text's), tables of 14pt in 1.55 lines with 13pt headers.
+ * A reply or user message's headings and tables, derived from `textBlockMetrics` so block classes and inline
+ * attachments inside headings/tables share one source of truth.
  */
 export function replyParts() {
-  const { size } = textStyle("reply");
-  const pt = (base: number) => `text-[${Math.round((size * base) / 15)}px]`;
+  const style = replyStyle();
+  const blockClass = (block: Exclude<InlineBlockKind, "body">) =>
+    inlineTextClass(textBlockMetrics("reply", style, block));
   return {
-    heading1: `${pt(27)} leading-[1.25]`,
-    heading2: `${pt(20)} leading-[1.35]`,
-    heading3: `${pt(17)} leading-[1.35]`,
-    heading4: `${pt(15)} leading-[1.35]`,
-    heading5: `${pt(15)} leading-[1.35]`,
-    heading6: `${pt(15)} leading-[1.35]`,
-    table: `${pt(14)} leading-[1.55]`,
-    tableHeaderCell: pt(13),
+    heading1: blockClass("h1"),
+    heading2: blockClass("h2"),
+    heading3: blockClass("h3"),
+    heading4: blockClass("h4"),
+    heading5: blockClass("h5"),
+    heading6: blockClass("h6"),
+    table: blockClass("table"),
+    tableHeaderCell: blockClass("th"),
+  };
+}
+
+/** Heading node classes for the formatting composer (`h1`–`h3`), scaling with `composer` font size. */
+export function composerHeadingClasses() {
+  const h = composerHeadingMetrics(composerStyle());
+  return {
+    "heading[level=1]": inlineTextClass(h[1]),
+    "heading[level=2]": inlineTextClass(h[2]),
+    "heading[level=3]": inlineTextClass(h[3]),
   };
 }
 
 /** The composer's text. */
 export function composerText(): string {
-  return bodyTextClass(textStyle("composer"), COMPOSER_LINE_RATIO);
+  return bodyTextClass(composerStyle(), HOST_LINE_RATIOS.composer);
 }
 
 /** List markers inside the formatting composer, tracking composer size/leading one weight step bolder. */
 export function composerListMarker(): string {
-  return listMarkerClass(textStyle("composer"), COMPOSER_LINE_RATIO);
+  return listMarkerClass(composerStyle(), HOST_LINE_RATIOS.composer);
 }
 
 /** Indent and marker box width for formatted ordered lists in the composer so two-digit markers stay unclipped. */
 export function composerOrderedListLayout(): { indent: number; markerWidth: number } {
-  return orderedListLayout(textStyle("composer").size);
+  return orderedListLayout(composerStyle().size);
 }
 
 /** Code's size and weight: inline code and code blocks in the conversation and the composer. */

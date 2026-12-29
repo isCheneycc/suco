@@ -1,7 +1,8 @@
 // Request episode work row and chronological delegation wave row:
-// - While working (`live: true`): single 28px (`h-7`) expandable header combining continuous-phase shimmer with
-//   localized transitions (same-action target swap ~220ms, action swap + icon fade ~220ms, repeated command count
-//   digit roll ~180ms). Clicking the header expands the bounded 1-level flat timeline.
+// - While working (`live: true`): stable 28px (`h-7`) header ("正在处理" / "等待委派回复") with
+//   continuous-phase shimmer, paired beneath with up to 3 dynamic activity preview rows (`pl-6`, 20px rows, 2px gap)
+//   driven by a single `AnimatedValue` for identity-based vertical movement and in-place command count digit rolls.
+//   Header and preview share one unified clickable expand hotzone.
 // - Once settled (`live: false`): `用时 <时长>` header (falling back to a short summary when duration is
 //   unavailable), expandable to the same borderless bounded 1-level timeline (with merged generic command groups).
 // - Delegation waves render as their own chronological timeline rows (`DelegationsRow` / `CompactAgentRow`) at the
@@ -26,7 +27,7 @@ import {
   type ViewRef,
   windowSize,
 } from "nsh";
-import { Button as BaseButton } from "nsh/base";
+import { Button as BaseButton, Collapsible } from "nsh/base";
 import {
   type ResourceRef,
   type ModelSelection,
@@ -54,7 +55,6 @@ import {
   type EpisodeDelegation,
   type EpisodeStep,
   orderEpisodeDelegations,
-  type ToolOutcome,
 } from "../../stores/conversation.ts";
 import { prefetchConversation } from "../../stores/conversations.ts";
 import { childWasMade, taskElapsedMs, taskErrorProvider } from "../../stores/delegations.ts";
@@ -67,12 +67,19 @@ import {
   nextEpisodeFollowState,
 } from "../../stores/episodes.ts";
 import {
-  classifyLiveHeadlineTransition,
+  diffLiveActivityPreview,
+  evaluateLivePreviewEasing,
+  hasLivePreviewTransition,
+  type LiveActivityPreviewEntry,
   type LiveEpisodeActivity,
-  type LiveHeadlineDisplay,
-  type LiveHeadlineSnapshot,
+  LIVE_PREVIEW_EASING_BEZIER,
+  LIVE_PREVIEW_ROW_PITCH,
+  livePreviewHeight,
+  type LivePreviewActiveMotion,
+  type LivePreviewCountRoll,
+  type LivePreviewTransitionPlan,
 } from "../../stores/liveActivity.ts";
-import { commandGroupLabel, displayCommand, plainHeadlineDisplay } from "../../stores/toolDisplay.ts";
+import { commandGroupLabel, displayCommand } from "../../stores/toolDisplay.ts";
 import { episodeCanExpand } from "../../stores/rowSpecs.ts";
 import { orchestration } from "../../stores/host.ts";
 import { visibleConversation } from "../../stores/workbenchState.ts";
@@ -91,17 +98,14 @@ import {
 import { MessageImages } from "./Images.tsx";
 import { Markdown } from "../markdown/index.ts";
 import { AssistantContentBlocks } from "./blocks/AssistantContentBlocks.tsx";
-import { CompactionRow, EPISODE_STEP, Reasoning, ToolCallRow, WakeNotice } from "./Message.tsx";
+import { EPISODE_STEP, Reasoning, ToolCallRow, WakeNotice } from "./Message.tsx";
 import { createThreadUiActionPort } from "./uiActionPort.ts";
 import { RequestCard } from "./RequestCard.tsx";
-import { OUTCOME } from "./ToolGroup.tsx";
 import { ChecklistSnapshotCard } from "./dock/ChecklistSnapshotCard.tsx";
 import { t, tp } from "../../platform/i18n.ts";
 
-const LIVE_ACTION_TRANSITION_MS = 220;
-const LIVE_COUNT_TRANSITION_MS = 180;
-const LIVE_ROLL_DISTANCE = 10;
-const LIVE_TRANSITION_EASING = Easing.bezier(0.23, 1, 0.32, 1);
+const LIVE_COUNT_ROLL_DISTANCE = 10;
+const LIVE_TRANSITION_EASING = Easing.bezier(...LIVE_PREVIEW_EASING_BEZIER);
 
 /** Explicit inner step target to reveal inside an expanded episode scroll container. */
 export interface EpisodeRevealTarget {
@@ -109,11 +113,79 @@ export interface EpisodeRevealTarget {
   seq: number;
 }
 
+type AnimatedNumericNode = ReturnType<AnimatedValue["interpolate"]>;
+
+function PreviewRowContent(props: {
+  entry: LiveActivityPreviewEntry;
+  toneClass: string;
+  countRoll?: LivePreviewCountRoll | null;
+  progress?: AnimatedValue;
+  exitOpacity?: AnimatedNumericNode;
+  countEnterY?: AnimatedNumericNode;
+  countExitY?: AnimatedNumericNode;
+}) {
+  const rollingCount = () => {
+    const roll = props.countRoll;
+    const cd = props.entry.countDisplay;
+    if (!roll || !cd || !props.progress || !props.exitOpacity || !props.countEnterY || !props.countExitY) return null;
+    return { roll, cd };
+  };
+  return (
+    <>
+      <View class={`${EPISODE_STEP.slot} shrink-0 items-center justify-center`}>
+        <Icon name={props.entry.icon} size={EPISODE_STEP.icon} class={props.toneClass} />
+      </View>
+      <View class="min-w-0 shrink flex-row items-center gap-2">
+        <If
+          when={rollingCount()}
+          else={
+            <Text class={`line-clamp-1 min-w-0 shrink ${uiText(13, 400, 18)} tabular-nums ${props.toneClass}`}>
+              {props.entry.label}
+            </Text>
+          }
+        >
+          {(state) => (
+            <View class="h-5 min-w-0 shrink flex-row items-center overflow-hidden">
+              <If when={state().cd.before}>
+                {(before) => <Text class={`shrink-0 ${uiText(13, 400, 18)} ${props.toneClass}`}>{before()}</Text>}
+              </If>
+              <View class="h-5 shrink-0 justify-center overflow-hidden">
+                <Text
+                  class={`tabular-nums ${uiText(13, 400, 18)} ${props.toneClass}`}
+                  style={{ opacity: props.progress!, transform: [{ translateY: props.countEnterY! }] }}
+                >
+                  {state().cd.countText}
+                </Text>
+                <View
+                  class="absolute inset-0 justify-center overflow-hidden"
+                  style={{
+                    pointerEvents: "none",
+                    opacity: props.exitOpacity!,
+                    transform: [{ translateY: props.countExitY! }],
+                  }}
+                >
+                  <Text class={`tabular-nums ${uiText(13, 400, 18)} ${props.toneClass}`}>{state().roll.outgoing}</Text>
+                </View>
+              </View>
+              <If when={state().cd.after}>
+                {(after) => <Text class={`shrink-0 ${uiText(13, 400, 18)} ${props.toneClass}`}>{after()}</Text>}
+              </If>
+            </View>
+          )}
+        </If>
+        <If when={props.entry.statusLabel}>
+          {(statusText) => <Text class={`shrink-0 ${uiText("xs")} text-faint`}>{statusText()}</Text>}
+        </If>
+      </View>
+    </>
+  );
+}
+
 /**
  * Collapsible work section of a live or settled request episode.
- * Default collapsed live view is a single 28px (`h-7`) header with continuous shimmer and localized transitions;
- * header stays a fixed `h-7` across all live/settled transitions with zero unmount/remount, and respects manual
- * expansion (never auto-expanded by `⌘F`).
+ * Default collapsed live view pairs a calm, width-stable 28px (`h-7`) header with up to 3 dynamic activity preview
+ * rows inside one unified expand hotzone; clicking expands the full bounded 1-level timeline and clicking the header
+ * returns to the preview (or settled fold once finished, respecting manual expansion).
  */
 export function EpisodeRow(props: {
   threadId: string;
@@ -122,7 +194,6 @@ export function EpisodeRow(props: {
   spinning: boolean;
   summary: string;
   liveActivity?: LiveEpisodeActivity;
-  outcomes: readonly ToolOutcome[];
   steps: readonly EpisodeStep[];
   images: readonly ResourceRef[];
   innerKeys: readonly string[];
@@ -130,241 +201,345 @@ export function EpisodeRow(props: {
   checklistFailed?: number;
   revealTarget?: EpisodeRevealTarget | null;
   searchQuery?: string | null;
+  /** Notifies the enclosing MessageList when a live preview finishes collapsing into settled state. */
+  onSettled?: () => void;
   renderSwitch: (turn: Turn, from: ModelSelection | null, otherConversation: boolean) => JSX.Element;
 }) {
   const visible = contentVisible();
   const checklists = () => props.checklists ?? [];
   const canExpand = () =>
     episodeCanExpand({
-      live: props.live,
-      liveActivity: props.liveActivity,
       steps: props.steps,
       checklists: props.checklists,
     });
   const open = () => canExpand() && isEpisodeExpanded(props.episodeId, props.innerKeys);
   const liveActivity = () => (props.live ? props.liveActivity : undefined);
-  const display = computed<LiveHeadlineDisplay>(
-    () => liveActivity()?.display ?? plainHeadlineDisplay("summary", props.summary),
+  const headline = () => liveActivity()?.headline ?? props.summary;
+  const checklistFailedLabel = () =>
+    (props.checklistFailed ?? 0) > 0
+      ? tp("checklist.failedSteps.one", "checklist.failedSteps.other", props.checklistFailed!)
+      : null;
+
+  const previewEntries = computed<readonly LiveActivityPreviewEntry[]>(() =>
+    !props.live || open() || !canExpand() ? [] : (liveActivity()?.preview ?? []),
   );
-  const headline = () => display().text;
-  const actionIcon = () => {
-    const act = liveActivity();
-    return act && act.mode === "working" ? act.icon : null;
-  };
-  const outcomes = () => [
-    ...props.outcomes.map((o) => ({ text: OUTCOME[o.status].label(o.n), tone: OUTCOME[o.status].tone })),
-    ...((props.checklistFailed ?? 0) > 0
-      ? [
-          {
-            text: tp("checklist.failedSteps.one", "checklist.failedSteps.other", props.checklistFailed!),
-            tone: "text-destructive",
-          },
-        ]
-      : []),
-  ];
+  const showPreview = () => previewEntries().length > 0;
+  const retainedPreview = signal<readonly LiveActivityPreviewEntry[]>([]);
+  const closingPreview = signal(false);
+  const closingOpacity = new AnimatedValue(1);
+  let closePreviewTimer: ReturnType<typeof setTimeout> | null = null;
+  let closeFadeAnim: ReturnType<typeof Animated.timing> | null = null;
+  let lastSnapshotEpisodeId = untracked(() => props.episodeId);
+  let lastSnapshotWasLive = untracked(() => props.live);
 
-  // Local live header transition state (reset immediately on cell recycling across `episodeId`, reduced motion,
-  // offscreen/background state, or settling; never replays per streaming token on the same `sourceId`).
-  const activeTransition = signal<{ kind: "action" | "target" | "count"; outgoing: string } | null>(null);
-  const transitionKind = computed(() => activeTransition()?.kind ?? "none");
+  // Single `AnimatedValue` driving identity-based row motion & command digit rolls in the 3-row preview.
+  // Resets immediately on cell recycling (`episodeId`), first mount, reduced motion, offscreen/background,
+  // expand/collapse, or settling so no animation handles or stale exiting rows ever leak.
   const progress = new AnimatedValue(1);
-  const iconOpacity = new AnimatedValue(1);
-  const enterY = progress.interpolate({ inputRange: [0, 1], outputRange: [LIVE_ROLL_DISTANCE, 0] });
-  const exitY = progress.interpolate({ inputRange: [0, 1], outputRange: [0, -LIVE_ROLL_DISTANCE] });
   const exitOpacity = progress.interpolate({ inputRange: [0, 1], outputRange: [1, 0] });
+  const countEnterY = progress.interpolate({ inputRange: [0, 1], outputRange: [LIVE_COUNT_ROLL_DISTANCE, 0] });
+  const countExitY = progress.interpolate({ inputRange: [0, 1], outputRange: [0, -LIVE_COUNT_ROLL_DISTANCE] });
+  const activeMotion = signal<{ gen: number; plan: LivePreviewTransitionPlan } | null>(null);
+  const exitingRows = computed(() => {
+    const current = activeMotion();
+    if (!current || current.plan.exiting.length === 0) return [];
+    return current.plan.exiting.map((motion) => ({
+      key: `${current.gen}:${motion.entry.key}`,
+      motion,
+    }));
+  });
 
-  let prevSnapshot: LiveHeadlineSnapshot | null = null;
+  let prevEpisodeId = "";
+  let prevLive = false;
+  let prevOpen = false;
+  let prevCanAnimate = false;
+  let prevPreview: readonly LiveActivityPreviewEntry[] | null = null;
   let runningAnim: { stop(): void } | null = null;
+  let activePlan: LivePreviewTransitionPlan | null = null;
+  let animStartMs = 0;
   let animGeneration = 0;
 
-  const stopTransition = () => {
+  const stopPreviewMotion = () => {
     animGeneration++;
     runningAnim?.stop();
     runningAnim = null;
+    activePlan = null;
+    animStartMs = 0;
     progress.set(1);
-    iconOpacity.set(1);
-    if (untracked(activeTransition) !== null) activeTransition.set(null);
+    if (untracked(activeMotion) !== null) activeMotion.set(null);
   };
 
   cleanup(() => {
     animGeneration++;
     runningAnim?.stop();
     runningAnim = null;
+    activePlan = null;
+    animStartMs = 0;
   });
 
-  effect(() => {
-    const act = liveActivity();
-    const next: LiveHeadlineSnapshot = {
-      episodeId: props.episodeId,
-      live: props.live,
-      sourceId: act?.sourceId ?? null,
-      icon: act && act.mode === "working" ? act.icon : null,
-      display: display(),
-    };
-    const canAnimate = props.spinning && !reduceMotion() && visible() && isAppForeground();
-    const prev = prevSnapshot;
-    prevSnapshot = next;
+  const clearPreviewClose = () => {
+    if (closePreviewTimer !== null) {
+      clearTimeout(closePreviewTimer);
+      closePreviewTimer = null;
+    }
+    closeFadeAnim?.stop();
+    closeFadeAnim = null;
+    closingOpacity.set(1);
+    if (untracked(closingPreview)) closingPreview.set(false);
+  };
+  cleanup(clearPreviewClose);
 
-    const transition = classifyLiveHeadlineTransition(prev, next);
-    if (transition.kind === "none" || !canAnimate || prev === null) {
-      if (!canAnimate || prev === null || prev.episodeId !== next.episodeId || !prev.live || !next.live) {
-        stopTransition();
-      }
+  // Retain the last non-empty preview rows strictly across a same-episode live -> settled transition so NSH's
+  // native `<Collapsible reveal>` smoothly collapses the real 1–3 rows (including the 6pt top gap) instead of
+  // snapping away an empty region. Cleared immediately on cell recycling, manual expand, hide, or reduced motion.
+  effect(() => {
+    const episodeId = props.episodeId;
+    const live = props.live;
+    const isOpen = open();
+    const entries = previewEntries();
+    const canReveal = visible() && isAppForeground() && !reduceMotion();
+
+    if (episodeId !== lastSnapshotEpisodeId || isOpen || !canReveal) {
+      clearPreviewClose();
+      retainedPreview.set(entries);
+      lastSnapshotEpisodeId = episodeId;
+      lastSnapshotWasLive = live;
       return;
     }
 
-    const outgoing =
-      transition.kind === "count" && prev.display.kind === "count"
-        ? prev.display.countText
-        : transition.kind === "target" && prev.display.kind === "target"
-          ? prev.display.target
-          : prev.display.text;
+    if (entries.length > 0) {
+      clearPreviewClose();
+      retainedPreview.set(entries);
+      lastSnapshotWasLive = live;
+      return;
+    }
+
+    const hadRetained = untracked(retainedPreview).length > 0;
+    const settledSameEpisode = lastSnapshotWasLive && !live && hadRetained;
+    lastSnapshotWasLive = live;
+
+    if (settledSameEpisode) {
+      stopPreviewMotion();
+      closingPreview.set(true);
+      closingOpacity.set(1);
+      closeFadeAnim?.stop();
+      closeFadeAnim = Animated.timing(closingOpacity, {
+        toValue: 0,
+        duration: 140,
+        easing: "easeOut",
+      });
+      void closeFadeAnim.start();
+      if (closePreviewTimer !== null) clearTimeout(closePreviewTimer);
+      closePreviewTimer = setTimeout(() => {
+        closePreviewTimer = null;
+        closingPreview.set(false);
+        retainedPreview.set([]);
+        closingOpacity.set(1);
+        props.onSettled?.();
+      }, 260);
+    } else if (!untracked(closingPreview) && hadRetained) {
+      retainedPreview.set([]);
+    }
+  });
+
+  const displayPreviewEntries = () => (showPreview() ? previewEntries() : retainedPreview());
+  const keepFullWidth = () => showPreview() || closingPreview();
+
+  effect(() => {
+    const episodeId = props.episodeId;
+    const live = props.live;
+    const isOpen = open();
+    const preview = previewEntries();
+    const canAnimate = props.spinning && !isOpen && !reduceMotion() && visible() && isAppForeground();
+
+    if (
+      prevPreview === null ||
+      prevEpisodeId !== episodeId ||
+      !prevLive ||
+      !live ||
+      prevOpen ||
+      isOpen ||
+      !prevCanAnimate ||
+      !canAnimate ||
+      preview.length === 0
+    ) {
+      stopPreviewMotion();
+      prevEpisodeId = episodeId;
+      prevLive = live;
+      prevOpen = isOpen;
+      prevCanAnimate = canAnimate;
+      prevPreview = preview;
+      return;
+    }
+
+    const prev = prevPreview;
+    prevEpisodeId = episodeId;
+    prevLive = live;
+    prevOpen = isOpen;
+    prevCanAnimate = canAnimate;
+    prevPreview = preview;
+
+    // In-place text/status updates (e.g. 16ms live_reasoning deltas) carry no structural or count transition;
+    // return in O(3) with zero allocations and leave any in-flight animation running undisturbed.
+    if (!hasLivePreviewTransition(prev, preview)) return;
+
+    const interrupted =
+      runningAnim !== null && activePlan !== null && activePlan.durationMs > 0
+        ? {
+            plan: activePlan,
+            progress: evaluateLivePreviewEasing((Date.now() - animStartMs) / activePlan.durationMs),
+          }
+        : undefined;
+    const plan = diffLiveActivityPreview(prev, preview, interrupted);
+    if (!plan.animated) return;
 
     const gen = ++animGeneration;
     runningAnim?.stop();
-    activeTransition.set({ kind: transition.kind, outgoing });
+    activePlan = plan;
+    animStartMs = Date.now();
     progress.set(0);
-    iconOpacity.set(transition.iconChanged ? 0 : 1);
+    activeMotion.set({ gen, plan });
 
-    const duration = transition.kind === "count" ? LIVE_COUNT_TRANSITION_MS : LIVE_ACTION_TRANSITION_MS;
-    const anim = transition.iconChanged
-      ? Animated.parallel([
-          Animated.timing(progress, { toValue: 1, duration, easing: LIVE_TRANSITION_EASING }),
-          Animated.timing(iconOpacity, { toValue: 1, duration, easing: LIVE_TRANSITION_EASING }),
-        ])
-      : Animated.timing(progress, { toValue: 1, duration, easing: LIVE_TRANSITION_EASING });
-
+    const anim = Animated.timing(progress, {
+      toValue: 1,
+      duration: plan.durationMs,
+      easing: LIVE_TRANSITION_EASING,
+    });
     runningAnim = anim;
     void anim.start().then(() => {
       if (animGeneration !== gen) return;
       runningAnim = null;
-      activeTransition.set(null);
+      activePlan = null;
+      animStartMs = 0;
+      activeMotion.set(null);
     });
   });
 
-  const renderHeadline = (textClass: () => string) => (
-    <View class="h-5 min-w-0 shrink flex-row items-center overflow-hidden">
-      {(() => {
-        const kind = transitionKind();
-        if (kind === "count") {
-          const countPart = () => {
-            const d = display();
-            return d.kind === "count" ? d : null;
-          };
-          return (
-            <View class="h-5 min-w-0 shrink flex-row items-center overflow-hidden">
-              <If when={countPart()?.before}>
-                {(before) => <Text class={`shrink-0 ${textClass()}`}>{before()}</Text>}
-              </If>
-              <View class="h-5 shrink-0 justify-center overflow-hidden">
-                <Text
-                  class={`tabular-nums ${textClass()}`}
-                  style={{ opacity: progress, transform: [{ translateY: enterY }] }}
-                >
-                  {countPart()?.countText ?? display().text}
-                </Text>
-                <View
-                  class="absolute inset-0 justify-center overflow-hidden"
-                  style={{ pointerEvents: "none", opacity: exitOpacity, transform: [{ translateY: exitY }] }}
-                >
-                  <Text class={`tabular-nums ${textClass()}`}>{activeTransition()?.outgoing ?? ""}</Text>
-                </View>
-              </View>
-              <If when={countPart()?.after}>{(after) => <Text class={`shrink-0 ${textClass()}`}>{after()}</Text>}</If>
-            </View>
-          );
-        }
-        if (kind === "target") {
-          const targetPart = () => {
-            const d = display();
-            return d.kind === "target" ? d : null;
-          };
-          return (
-            <View class="h-5 min-w-0 shrink flex-row items-center overflow-hidden">
-              <If when={targetPart()?.before}>
-                {(before) => <Text class={`shrink-0 ${textClass()}`}>{before()}</Text>}
-              </If>
-              <View class="h-5 min-w-0 shrink justify-center overflow-hidden">
-                <Text
-                  class={`line-clamp-1 ${textClass()}`}
-                  style={{ opacity: progress, transform: [{ translateY: enterY }] }}
-                >
-                  {targetPart()?.target ?? display().text}
-                </Text>
-                <View
-                  class="absolute inset-0 justify-center overflow-hidden"
-                  style={{ pointerEvents: "none", opacity: exitOpacity, transform: [{ translateY: exitY }] }}
-                >
-                  <Text class={`line-clamp-1 ${textClass()}`}>{activeTransition()?.outgoing ?? ""}</Text>
-                </View>
-              </View>
-              <If when={targetPart()?.after}>{(after) => <Text class={`shrink-0 ${textClass()}`}>{after()}</Text>}</If>
-            </View>
-          );
-        }
-        if (kind === "action") {
-          return (
-            <View class="h-5 min-w-0 shrink justify-center overflow-hidden">
-              <Text
-                class={`line-clamp-1 ${textClass()}`}
-                style={{ opacity: progress, transform: [{ translateY: enterY }] }}
-              >
-                {display().text}
-              </Text>
-              <View
-                class="absolute inset-0 justify-center overflow-hidden"
-                style={{ pointerEvents: "none", opacity: exitOpacity, transform: [{ translateY: exitY }] }}
-              >
-                <Text class={`line-clamp-1 ${textClass()}`}>{activeTransition()?.outgoing ?? ""}</Text>
-              </View>
-            </View>
-          );
-        }
-        return <Text class={`line-clamp-1 ${textClass()}`}>{display().text}</Text>;
-      })()}
-    </View>
-  );
-
   return (
     <View class="gap-1.5">
-      <BaseButton
-        accessibilityLabel={[headline(), ...outcomes().map((o) => o.text)].join(t("checklist.listJoiner"))}
-        disabled={!canExpand()}
-        expanded={canExpand() ? open() : undefined}
-        onPress={() => {
-          if (canExpand()) setEpisodeOpen(props.episodeId, !open(), props.threadId);
-        }}
-        class={`group h-7 max-w-full flex-row items-center gap-2 self-start ${canExpand() ? "cursor-pointer" : ""}`}
-      >
-        <If when={actionIcon() !== null || props.spinning}>
-          <View class="w-4 shrink-0 items-center justify-center" style={{ opacity: iconOpacity }}>
-            <If
-              when={actionIcon()}
-              else={
-                <If when={props.spinning}>
-                  <ThinkingOrb size={16} />
-                </If>
+      <Each of={[props.episodeId]} key={(id) => id}>
+        {() => (
+          <BaseButton
+            accessibilityLabel={[headline(), checklistFailedLabel()].filter(Boolean).join(t("checklist.listJoiner"))}
+            disabled={!canExpand()}
+            expanded={canExpand() ? open() : undefined}
+            onPress={() => {
+              if (canExpand()) setEpisodeOpen(props.episodeId, !open(), props.threadId);
+            }}
+            class={`group max-w-full flex-col ${keepFullWidth() ? "w-full" : "self-start"} ${
+              canExpand() ? "cursor-pointer" : ""
+            }`}
+          >
+            <Collapsible
+              open={showPreview()}
+              reveal={!open() && !reduceMotion()}
+              class="w-full"
+              content={
+                <View class="w-full pl-6 pt-1.5" style={{ opacity: closingOpacity }}>
+                  <View
+                    class="relative w-full overflow-hidden"
+                    style={{ height: livePreviewHeight(displayPreviewEntries().length) }}
+                  >
+                    <Each of={exitingRows()} key={(item) => item.key}>
+                      {(item) => {
+                        const exitY = computed(() =>
+                          progress.interpolate({
+                            inputRange: [0, 1],
+                            outputRange: [item().motion.fromY, item().motion.toY],
+                          }),
+                        );
+                        const rowExitOpacity = computed(() => {
+                          const from = item().motion.fromOpacity;
+                          if (from >= 1) return exitOpacity;
+                          return progress.interpolate({ inputRange: [0, 1], outputRange: [from, 0] });
+                        });
+                        const toneClass = () =>
+                          item().motion.entry.status === "running" ? "text-muted-foreground" : "text-faint";
+                        return (
+                          <View
+                            class={`absolute left-0 right-0 top-0 h-5 flex-row items-center ${EPISODE_STEP.gap}`}
+                            style={{
+                              pointerEvents: "none",
+                              opacity: rowExitOpacity(),
+                              transform: [{ translateY: exitY() }],
+                            }}
+                          >
+                            <PreviewRowContent entry={item().motion.entry} toneClass={toneClass()} />
+                          </View>
+                        );
+                      }}
+                    </Each>
+                    <Each of={displayPreviewEntries()} key={(entry) => entry.key}>
+                      {(entry, index) => {
+                        const rowMotion = computed<LivePreviewActiveMotion | null>(() => {
+                          const current = activeMotion();
+                          if (!current) return null;
+                          const key = entry().key;
+                          return current.plan.active.find((a) => a.entry.key === key) ?? null;
+                        });
+                        const rowY = computed(() => {
+                          const rm = rowMotion();
+                          if (!rm) return index() * LIVE_PREVIEW_ROW_PITCH;
+                          if (rm.fromY === rm.toY) return rm.toY;
+                          return progress.interpolate({ inputRange: [0, 1], outputRange: [rm.fromY, rm.toY] });
+                        });
+                        const rowOpacity = computed(() => {
+                          const rm = rowMotion();
+                          if (!rm || rm.fromOpacity >= 1) return 1;
+                          if (rm.fromOpacity <= 0) return progress;
+                          return progress.interpolate({ inputRange: [0, 1], outputRange: [rm.fromOpacity, 1] });
+                        });
+                        const toneClass = () => (entry().status === "running" ? "text-muted-foreground" : "text-faint");
+                        return (
+                          <View
+                            class={`absolute left-0 right-0 top-0 h-5 flex-row items-center ${EPISODE_STEP.gap}`}
+                            style={{
+                              opacity: rowOpacity(),
+                              transform: [{ translateY: rowY() }],
+                            }}
+                          >
+                            <PreviewRowContent
+                              entry={entry()}
+                              toneClass={toneClass()}
+                              countRoll={rowMotion()?.countRoll ?? null}
+                              progress={progress}
+                              exitOpacity={exitOpacity}
+                              countEnterY={countEnterY}
+                              countExitY={countExitY}
+                            />
+                          </View>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                </View>
               }
             >
-              {(icon) => (
-                <Icon name={icon()} size={16} class={props.spinning ? "text-muted-foreground" : "text-faint"} />
-              )}
-            </If>
-          </View>
-        </If>
-        <ContinuousShimmer
-          active={props.spinning}
-          baseClass={`${uiText("sm", 400, 20)} tabular-nums text-faint ${
-            canExpand() ? "group-hover:text-foreground" : ""
-          }`}
-          lightClass={`${uiText("sm", 400, 20)} tabular-nums text-foreground`}
-          render={renderHeadline}
-        />
-        <Each of={outcomes()}>{(o) => <Text class={`shrink-0 ${uiText("xs")} ${o().tone}`}>{o().text}</Text>}</Each>
-        <If when={canExpand()}>
-          <Chevron open={open()} size={12} tint="text-faint group-hover:text-foreground" class="shrink-0" />
-        </If>
-      </BaseButton>
+              <View class="h-7 max-w-full flex-row items-center gap-2 self-start">
+                <If when={props.spinning}>
+                  <View class="w-4 shrink-0 items-center justify-center">
+                    <ThinkingOrb size={16} />
+                  </View>
+                </If>
+                <ContinuousShimmer
+                  active={props.spinning}
+                  baseClass={`${uiText("sm", 400, 20)} tabular-nums text-faint ${
+                    canExpand() ? "group-hover:text-foreground" : ""
+                  }`}
+                  lightClass={`${uiText("sm", 400, 20)} tabular-nums text-foreground`}
+                  render={(textClass) => <Text class={`line-clamp-1 ${textClass()}`}>{headline()}</Text>}
+                />
+                <If when={canExpand()}>
+                  <Chevron open={open()} size={12} tint="text-faint group-hover:text-foreground" class="shrink-0" />
+                </If>
+                <If when={checklistFailedLabel()}>
+                  {(label) => <Text class={`ml-1 shrink-0 ${uiText("xs")} text-destructive`}>{label()}</Text>}
+                </If>
+              </View>
+            </Collapsible>
+          </BaseButton>
+        )}
+      </Each>
       <If when={open()}>
         <View class="pl-6">
           {/* Key-isolate the native `<Scroll>` by `episodeId` so virtual `<List>` cell recycling never leaks scroll offset
@@ -623,6 +798,8 @@ function EpisodeBodyScroll(props: {
        Omit `fadingEdgeLength`: on macOS nested `<Scroll>` inside `<List>` cells, NSH 0.10.0's gradient mask lags behind
        `clipView` scroll offsets and masks half the viewport to blank during vertical scrolling. */
     <Scroll
+      // NSH routes wheel observations to the nearest listener. Leave native scrolling here.
+      onWheel={() => {}}
       style={{ maxHeight: episodeBodyMaxHeight(windowSize().height) }}
       scrollEventThrottle={50}
       onScroll={onScroll}
@@ -762,7 +939,6 @@ function EpisodeStepView(props: {
           />
         )}
       </If>
-      <If when={asStep("compaction")}>{(s) => <CompactionRow compact item={s().item} />}</If>
       <If when={asStep("request")}>{(s) => <RequestCard record={s().request} />}</If>
       <If when={asStep("wake")}>
         {(s) => (

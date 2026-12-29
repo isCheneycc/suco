@@ -390,7 +390,16 @@
     "sidebarUpdateTooltip": "Updates available: %{list} — click to update",
     "titleModelDisabledHint": "The selected provider is disabled; auto-title generation is paused",
     "titleDiscoveryFailed": "Failed to load models: %{error}",
-    "titleDetectFailed": "Detection failed: %{error}"
+    "titleDetectFailed": "Detection failed: %{error}",
+    "rebindBlockedAccount": "%{name} account changed. New messages are paused. Suco will reconnect when idle.",
+    "rebindBlockedSource": "%{name} CLI source changed. New messages are paused. Suco will reconnect when idle.",
+    "permission": {
+      "onlySupported": "%{modes} only",
+      "noneSupported": "No execution modes",
+      "unsupportedWithModes": "%{name} only supports %{supported} (current: %{current})",
+      "unsupportedNone": "%{name} does not support %{current}",
+      "unsupportedSideChat": "%{name} does not support read-only side chat (requires Read Only mode)"
+    }
   },
   "notifications": {
     "runFailed": "Run Failed",
@@ -688,6 +697,10 @@
       "effortModelLabel": "Default reasoning effort for %{name}",
       "toggleModelOverridesA11y": "Expand or collapse model default reasoning efforts for %{name}",
       "statusVersionTooOldUnavailable": "Version too old, unavailable",
+      "statusRebindPending": "Waiting to reconnect",
+      "pendingVersionDetail": "Detected v%{version}. Suco will switch when idle.",
+      "pendingAccountDetail": "Account changed. New messages are paused. Suco will reconnect when idle.",
+      "pendingSourceDetail": "CLI source changed. New messages are paused. Suco will reconnect when idle.",
       "bannerMinimum": "Requires v%{version} or later",
       "bannerNewVersion": "New version v%{version}",
       "howToUpdate": "How to update",
@@ -699,10 +712,15 @@
       "recheck": "Re-check",
       "recheckDone": "%{name} checked · v%{version}",
       "recheckDoneNoVersion": "%{name} checked",
+      "recheckPendingVersion": "%{name} detected v%{version}. Suco will switch when idle.",
+      "recheckPendingAccount": "%{name} account changed. Suco will reconnect when idle.",
+      "recheckPendingSource": "%{name} CLI source changed. Suco will reconnect when idle.",
       "checkResultUpdates": {
         "one": "%{count} provider update available",
         "other": "%{count} provider updates available"
       },
+      "checkResultPendingVersion": "Local CLI change detected. Suco will switch when idle.",
+      "checkResultPendingRebind": "Account or CLI source change detected. Suco will reconnect when idle.",
       "checkResultAllUpToDate": "All enabled providers are up to date",
       "checkResultNoUpdates": "Check complete. No updates found.",
       "checkResultNoEnabled": "No enabled providers",
@@ -742,6 +760,11 @@
       "defaultPermission": "Default Permission",
       "perProviderGroup": "Per Provider",
       "nativeSetting": "Native setting: %{label}",
+      "nativeWithRestriction": "Native setting: %{label} · %{supported} only",
+      "unsupportedDefaultHint": "Supports %{supported} only; cannot run under %{current}. Set an override here.",
+      "unsupportedOverrideHint": "%{current} is not supported; supports %{supported} only",
+      "stricterFallbackHint": "This provider runs as %{mode}",
+      "unsupportedOption": "%{label} (Unsupported)",
       "providerDefaultLabel": "Default mode for %{name}",
       "delegationGroup": "Delegation",
       "delegationPermission": "Delegated Model Permissions",
@@ -802,16 +825,16 @@
       "exportAll": "Export All Sessions",
       "exportAllHint": "Includes delegation records, one Markdown file per session",
       "clearEnv": "Clear Environment Data",
-      "clearEnvHint": "Deletes shared sessions and stashed inputs across devices and resets defaults. Cannot be undone.",
+      "clearEnvHint": "Deletes shared sessions and stashed inputs across devices and resets defaults (default permission resets to Full Access). Cannot be undone.",
       "noTelemetry": "Suco does not collect usage telemetry.",
       "clearActiveWarning": {
         "one": "%{count} session is still running. Stop it first.",
         "other": "%{count} sessions are still running. Stop them first."
       },
       "clearConfirmTitle": "Clear Environment Data",
-      "clearConfirmDesc": "This will remove %{projects} project(s) from environment %{envId}, delete %{threads} session(s) along with their messages, delegations, stashed inputs, and attachments, reset defaults, and disconnect all devices. Your project files and provider histories remain untouched.",
+      "clearConfirmDesc": "This will remove %{projects} project(s) from environment %{envId}, delete %{threads} session(s) along with their messages, delegations, stashed inputs, and attachments, reset defaults (default permission resets to Full Access), and disconnect all devices. Your project files and provider histories remain untouched.",
       "clearSecondTitle": "Clear Everything?",
-      "clearSecondDesc": "This action cannot be undone.",
+      "clearSecondDesc": "This action cannot be undone, and the default permission will reset to Full Access.",
       "clearDone": "Environment data cleared",
       "clearFailed": "Failed to clear data: %{error}"
     },
@@ -965,6 +988,8 @@
     "refreshAll": "Refresh all quotas",
     "refreshProvider": "Refresh %{name} quota",
     "disconnected": "Not connected",
+    "rebindPendingAccount": "Account changed. Quota will refresh after reconnection.",
+    "rebindPendingSource": "CLI source changed. Quota will refresh after reconnection.",
     "unavailableTitle": "Connection failed; quota unavailable",
     "emptyWindows": "No quota windows",
     "credits": "Credits",
@@ -1065,8 +1090,13 @@
       "threads_running": "Some sessions are still running; nothing was deleted.",
       "antigravity_mcp_status_unsupported": "Antigravity ACP does not support live MCP status queries. Run agy in your terminal and use /mcp to check.",
       "antigravity_mcp_login_unsupported": "Run agy in your terminal and use /mcp to sign in to this server.",
+      "mcp_status_unsupported": "%{name} does not support live MCP status queries.",
+      "mcp_login_unsupported": "%{name} does not support MCP sign-in through Suco.",
+      "mcp_login_pending": "%{name} is waiting for MCP sign-in. Complete it in your browser, then try again.",
       "provider_disabled": "%{name} is disabled in Settings. Enable it in Settings › Providers first.",
       "provider_updating": "%{name} is currently updating. Please wait until it finishes.",
+      "provider_rebind_required": "%{name} account or installation source changed. Try again after Suco reconnects.",
+      "provider_runtime_busy": "%{name} still has running tasks or local services. Try again when idle.",
       "provider_install_changed": "The CLI installation changed. Check it again before updating.",
       "provider_update_unavailable": "Provider CLI updates are not enabled on this Host.",
       "provider_update_in_progress": "%{name} is already updating. Please wait.",
@@ -1080,6 +1110,7 @@
       "resource_invalid": "Could not verify this resource",
       "session_unavailable": "This session link is unavailable. Select the session again.",
       "permission_mode_changed": "Session permission changed. Message was not sent; review and try again.",
+      "permission_mode_unsupported": "The selected model does not support this permission mode. Adjust permissions or switch models and try again.",
       "settings_corrupt": "Local settings data is corrupted. Existing data was not overwritten; check and try again.",
       "settings_unsupported_version": "Local settings version is not supported by this version. Existing data was not overwritten.",
       "ui_action_already_submitted": "This action has already been submitted",
@@ -1155,6 +1186,7 @@
     "thinking": "Thinking",
     "thinkingWithLine": "Thinking: %{line}",
     "working": "Working",
+    "contextCompaction": "Context compaction",
     "compactingContext": "Compacting context",
     "contextCompacted": "Context compacted",
     "compactionFailed": "Context compaction failed",
@@ -1215,8 +1247,10 @@
     "loading": "Loading…",
     "forbidden": "No permission to view this session's history",
     "loadFailed": "Could not load session history: %{error}",
-    "scopeComputer": "Full machine",
+    "scopeComputer": "Inside and outside the project",
     "scopeReadOnly": "Read-only",
+    "scopeGrok": "Set by Grok’s permission policy",
+    "scopeUnconfirmed": "Permissions not confirmed",
     "sessionFolder": "Session folder",
     "mcpCheckFailed": "Failed to check MCP status: %{error}",
     "goalSection": "Goal",
@@ -1421,7 +1455,8 @@
     "bringBackSuccessTarget": "Brought back to %{target}",
     "bringBackFailedTarget": "Failed to bring back to %{target}",
     "bringBackFailedTargetWithError": "Failed to bring back to %{target}: %{error}",
-    "bringBackTargetArchived": "%{target} is archived and cannot receive messages"
+    "bringBackTargetArchived": "%{target} is archived and cannot receive messages",
+    "unsupportedProvider": "%{name} does not support side chat"
   },
   "delegations": {
     "title": "Delegations",
@@ -1559,6 +1594,10 @@
     },
     "command": {
       "generic": "Run command",
+      "runningCount": {
+        "one": "Run %{count} command",
+        "other": "Run %{count} commands"
+      },
       "ranCount": {
         "one": "Ran %{count} command",
         "other": "Ran %{count} commands"
@@ -2047,10 +2086,10 @@
     },
     "permissionHint": {
       "plan": "Keeps the existing read-only restriction until you choose another permission level",
-      "ask": "Ask before editing files or running commands",
-      "auto": "Auto-approve edits inside the project folder; ask for out-of-scope or risky actions",
-      "review": "Route approvals through a reviewer model first; risky actions are escalated to you",
-      "full": "Allow access to the entire computer and network. Delegated sessions use their own permissions."
+      "ask": "Ask before editing files or running commands unless already allowed",
+      "auto": "Allow edits to project files automatically. Other actions may need your approval.",
+      "review": "A model reviews actions for risk and asks for your approval when needed.",
+      "full": "Allow file access outside the project, command execution, and network access. Delegated sessions use their own permissions."
     },
     "enableExtraBillingTitle": "Enable %{label}",
     "enableExtraBillingDesc": "%{label} is billed separately based on usage and is not included in your subscription quota.",
@@ -2062,6 +2101,8 @@
     "notInstalled": "CLI not found",
     "notLoggedIn": "Not signed in",
     "versionTooOld": "Version too old",
+    "accountChanged": "Account changed · Waiting to reconnect",
+    "sourceChanged": "CLI source changed · Waiting to reconnect",
     "checkFailed": "Check failed",
     "loadingModelsA11y": "Loading models",
     "reasoningEffort": "Reasoning Effort",
@@ -2084,6 +2125,10 @@
     "isolatedWorktree": "Isolated Worktree",
     "permissionMode": "Permissions",
     "sessionPermissionsHeader": "Session Permissions",
+    "permissionNativeHeader": "%{name} supports: %{modes}",
+    "permissionSupported": "Supported",
+    "permissionUnsupported": "Unsupported",
+    "permissionStricter": "Runs as %{mode}",
     "defaultAndProviderPermissions": "Default Mode & Provider Settings"
   },
   "attachments": {
@@ -2151,6 +2196,15 @@
     "heldPermissionChanged": {
       "one": "Permission changed; %{count} queued message paused pending confirmation",
       "other": "Permission changed; %{count} queued messages paused pending confirmation"
+    },
+    "pausedProviderChanged": "Paused · Provider changed",
+    "heldProviderAndPermissionChanged": {
+      "one": "Provider and permissions changed. Review %{count} message before resuming.",
+      "other": "Provider and permissions changed. Review %{count} messages before resuming."
+    },
+    "heldProviderChanged": {
+      "one": "Account or CLI source changed. Review %{count} message before resuming.",
+      "other": "Account or CLI source changed. Review %{count} messages before resuming."
     },
     "awaitingRelease": "Waiting for instructions",
     "releaseMessage": "Allow to run",
@@ -2360,7 +2414,8 @@
     "noModelInstallNames": "No available models. Install and sign in to %{names} first.",
     "orJoiner": " or ",
     "noModelInstallGeneric": "No available models. Install and sign in to a coding agent first.",
-    "fullAccessToast": "Full Access is on. This session can read and write files anywhere and access the network.",
+    "fullAccessToast": "Full Access selected. The agent can read and write files outside the project, run commands, and access the network.",
+    "fullAccessNextTurnToast": "Full Access starts next turn. The agent can read and write files outside the project, run commands, and access the network.",
     "stop": "Stop",
     "stopAllTasks": "Stop All Tasks",
     "enqueue": "Queue Message",
@@ -2403,7 +2458,10 @@
     "backToBottomFresh": "Jump to bottom — new messages",
     "backToBottom": "Jump to bottom",
     "loadingOlder": "Loading older messages…",
-    "loadOlder": "Load earlier messages"
+    "loadOlder": "Continue loading earlier messages",
+    "historyMemoryHint": "Low memory. Use ⌘F to find a message.",
+    "historyStart": "Beginning of session",
+    "stalledHistory": "Could not retrieve earlier records"
   },
   "message": {
     "diagram": "Diagram",

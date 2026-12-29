@@ -20,6 +20,17 @@ import { RequestCard } from "./RequestCard.tsx";
 import { ActivityRow } from "./ActivityRow.tsx";
 import { ToolGroup } from "./ToolGroup.tsx";
 
+export interface LivePresentationHooks {
+  readonly baselineVersion: () => number;
+  readonly claimFreshLiveAssistant: (ownerId: string, streaming: boolean) => boolean;
+  readonly seedOwnerBlocks: (ownerId: string, stableBlockKeys: readonly string[]) => void;
+  readonly consumeUserEntrance: (itemId: string) => boolean;
+  readonly consumeAssistantEntrance: (itemId: string, turnId: string, isFreshLive: boolean) => boolean;
+  readonly consumeBlockEntrance: (ownerId: string, stableBlockKey: string, isLiveOwner: boolean) => boolean;
+  readonly isFollowing: () => boolean;
+  readonly onEpisodeSettled?: () => void;
+}
+
 export interface RowRenderContext {
   readonly threadId: () => string;
   readonly row: () => ConversationRow;
@@ -27,6 +38,7 @@ export interface RowRenderContext {
   readonly searchQuery: () => string | null;
   readonly revealTarget: () => EpisodeRevealTarget | null;
   readonly highlightedTaskId: () => string | null;
+  readonly livePresentation?: LivePresentationHooks;
 }
 
 export type RowRenderer = (ctx: RowRenderContext) => JSX.Element;
@@ -36,6 +48,7 @@ const rowOf = <K extends ConversationRow["kind"]>(row: ConversationRow, kind: K)
 
 type AssistantRowData = {
   id: string;
+  turnId: string;
   threadId: string;
   text: string;
   blocks?: readonly ContentBlockEnvelope[];
@@ -54,6 +67,7 @@ function assistantRowOf(row: ConversationRow): AssistantRowData | null {
   if (row.kind === "live" && row.live.kind === "assistant_message") {
     return {
       id: row.live.itemId,
+      turnId: row.live.turnId,
       threadId: row.live.threadId,
       text: row.live.text,
       blocks: undefined,
@@ -67,6 +81,7 @@ function assistantRowOf(row: ConversationRow): AssistantRowData | null {
   if (row.kind === "item" && row.item.kind === "assistant_message") {
     return {
       id: row.item.id,
+      turnId: row.item.turnId,
       threadId: row.item.threadId,
       text: row.item.text,
       blocks: row.item.blocks,
@@ -238,6 +253,7 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
     return (
       <AssistantRow
         id={a().id}
+        turnId={a().turnId}
         threadId={a().threadId}
         text={a().text}
         blocks={a().blocks}
@@ -248,6 +264,7 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
         end={a().end}
         searchQuery={ctx.searchQuery()}
         searchActive={ctx.found()}
+        livePresentation={ctx.livePresentation}
       />
     );
   },
@@ -272,6 +289,7 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
         steered={r().steered === true}
         searchQuery={ctx.searchQuery()}
         searchActive={ctx.found()}
+        livePresentation={ctx.livePresentation}
       />
     );
   },
@@ -296,9 +314,11 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
   compaction: (ctx) => {
     const r = keepWhile(ctx.row, (value) => {
       const item = rowOf(value, "item");
-      return item && item.item.kind === "context_compaction" ? item.item : null;
+      return item && item.item.kind === "context_compaction"
+        ? { item: item.item, superseded: item.compactionSuperseded === true }
+        : null;
     });
-    return <CompactionRow item={r()} />;
+    return <CompactionRow item={r().item} superseded={r().superseded} />;
   },
   live: (ctx) => {
     const r = keepWhile(ctx.row, (value) => rowOf(value, "live"));
@@ -355,7 +375,7 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
   },
   tools: (ctx) => {
     const r = keepWhile(ctx.row, (value) => rowOf(value, "tools"));
-    return <ToolGroup rows={r().rows} summary={r().summary} outcomes={r().outcomes} />;
+    return <ToolGroup rows={r().rows} summary={r().summary} />;
   },
   delegations: (ctx) => {
     const r = keepWhile(ctx.row, (value) => rowOf(value, "delegations"));
@@ -380,7 +400,6 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
         spinning={r().spinning}
         summary={r().summary}
         liveActivity={r().liveActivity}
-        outcomes={r().outcomes}
         steps={r().steps}
         images={r().images}
         innerKeys={r().innerKeys}
@@ -388,6 +407,7 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
         checklistFailed={r().checklistFailed}
         revealTarget={ctx.revealTarget()}
         searchQuery={ctx.searchQuery()}
+        onSettled={ctx.livePresentation?.onEpisodeSettled}
         renderSwitch={(turn, from, otherConversation) => (
           <SwitchNotice turn={turn} from={from} otherConversation={otherConversation} />
         )}
@@ -438,6 +458,7 @@ export function ConversationRowHost(props: {
   searchQuery?: string | null;
   revealTarget?: EpisodeRevealTarget | null;
   highlightedTaskId?: string | null;
+  livePresentation?: LivePresentationHooks;
 }) {
   const row = () => props.row;
   const kind = computed(() => rowCellKind(props.row));
@@ -449,6 +470,7 @@ export function ConversationRowHost(props: {
     searchQuery: () => props.searchQuery ?? null,
     revealTarget: () => props.revealTarget ?? null,
     highlightedTaskId: () => props.highlightedTaskId ?? null,
+    livePresentation: props.livePresentation,
   };
   return (
     <View

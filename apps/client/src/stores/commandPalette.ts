@@ -3,7 +3,10 @@
 // Pure (no NSH imports) so node:test covers it; the palette passes the state in and runs the actions.
 import type { MessageSearchHit, Project, Workspace, ProviderId, Task, Thread } from "@suco/protocol/client";
 import { fuzzyScore } from "@suco/shared";
+import type { FavoriteModel } from "./favoriteModels.ts";
 import { currentLocale, tr } from "./i18n.ts";
+import { searchModels } from "./modelSearch.ts";
+import { fallbackProviderName } from "./providerMeta.ts";
 import { type Bindings, DEFAULT_BINDINGS } from "./shortcuts.ts";
 import { isDelegated, isSide, type SidebarMode } from "./sidebarModel.ts";
 
@@ -88,6 +91,8 @@ const SETTINGS_KEYWORDS: Record<SettingsSectionId, string[]> = {
     "codex",
     "antigravity",
     "agy",
+    "grok",
+    "grok build",
     "update",
     "提供方",
     "更新",
@@ -197,6 +202,8 @@ export type MessageSearch =
 export interface ModelChoice {
   key: string;
   provider: ProviderId;
+  /** Provider's user-facing display name ("Grok Build", "Codex"). Derived from `full` when omitted. */
+  providerName?: string;
   /** The model's name as the catalog lists it ("GPT-6 Luna"). */
   label: string;
   /** With its provider's ("Codex GPT-6 Luna"). */
@@ -215,6 +222,8 @@ export interface PaletteInput {
   tasks: readonly { task: Task; model: string; childExists: boolean }[];
   /** The models the open composer can name, `null` where none can be (no composer, the nesting limit). */
   models: readonly ModelChoice[] | null;
+  /** User-starred models prioritized at equal relevance in the models group. */
+  favorites?: readonly FavoriteModel[];
   messages: MessageSearch;
   appearance: "system" | "light" | "dark";
   /** The right panel exists here (a conversation is open). */
@@ -446,20 +455,34 @@ function messageEntries(input: PaletteInput, query: string): PaletteEntry[] {
   }
 }
 
+function choiceProviderName(choice: ModelChoice): string {
+  if (choice.providerName !== undefined) return choice.providerName;
+  const suffix = ` ${choice.label}`;
+  if (choice.full.endsWith(suffix)) return choice.full.slice(0, -suffix.length);
+  return fallbackProviderName(choice.provider);
+}
+
 function modelEntriesFor(input: PaletteInput, query: string): PaletteEntry[] {
   if (!input.models || query === "") return [];
-  return input.models
-    .map((m) => ({ m, score: fuzzyScore(`${m.full} ${m.id}`, query) }))
-    .filter((s) => s.score !== null)
-    .toSorted((a, b) => b.score! - a.score!)
-    .slice(0, MODEL_LIMIT)
-    .map(({ m }) => ({
-      id: `model:${m.key}`,
-      group: "models" as const,
-      label: `@${m.full}`,
-      row: { provider: m.provider, title: `@${m.label}` },
-      action: { kind: "mentionModel" as const, key: m.key },
-    }));
+  const { items } = searchModels(
+    input.models.map((m) => ({
+      item: m,
+      provider: m.provider,
+      providerName: choiceProviderName(m),
+      label: m.label,
+      id: m.id,
+      key: m.key,
+    })),
+    query,
+    { favorites: input.favorites, limit: MODEL_LIMIT, matchId: true },
+  );
+  return items.map((m) => ({
+    id: `model:${m.key}`,
+    group: "models" as const,
+    label: `@${m.full}`,
+    row: { provider: m.provider, title: `@${m.label}` },
+    action: { kind: "mentionModel" as const, key: m.key },
+  }));
 }
 
 interface Fixed {

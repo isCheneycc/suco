@@ -2,6 +2,7 @@
 // Default is all models shown (empty list). Hiding a model only affects selection lists — existing sessions,
 // capabilities, effort overrides, and CLIs remain intact. Kept per device with `suco.ui` (stores/ui.ts).
 import { ProviderId, type ProviderSnapshot } from "@suco/protocol/client";
+import { isProviderReadyForWork } from "./providerMeta.ts";
 
 export interface HiddenModel {
   provider: ProviderId;
@@ -86,12 +87,12 @@ export function shouldShowUnlistedCurrentModel(args: {
 
 /** True when at least one ready snapshot has models in its catalog, yet every one of them is hidden. */
 export function areAllCatalogModelsHidden(
-  snapshots: readonly Pick<ProviderSnapshot, "provider" | "status" | "models" | "discoveryError">[],
+  snapshots: readonly Pick<ProviderSnapshot, "provider" | "status" | "pendingSwitch" | "models" | "discoveryError">[],
   hidden: readonly HiddenModel[],
 ): boolean {
   let hasCatalogModel = false;
   for (const snapshot of snapshots) {
-    if (snapshot.status.state !== "ready" || snapshot.discoveryError !== null || !snapshot.models?.length) continue;
+    if (!isProviderReadyForWork(snapshot) || snapshot.discoveryError !== null || !snapshot.models?.length) continue;
     hasCatalogModel = true;
     if (visibleModelsForProvider(snapshot.models, snapshot.provider, hidden).length > 0) return false;
   }

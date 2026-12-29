@@ -1,29 +1,22 @@
 // Pure helpers for Settings › 对话 › 标题 (no NSH imports so node:test covers them).
-import type {
-  Effort,
-  ModelInfo,
-  ModelSelection,
-  ProviderId,
-  ProviderSnapshot,
-  TitleModel,
+import {
+  automaticTitleModel,
+  type ModelSelection,
+  type ProviderId,
+  type ProviderSnapshot,
+  type TitleModel,
 } from "@suco/protocol/client";
 import { tr } from "./i18n.ts";
-import { enabledProviders, isProviderDisabled } from "./providerMeta.ts";
+import {
+  enabledProviders,
+  isProviderDisabled,
+  isProviderReadyForWork,
+  isProviderRebindPending,
+} from "./providerMeta.ts";
 
-const LIGHTWEIGHT_TOKENS = new Set(["mini", "luna", "hydrogen", "flash", "lite"]);
-const EFFORT_LOWEST_ORDER: readonly string[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
-
-function isLightweightModel(model: ModelInfo): boolean {
-  const tokens = `${model.id} ${model.label}`.toLowerCase().split(/[^a-z0-9]+/);
-  return tokens.some((token) => LIGHTWEIGHT_TOKENS.has(token));
-}
-
-function lowestEffort(model: ModelInfo): Effort | null {
-  if (model.efforts.length === 0) return null;
-  for (const effort of EFFORT_LOWEST_ORDER) {
-    if (model.efforts.includes(effort as Effort)) return effort as Effort;
-  }
-  return model.efforts[0] ?? null;
+/** Host derives this from the presence of a tool-free completion method. */
+export function providerSupportsTitleModel(snapshot: ProviderSnapshot): boolean {
+  return snapshot.capabilities.titleGeneration === true;
 }
 
 /**
@@ -35,35 +28,16 @@ export function pickInitialTitleModel(
   snapshots: readonly ProviderSnapshot[] | null,
   disabledProviders?: readonly ProviderId[] | null,
 ): ModelSelection | null {
-  const ready = enabledProviders(snapshots, disabledProviders).filter(
-    (s): s is ProviderSnapshot & { models: ModelInfo[] } => s.status.state === "ready" && Boolean(s.models?.length),
+  return automaticTitleModel(
+    enabledProviders(snapshots, disabledProviders).filter(
+      (s) => providerSupportsTitleModel(s) && isProviderReadyForWork(s),
+    ),
   );
-  for (const snapshot of ready) {
-    const light = snapshot.models.find(isLightweightModel);
-    if (light) {
-      return {
-        provider: snapshot.provider,
-        model: light.id,
-        effort: lowestEffort(light),
-        speed: null,
-        ultracode: false,
-      };
-    }
-  }
-  const first = ready[0];
-  if (!first) return null;
-  const fallback = first.models.find((m) => m.isDefault) ?? first.models[0]!;
-  return {
-    provider: first.provider,
-    model: fallback.id,
-    effort: lowestEffort(fallback),
-    speed: null,
-    ultracode: false,
-  };
 }
 
 export type TitleModelAvailability =
   | { kind: "ready"; initial: ModelSelection }
+  | { kind: "manual"; reference: ModelSelection }
   | { kind: "loading" }
   | { kind: "error"; message: string }
   | { kind: "all_disabled" }
@@ -82,15 +56,27 @@ export function resolveTitleModelAvailability(
   if (snapshots === null) return { kind: "loading" };
   const enabled = enabledProviders(snapshots, disabledProviders);
   if (snapshots.length > 0 && enabled.length === 0) return { kind: "all_disabled" };
-  const loading = enabled.some(
+  const capable = enabled.filter(providerSupportsTitleModel);
+  // Keep the picker reachable without persisting or automatically invoking a manual-only model.
+  for (const snapshot of capable) {
+    const first = snapshot.models?.[0];
+    if (isProviderReadyForWork(snapshot) && first) {
+      return {
+        kind: "manual",
+        reference: { provider: snapshot.provider, model: first.id, effort: null, speed: null, ultracode: false },
+      };
+    }
+  }
+  const loading = capable.some(
     (s) =>
-      s.status.state === "checking" || (s.status.state === "ready" && s.models === null && s.discoveryError === null),
+      !isProviderRebindPending(s) &&
+      (s.status.state === "checking" || (s.status.state === "ready" && s.models === null && s.discoveryError === null)),
   );
   if (loading) return { kind: "loading" };
-  const discoveryFailed = enabled.find((s) => s.status.state === "ready" && s.discoveryError !== null);
+  const discoveryFailed = capable.find((s) => isProviderReadyForWork(s) && s.discoveryError !== null);
   if (discoveryFailed)
     return { kind: "error", message: tr("provider.titleDiscoveryFailed", { error: discoveryFailed.discoveryError! }) };
-  const detectFailed = enabled.find((s) => s.status.state === "error");
+  const detectFailed = capable.find((s) => s.status.state === "error");
   if (detectFailed && detectFailed.status.state === "error") {
     return { kind: "error", message: tr("provider.titleDetectFailed", { error: detectFailed.status.message }) };
   }

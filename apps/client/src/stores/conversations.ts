@@ -11,13 +11,14 @@ import {
   CONVERSATION_TAIL_MAX_ENTRIES,
   ProtectedLruOrder,
 } from "./boundedCache.ts";
-import { createHistoryLoader } from "./historyLoader.ts";
+import { checkHistoryProgress, createHistoryLoader, STALLED_HISTORY } from "./historyLoader.ts";
 import { RequestError } from "../services/connection.ts";
 import { connection } from "../services/host.ts";
 import { applyConversationEvent, type ConversationState, prependHistoryWithBufferedEvents } from "./conversation.ts";
 import {
   type ConversationProtectionTier,
   estimateConversationBytes,
+  planHistoryTrim,
   pruneConversationsWithBudget,
   strongerProtectionTier,
   TrimBaselineTracker,
@@ -190,6 +191,26 @@ function set(threadId: string, value: ConversationLoad | null, touch = true) {
   }
 }
 
+// A visible reader can veto a trim while navigating or before its visible range is known.
+// Hidden slots remain governed by the normal hot-cache budget.
+interface HistoryReader {
+  threadId: string;
+  atRest(): boolean;
+  floor(): number | null;
+}
+const readers = signal<readonly HistoryReader[]>([]);
+
+export function protectVisibleHistory(threadId: string, atRest: () => boolean, floor: () => number | null): () => void {
+  const reader = { threadId, atRest, floor };
+  readers.set([...untracked(readers), reader]);
+  return () => readers.set(untracked(readers).filter((entry) => entry !== reader));
+}
+
+/** React to another pane finishing a read or going away, without a retry loop. */
+export function readersAtEnd(threadId: string): boolean {
+  return readers().every((reader) => reader.threadId !== threadId || reader.atRest());
+}
+
 export type TrimConversationOutcome = "trimmed" | "noop" | "deferred";
 
 /**
@@ -245,12 +266,12 @@ export function trimConversation(threadId: string, options: TrimHistoryOptions =
   const current = untracked(conversations);
   const load = current.get(threadId);
   if (load?.status !== "ready") return "noop";
-  const decision = trimBaselines.request(threadId, options.minOrdinal, load.loadingOlder);
-  if (decision.mode === "defer") return "deferred";
-  const trimmedState = trimConversationToTail(load.state, {
-    ...options,
-    ...(decision.minOrdinal !== null ? { minOrdinal: decision.minOrdinal } : {}),
-  });
+  const floors = untracked(readers)
+    .filter((reader) => reader.threadId === threadId)
+    .map((reader) => untracked(reader.floor));
+  const plan = planHistoryTrim(trimBaselines, threadId, options, load.loadingOlder, floors);
+  if (!plan) return "deferred";
+  const trimmedState = trimConversationToTail(load.state, plan);
   if (trimmedState === load.state) return "noop";
   const next = new Map(current);
   next.set(threadId, { ...load, state: trimmedState, olderError: null });
@@ -287,6 +308,22 @@ export function prefetchConversation(threadId: string): void {
   void history.load(threadId, true);
 }
 
+/** A new target may retry a transport error. A stalled cursor requires an explicit retry. */
+export function beginHistoryNavigation(threadId: string, ordinal: number, retry = false): void {
+  pauseConversationTrim(threadId);
+  const load = untracked(conversations).get(threadId);
+  if (
+    load?.status === "ready" &&
+    load.olderError !== null &&
+    (retry || load.olderError !== STALLED_HISTORY) &&
+    load.state.hasMore &&
+    load.state.oldestOrdinal !== null &&
+    ordinal < load.state.oldestOrdinal
+  ) {
+    set(threadId, { ...load, olderError: null });
+  }
+}
+
 /** Loads the page before the oldest loaded entry. */
 export async function loadOlder(threadId: string): Promise<void> {
   const current = conversations().get(threadId);
@@ -302,9 +339,11 @@ export async function loadOlder(threadId: string): Promise<void> {
     if (olderRequests.get(threadId) !== request) return;
     const now = conversations().get(threadId);
     if (now?.status !== "ready") return;
+    const state = prependHistoryWithBufferedEvents(now.state, page, buffered);
+    checkHistoryProgress(state, before);
     set(threadId, {
       ...now,
-      state: prependHistoryWithBufferedEvents(now.state, page, buffered),
+      state,
       loadingOlder: false,
     });
   } catch (error) {
@@ -317,7 +356,9 @@ export async function loadOlder(threadId: string): Promise<void> {
       olderBuffers.delete(threadId);
       const armedFloor = trimBaselines.takeArmed(threadId);
       if (armedFloor !== null) {
-        trimConversation(threadId, armedFloor > 0 ? { minOrdinal: armedFloor } : {});
+        // Keep the baseline if a reader vetoes this flush. Its next stable end retries it.
+        if (armedFloor > 0) trimBaselines.record(threadId, armedFloor);
+        trimConversation(threadId);
       }
       // Re-evaluate global budget without temporary `loadingOlder` / `extraActiveId` protection (R2-S1).
       scheduleConversationPrune();

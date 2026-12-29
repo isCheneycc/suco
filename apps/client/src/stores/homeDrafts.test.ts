@@ -130,7 +130,7 @@ function snapshot(
     quota: null,
     capabilities: {
       steer: false,
-      planMode: true,
+      permissionModes: ["plan", "ask", "auto", "review", "full"],
       contextBreakdown: false,
       promptSuggestions: false,
       ultracode: opts.ultracode ?? false,

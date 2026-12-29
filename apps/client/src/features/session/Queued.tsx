@@ -5,7 +5,12 @@ import { Button as BaseButton } from "nsh/base";
 import { canSteerInto, displayReferences, type QueueEntry } from "@suco/protocol/client";
 import { HOVER_REVEAL, Icon, IconButton, ProviderIcon, TooltipText } from "../../components/index.ts";
 import { queuedSystemNotice } from "../../stores/childNotice.ts";
-import { classifyHeldQueue, isQuestionReplyEntry, type QueuedStatus } from "../../stores/conversation.ts";
+import {
+  classifyHeldQueue,
+  isProviderChangedPause,
+  isQuestionReplyEntry,
+  type QueuedStatus,
+} from "../../stores/conversation.ts";
 import { orchestration } from "../../stores/host.ts";
 import { modelDisplayName } from "../../stores/modelNames.ts";
 import { showToast } from "../../stores/toast.ts";
@@ -175,6 +180,7 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
   const model = () => workingModel(entry().threadId);
   const threadProvider = () => orchestration().threads.get(entry().threadId)?.model.provider;
   const activeTurn = () => orchestration().activeTurns.get(entry().threadId);
+  const providerChanged = () => isProviderChangedPause(entry().pauseReason);
   const skillUnavailable = () => entry().pauseReason === "skill_unavailable";
   const skillCheckFailed = () => entry().pauseReason === "skill_check_failed";
   const canSteerActiveTurn = () => canSteerInto(activeTurn(), entry().guest);
@@ -185,11 +191,13 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
       ? t("queued.awaitingRelease")
       : props.status === "steering"
         ? t("queued.steeringNotice", { model: model() ?? t("queued.modelFallback") })
-        : props.status === "paused" && skillUnavailable()
-          ? t("queued.pausedSkillUnavailable")
-          : props.status === "paused" && skillCheckFailed()
-            ? t("queued.pausedSkillCheckFailed")
-            : statusText(props.status);
+        : props.status === "paused" && providerChanged()
+          ? t("queued.pausedProviderChanged")
+          : props.status === "paused" && skillUnavailable()
+            ? t("queued.pausedSkillUnavailable")
+            : props.status === "paused" && skillCheckFailed()
+              ? t("queued.pausedSkillCheckFailed")
+              : statusText(props.status);
   return (
     <View class="group w-full min-w-0 gap-2">
       <UserMessage
@@ -320,6 +328,16 @@ export function QueueHeld(props: { threadId: string; held: readonly QueueEntry[]
   };
   const heldText = () => {
     const info = heldInfo();
+    if (info.providerChanged.length > 0) {
+      if (info.permissionChanged) {
+        return tp(
+          "queued.heldProviderAndPermissionChanged.one",
+          "queued.heldProviderAndPermissionChanged.other",
+          info.resumable.length,
+        );
+      }
+      return tp("queued.heldProviderChanged.one", "queued.heldProviderChanged.other", info.resumable.length);
+    }
     if (info.permissionChanged) {
       return tp("queued.heldPermissionChanged.one", "queued.heldPermissionChanged.other", props.held.length);
     }

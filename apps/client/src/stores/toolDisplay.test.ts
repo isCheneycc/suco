@@ -5,6 +5,7 @@ import type { ToolCall } from "@suco/protocol";
 import {
   clip,
   commandGroupLabel,
+  commandRunningCountDisplay,
   compactionLabel,
   describeTool,
   displayCommand,
@@ -662,10 +663,48 @@ describe("semantic normalized tool fields", () => {
       withFallbackLocale("en", () => commandGroupLabel(1)),
       "Ran 1 command",
     );
+    assert.deepEqual(commandRunningCountDisplay(3), {
+      kind: "count",
+      actionKey: "command_count",
+      before: "运行 ",
+      count: 3,
+      countText: "3",
+      after: " 条命令",
+      text: "运行 3 条命令",
+    });
+    assert.deepEqual(
+      withFallbackLocale("en", () => commandRunningCountDisplay(1)),
+      {
+        kind: "count",
+        actionKey: "command_count",
+        before: "Run ",
+        count: 1,
+        countText: "1",
+        after: " command",
+        text: "Run 1 command",
+      },
+    );
+    assert.deepEqual(
+      withFallbackLocale("en", () => commandRunningCountDisplay(3)),
+      {
+        kind: "count",
+        actionKey: "command_count",
+        before: "Run ",
+        count: 3,
+        countText: "3",
+        after: " commands",
+        text: "Run 3 commands",
+      },
+    );
     assert.equal(compactionLabel("running"), "正在压缩上下文");
+    assert.equal(compactionLabel("running", true), "上下文压缩");
     assert.equal(compactionLabel("completed"), "已压缩上下文");
     assert.equal(compactionLabel("failed"), "上下文压缩失败");
     assert.equal(compactionLabel("interrupted"), "上下文压缩已中断");
+    assert.equal(
+      withFallbackLocale("en", () => compactionLabel("running", true)),
+      "Context compaction",
+    );
     assert.equal(
       withFallbackLocale("en", () => compactionLabel("completed")),
       "Context compacted",

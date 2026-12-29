@@ -8,21 +8,20 @@ import {
   type ConversationEntry,
   type ConversationRow,
   type ConversationState,
-  conversationRows,
+  conversationRowsWithEvidence,
   hasAssistantContent,
-  liveReasoningDisplay,
   orderedEntries,
   queueRows,
   rowContainsKey,
-  thinkingTurn,
 } from "./conversation.ts";
 import { groupActivities } from "./activityGroups.ts";
-import { foldEpisodes } from "./episodes.ts";
+import { foldEpisodesWithMeta } from "./episodes.ts";
 import { currentLocale } from "./i18n.ts";
-import { patchLiveActivityDisplay } from "./liveActivity.ts";
+import { patchLiveActivityPreviewReasoning } from "./liveActivity.ts";
 import type { AppLocale } from "./locale.ts";
 import type { ToolLabelOptions } from "./toolDisplay.ts";
 import { groupTools } from "./toolGroups.ts";
+import { analyzeTurnSemantics } from "./turnSemantics.ts";
 
 export type RowSplice = readonly [at: number, removed: number, inserted: number];
 
@@ -139,15 +138,15 @@ export interface RowInputs {
 
 /** The rows in full: the conversation's, the row for the model at work, the divider and what waits to run. */
 export function buildRows(inputs: RowInputs, live: Iterable<LiveItem>): ConversationRow[] {
-  const all = conversationRows(inputs.state, live, inputs.entries, inputs.tasks);
-  const thinking = thinkingTurn(inputs.state, all, inputs.pending);
-  const grouped = groupTools(groupActivities(attachEnds(all), inputs.state, inputs.pending));
-  const shown = foldEpisodes(grouped, inputs.state, inputs.tasks, inputs.pending, {
+  const { rows: all, hiddenActivity } = conversationRowsWithEvidence(inputs.state, live, inputs.entries, inputs.tasks);
+  const semantics = analyzeTurnSemantics(all, inputs.state, inputs.pending, hiddenActivity);
+  const grouped = groupTools(groupActivities(attachEnds(all, semantics), inputs.state, inputs.pending));
+  const { rows: shown, needsThinkingTurn } = foldEpisodesWithMeta(grouped, inputs.state, inputs.tasks, inputs.pending, {
     labelOptions: inputs.labelOptions,
+    semantics,
   });
-  const liveWorkShown = shown.some((r) => (r.kind === "episode" || r.kind === "activity") && r.live);
   // Always last when there is anything (empty when nothing is at work): the end the list follows keeps its rows.
-  if (all.length > 0) shown.push({ kind: "thinking", key: "thinking", turn: liveWorkShown ? null : thinking });
+  if (all.length > 0) shown.push({ kind: "thinking", key: "thinking", turn: needsThinkingTurn });
   if (inputs.clearPending) shown.push({ kind: "divider", key: "divider:next" });
   // What waits to run comes last, where it will run.
   shown.push(...queueRows(inputs.queue));
@@ -178,7 +177,7 @@ export function liveShape(state: ConversationState, live: readonly LiveItem[]): 
 }
 
 /** Where a row with live text is: its position, and inside a tool fold or episode its step index. */
-type Slot = { at: number; inFold?: number; inEpisode?: number; updatesSummary?: boolean };
+type Slot = { at: number; inFold?: number; inEpisode?: number };
 
 function slots(rows: readonly ConversationRow[]): Map<string, Slot> {
   const out = new Map<string, Slot>();
@@ -187,14 +186,9 @@ function slots(rows: readonly ConversationRow[]): Map<string, Slot> {
     else if (row.kind === "item" && row.item.kind === "tool_call") out.set(row.key, { at });
     else if (row.kind === "tools") row.rows.forEach((inner, inFold) => out.set(inner.key, { at, inFold }));
     else if (row.kind === "episode") {
-      // Align live reasoning hot-patches strictly by `liveActivity.sourceId` so streaming reasoning
-      // never overwrites an active tool or context compaction headline.
-      const headlineSourceId = row.live && row.liveActivity?.action === "thinking" ? row.liveActivity.sourceId : null;
       row.steps.forEach((step, inEpisode) => {
-        if (step.kind === "tool") {
+        if (step.kind === "tool" || step.kind === "live_reasoning") {
           out.set(step.key, { at, inEpisode });
-        } else if (step.kind === "live_reasoning") {
-          out.set(step.key, { at, inEpisode, updatesSummary: headlineSourceId === step.key });
         }
       });
     }
@@ -208,6 +202,7 @@ function patch(
   where: Map<string, Slot>,
   live: readonly LiveItem[],
   threadId: string,
+  labelOptions?: ToolLabelOptions,
 ): { rows: ConversationRow[]; changed: boolean } {
   let out: ConversationRow[] | null = null;
   const setAt = (index: number, next: ConversationRow) => {
@@ -230,13 +225,11 @@ function patch(
       } else if (step.kind === "live_reasoning" && item.kind === "reasoning") {
         const steps = row.steps.slice();
         steps[slot.inEpisode] = { ...step, live: item };
-        if (slot.updatesSummary && row.liveActivity?.sourceId === step.key && row.liveActivity.action === "thinking") {
-          const display = liveReasoningDisplay(item.text);
-          const liveActivity = patchLiveActivityDisplay(row.liveActivity, display);
-          setAt(slot.at, { ...row, summary: display.text, liveActivity, steps });
-        } else {
-          setAt(slot.at, { ...row, steps });
-        }
+        // Only patch the temporary reasoning preview entry; never overwrite the stable episode header (`summary` / `headline`).
+        const liveActivity = row.live
+          ? patchLiveActivityPreviewReasoning(row.liveActivity, step.key, item.text, steps, labelOptions)
+          : row.liveActivity;
+        setAt(slot.at, liveActivity === row.liveActivity ? { ...row, steps } : { ...row, liveActivity, steps });
       }
     } else if (slot.inFold !== undefined) {
       if (row.kind !== "tools" || item.kind !== "tool_output") continue;
@@ -270,6 +263,7 @@ export function createRowSourceMemo() {
     locale: AppLocale;
     snapshot: MessageRowSnapshot;
     where: Map<string, Slot>;
+    labelOptions?: ToolLabelOptions;
   } | null = null;
   return (
     deps: readonly unknown[],
@@ -284,20 +278,21 @@ export function createRowSourceMemo() {
     const prev = last && last.threadId === threadId && last.locale === locale ? last : null;
     if (prev && prev.shape === shape && sameDeps(prev.deps, deps)) {
       if (!shape) return prev.snapshot;
-      const patched = patch(prev.snapshot.rows, prev.where, live, threadId);
+      const patched = patch(prev.snapshot.rows, prev.where, live, threadId, prev.labelOptions);
       if (!patched.changed) return prev.snapshot;
       const snapshot = createRowSnapshot(patched.rows, meta, prev.snapshot[SNAPSHOT_ID], NOOP_SPLICE);
       last = { ...prev, snapshot };
       return snapshot;
     }
-    const rows = buildRows(inputs(), live);
+    const builtInputs = inputs();
+    const rows = buildRows(builtInputs, live);
     const where = slots(rows);
     const span = prev ? reconcileRowRebuild(prev.snapshot.rows, rows) : undefined;
     const snapshot =
       rows.length === 0
         ? EMPTY_ROW_SNAPSHOT
         : createRowSnapshot(rows, meta, prev ? prev.snapshot[SNAPSHOT_ID] : null, span);
-    last = { deps, threadId, shape, locale, snapshot, where };
+    last = { deps, threadId, shape, locale, snapshot, where, labelOptions: builtInputs.labelOptions };
     return snapshot;
   };
 }

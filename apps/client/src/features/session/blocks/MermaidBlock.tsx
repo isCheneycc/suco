@@ -17,8 +17,10 @@ import {
 } from "../../../services/mermaid.ts";
 import {
   computeMermaidDisplaySize,
+  type MermaidNaturalSize,
   nextMermaidBusyRetryDelay,
   resolveMermaidBlockEligibility,
+  resolveMermaidPlaceholderSize,
 } from "../../../stores/mermaidRender.ts";
 import type { MarkdownFenceBlockInput, MarkdownNodeContext } from "../../markdown/nodeRegistry.tsx";
 import { CodeBlock, CodeBlockContent } from "../../markdown/Markdown.tsx";
@@ -61,6 +63,10 @@ export function MermaidBlock(props: { block: MarkdownFenceBlockInput; ctx: Markd
   const wantsImage = () => visible() && eligible() && !sourceMode();
 
   const displayed = signal<DisplayedMermaid | null>(null);
+  // Retain only natural dimensions (two numbers, zero image/SVG/Blob references) so releasing the lease
+  // when hidden keeps the diagram card at its rendered height instead of collapsing back into a code block.
+  const lastRenderedSize = signal<MermaidNaturalSize | null>(null);
+  const loading = signal(false);
   const retryTick = signal(0);
 
   let mounted = true;
@@ -77,6 +83,21 @@ export function MermaidBlock(props: { block: MarkdownFenceBlockInput; ctx: Markd
   };
 
   const replaceDisplayed = (next: DisplayedMermaid | null) => {
+    if (next) {
+      const prevSize = untracked(lastRenderedSize);
+      if (
+        !prevSize ||
+        prevSize.source !== next.source ||
+        prevSize.naturalWidth !== next.lease.width ||
+        prevSize.naturalHeight !== next.lease.height
+      ) {
+        lastRenderedSize.set({
+          source: next.source,
+          naturalWidth: next.lease.width,
+          naturalHeight: next.lease.height,
+        });
+      }
+    }
     const prev = untracked(displayed);
     if (prev === next) return;
     displayed.set(next);
@@ -87,6 +108,7 @@ export function MermaidBlock(props: { block: MarkdownFenceBlockInput; ctx: Markd
     mounted = false;
     requestSeq += 1;
     clearBusyTimer();
+    loading.set(false);
     const prev = untracked(displayed);
     if (prev) {
       displayed.set(null);
@@ -105,6 +127,11 @@ export function MermaidBlock(props: { block: MarkdownFenceBlockInput; ctx: Markd
 
     clearBusyTimer();
 
+    const prevSize = untracked(lastRenderedSize);
+    if (prevSize && prevSize.source !== currentSource) {
+      lastRenderedSize.set(null);
+    }
+
     const prev = untracked(displayed);
     if (
       prev &&
@@ -118,6 +145,7 @@ export function MermaidBlock(props: { block: MarkdownFenceBlockInput; ctx: Markd
 
     if (!needsImage) {
       requestSeq += 1;
+      loading.set(false);
       return;
     }
 
@@ -129,6 +157,7 @@ export function MermaidBlock(props: { block: MarkdownFenceBlockInput; ctx: Markd
       currentDisplayed.invalidationVersion === invVer &&
       currentDisplayed.envKey === auth.envKey
     ) {
+      loading.set(false);
       return;
     }
 
@@ -145,6 +174,7 @@ export function MermaidBlock(props: { block: MarkdownFenceBlockInput; ctx: Markd
         if (lease) {
           requestSeq += 1;
           busyRetryCount = 0;
+          loading.set(false);
           replaceDisplayed({
             source: currentSource,
             theme: currentTheme,
@@ -154,14 +184,20 @@ export function MermaidBlock(props: { block: MarkdownFenceBlockInput; ctx: Markd
           });
           return;
         }
+        lastRenderedSize.set(null);
       } else if (peeked.status === "failed") {
         requestSeq += 1;
+        loading.set(false);
+        lastRenderedSize.set(null);
         replaceDisplayed(null);
         return;
       }
     }
 
     if (!auth.canRequest || auth.envKey === null) {
+      requestSeq += 1;
+      loading.set(false);
+      lastRenderedSize.set(null);
       return;
     }
 
@@ -176,58 +212,84 @@ export function MermaidBlock(props: { block: MarkdownFenceBlockInput; ctx: Markd
     const reqSource = currentSource;
     const reqTheme = currentTheme;
     const reqInvVer = invVer;
+    loading.set(true);
 
-    void requestMermaidDiagram(reqEnvKey, reqSource, reqTheme).then((outcome) => {
-      if (!mounted || seq !== requestSeq) return;
-      if (untracked(mermaidInvalidationVersion) !== reqInvVer) return;
-      if (untracked(theme) !== reqTheme || props.block.code !== reqSource) return;
-      if (!untracked(wantsImage)) return;
+    void requestMermaidDiagram(reqEnvKey, reqSource, reqTheme).then(
+      (outcome) => {
+        if (!mounted || seq !== requestSeq) return;
+        if (
+          untracked(mermaidInvalidationVersion) !== reqInvVer ||
+          untracked(theme) !== reqTheme ||
+          props.block.code !== reqSource ||
+          !untracked(wantsImage)
+        ) {
+          loading.set(false);
+          return;
+        }
 
-      if (outcome.status === "ok" || outcome.status === "hit") {
-        const lease = acquireMermaidDisplayLease(reqEnvKey, reqSource, reqTheme, outcome.payload, outcome.epoch);
-        if (!lease) {
+        if (outcome.status === "ok" || outcome.status === "hit") {
+          const lease = acquireMermaidDisplayLease(reqEnvKey, reqSource, reqTheme, outcome.payload, outcome.epoch);
+          if (!lease) {
+            loading.set(false);
+            lastRenderedSize.set(null);
+            replaceDisplayed(null);
+            return;
+          }
+          busyRetryCount = 0;
+          loading.set(false);
+          replaceDisplayed({
+            source: reqSource,
+            theme: reqTheme,
+            envKey: reqEnvKey,
+            invalidationVersion: reqInvVer,
+            lease,
+          });
+          return;
+        }
+
+        if (outcome.status === "forbidden") {
+          loading.set(false);
+          lastRenderedSize.set(null);
           replaceDisplayed(null);
           return;
         }
-        busyRetryCount = 0;
-        replaceDisplayed({
-          source: reqSource,
-          theme: reqTheme,
-          envKey: reqEnvKey,
-          invalidationVersion: reqInvVer,
-          lease,
-        });
-        return;
-      }
 
-      if (outcome.status === "forbidden") {
-        replaceDisplayed(null);
-        return;
-      }
-
-      if (outcome.status === "stale") {
-        return;
-      }
-
-      if (outcome.status === "transient") {
-        if (outcome.autoRetry) {
-          const delay = nextMermaidBusyRetryDelay(busyRetryCount);
-          if (delay !== null) {
-            busyRetryCount += 1;
-            clearBusyTimer();
-            busyRetryTimer = setTimeout(() => {
-              busyRetryTimer = null;
-              if (!mounted || seq !== requestSeq) return;
-              retryTick.set(untracked(retryTick) + 1);
-            }, delay);
-            return;
-          }
+        if (outcome.status === "stale") {
+          loading.set(false);
+          lastRenderedSize.set(null);
+          return;
         }
-        return;
-      }
 
-      replaceDisplayed(null);
-    });
+        if (outcome.status === "transient") {
+          if (outcome.autoRetry) {
+            const delay = nextMermaidBusyRetryDelay(busyRetryCount);
+            if (delay !== null) {
+              busyRetryCount += 1;
+              clearBusyTimer();
+              loading.set(true);
+              busyRetryTimer = setTimeout(() => {
+                busyRetryTimer = null;
+                if (!mounted || seq !== requestSeq) return;
+                retryTick.set(untracked(retryTick) + 1);
+              }, delay);
+              return;
+            }
+          }
+          loading.set(false);
+          lastRenderedSize.set(null);
+          return;
+        }
+
+        loading.set(false);
+        lastRenderedSize.set(null);
+        replaceDisplayed(null);
+      },
+      () => {
+        if (!mounted || seq !== requestSeq) return;
+        loading.set(false);
+        lastRenderedSize.set(null);
+      },
+    );
   });
 
   const columnWidth = signal(0);
@@ -243,16 +305,33 @@ export function MermaidBlock(props: { block: MarkdownFenceBlockInput; ctx: Markd
     };
   });
 
+  const retainedPlaceholder = computed(() =>
+    resolveMermaidPlaceholderSize({
+      lastSize: lastRenderedSize(),
+      currentSource: props.block.code,
+      hasDisplayed: displayed() !== null,
+      sourceMode: sourceMode(),
+      eligible: eligible(),
+      hasAuthEnv: mermaidAuthState().envKey !== null,
+      visible: visible(),
+      loading: loading(),
+      zoomed: zoomed(),
+      columnWidth: columnWidth(),
+    }),
+  );
+
   const handleImageError = (failed: DisplayedMermaid) => {
     const current = untracked(displayed);
     if (!current || current.lease.url !== failed.lease.url) return;
     markMermaidDecodeFailed(failed.envKey, failed.source, failed.theme, failed.lease.epoch);
+    loading.set(false);
+    lastRenderedSize.set(null);
     replaceDisplayed(null);
   };
 
   return (
     <If
-      when={showingSource() || !!rendered()}
+      when={showingSource() || !!rendered() || !!retainedPlaceholder()}
       else={
         <CodeBlock block={props.block} owner={props.ctx.owner()} threadId={thread()} inCard={props.ctx.inCard?.()} />
       }
@@ -308,9 +387,24 @@ export function MermaidBlock(props: { block: MarkdownFenceBlockInput; ctx: Markd
         <If
           when={rendered()}
           else={
-            <View selectable class="px-1 pb-1">
-              <CodeBlockContent block={props.block} owner={props.ctx.owner()} threadId={thread()} />
-            </View>
+            <If
+              when={retainedPlaceholder()}
+              else={
+                <View selectable class="px-1 pb-1">
+                  <CodeBlockContent block={props.block} owner={props.ctx.owner()} threadId={thread()} />
+                </View>
+              }
+            >
+              {(ph) => (
+                <View
+                  accessibilityLabel={t("uiBlock.flowchartA11y")}
+                  class="w-full"
+                  onLayout={({ bounds }) => columnWidth.set(bounds.size.width)}
+                >
+                  <View class="max-w-full self-center" style={{ width: ph().width, height: ph().height }} />
+                </View>
+              )}
+            </If>
           }
         >
           {(view) => (

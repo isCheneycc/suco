@@ -36,6 +36,7 @@ const SVG_SPRITES = `<svg width="0" height="0" style="position:absolute" aria-hi
   <path fill="url(#ag-red)" d="M20.736 21.453C21.936 22.353 23.736 21.753 22.086 20.102C17.134 15.301 18.185 2.097 12.033 2.097C5.881 2.097 6.931 15.301 1.98 20.102C0.179 21.903 2.13 22.353 3.33 21.453C7.982 18.302 7.682 12.75 12.033 12.75C16.384 12.75 16.084 18.302 20.736 21.453Z"/>
   <path fill="url(#ag-blue)" d="M20.736 21.453C21.936 22.353 23.736 21.753 22.086 20.102C17.134 15.301 18.185 2.097 12.033 2.097C5.881 2.097 6.931 15.301 1.98 20.102C0.179 21.903 2.13 22.353 3.33 21.453C7.982 18.302 7.682 12.75 12.033 12.75C16.384 12.75 16.084 18.302 20.736 21.453Z"/>
 </symbol>
+<symbol id="x" viewBox="0 0 24 24"><path fill="currentColor" d="M9.27 15.29l7.978-5.897c.391-.29.95-.177 1.137.272.98 2.369.542 5.215-1.41 7.169-1.951 1.954-4.667 2.382-7.149 1.406l-2.711 1.257c3.889 2.661 8.611 2.003 11.562-.953 2.341-2.344 3.066-5.539 2.388-8.42l.006.007c-.983-4.232.242-5.924 2.75-9.383.06-.082.12-.164.179-.248l-3.301 3.305v-.01L9.267 15.292M7.623 16.723c-2.792-2.67-2.31-6.801.071-9.184 1.761-1.763 4.647-2.483 7.166-1.425l2.705-1.25a7.808 7.808 0 0 0-1.829-1A8.975 8.975 0 0 0 5.984 5.83c-2.533 2.536-3.33 6.436-1.962 9.764 1.022 2.487-.653 4.246-2.34 6.022-.599.63-1.199 1.259-1.682 1.925l7.62-6.815"/></symbol>
 <symbol id="g" viewBox="0 0 24 24"><path d="M4 6h16v12H4zM8 10l3 2.5L8 15m5 0h3" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
 <symbol id="i-restart" viewBox="0 0 24 24"><path d="M4 4v6h6M4 10a8.4 8.4 0 1 1 .8 6" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
 <symbol id="i-right" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
@@ -876,7 +877,7 @@ ambient.setTransform(S, 0, 0, S, 0, 0);
 paintOrbitArcs(ambient, null, .8);
 ambient.restore();
 
-const RAW_ICONS = { a: 1, n: 1, g: 1, su: 1, word: 1 };
+const RAW_ICONS = { a: 1, n: 1, x: 1, g: 1, su: 1, word: 1 };
 function ico(name, w, h){
   if(w === undefined) w = 17;
   if(h === undefined) h = w;
@@ -899,7 +900,12 @@ function closeBtnHtml(){
 function providerSymbol(icon){
   if(icon === "codex") return "a";
   if(icon === "antigravity") return "n";
+  if(icon === "grok") return "x";
   return "g";
+}
+function setupFor(id){
+  if(state.providerSetups && state.providerSetups[id]) return state.providerSetups[id];
+  return id === "antigravity" ? state.agySetup || null : null;
 }
 
 let page = 0, raf = 0, playing = false, elapsed = 0, zero = 0, last = 0, chapter = -1, logId = "", hiddenPause = false;
@@ -1430,7 +1436,8 @@ function syncStep3Transitions(isPageEntry){
   state.providers.forEach(function(item){
     byId.set(item.id, item);
     const prevSettled = lastNonCheckingState.get(item.id);
-    if(item.id === "antigravity" && state.agySetup && (state.agySetup.action === "cancel" || prevSettled !== item.state)){
+    const setup = setupFor(item.id);
+    if(setup && (setup.action === "cancel" || prevSettled !== item.state)){
       openedId = openedId === item.id ? null : openedId;
     } else if(prevSettled === "not_installed" && item.state === "not_logged_in"){
       openedId = item.id;
@@ -1469,6 +1476,7 @@ function providerStructureKey(s, list, notice){
     summaryKind: s.summaryKind,
     summaryTitle: s.summaryTitle,
     summarySubtitle: s.summarySubtitle,
+    providerSetups: s.providerSetups || null,
     agySetup: s.agySetup,
     notice: notice,
     openedId: openedId,
@@ -1504,11 +1512,11 @@ function providerItemHtml(item){
   const expanded = openedId === item.id && !pending && isExpandableState(item.state);
   const prevSettled = lastNonCheckingState.get(item.id);
 
-  const setup = item.id === "antigravity" ? state.agySetup : null;
+  const setup = setupFor(item.id);
   if(setup && setup.action === "cancel"){
     return '<div class="list-item"><div class="provider"><span class="key">' + ico(sym, 22) +
       '<span class="who"><span class="provider-name">' + esc(item.name) + '</span></span></span>' +
-      '<i class="wait"></i>' + btn("agySetup", esc(setup.label), "cta", 'data-action="cancel"' + (setup.disabled ? " disabled" : "")) +
+      '<i class="wait"></i>' + btn("providerSetup", esc(setup.label), "cta", 'data-provider="' + esc(item.id) + '" data-action="cancel"' + (setup.disabled ? " disabled" : "")) +
       '</div><div role="status" class="instructions">' + esc(setup.message) + '</div></div>';
   }
 
@@ -1613,8 +1621,8 @@ function providerItemHtml(item){
   if(setup && (isLogin ? setup.action === "login" : item.state === "not_installed" && setup.action === "install")){
     const disabled = state.checkingAny || setup.disabled ? " disabled" : "";
     const toggle = item.setupCommand ? btn("toggleRow", esc(expanded ? s.collapseAction : setup.manual), "tiny",
-      'data-provider="antigravity" aria-expanded="' + String(expanded) + '"' + disabled) : "";
-    const primary = btn("agySetup", esc(setup.label), "cta auth", 'data-action="' + setup.action + '"' + disabled);
+      'data-provider="' + esc(item.id) + '" aria-expanded="' + String(expanded) + '"' + disabled) : "";
+    const primary = btn("providerSetup", esc(setup.label), "cta auth", 'data-provider="' + esc(item.id) + '" data-action="' + setup.action + '"' + disabled);
     const feedback = setup.message ? '<div role="status" class="instructions">' + esc(setup.message) + '</div>' : "";
     return '<div class="list-item"><div class="provider">' + logo + '<div class="actions">' + toggle + primary + '</div></div>' + feedback + more + '</div>';
   }
@@ -1972,6 +1980,13 @@ document.querySelector("main").addEventListener("click", function(e){
     if(pid){
       hideNoticeLocally = false;
       post("recheckProvider", { provider: pid });
+    }
+  }
+  else if(a === "providerSetup"){
+    const pid = b.dataset.provider;
+    const setup = pid ? setupFor(pid) : null;
+    if(e.isTrusted && page === 2 && setup && b.dataset.action === setup.action){
+      post("providerSetup", { provider: pid, action: b.dataset.action });
     }
   }
   else if(a === "agySetup"){

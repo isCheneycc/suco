@@ -253,3 +253,55 @@ test("silently retries transient resource_io_error with bounded backoff without 
   const cachedResult = await racePort.resolve({ threadId: "t", raw: "live.png" });
   assert.equal(cachedResult?.kind === "resolved" ? cachedResult.revision : null, "new-rev");
 });
+
+test("rollback separates cached and in-flight artifact lookups without dropping another session's grant", async () => {
+  const artifact: ResourceRef = {
+    kind: "artifact_revision",
+    artifactId: "fd0ff296-6842-430f-99cb-d76a10d079b8",
+    revisionId: "365e02c5-2684-434a-ba31-5b8bd7d69ddd",
+    environmentId: "env",
+    manifestId: "5c9c2350-fdf5-45c5-9d76-5c068fac6288",
+    entryPath: "report.txt",
+    title: "Report",
+    artifactKind: "file",
+    size: 4,
+    mime: "text/plain",
+  };
+  const raw = formatAssetUri(artifact).replace("suco://artifact/", "suco://%61rtifact/");
+  assert.equal(parseAssetLocator(raw).kind, "suco_artifact");
+  const hit = { kind: "resolved", ref: artifact, mime: artifact.mime } as const;
+  const miss = { kind: "error", reason: "outside_scope" } as const;
+  const calls: string[] = [];
+  let release!: () => void;
+  let notify!: () => void;
+  const slow = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    notify = resolve;
+  });
+  let authorized = true;
+  const port = createClientAssets(async ({ threadId, turnId }) => {
+    calls.push(threadId);
+    if (turnId && authorized) {
+      notify();
+      await slow;
+      return [hit];
+    }
+    return [authorized ? hit : miss];
+  }, 0);
+  const before = { threadId: "a", raw, accessVersion: 1 };
+  const other = { ...before, threadId: "b" };
+  assert.deepEqual(await port.resolve(before), hit);
+  assert.deepEqual(await port.resolve(other), hit);
+  const late = port.resolve({ ...before, turnId: "turn" });
+  await started;
+  authorized = false;
+  const after = { ...before, accessVersion: 2 };
+  assert.deepEqual(await port.resolve(after), miss);
+  assert.deepEqual(await port.resolve(other), hit);
+  release();
+  await late;
+  assert.deepEqual(await port.resolve({ ...after, turnId: "turn" }), miss);
+  assert.deepEqual(calls, ["a", "b", "a", "a", "a"]);
+});

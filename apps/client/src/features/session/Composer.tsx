@@ -83,6 +83,7 @@ import {
   refreshProvider,
   takeQueued,
   searchFiles,
+  newMessageId,
   sendMessage,
   setModel,
   setPermissionMode,
@@ -155,9 +156,15 @@ import { resolveEffectiveTurnTarget, skillSessionTarget } from "./skillDraft.ts"
 import { sentDoc } from "../../stores/sentDocs.ts";
 import { effectiveModelProviders, isProviderRejectedByLive, resolveHomeModel } from "../../stores/providerCache.ts";
 import {
+  describeComposerPermissionIssue,
+  describeProviderRebindBlock,
   enabledProviders,
+  fullAccessStartsNextTurn,
+  isProviderReadyForWork,
+  isProviderRebindPending,
   providerDirectGoalClear,
   providerDisplayName,
+  providerPermissionModes,
   providerPermissionOverride,
 } from "../../stores/providerMeta.ts";
 import { commandTargetFor } from "../../stores/workspaceCommands.ts";
@@ -181,9 +188,12 @@ import {
   bulletFont,
   codeFont,
   codeText,
+  composerHeadingClasses,
+  composerInline,
   composerListMarker,
   composerOrderedListLayout,
   composerText,
+  inlineTextClass,
   readingFont,
   uiText,
 } from "../../platform/fonts.ts";
@@ -212,16 +222,20 @@ import { contentVisible } from "../../platform/visibility.ts";
 import { bindShortcuts, composerFocusRequest, recordingShortcut, shortcuts } from "../../platform/shortcuts.ts";
 import { ComposerSend, createDraftRevision } from "../../stores/composerSend.ts";
 import {
+  activeSideChatOf,
   createPromoteTransferDeduper,
   mergeDraftDocs,
   parseSideCommandParts,
   planComposerDraftTransfer,
+  resolveOwnerSideChatAvailability,
   resolvePromoteDraftConflictAction,
 } from "../../stores/sideChat.ts";
 import { openSideChat } from "../side/sideChat.ts";
 import {
   currentPane,
   dispatchPaneKey,
+  finishPaneSend,
+  notifyPaneSend,
   type Pane,
   paneFindOpen,
   registerPaneComposer,
@@ -351,9 +365,7 @@ const editorClasses = () => {
       taskList: "pl-1",
       blockquote: "border-l-2 border-border pl-3",
       codeBlock: `my-1 ${RADIUS.lg} border border-border bg-muted px-3 py-2 ${codeFont()} ${codeText()}`,
-      "heading[level=1]": "text-xl font-semibold",
-      "heading[level=2]": "text-lg font-semibold",
-      "heading[level=3]": "text-base font-semibold",
+      ...composerHeadingClasses(),
       horizontalRule: "my-2 h-px bg-border",
     },
     marks: {
@@ -693,7 +705,7 @@ const catalogEntry = (provider: ProviderId, model: string) => modelInfo({ provid
 /** The providers whose visible (non-hidden) models the `@` list, ⌘K "交给模型", and `/model` menu offer. */
 export const mentionableProviders = () =>
   effectiveModelProviders(providers(), providerCache(), orchestration().settings.disabledProviders)
-    .filter((p) => p.status.state === "ready" && (p.models?.length ?? 0) > 0)
+    .filter((p) => isProviderReadyForWork(p) && (p.models?.length ?? 0) > 0)
     .map((p) => ({
       provider: p.provider,
       name: providerDisplayName(p.provider, [p]),
@@ -847,7 +859,8 @@ const modelCatalogLoading = () => {
   const enabled = enabledProviders(live, orchestration().settings.disabledProviders);
   return enabled.some(
     (p) =>
-      p.status.state === "checking" || (p.status.state === "ready" && p.models === null && p.discoveryError === null),
+      !isProviderRebindPending(p) &&
+      (p.status.state === "checking" || (p.status.state === "ready" && p.models === null && p.discoveryError === null)),
   );
 };
 
@@ -1058,6 +1071,7 @@ interface ComposerSessionHandle {
   blur: () => void;
   empty: () => boolean;
   hasText: () => boolean;
+  effectiveTarget: () => { model: ModelSelection | null; routedToSide: boolean; sideMode: PermissionMode | null };
 }
 
 const isMainEditorBusy = (threadId: string) =>
@@ -1065,6 +1079,15 @@ const isMainEditorBusy = (threadId: string) =>
   preparingSends.has(threadId) ||
   activeStashGuards.has(threadId) ||
   isSessionBusy("main", threadId);
+
+const capabilitySnapshots = () => {
+  const live = providers();
+  if (live !== null) return live;
+  const cached = providerCache();
+  return cached.providers.length > 0
+    ? effectiveModelProviders(null, cached, orchestration().settings.disabledProviders)
+    : null;
+};
 
 /** `pane`: where it shows (the main view, the home page's, or the side panel); its keys act on its own conversation. */
 export function Composer(props: { thread: Thread | null; pane?: Pane }) {
@@ -1104,12 +1127,10 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
   };
   const mode = (): PermissionMode => {
     if (props.thread) return props.thread.permissionMode;
-    const { providerPermissionModes, defaultPermissionMode } = orchestration().settings;
+    const { providerPermissionModes: configuredModes, defaultPermissionMode } = orchestration().settings;
     const provider = selection()?.provider;
     return (
-      homeDraft()?.permissionMode ??
-      providerPermissionOverride(providerPermissionModes, provider) ??
-      defaultPermissionMode
+      homeDraft()?.permissionMode ?? providerPermissionOverride(configuredModes, provider) ?? defaultPermissionMode
     );
   };
   const sending = () => pendingSends().has(key());
@@ -1172,12 +1193,44 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
     }
     updateHomeDraftModel(untracked(activeHomeDraftId), next);
   };
-  /** From the menu and ⇧Tab alike: full access always comes with its warning. */
+  /** A successful selection may only take effect on the next turn. */
   const changeMode = (next: PermissionMode) => {
-    if (next === "full") showToast(t("composer.fullAccessToast"));
     const thread = untracked(() => props.thread);
-    if (thread) void setPermissionMode(thread.id, next);
-    else updateHomeDraftMode(untracked(activeHomeDraftId), next);
+    if (thread) {
+      const current = deviceCache.capture();
+      void setPermissionMode(thread.id, next).then((ok) => {
+        if (!ok || !current() || next !== "full") return;
+        const deferred = fullAccessStartsNextTurn(
+          orchestration().activeTurns.get(thread.id),
+          liveSessions().get(thread.id),
+        );
+        showToast(deferred ? t("composer.fullAccessNextTurnToast") : t("composer.fullAccessToast"));
+      });
+      return;
+    }
+    updateHomeDraftMode(untracked(activeHomeDraftId), next);
+    if (next === "full") showToast(t("composer.fullAccessToast"));
+  };
+
+  const permissionDisplayProvider = () => {
+    const routed = activeSession()?.effectiveTarget();
+    const sessionProvider = selection()?.provider ?? null;
+    const turnProvider =
+      routed?.model?.provider ?? (props.thread ? turnOverrideOf(props.thread)?.provider : null) ?? sessionProvider;
+    const targetMode: PermissionMode = routed?.routedToSide ? (routed.sideMode ?? "plan") : mode();
+    const issue = describeComposerPermissionIssue({
+      hasThread: props.thread !== null,
+      sessionProvider,
+      turnProvider,
+      mode: targetMode,
+      snapshots: capabilitySnapshots(),
+    });
+    return issue?.provider ?? turnProvider;
+  };
+  const permissionSupportedModes = () => providerPermissionModes(permissionDisplayProvider(), capabilitySnapshots());
+  const permissionProviderName = () => {
+    const provider = permissionDisplayProvider();
+    return provider ? providerDisplayName(provider, capabilitySnapshots()) : null;
   };
 
   const hasDraft = () => hasText() || attachmentsOf(key()).length > 0;
@@ -1494,6 +1547,11 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
                 {(s) => (
                   <ModelPicker
                     selection={s()}
+                    providerFilter={
+                      props.thread?.origin === "side"
+                        ? (p) => p.capabilities.permissionModes.includes("plan")
+                        : undefined
+                    }
                     scopeKey={scopeKey()}
                     placement={props.thread ? "top" : "bottom"}
                     align="end"
@@ -1540,6 +1598,8 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
             mode={mode()}
             scopeKey={scopeKey()}
             placement={props.thread ? "top" : "bottom"}
+            supportedModes={permissionSupportedModes()}
+            providerName={permissionProviderName()}
             onChange={changeMode}
           />
         </View>
@@ -1720,6 +1780,24 @@ function ComposerEditorSlot(props: {
       // goes to this one. The draft stays until the question went.
       const sideParts = props.thread && props.thread.origin !== "side" ? parseSideCommandParts(text) : null;
       if (props.thread && sideParts !== null) {
+        const sideProvider = initialSideProvider ?? props.thread.model.provider;
+        const sideMode = initialSideChat?.permissionMode ?? "plan";
+        const sideIssue = describeComposerPermissionIssue({
+          hasThread: true,
+          sessionProvider: sideProvider,
+          turnProvider: sideProvider,
+          mode: sideMode,
+          snapshots: untracked(capabilitySnapshots),
+        });
+        if (sideIssue) {
+          showToast(sideIssue.message, { tone: "error" });
+          return;
+        }
+        const sideRebind = describeProviderRebindBlock(sideProvider, untracked(providers));
+        if (sideRebind) {
+          showToast(sideRebind, { tone: "error" });
+          return;
+        }
         const ready = readyAttachments(key);
         if ("problem" in ready) {
           showToast(ready.problem, { tone: "error" });
@@ -1798,10 +1876,32 @@ function ComposerEditorSlot(props: {
       if (props.thread) {
         if (!isSubmitContextValid()) return;
         const thread = props.thread;
+        const permIssue = describeComposerPermissionIssue({
+          hasThread: true,
+          sessionProvider: thread.model.provider,
+          turnProvider: targetInfo.model?.provider ?? thread.model.provider,
+          mode: thread.permissionMode,
+          snapshots: untracked(capabilitySnapshots),
+        });
+        if (permIssue) {
+          showToast(permIssue.message, { tone: "error" });
+          return;
+        }
+        const rebindIssue = describeProviderRebindBlock(
+          targetInfo.model?.provider ?? thread.model.provider,
+          untracked(providers),
+        );
+        if (rebindIssue) {
+          showToast(rebindIssue, { tone: "error" });
+          return;
+        }
         // "本轮 → X", or a single `@` tag locked to reply in place: that model answers it, the conversation's stays.
         const record = initialTurnOverride;
         const override = targetInfo.override;
         const token = startSend(key, submittedRev);
+        const isSteer = steer && running();
+        const messageId = newMessageId();
+        notifyPaneSend(pane, thread.id, messageId);
         try {
           if (
             await sendMessage(
@@ -1810,14 +1910,15 @@ function ComposerEditorSlot(props: {
               resources,
               references,
               tagged,
-              steer && running(),
+              isSteer,
               override,
               undefined,
               skills,
+              messageId,
             )
           ) {
-            // Read further up, the user sees where the message went (and the conversation follows again).
-            scrollPaneToEnd(pane, thread.id);
+            // Read further up, the user sees where the message went (yields to active turn anchor when already positioned).
+            scrollPaneToEnd(pane, thread.id, { reason: "send", messageId, steer: isSteer });
             // Only what this send was: a recall made while it was on its way stays, draft and all.
             if (browsing === recalled) {
               setBrowsing(null);
@@ -1829,6 +1930,7 @@ function ComposerEditorSlot(props: {
             consumeTurnOverride(thread.id, record);
           }
         } finally {
+          finishPaneSend(pane, thread.id, messageId);
           finishSend(key, token);
         }
       } else {
@@ -1838,6 +1940,12 @@ function ComposerEditorSlot(props: {
           const active = enabledProviders(providers(), orchestration().settings.disabledProviders);
           if ((providers()?.length ?? 0) > 0 && active.length === 0) {
             showToast(t("picker.noAvailableProviders"), { tone: "error" });
+            return;
+          }
+          const rebindPending = active.find(isProviderRebindPending);
+          if (rebindPending) {
+            const msg = describeProviderRebindBlock(rebindPending.provider, providers());
+            if (msg) showToast(msg, { tone: "error" });
             return;
           }
           const names = active.map((p) => providerDisplayName(p.provider, providers()));
@@ -1852,6 +1960,22 @@ function ComposerEditorSlot(props: {
         // A single `@` tag locked to reply in place: the new conversation's first message goes to that model. (No ↑ on
         // the home page: nothing is brought back here.)
         const { model: override } = oneTurnModel(model, null, text, modelTagTexts(doc), catalogEntry);
+        const homePermIssue = describeComposerPermissionIssue({
+          hasThread: false,
+          sessionProvider: model.provider,
+          turnProvider: override?.provider ?? model.provider,
+          mode: initialMode,
+          snapshots: untracked(capabilitySnapshots),
+        });
+        if (homePermIssue) {
+          showToast(homePermIssue.message, { tone: "error" });
+          return;
+        }
+        const homeRebindIssue = describeProviderRebindBlock(override?.provider ?? model.provider, untracked(providers));
+        if (homeRebindIssue) {
+          showToast(homeRebindIssue, { tone: "error" });
+          return;
+        }
         const draftId = homeDraftId!;
         const draftKeySym = key;
         const submittedDoc: StoredDraftDoc | null = hasVisibleContent(doc) ? { source, json: doc } : null;
@@ -2130,12 +2254,7 @@ function ComposerEditorSlot(props: {
   const activeSideChat = (): Thread | undefined => {
     const thread = props.thread;
     if (!thread || thread.origin === "side") return undefined;
-    for (const candidate of orchestration().threads.values()) {
-      if (candidate.origin === "side" && candidate.parentThreadId === thread.id && candidate.archivedAt === null) {
-        return candidate;
-      }
-    }
-    return undefined;
+    return activeSideChatOf(orchestration().threads, thread.id);
   };
 
   const resolveTargetFor = (doc: DocNode, currentText: string, ownOverride?: ModelSelection | null) => {
@@ -2256,10 +2375,14 @@ function ComposerEditorSlot(props: {
         return [];
       const models = mentionableProviders().find((p) => p.provider === current.provider)?.models ?? [];
       const goal = props.thread ? (liveSessions().get(props.thread.id)?.goal ?? null) : null;
+      const sideSupported =
+        !props.thread ||
+        resolveOwnerSideChatAvailability(props.thread, orchestration().threads, providers()).kind !== "unavailable";
       return sucoEntries(models, current, {
         inConversation: props.thread !== null,
         goal: goal !== null,
         side: props.thread?.origin === "side",
+        sideSupported,
         worktree: branch.intent() ? "cancel" : branch.enabled() ? "enable" : undefined,
         currentModel: catalogEntry(current.provider, current.model),
       });
@@ -2269,7 +2392,7 @@ function ComposerEditorSlot(props: {
         props.thread?.id ?? null,
         untracked(() => (homeDraftId ? homeProjectId(homeDraftId) : null)),
         query,
-        MENU_LIMIT,
+        MENU_LIMIT + 1,
       ),
     // Naming a model is for delegating: not in a conversation at the nesting limit.
     models: () => (canNameModels(props.thread) ? modelEntries(mentionableProviders()) : []),
@@ -2550,6 +2673,14 @@ function ComposerEditorSlot(props: {
     blur: () => editor.blur(),
     empty,
     hasText,
+    effectiveTarget: () => {
+      const target = effectiveTarget();
+      return {
+        model: target.model,
+        routedToSide: target.routedToSide,
+        sideMode: target.routedToSide ? (activeSideChat()?.permissionMode ?? "plan") : null,
+      };
+    },
   };
   effect(() => {
     if (!props.selected()) return;
@@ -2567,9 +2698,9 @@ function ComposerEditorSlot(props: {
               class={`pointer-events-none max-h-48 min-w-0 overflow-hidden p-1 ${editorTypography()} text-muted-foreground`}
             >
               {text()}
-              <View class="pointer-events-none pl-1.5" style={{ verticalAlign: "middle" }} copyText="">
+              <View class="pointer-events-none pl-1.5" copyText="">
                 <Text
-                  class={`${RADIUS.sm} border border-border bg-muted px-[5px] ${uiText(11, 500, 16)} text-muted-foreground`}
+                  class={`${RADIUS.sm} border border-border bg-muted px-[5px] ${readingFont()} ${inlineTextClass(composerInline().keycap)} text-muted-foreground`}
                 >
                   {t("composer.suggestionKey")}
                 </Text>

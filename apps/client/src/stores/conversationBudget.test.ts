@@ -10,11 +10,13 @@ import {
 } from "./conversation.ts";
 import {
   estimateConversationBytes,
+  planHistoryTrim,
   pruneConversationsWithBudget,
   TrimBaselineTracker,
   trimConversationToTail,
   type ConversationProtectionTier,
 } from "./conversationBudget.ts";
+import { HISTORY_TAIL, historyIsDeep, historyNeedsTrim } from "./historyPaging.ts";
 
 function makeDeepZeros(count: number, nesting: number): unknown {
   let node: unknown = Array.from({ length: count }, () => 0);
@@ -488,4 +490,32 @@ describe("M1 & S2 regression coverage", () => {
     );
     assert.equal(withOpenUiSearchBytes - baseBytes, 64 + entry.rawHash.length * 2 + entry.text.length * 2);
   });
+});
+
+test("idle history trim preserves the visible floor, with headroom before the next trim", () => {
+  const state = makeConversation("history", 1600, 10);
+  assert.ok(historyIsDeep(state));
+  assert.ok(historyNeedsTrim(state));
+  const next = trimConversationToTail(state, { ...HISTORY_TAIL, minOrdinal: 1300 });
+  assert.equal(next.oldestOrdinal, 1300);
+  assert.equal(next.items.size, 301);
+  assert.ok(!historyNeedsTrim(next));
+  assert.ok(!historyIsDeep(next));
+  assert.equal(trimConversationToTail(state, HISTORY_TAIL).items.size, 200);
+  assert.ok(historyIsDeep(makeConversation("big", 10, 1024 * 1024)));
+});
+
+test("a search baseline is consumed only once all visible readers can release history", () => {
+  const tracker = new TrimBaselineTracker();
+  tracker.record("a", 501);
+  assert.equal(planHistoryTrim(tracker, "a", {}, false, [null]), null);
+  assert.equal(planHistoryTrim(tracker, "a", {}, true, [556]), null);
+  assert.equal(planHistoryTrim(tracker, "a", {}, false, [556, null]), null);
+  assert.equal(tracker.baselineOf("a"), 501);
+  assert.deepEqual(planHistoryTrim(tracker, "a", {}, false, [556, 481]), { minOrdinal: 481 });
+  assert.equal(tracker.baselineOf("a"), null);
+  tracker.record("a", 1);
+  const plan = planHistoryTrim(tracker, "a", HISTORY_TAIL, false, [580, 550]);
+  assert.ok(plan);
+  assert.equal(trimConversationToTail(makeConversation("a", 640, 10), plan).items.size, 200);
 });

@@ -384,11 +384,11 @@ const ICONS_14: Partial<Record<IconName, (typeof ICONS_16)[IconName]>> = {
   stashTray: stashTray14,
 };
 
-export function Icon(props: { name: IconName; size?: IconSize; class?: string }) {
+export function Icon(props: { name: IconName; size?: IconSize | 10 | 11; class?: string }) {
   const size = () => props.size ?? 16;
   const src = () => {
     const s = size();
-    if (s === 12) return ICONS_12[props.name];
+    if (s <= 12) return ICONS_12[props.name];
     if (s === 14) return ICONS_14[props.name] ?? ICONS_16[props.name];
     return ICONS_16[props.name];
   };

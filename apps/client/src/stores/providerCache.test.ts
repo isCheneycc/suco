@@ -17,13 +17,24 @@ import {
 
 const CAPS: ProviderSnapshot["capabilities"] = {
   steer: true,
-  planMode: true,
+  permissionModes: ["plan", "ask", "auto", "review", "full"],
   contextBreakdown: false,
   promptSuggestions: false,
   ultracode: false,
   directGoalClear: true,
   accent: "foreground",
   mcpStatus: true,
+};
+
+const GROK_CAPS: ProviderSnapshot["capabilities"] = {
+  steer: false,
+  permissionModes: ["full"],
+  contextBreakdown: false,
+  promptSuggestions: false,
+  ultracode: false,
+  directGoalClear: false,
+  accent: "foreground",
+  mcpStatus: false,
 };
 
 const CODEX_MODELS: ModelInfo[] = [
@@ -91,27 +102,41 @@ describe("providerCache SWR store", () => {
     assert.deepEqual(parseProviderCacheStorage(null).data, EMPTY_PROVIDER_CACHE);
     assert.deepEqual(parseProviderCacheStorage("{bad").data, EMPTY_PROVIDER_CACHE);
     assert.deepEqual(
-      parseProviderCacheStorage(JSON.stringify({ schemaVersion: 3, providers: [] })).data,
+      parseProviderCacheStorage(JSON.stringify({ schemaVersion: 4, providers: [] })).data,
       EMPTY_PROVIDER_CACHE,
     );
 
     const live = [
       snapshot("codex", "Codex", READY_STATUS, CODEX_MODELS),
       snapshot("antigravity", "Antigravity", READY_STATUS, AG_MODELS),
+      {
+        ...snapshot("grok", "Grok Build", READY_STATUS, [
+          {
+            id: "grok-4",
+            label: "Grok 4",
+            efforts: ["low", "high"],
+            defaultEffort: "high",
+            speeds: [],
+            isDefault: true,
+          },
+        ]),
+        capabilities: GROK_CAPS,
+      },
     ];
     const merged = mergeLiveIntoProviderCache(EMPTY_PROVIDER_CACHE, live, []);
     const raw = serializeProviderCache(merged);
     const decoded = JSON.parse(raw) as Record<string, unknown>;
-    assert.equal(decoded.schemaVersion, 2);
+    assert.equal(decoded.schemaVersion, 3);
     assert.equal("version" in decoded, false);
     const parsed = parseProviderCacheStorage(raw).data;
     assert.deepEqual(parsed, merged);
     assert.equal(parsed.defaultModel?.provider, "codex");
     assert.equal(parsed.defaultModel?.model, "gpt-6.2-sol");
+    assert.deepEqual(parsed.providers.find((p) => p.provider === "grok")?.capabilities.permissionModes, ["full"]);
 
     // Partial corruption: invalid entry skipped, valid entry preserved.
     const corrupted = JSON.stringify({
-      schemaVersion: 2,
+      schemaVersion: 3,
       providers: [
         { provider: "codex", displayName: "Codex", capabilities: CAPS, models: CODEX_MODELS },
         { provider: "broken", displayName: 123, models: [] },
@@ -136,27 +161,35 @@ describe("providerCache SWR store", () => {
     const badJson = parseProviderCacheStorage("{bad");
     assert.equal(badJson.status, "invalid_format");
 
-    const badProviders = parseProviderCacheStorage(JSON.stringify({ schemaVersion: 2, providers: "none" }));
+    const badProviders = parseProviderCacheStorage(JSON.stringify({ schemaVersion: 3, providers: "none" }));
     assert.equal(badProviders.status, "invalid_format");
 
-    const older = parseProviderCacheStorage(JSON.stringify({ schemaVersion: 1, providers: [], defaultModel: null }));
-    assert.deepEqual(older, {
+    const olderV1 = parseProviderCacheStorage(JSON.stringify({ schemaVersion: 1, providers: [], defaultModel: null }));
+    assert.deepEqual(olderV1, {
       status: "unsupported_version",
       found: 1,
-      supported: 2,
+      supported: 3,
       data: EMPTY_PROVIDER_CACHE,
     });
 
-    const newer = parseProviderCacheStorage(JSON.stringify({ schemaVersion: 3, providers: [], defaultModel: null }));
+    const olderV2 = parseProviderCacheStorage(JSON.stringify({ schemaVersion: 2, providers: [], defaultModel: null }));
+    assert.deepEqual(olderV2, {
+      status: "unsupported_version",
+      found: 2,
+      supported: 3,
+      data: EMPTY_PROVIDER_CACHE,
+    });
+
+    const newer = parseProviderCacheStorage(JSON.stringify({ schemaVersion: 4, providers: [], defaultModel: null }));
     assert.deepEqual(newer, {
       status: "unsupported_version",
-      found: 3,
-      supported: 2,
+      found: 4,
+      supported: 3,
       data: EMPTY_PROVIDER_CACHE,
     });
   });
 
-  test("classifyProviderCacheLoad rebuilds stale v1 cache without blocking writes, and blocks writes on newer v3 cache", () => {
+  test("classifyProviderCacheLoad rebuilds stale v1/v2 caches without blocking writes, and blocks writes on newer v4 cache", () => {
     const staleV1 = classifyProviderCacheLoad(
       parseProviderCacheStorage(
         JSON.stringify({
@@ -173,10 +206,39 @@ describe("providerCache SWR store", () => {
       loadedSerialized: "",
     });
 
-    const futureV3 = classifyProviderCacheLoad(
-      parseProviderCacheStorage(JSON.stringify({ schemaVersion: 3, providers: [], defaultModel: null })),
+    const staleV2LegacyPlanMode = classifyProviderCacheLoad(
+      parseProviderCacheStorage(
+        JSON.stringify({
+          schemaVersion: 2,
+          providers: [
+            {
+              provider: "codex",
+              displayName: "Codex",
+              capabilities: {
+                steer: true,
+                planMode: true,
+                contextBreakdown: false,
+                promptSuggestions: false,
+                ultracode: false,
+              },
+              models: CODEX_MODELS,
+            },
+          ],
+          defaultModel: null,
+        }),
+      ),
     );
-    assert.deepEqual(futureV3, {
+    assert.deepEqual(staleV2LegacyPlanMode, {
+      data: EMPTY_PROVIDER_CACHE,
+      storageBlocked: false,
+      awaitingRebuild: true,
+      loadedSerialized: "",
+    });
+
+    const futureV4 = classifyProviderCacheLoad(
+      parseProviderCacheStorage(JSON.stringify({ schemaVersion: 4, providers: [], defaultModel: null })),
+    );
+    assert.deepEqual(futureV4, {
       data: EMPTY_PROVIDER_CACHE,
       storageBlocked: true,
       awaitingRebuild: false,
@@ -427,5 +489,54 @@ describe("providerCache SWR store", () => {
       }),
       explicit,
     );
+  });
+
+  test("pendingSwitch version keeps cached/live models usable while account/source evicts stale models and falls back", () => {
+    const cache = mergeLiveIntoProviderCache(
+      EMPTY_PROVIDER_CACHE,
+      [
+        snapshot("codex", "Codex", READY_STATUS, CODEX_MODELS),
+        snapshot("antigravity", "Antigravity", READY_STATUS, AG_MODELS),
+      ],
+      [],
+    );
+
+    const versionPending: ProviderSnapshot[] = [
+      {
+        ...snapshot("codex", "Codex", READY_STATUS, CODEX_MODELS),
+        pendingSwitch: { reason: "version", detectedVersion: "0.180.0" },
+      },
+      snapshot("antigravity", "Antigravity", READY_STATUS, AG_MODELS),
+    ];
+    assert.equal(isProviderRejectedByLive("codex", versionPending, []), false);
+    assert.equal(selectAutoDefaultModel(versionPending, [])?.provider, "codex");
+    assert.deepEqual(
+      mergeLiveIntoProviderCache(cache, versionPending, []).providers.map((p) => p.provider),
+      ["codex", "antigravity"],
+    );
+
+    for (const reason of ["account", "source"] as const) {
+      const rebindPending: ProviderSnapshot[] = [
+        { ...snapshot("codex", "Codex", READY_STATUS, CODEX_MODELS), pendingSwitch: { reason } },
+        snapshot("antigravity", "Antigravity", READY_STATUS, AG_MODELS),
+      ];
+      assert.equal(isProviderRejectedByLive("codex", rebindPending, []), true);
+      assert.equal(selectAutoDefaultModel(rebindPending, [])?.provider, "antigravity");
+      assert.equal(
+        resolveHomeModel({
+          homeChoice: { provider: "codex", model: "gpt-6.2-sol", effort: null, speed: null, ultracode: false },
+          settingsDefault: null,
+          live: rebindPending,
+          cache,
+          disabledProviders: [],
+        })?.provider,
+        "antigravity",
+      );
+      const pruned = mergeLiveIntoProviderCache(cache, rebindPending, []);
+      assert.deepEqual(
+        pruned.providers.map((p) => p.provider),
+        ["antigravity"],
+      );
+    }
   });
 });

@@ -117,11 +117,11 @@ export function countHeadlineDisplay(renderedWithMarker: string, count: number):
   };
 }
 
-/** Localized label for a persisted `context_compaction` item across standalone rows, episode steps, and search. */
-export function compactionLabel(status: ContextCompactionStatus): string {
+/** Localized label for a persisted `context_compaction` item across standalone milestone rows and search. */
+export function compactionLabel(status: ContextCompactionStatus, superseded = false): string {
   switch (status) {
     case "running":
-      return tr("conversation.compactingContext");
+      return tr(superseded ? "conversation.contextCompaction" : "conversation.compactingContext");
     case "completed":
       return tr("conversation.contextCompacted");
     case "failed":
@@ -134,6 +134,20 @@ export function compactionLabel(status: ContextCompactionStatus): string {
 /** Localized label for a merged run of consecutive successful generic shell commands (N >= 1). */
 export function commandGroupLabel(count: number): string {
   return trPlural("tools.command.ranCount.one", "tools.command.ranCount.other", count);
+}
+
+/**
+ * Localized structured count display for a live preview generic-command group (N >= 1), using
+ * `tools.command.runningCount` so the wording stays identical while running and once completed.
+ */
+export function commandRunningCountDisplay(count: number): Extract<LiveHeadlineDisplay, { kind: "count" }> | null {
+  const display = countHeadlineDisplay(
+    trPlural("tools.command.runningCount.one", "tools.command.runningCount.other", count, {
+      count: LIVE_SLOT_MARKER,
+    }),
+    count,
+  );
+  return display.kind === "count" ? display : null;
 }
 
 /** Longest a pattern, a title or a page shows before it is cut. */

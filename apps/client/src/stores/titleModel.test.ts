@@ -6,6 +6,7 @@ import {
   isExplicitTitleModel,
   isTitleGenerationEnabled,
   pickInitialTitleModel,
+  providerSupportsTitleModel,
   resolveDisplayedTitleModel,
   resolveTitleModelAvailability,
   resolveTitleModelOnEnable,
@@ -45,7 +46,8 @@ const snap = (provider: ProviderId, models: ModelInfo[] | null, status: Provider
   quota: null,
   capabilities: {
     steer: true,
-    planMode: true,
+    titleGeneration: true,
+    permissionModes: ["plan", "ask", "auto", "review", "full"],
     contextBreakdown: false,
     promptSuggestions: false,
     ultracode: false,
@@ -57,6 +59,32 @@ const snap = (provider: ProviderId, models: ModelInfo[] | null, status: Provider
 });
 
 describe("titleModel helpers", () => {
+  test("manual-only catalogs allow choosing a title model without saving or invoking one automatically", () => {
+    const snapshots = [snap("grok", [{ ...model("gemini-4-hydrogen", "Hydrogen"), automaticTitle: false }])];
+    const availability = resolveTitleModelAvailability(snapshots);
+    assert.equal(availability.kind, "manual");
+    assert.equal(availability.reference.model, "gemini-4-hydrogen");
+    assert.equal(resolveTitleModelOnEnable(null, availability), null);
+    assert.equal(resolveDisplayedTitleModel(null, snapshots), null);
+    assert.deepEqual(resolveDisplayedTitleModel(availability.reference, snapshots), availability.reference);
+  });
+
+  test("the displayed automatic title model skips manual-only models, including lightweight defaults", () => {
+    const snapshots = [
+      snap("grok", [
+        { ...model("gemini-4-hydrogen", "Hydrogen", ["high"], true), automaticTitle: false },
+        model("grok-4.6", "Grok 4.6"),
+      ]),
+    ];
+    assert.deepEqual(pickInitialTitleModel(snapshots), {
+      provider: "grok",
+      model: "grok-4.6",
+      effort: "low",
+      speed: null,
+      ultracode: false,
+    });
+  });
+
   test("pickInitialTitleModel prefers lightweight model with lowest effort from enabled ready providers", () => {
     const snapshots = [
       snap("codex", [
@@ -253,5 +281,37 @@ describe("titleModel helpers", () => {
     assert.equal(resolveTitleModelOnEnable(null, { kind: "error", message: "boom" }), null);
     assert.equal(resolveTitleModelOnEnable(null, { kind: "all_disabled" }), null);
     assert.equal(resolveTitleModelOnEnable(null, { kind: "empty" }), null);
+  });
+
+  test("only providers advertising title generation are available, regardless of their name", () => {
+    const provider = snap("grok", [model("grok-3-mini", "Grok 3 Mini", ["low", "high"], true)]);
+    assert.equal(providerSupportsTitleModel(provider), true);
+    provider.capabilities.titleGeneration = false;
+    assert.equal(providerSupportsTitleModel(provider), false);
+    const grokOnly = [provider];
+    assert.equal(pickInitialTitleModel(grokOnly, []), null);
+    assert.deepEqual(resolveTitleModelAvailability(grokOnly, []), { kind: "empty" });
+
+    const grokAndCodex = [...grokOnly, snap("codex", [model("gpt-6.2-sol", "GPT-6.2 Sol", ["medium", "high"], true)])];
+    assert.deepEqual(pickInitialTitleModel(grokAndCodex, []), {
+      provider: "codex",
+      model: "gpt-6.2-sol",
+      effort: "medium",
+      speed: null,
+      ultracode: false,
+    });
+
+    // pendingSwitch account/source pauses title model selection; version keeps it available.
+    const rebindPending: ProviderSnapshot = {
+      ...snap("codex", [model("gpt-6-luna", "GPT-6 Luna", ["low", "high"], true)]),
+      pendingSwitch: { reason: "account" },
+    };
+    const versionPending: ProviderSnapshot = {
+      ...snap("codex", [model("gpt-6-luna", "GPT-6 Luna", ["low", "high"], true)]),
+      pendingSwitch: { reason: "version", detectedVersion: "0.180.0" },
+    };
+    assert.equal(pickInitialTitleModel([rebindPending], []), null);
+    assert.deepEqual(resolveTitleModelAvailability([rebindPending], []), { kind: "empty" });
+    assert.equal(pickInitialTitleModel([versionPending], [])?.model, "gpt-6-luna");
   });
 });

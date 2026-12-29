@@ -1,18 +1,21 @@
 import { contentVisible } from "../../platform/visibility.ts";
-import { cleanup, effect, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, signal, Text, View } from "nsh";
 import { Menu as DesktopMenu } from "nsh/desktop";
 import {
+  parseAssetLocator,
   resourceContentPath,
   resourceName,
+  resourceVersion,
   assetIdentityOf,
   type ResolvedAssetItem,
   type ResourceRef,
 } from "@suco/protocol/client";
 import { connection } from "../../services/host.ts";
-import { deviceCache } from "../../stores/host.ts";
+import { deviceCache, onOrchestrationEvent } from "../../stores/host.ts";
 import { createClientAssets } from "../../stores/assets.ts";
 import { t } from "../../platform/i18n.ts";
-import { codeFont, codeStyle, codeText, readingFont, replyStyle, uiText } from "../../platform/fonts.ts";
+import { codeFont, inlineMetrics, inlineMonoText, inlineTextClass, readingFont, uiText } from "../../platform/fonts.ts";
+import type { InlineBlockKind, InlineHost } from "../../stores/typography.ts";
 import { Icon, PressSurface, RADIUS, SURFACE, TooltipText } from "../../components/index.ts";
 import { actionsFor, canRetryResource, executeResourceAction, retryResource } from "../resources/executor.ts";
 import { OutputLabel, OutputActions } from "../resources/OutputLabel.tsx";
@@ -34,11 +37,40 @@ import { InlineFileLabel, inlineFileClass } from "./InlineFileLabel.tsx";
 import { ImageThumb, openPreview, showsAsImage, sizeText, type PreviewImage } from "../session/Images.tsx";
 
 const assets = createClientAssets((params) => connection.request("assets.resolve", params));
-// `createClientAssets` already caps its metadata cache at 128 lightweight entries; keep `clear()` strictly for
-// disconnect/environment reset so memory pressure never aborts in-flight asset resolutions.
+// Resolver results can carry endpoint-bound tickets, including across a same-port reconnect.
+type ContentEndpoint = ReturnType<typeof connection.contentEndpoint>;
+let resolverEndpoint: ContentEndpoint = null;
+function assetsFor(endpoint: NonNullable<ContentEndpoint>) {
+  if (resolverEndpoint !== endpoint) {
+    assets.clear();
+    resolverEndpoint = endpoint;
+  }
+  return assets;
+}
+// A delivery can make a previously unavailable link readable. A rollback can
+// revoke it again. Invalidate mounted links and cached RPC results together.
+let nextVersion = 0;
+const artifactAccess = signal({ baseline: 0, versions: new Map<string, number>() });
+function resetArtifactAccess() {
+  artifactAccess.set({ baseline: ++nextVersion, versions: new Map() });
+}
+onOrchestrationEvent((event) => {
+  let id: string;
+  if (event.type === "thread.rolledBack") id = event.payload.threadId;
+  else if (event.type === "turn.requested") {
+    const { message } = event.payload;
+    if (message.kind !== "user_message" || message.session?.kind !== "incoming" || !message.resources.length) return;
+    id = message.threadId;
+  } else return;
+  artifactAccess.update(({ baseline, versions }) => ({ baseline, versions: new Map(versions).set(id, ++nextVersion) }));
+});
 registerManagedCache({
   name: "markdown.assets",
-  onClear: () => assets.clear(),
+  onReset: resetArtifactAccess,
+  onClear: () => {
+    assets.clear();
+    resetArtifactAccess();
+  },
 });
 export interface MarkdownContext {
   sourceThreadId?: string;
@@ -58,22 +90,27 @@ function UnavailableAsset(props: {
   chip?: boolean;
   image?: boolean;
   inBubble?: boolean;
+  block?: InlineBlockKind;
   maxWidth?: () => number;
 }) {
   const reasonText = () => t(`resources.reasons.${props.reason}`);
   const title = () => props.label.trim();
   const hasDistinctTitle = () => title() !== "" && title() !== reasonText();
   const tooltipText = () => (hasDistinctTitle() ? `${title()} · ${reasonText()}` : reasonText());
+  const host = (): InlineHost => (props.inBubble ? "message" : "reply");
+  const inline = () => inlineMetrics(host(), props.block);
   const widthCap = () => props.maxWidth?.() ?? (props.inBubble ? INLINE_REF_BUBBLE_MAX_WIDTH : INLINE_REF_MAX_WIDTH);
   const rawChipText = () => title() || reasonText();
   const chipMono = () => isPathLikeLabel(rawChipText());
-  const chipSize = () => (chipMono() ? codeStyle().size : Math.max(12, replyStyle().size - 1));
-  const chipLeading = () => Math.max(20, Math.round(chipSize() * 1.35));
+  const chipMetrics = () => (chipMono() ? inlineMonoText(host(), props.block) : inline().label);
+  const iconSize = () => inline().compactIconSize;
   const shownChipText = () =>
     truncateInlineFileLabel(rawChipText(), {
       maxWidth: widthCap(),
       mono: chipMono(),
-      fontSize: chipSize(),
+      fontSize: chipMetrics().size,
+      // Warning icon + 4pt gap + 6pt horizontal padding (`px-[3px]` × 2).
+      chromeWidth: iconSize() + 10,
     });
   return (
     <If
@@ -119,18 +156,18 @@ function UnavailableAsset(props: {
         style={{ maxWidth: widthCap() }}
         class="group min-w-0 flex-row items-center gap-1 rounded-sm px-[3px] hover:bg-warning/10"
       >
-        <Icon name="warning" size={12} class="shrink-0 text-warning" />
+        <Icon name="warning" size={iconSize()} class="shrink-0 text-warning" />
         <Text
           style={{
             userSelect: "none",
-            lineHeight: chipLeading(),
+            fontSize: chipMetrics().size,
+            lineHeight: chipMetrics().lineHeight,
+            fontWeight: chipMetrics().weight,
             textDecorationLine: "underline",
             textDecorationStyle: "dotted",
             textUnderlineOffset: 3,
           }}
-          class={`line-clamp-1 min-w-0 shrink text-warning decoration-warning/65 ${
-            chipMono() ? `${codeFont()} ${codeText()}` : `${readingFont()} text-[${chipSize()}px]`
-          }`}
+          class={`line-clamp-1 min-w-0 shrink text-warning decoration-warning/65 ${chipMono() ? codeFont() : readingFont()}`}
         >
           {shownChipText()}
         </Text>
@@ -148,10 +185,14 @@ export function MarkdownAsset(props: {
   image?: boolean;
   /** True when rendered inside a user message bubble. */
   inBubble?: boolean;
+  /** Enclosing TextView block (`body`, `h1`–`h6`, `table`, `th`) for inline chips. */
+  block?: InlineBlockKind;
   /** Reactive width ceiling (pt) for inline chips (`props.chip`). */
   maxWidth?: () => number;
   external: (url: string) => void;
 }) {
+  const host = (): InlineHost => (props.inBubble ? "message" : "reply");
+  const inline = () => inlineMetrics(host(), props.block);
   const result = signal<ResolvedAssetItem | null>(null);
   const binding = () => resolveAssetFileSource(props.context);
   const previewThread = () => binding().previewThreadId;
@@ -161,14 +202,35 @@ export function MarkdownAsset(props: {
   cleanup(() => {
     mounted = false;
   });
+  const accessVersion = computed(() => {
+    const id = props.context.threadId;
+    if (!id || parseAssetLocator(props.raw).kind !== "suco_artifact") return undefined;
+    const { baseline, versions } = artifactAccess();
+    return versions.get(id) ?? baseline;
+  });
+  // A retained list may become visible again after its read ticket expires.
+  // Keep only a successful immutable resolution for these exact inputs.
+  let retained: { context: MarkdownContext; valid: () => boolean } | undefined;
+  let previousEndpoint: ContentEndpoint = null;
   let previousKey = "";
   effect(() => {
     if (!visible()) return;
     const endpoint = connection.contentEndpoint();
-    const { threadId, turnId, resources, assetTargets, streaming } = props.context;
+    const context = props.context;
+    const { threadId, turnId, resources, assetTargets, streaming } = context;
     const raw = props.raw;
-    const key = JSON.stringify([threadId, turnId, props.context.assetWorkspaceId, props.context.recordedOnly, raw]);
-    if (key !== previousKey) {
+    const version = accessVersion();
+    const key = JSON.stringify([
+      threadId,
+      turnId,
+      props.context.assetWorkspaceId,
+      props.context.recordedOnly,
+      raw,
+      version,
+    ]);
+    if (key !== previousKey || previousEndpoint !== endpoint) {
+      retained = undefined;
+      previousEndpoint = endpoint;
       previousKey = key;
       result.set(null);
     }
@@ -182,15 +244,18 @@ export function MarkdownAsset(props: {
       );
       return;
     }
+    if (retained?.context === context && retained.valid()) return;
+    retained = undefined;
     let active = true;
     cleanup(() => {
       active = false;
     });
     const valid = deviceCache.capture();
-    void assets
+    void assetsFor(endpoint)
       .resolve({
         threadId,
         turnId,
+        accessVersion: version,
         resources,
         workspacePath: props.context.workspacePath,
         assetWorkspaceId: props.context.assetWorkspaceId,
@@ -200,7 +265,17 @@ export function MarkdownAsset(props: {
         streaming,
       })
       .then((value) => {
-        if (active && valid()) result.set(value);
+        if (!active || !valid()) return;
+        if (
+          !streaming &&
+          value?.kind === "resolved" &&
+          value.mime.startsWith("image/") &&
+          !value.revision &&
+          resourceVersion(value.ref)
+        ) {
+          retained = { context, valid };
+        }
+        result.set(value);
       });
   });
   const resolved = () => {
@@ -220,7 +295,9 @@ export function MarkdownAsset(props: {
   const grantUrl = () => {
     const grant = resolved()?.grant;
     const endpoint = connection.contentEndpoint();
-    return grant && endpoint ? "http://127.0.0.1:" + endpoint.port + resourceContentPath(grant.ticket) : undefined;
+    return grant && endpoint && endpoint === previousEndpoint
+      ? "http://127.0.0.1:" + endpoint.port + resourceContentPath(grant.ticket)
+      : undefined;
   };
   const pin = (ref: ResourceRef) => openAttachment(previewThread(), ref, true, true, live()?.revision);
   const gallery = (ref: ResourceRef) => {
@@ -290,7 +367,7 @@ export function MarkdownAsset(props: {
                   }
                   style={{
                     width: props.chip ? 90 : 220,
-                    height: props.chip ? 20 : props.image ? 140 : 32,
+                    height: props.chip ? inline().skeletonHeight : props.image ? 140 : 32,
                     verticalAlign: props.chip ? "middle" : undefined,
                   }}
                 />
@@ -332,6 +409,7 @@ export function MarkdownAsset(props: {
                         chip={props.chip}
                         image={props.image}
                         inBubble={props.inBubble}
+                        block={props.block}
                         maxWidth={props.maxWidth}
                       />
                     </View>
@@ -393,6 +471,8 @@ export function MarkdownAsset(props: {
                             path={target().path}
                             category={category()}
                             maxWidth={widthCap()}
+                            host={host()}
+                            block={props.block}
                           />
                         </View>
                       </If>
@@ -403,15 +483,39 @@ export function MarkdownAsset(props: {
             </If>
           }
         >
-          <View copyText={chipCopy()} style={{ verticalAlign: props.chip ? "middle" : undefined }}>
-            <PressSurface
-              accessibilityLabel={t("resources.openExternalImage")}
-              class="group self-start flex-row items-center gap-1 rounded-full bg-secondary px-3 py-1"
-              onPress={() => props.external(props.raw)}
+          <View copyText={chipCopy()}>
+            <If
+              when={props.chip}
+              else={
+                <PressSurface
+                  accessibilityLabel={t("resources.openExternalImage")}
+                  class="group self-start flex-row items-center gap-1 rounded-full bg-secondary px-3 py-1"
+                  onPress={() => props.external(props.raw)}
+                >
+                  <Icon name="externalLink" size={16} class="text-link group-hover:text-link-hover" />
+                  <Text class="text-link group-hover:text-link-hover">{t("resources.openExternalImage")}</Text>
+                </PressSurface>
+              }
             >
-              <Icon name="externalLink" size={16} class="text-link group-hover:text-link-hover" />
-              <Text class="text-link group-hover:text-link-hover">{t("resources.openExternalImage")}</Text>
-            </PressSurface>
+              <PressSurface
+                accessibilityLabel={t("resources.openExternalImage")}
+                class={`group self-start flex-row items-center gap-1 rounded-full bg-secondary px-2 ${
+                  inline().bordered.padY === 1 ? "py-px" : ""
+                }`}
+                onPress={() => props.external(props.raw)}
+              >
+                <Icon
+                  name="externalLink"
+                  size={inline().compactIconSize}
+                  class="shrink-0 text-link group-hover:text-link-hover"
+                />
+                <Text
+                  class={`${readingFont()} ${inlineTextClass(inline().bordered.label)} text-link group-hover:text-link-hover`}
+                >
+                  {t("resources.openExternalImage")}
+                </Text>
+              </PressSurface>
+            </If>
           </View>
         </If>
       }
@@ -482,7 +586,14 @@ export function MarkdownAsset(props: {
                   onContextMenu={(e) => openResourceContextMenu(value().ref, e.pagePosition)}
                   class={inlineFileClass}
                 >
-                  <InlineFileLabel label={title()} path={metaPath()} category={category()} maxWidth={widthCap()} />
+                  <InlineFileLabel
+                    label={title()}
+                    path={metaPath()}
+                    category={category()}
+                    maxWidth={widthCap()}
+                    host={host()}
+                    block={props.block}
+                  />
                 </View>
               </If>
             }

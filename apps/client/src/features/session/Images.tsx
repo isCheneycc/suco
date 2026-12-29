@@ -26,7 +26,13 @@ import {
   windowSize,
 } from "nsh";
 import { Button as BaseButton, Dialog, Popover } from "nsh/base";
-import { type ContentTarget, type ResourceRef, assetIdentityOf, resourceName } from "@suco/protocol/client";
+import {
+  type ContentTarget,
+  type ResourceRef,
+  assetIdentityOf,
+  resourceName,
+  resourceVersion,
+} from "@suco/protocol/client";
 import {
   PressSurface,
   RADIUS,
@@ -48,10 +54,11 @@ import {
   createImageGrantCache,
   GRANT_REUSE_MARGIN_MS,
   type ImageRequest,
+  imageFailureForRequest,
   isRetryableImageGrantError,
   nextImageAutoRetryDelay,
   sameImageRequestIdentity,
-  type GrantedImage,
+  type CachedImageGrant,
 } from "./imageRetry.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { deferredError } from "../../stores/errors.ts";
@@ -165,10 +172,26 @@ function imageSource(current: () => PreviewImage) {
   const error = signal<unknown | null>(null);
   const refresh = signal(0);
   const visible = contentVisible();
-  let granted: GrantedImage | undefined;
+  let granted: CachedImageGrant | undefined;
+  let displayed: CachedImageGrant | undefined;
+  // The native Image can unmount while its thumbnail or preview owner survives.
+  // Register on that branch, not on the lifetime of this source or its request effect.
+  const mountImage = () => {
+    let active = true;
+    cleanup(() => {
+      active = false;
+      displayed = undefined;
+    });
+    return (src: string) => {
+      if (!active || untracked(url) !== src) return false;
+      displayed = granted?.url === src ? granted : undefined;
+      return true;
+    };
+  };
   let reusedUrl: string | null = null;
   let skippedReusedUrl: string | null = null;
   let lastRequest: ImageRequest | null = null;
+  let terminal: { request: ImageRequest; reason: string } | undefined;
   let autoRetryCount = 0;
   let autoRetryTimer: ReturnType<typeof setTimeout> | null = null;
   const clearAutoRetry = () => {
@@ -203,6 +226,7 @@ function imageSource(current: () => PreviewImage) {
     if ("src" in image) {
       reusedUrl = null;
       lastRequest = null;
+      terminal = undefined;
       autoRetryCount = 0;
       url.set(image.src);
       return;
@@ -216,6 +240,7 @@ function imageSource(current: () => PreviewImage) {
     if (image.localUrl) {
       reusedUrl = null;
       lastRequest = null;
+      terminal = undefined;
       autoRetryCount = 0;
       if (!attempt) {
         url.set(image.localUrl);
@@ -245,18 +270,49 @@ function imageSource(current: () => PreviewImage) {
     if (!endpoint) {
       reusedUrl = null;
       lastRequest = null;
+      terminal = undefined;
       autoRetryCount = 0;
       url.set(null);
       if (connection.capabilities()?.actions.readImages === false) error.set(deferredError("images.noReadPermission"));
       return;
     }
-    const request: ImageRequest = { asset, endpoint, attempt, live: image.live, filePath: image.filePath };
+    const request: ImageRequest = {
+      asset,
+      version: resourceVersion(ref),
+      endpoint,
+      attempt,
+      live: image.live,
+      filePath: image.filePath,
+    };
+    const failure = imageFailureForRequest(terminal, request);
+    if (failure !== null) {
+      error.set(failure);
+      return;
+    }
+    terminal = undefined;
     if (!lastRequest || !sameImageRequestIdentity(lastRequest, request)) {
       lastRequest = request;
       skippedReusedUrl = null;
       autoRetryCount = 0;
     }
     const now = Date.now();
+    // Keep the mounted image in place. A decoder error must not itself trigger another request.
+    const source = untracked(url);
+    if (
+      previous &&
+      source === previous.url &&
+      canKeepImage(
+        previous,
+        request,
+        untracked(() => failureOf(source)),
+        now,
+        displayed,
+      )
+    ) {
+      granted = previous;
+      return;
+    }
+    displayed = undefined;
     if (
       image.ticketUrl &&
       !attempt &&
@@ -277,21 +333,6 @@ function imageSource(current: () => PreviewImage) {
       }
       reusedUrl = image.ticketUrl;
       url.set(image.ticketUrl);
-      return;
-    }
-    // Keep the mounted image in place. A decoder error must not itself trigger another request.
-    const source = untracked(url);
-    if (
-      previous &&
-      source &&
-      canKeepImage(
-        previous,
-        request,
-        untracked(() => failureOf(source)),
-        now,
-      )
-    ) {
-      granted = previous;
       return;
     }
     const cached = !autoRetryCount
@@ -331,14 +372,17 @@ function imageSource(current: () => PreviewImage) {
   });
   return {
     url,
+    mountImage,
     failure: () => {
       const e = error();
       if (e !== null) return e === "" ? "" : describeFailure(e);
-      return failureOf(url());
+      // A different view failing the same ticket must not unmount this image.
+      return lastRequest ? null : failureOf(url());
     },
     onImageError: (failedUrl: string, message: string) => {
       // Ignore late native error events belonging to a superseded URL.
       if (untracked(url) !== failedUrl) return;
+      displayed = undefined;
       const image = untracked(current);
       if (reusedUrl !== null && failedUrl === reusedUrl) {
         if ("attachment" in image) recentGrants.forget(assetIdentityOf(image.attachment), failedUrl);
@@ -351,10 +395,12 @@ function imageSource(current: () => PreviewImage) {
       if ("attachment" in image && !image.localUrl) {
         recentGrants.forget(assetIdentityOf(image.attachment), failedUrl);
         granted = undefined;
-        if (scheduleSilentRetry()) {
-          url.set(null);
-          return;
-        }
+        url.set(null);
+        if (scheduleSilentRetry()) return;
+        const reason = imageFailureReason(failedUrl, message);
+        if (lastRequest) terminal = { request: lastRequest, reason };
+        error.set(reason);
+        return;
       }
       rememberFailure(failedUrl, message);
     },
@@ -405,13 +451,16 @@ function rememberSize(key: string, size: Size) {
 }
 const MAX_REMEMBERED_FAILURES = 128;
 
-function rememberFailure(url: string, message: string) {
+function imageFailureReason(url: string, message: string) {
   // The URL carries the token that reads resources: never shown. What is left of the message is the reason.
-  const reason = message
+  return message
     .replaceAll(url, "")
     .replace(/ticket=[^&\s"']+/g, "ticket=…")
     .replace(/^[\s:：,-]+/, "")
     .trim();
+}
+function rememberFailure(url: string, message: string) {
+  const reason = imageFailureReason(url, message);
   const current = failures();
   if (current.get(url) === reason) return;
   const next = new Map(current);
@@ -481,7 +530,7 @@ export function ImageThumb(props: {
     live: props.live,
     filePath: props.filePath,
   });
-  const { url, failure, onImageError } = imageSource(source);
+  const { url, failure, onImageError, mountImage } = imageSource(source);
   const clipboard = imageCopy(key, source, "toast");
   // Unique one-shot marker key for this mounted thumbnail instance: when the preview Dialog finishes receiving the
   // window's real size, `takeFlight` rotates the marker in the same commit as assigning the preview image's
@@ -591,32 +640,35 @@ export function ImageThumb(props: {
             </If>
           }
         >
-          {(src) => (
-            <Image
-              src={src()}
-              fadeDuration={0}
-              onLoad={({ size }) => {
-                if (!valid()) return;
-                const k = untracked(key);
-                localSize.set({ key: k, size });
-                rememberSize(k, size);
-              }}
-              onError={({ message }) => {
-                if (valid()) onImageError(src(), message);
-              }}
-              style={(() => {
-                const b = box();
-                const nat = natural();
-                const keepNatural = props.full && nat !== null && nat.width < b.width && nat.height < b.height;
-                return {
-                  width: keepNatural ? nat.width : "100%",
-                  height: keepNatural ? nat.height : "100%",
-                  objectFit: keepNatural ? "contain" : b.fit,
-                  opacity: props.dim ? 0.6 : 1,
-                };
-              })()}
-            />
-          )}
+          {(src) => {
+            const loaded = mountImage();
+            return (
+              <Image
+                src={src()}
+                fadeDuration={0}
+                onLoad={({ size }) => {
+                  if (!valid() || !loaded(src())) return;
+                  const k = untracked(key);
+                  localSize.set({ key: k, size });
+                  rememberSize(k, size);
+                }}
+                onError={({ message }) => {
+                  if (valid()) onImageError(src(), message);
+                }}
+                style={(() => {
+                  const b = box();
+                  const nat = natural();
+                  const keepNatural = props.full && nat !== null && nat.width < b.width && nat.height < b.height;
+                  return {
+                    width: keepNatural ? nat.width : "100%",
+                    height: keepNatural ? nat.height : "100%",
+                    objectFit: keepNatural ? "contain" : b.fit,
+                    opacity: props.dim ? 0.6 : 1,
+                  };
+                })()}
+              />
+            );
+          }}
         </If>
         <Each of={[markerKey()]} key={(k) => k}>
           {(k) => (
@@ -738,7 +790,7 @@ function PreviewBody(props: {
   dialogOpened: boolean;
 }) {
   const current = () => props.images[props.index]!;
-  const { url, failure, onImageError } = imageSource(current);
+  const { url, failure, onImageError, mountImage } = imageSource(current);
   const key = () => keyOf(current());
   const clipboard = imageCopy(() => props.index + ":" + key(), current, "button");
   const origin = props.origin;
@@ -934,6 +986,7 @@ function PreviewBody(props: {
                 flightKey={flightKey()}
                 settled={settled()}
                 onMeasured={recordLocalSize}
+                mountImage={mountImage}
                 onImageError={onImageError}
               />
             }
@@ -1021,6 +1074,7 @@ function PreviewPicture(props: {
   flightKey: string | null;
   settled: boolean;
   onMeasured: (key: string, size: Size) => void;
+  mountImage: () => (src: string) => boolean;
   onImageError: (url: string, message: string) => void;
 }) {
   const valid = deviceCache.capture();
@@ -1120,31 +1174,34 @@ function PreviewPicture(props: {
               <If when={src()}>
                 {(url) => (
                   <If when={props.drawn}>
-                    {(drawn) => (
-                      <Image
-                        src={url()}
-                        fadeDuration={0}
-                        sharedElement={sharedKey()}
-                        sharedTransition={sharedKey() ? SHARED_IMAGE_TRANSITION : undefined}
-                        accessible={false}
-                        onLoad={({ size }) => {
-                          if (!valid()) return;
-                          const k = untracked(key);
-                          props.onMeasured(k, size);
-                          rememberSize(k, size);
-                          shownSrc.set(url());
-                        }}
-                        onError={({ message }) => {
-                          if (valid()) props.onImageError(url(), message);
-                        }}
-                        style={{
-                          width: drawn().width,
-                          height: drawn().height,
-                          opacity: props.settled ? 1 : 0,
-                          objectFit: drawn().fit,
-                        }}
-                      />
-                    )}
+                    {(drawn) => {
+                      const markLoaded = props.mountImage();
+                      return (
+                        <Image
+                          src={url()}
+                          fadeDuration={0}
+                          sharedElement={sharedKey()}
+                          sharedTransition={sharedKey() ? SHARED_IMAGE_TRANSITION : undefined}
+                          accessible={false}
+                          onLoad={({ size }) => {
+                            if (!valid() || !markLoaded(url())) return;
+                            const k = untracked(key);
+                            props.onMeasured(k, size);
+                            rememberSize(k, size);
+                            shownSrc.set(url());
+                          }}
+                          onError={({ message }) => {
+                            if (valid()) props.onImageError(url(), message);
+                          }}
+                          style={{
+                            width: drawn().width,
+                            height: drawn().height,
+                            opacity: props.settled ? 1 : 0,
+                            objectFit: drawn().fit,
+                          }}
+                        />
+                      );
+                    }}
                   </If>
                 )}
               </If>

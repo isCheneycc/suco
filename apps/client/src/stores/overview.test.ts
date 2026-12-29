@@ -998,10 +998,28 @@ test("M3 & S3: Codex startup snapshots never regress terminal states, message re
   assert.deepEqual(orderB, orderA);
 });
 
-test("writable scope by permission mode", () => {
-  assert.equal(writableScope("full"), "computer");
-  assert.equal(writableScope("plan"), "none");
-  assert.equal(writableScope("ask"), "folder");
+test("idle scope reflects the selected policy, not the previously opened process", () => {
+  const grok = { ...CODEX, provider: "grok" };
+  const session = { state: "open", provider: "grok", appliedPermissionMode: "full" } as const;
+  assert.equal(writableScope({ model: CODEX, permissionMode: "full" }), "computer");
+  assert.equal(writableScope({ model: CODEX, permissionMode: "plan" }), "none");
+  assert.equal(writableScope({ model: CODEX, permissionMode: "ask" }), "folder");
+  for (const permissionMode of ["ask", "auto", "review"] as const) {
+    assert.equal(writableScope({ model: grok, permissionMode }, session), "grok");
+  }
+});
+
+test("live scope follows the guest's actual grant, including unknown and read-only modes", () => {
+  const main = { model: CODEX, permissionMode: "full" } as const;
+  const guest = { model: { ...CODEX, provider: "grok" }, status: "running" } as const;
+  const live = { state: "open", provider: "grok", appliedPermissionMode: "review" } as const;
+  assert.equal(writableScope(main, live, guest), "grok");
+  assert.equal(writableScope(main, { ...live, appliedPermissionMode: "plan" }, guest), "none");
+  assert.equal(writableScope(main, { ...live, appliedPermissionMode: null }, guest), "unconfirmed");
+  assert.equal(writableScope(main, { ...live, state: "opening" }, guest), "unconfirmed");
+  assert.equal(writableScope(main, { ...live, provider: "codex" }, guest), "unconfirmed");
+  assert.equal(writableScope(main, undefined, guest), "unconfirmed");
+  assert.equal(writableScope(main, { ...live, state: "closed", appliedPermissionMode: null }), "computer");
 });
 
 const OPUS = (model: string) => ({ provider: "claude", model, effort: null, speed: null, ultracode: false }) as const;

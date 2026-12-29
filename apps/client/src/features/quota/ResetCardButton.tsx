@@ -9,6 +9,7 @@ import { t, tp } from "../../platform/i18n.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { showToast } from "../../stores/toast.ts";
 import { cardTimeLeft, remainingPercent, windowLabel } from "../../stores/quota.ts";
+import { isProviderReadyForWork } from "../../stores/providerMeta.ts";
 import { exactTime } from "../home/time.ts";
 
 // The popover unmounts before native confirmation. Keep the guard across reopening and
@@ -18,7 +19,7 @@ let attempt: { key: string; requestId: string } | null = null;
 
 export function ResetCardButton(props: { snapshot: ProviderSnapshot; now: number; dismiss: () => void }) {
   const state = computed(() => {
-    const { quota, status } = props.snapshot;
+    const { quota } = props.snapshot;
     const windows = quota?.state === "ok" ? quota.windows : [];
     const cards = quota?.state === "ok" ? quota.resetCredits : null;
     const card = cards?.next;
@@ -28,7 +29,7 @@ export function ResetCardButton(props: { snapshot: ProviderSnapshot; now: number
       session?.sameMachine &&
       session.scopes.includes("admin") &&
       connection.status().phase === "ready" &&
-      status.state === "ready";
+      isProviderReadyForWork(props.snapshot);
     const eligibility = card ? resetEligibility(card, windows, props.now) : "noDetails";
     const reason = busy() ? "busy" : !local ? "localOnly" : eligibility;
     const expires = card?.expiresAt;

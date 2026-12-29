@@ -4,7 +4,20 @@ import { iconButtonClass } from "../../components/IconButton.tsx";
 import { contentVisible } from "../../platform/visibility.ts";
 import { onLinkMenuSelect } from "../markdown/Markdown.tsx";
 import { WorkspaceActionMenu } from "../resources/ResourceActionMenu.tsx";
-import { cleanup, computed, effect, keymap, reduceMotion, signal, Text, untracked, View } from "nsh";
+import {
+  Animated,
+  AnimatedValue,
+  cleanup,
+  computed,
+  Easing,
+  effect,
+  keymap,
+  reduceMotion,
+  signal,
+  Text,
+  untracked,
+  View,
+} from "nsh";
 import { Button as BaseButton, TextView, type TextViewDocument, type TextViewRange } from "nsh/base";
 import {
   type ContentBlockEnvelope,
@@ -28,6 +41,7 @@ import {
   HOVER_REVEAL,
   Icon,
   type IconName,
+  isAppForeground,
   RADIUS,
   ShimmerText,
   ThinkingOrb,
@@ -77,6 +91,7 @@ import {
   messageListMarker,
   messageText,
   readingFont,
+  replyParts,
   uiBodyFont,
   uiListMarker,
   uiText,
@@ -112,8 +127,12 @@ import {
   threadFolder,
   webLinkContextMenu,
 } from "../markdown/index.ts";
+import { hasMarkdownFence, StreamPacer } from "../../stores/streamPacer.ts";
 import { AssistantContentBlocks } from "./blocks/AssistantContentBlocks.tsx";
+import type { LivePresentationHooks } from "./rowRegistry.tsx";
 import { createThreadUiActionPort } from "./uiActionPort.ts";
+
+const MESSAGE_ENTER_EASING = Easing.bezier(0.23, 1, 0.32, 1);
 
 const sideTargetFor = (threadId: string) => {
   const view = mainView();
@@ -179,6 +198,7 @@ function MessageText(props: {
   commands: ReadonlySet<string>;
   threadId: string;
   context: MarkdownContext;
+  pendingDelivery: boolean;
   inlineMaxWidth?: () => number;
   searchQuery?: string | null;
   searchActive?: boolean;
@@ -208,6 +228,7 @@ function MessageText(props: {
     inlineMaxWidth: props.inlineMaxWidth,
     commands: () => props.commands,
     assetContext: () => props.context,
+    pendingDelivery: () => props.pendingDelivery,
     external,
   };
   // M6: isolate `<TextView>` by document identity only during active search; constant key otherwise.
@@ -235,14 +256,20 @@ function MessageText(props: {
           }
           renderCodeBlock={(block) => <CodeBlock block={block} owner={props.owner} inCard threadId={props.threadId} />}
           class={`text-foreground ${readingFont()}`}
-          classes={{
-            ...markdownListFontClasses(readingFont(), bulletFont()),
-            paragraph: `${messageText()} ${readingFont()}`,
-            listItemContent: messageText(),
-            listMarker: messageListMarker(),
-            code: `${codeFont()} ${codeText()}`,
-            link: markdownClasses().link,
-          }}
+          classes={(() => {
+            const reading = readingFont();
+            const parts = replyParts();
+            return {
+              ...markdownListFontClasses(reading, bulletFont()),
+              ...parts,
+              paragraph: `${messageText()} ${reading}`,
+              listItemContent: messageText(),
+              listMarker: messageListMarker(),
+              table: `${parts.table} ${reading}`,
+              code: `${codeFont()} ${codeText()}`,
+              link: markdownClasses().link,
+            };
+          })()}
         />
       )}
     </Each>
@@ -265,8 +292,40 @@ export function UserMessage(props: {
   session?: SessionContext;
   searchQuery?: string | null;
   searchActive?: boolean;
+  livePresentation?: LivePresentationHooks;
 }) {
   const active = contentVisible();
+  const enterProgress = new AnimatedValue(1);
+  const enterOpacity = enterProgress.interpolate({ inputRange: [0, 1], outputRange: [0.25, 1] });
+  const enterY = enterProgress.interpolate({ inputRange: [0, 1], outputRange: [4, 0] });
+  let enterAnim: ReturnType<typeof Animated.timing> | null = null;
+  let lastEnterId: string | null = null;
+  const stopEnter = () => {
+    enterAnim?.stop();
+    enterAnim = null;
+    enterProgress.set(1);
+  };
+  cleanup(stopEnter);
+  effect(() => {
+    const id = props.id;
+    if (reduceMotion() || !active() || !isAppForeground()) {
+      stopEnter();
+      lastEnterId = id;
+      return;
+    }
+    if (id === lastEnterId) return;
+    lastEnterId = id;
+    stopEnter();
+    if (props.livePresentation?.consumeUserEntrance(id)) {
+      enterProgress.set(0);
+      enterAnim = Animated.timing(enterProgress, {
+        toValue: 1,
+        duration: 180,
+        easing: MESSAGE_ENTER_EASING,
+      });
+      void enterAnim.start();
+    }
+  });
   // Only legacy messages (`skills === undefined`) that may contain a legacy skill token consult workspace commands.
   effect(() => {
     if (!active() || props.skills !== undefined || !props.provider) return;
@@ -336,10 +395,14 @@ export function UserMessage(props: {
     });
     cleanup(unbind);
   });
+  // Delivered links are already inline. Their pins aren't additional user attachments.
+  const incoming = () => props.session?.kind === "incoming";
+  const attachments = () => (incoming() ? [] : props.resources);
+  const workspacePath = computed(() => threadFolder(props.threadId));
   const assetContext = computed<MarkdownContext>(() => ({
     threadId: props.threadId,
-    workspacePath: threadFolder(props.threadId),
-    resources: props.resources,
+    workspacePath: workspacePath(),
+    resources: attachments(),
   }));
   const bubbleInlineMaxWidth = signal(INLINE_REF_BUBBLE_MAX_WIDTH);
   const updateBubbleInlineMaxWidth = (rowWidth: number) => {
@@ -353,10 +416,11 @@ export function UserMessage(props: {
   return (
     <View
       class="w-full min-w-0 items-end gap-1.5"
+      style={{ opacity: enterOpacity, transform: [{ translateY: enterY }] }}
       onLayout={({ bounds }) => updateBubbleInlineMaxWidth(bounds.size.width)}
     >
       <If when={!signedAttachments()}>
-        <MessageImages threadId={props.threadId} images={props.resources.filter(showsAsImage)} dim={props.waiting} />
+        <MessageImages threadId={props.threadId} images={attachments().filter(showsAsImage)} dim={props.waiting} />
       </If>
       <If when={hasText() || props.fromParent}>
         <View
@@ -396,11 +460,11 @@ export function UserMessage(props: {
               <>
                 <MessageImages
                   threadId={props.threadId}
-                  images={props.resources.filter(showsAsImage)}
+                  images={attachments().filter(showsAsImage)}
                   dim={props.waiting}
                   align="start"
                 />
-                <SentAttachments threadId={props.threadId} resources={props.resources} flat />
+                <SentAttachments threadId={props.threadId} resources={attachments()} flat />
               </>
             }
           >
@@ -417,6 +481,7 @@ export function UserMessage(props: {
                 commands={commands()}
                 threadId={props.threadId}
                 context={assetContext()}
+                pendingDelivery={incoming() && !!props.waiting}
                 inlineMaxWidth={bubbleInlineMaxWidth}
                 searchQuery={props.searchQuery}
                 searchActive={props.searchActive}
@@ -426,7 +491,7 @@ export function UserMessage(props: {
         </View>
       </If>
       <If when={!signedAttachments()}>
-        <SentAttachments threadId={props.threadId} resources={props.resources} />
+        <SentAttachments threadId={props.threadId} resources={attachments()} />
       </If>
     </View>
   );
@@ -521,18 +586,17 @@ function turnProvider(threadId: string, turnId: string): ProviderId | undefined 
   return turn?.model.provider ?? orchestration().threads.get(threadId)?.model.provider;
 }
 
-/** Non-interactive status row for persisted `context_compaction` items (standalone or inside an episode). */
-export function CompactionRow(props: { item: Extract<Item, { kind: "context_compaction" }>; compact?: boolean }) {
-  const layout = () => (props.compact ? EPISODE_STEP : STANDALONE_STEP);
-  const running = () => props.item.status === "running";
+/** Non-interactive standalone milestone row for persisted `context_compaction` items. */
+export function CompactionRow(props: { item: Extract<Item, { kind: "context_compaction" }>; superseded?: boolean }) {
+  const running = () => props.item.status === "running" && props.superseded !== true;
   const failed = () => props.item.status === "failed";
-  const label = () => compactionLabel(props.item.status);
+  const label = () => compactionLabel(props.item.status, props.superseded === true);
   return (
-    <View class={`-mx-1.5 flex-row items-center ${layout().gap} px-1.5 py-1`}>
-      <View class={`${layout().slot} shrink-0 items-center justify-center`}>
+    <View class={`-mx-1.5 min-h-7 flex-row items-center ${STANDALONE_STEP.gap} px-1.5 py-1`}>
+      <View class={`${STANDALONE_STEP.slot} shrink-0 items-center justify-center`}>
         <Icon
           name={failed() ? "alertCircle" : "contextCompact"}
-          size={layout().icon}
+          size={STANDALONE_STEP.icon}
           class={failed() ? "text-destructive" : "text-faint"}
         />
       </View>
@@ -749,9 +813,12 @@ function MessageActions(props: {
 /**
  * Persistent assistant message row shared across streaming (`live`) and recorded (`item`) states so the native
  * `<Markdown>` (`NSTextView`) never unmounts/remounts when streaming completes.
+ * Owns Scheme C local adaptive presentation pacing (`StreamPacer`), one-shot live first-line lift,
+ * drag-selection pause, and a stable 36pt (`min-h-9`) action slot for non-commentary replies.
  */
 export function AssistantRow(props: {
   id: string;
+  turnId: string;
   threadId: string;
   text: string;
   blocks?: readonly ContentBlockEnvelope[];
@@ -762,18 +829,248 @@ export function AssistantRow(props: {
   end?: Turn;
   searchQuery?: string | null;
   searchActive?: boolean;
+  livePresentation?: LivePresentationHooks;
 }) {
+  const active = contentVisible();
+  // Gate interactive UI actions until BOTH source streaming AND any local presentation pacing have settled.
+  const catchingUp = signal(false);
   const actionPort = createThreadUiActionPort(() =>
-    props.streaming || props.partialSnapshot === true ? undefined : props.threadId,
+    props.streaming || catchingUp() || props.partialSnapshot === true ? undefined : props.threadId,
   );
+
+  // One-shot 260ms gentle lift on the first live assistant row of a turn.
+  const liftProgress = new AnimatedValue(1);
+  const liftY = liftProgress.interpolate({ inputRange: [0, 1], outputRange: [6, 0] });
+  let liftAnim: ReturnType<typeof Animated.timing> | null = null;
+  let lastLiftId: string | null = null;
+  const freshLiveOwner = signal(false);
+  let ownerWasLive = untracked(() => props.streaming === true);
+  const stopLift = () => {
+    liftAnim?.stop();
+    liftAnim = null;
+    liftProgress.set(1);
+  };
+  cleanup(stopLift);
+
+  // Local presentation pacer:
+  // - Brand-new live-born replies (`freshLiveOwner`) start from `""` so even a large first delta paces smoothly
+  //   from the very first readable slice (0ms wait).
+  // - Cold mounts, thread switches, reconnect snapshots, and recycled list cells start with existing text already shown.
+  const pacer = new StreamPacer("");
+  const pacedText = signal("");
+  let lastOwnerId = "";
+  let lastBaselineVersion = untracked(() => props.livePresentation?.baselineVersion() ?? 0);
+  let ownerInitialized = false;
+  let pacerRaf: number | null = null;
+
+  const stopPacerRaf = () => {
+    if (pacerRaf !== null) {
+      cancelAnimationFrame(pacerRaf);
+      pacerRaf = null;
+    }
+  };
+  cleanup(stopPacerRaf);
+
+  const applyPacerStep = (step: ReturnType<StreamPacer["step"]>) => {
+    if (step.text !== untracked(pacedText)) pacedText.set(step.text);
+    if (step.catchingUp !== untracked(catchingUp)) catchingUp.set(step.catchingUp);
+  };
+
+  const streamingMotionActive = () => props.streaming === true || catchingUp();
+  const canAnimateStream = () =>
+    props.livePresentation !== undefined &&
+    active() &&
+    isAppForeground() &&
+    !reduceMotion() &&
+    props.liveTruncated !== true &&
+    props.partialSnapshot !== true &&
+    !(props.blocks !== undefined && props.blocks.length > 0) &&
+    (streamingMotionActive() ? props.livePresentation.isFollowing() : true);
+
+  const ensurePacerRaf = () => {
+    if (pacerRaf !== null) return;
+    const tick = () => {
+      pacerRaf = null;
+      if (!untracked(canAnimateStream)) {
+        applyPacerStep(pacer.snap());
+        return;
+      }
+      const step = pacer.step(Date.now());
+      applyPacerStep(step);
+      if (step.active) pacerRaf = requestAnimationFrame(tick);
+    };
+    pacerRaf = requestAnimationFrame(tick);
+  };
+
+  // Synchronously initialize for the first mounted owner so initial `<Markdown>` render already sees the right
+  // `pacedText` and `freshLiveOwner` before `<TextView>` mounts.
+  const initializeOwner = (id: string, text: string, isStreaming: boolean, isAbnormalEnd: boolean) => {
+    ownerInitialized = true;
+    lastOwnerId = id;
+    ownerWasLive = isStreaming;
+    stopPacerRaf();
+    const fresh = props.livePresentation?.claimFreshLiveAssistant(id, isStreaming) ?? false;
+    freshLiveOwner.set(fresh);
+    const eligible =
+      fresh &&
+      !isAbnormalEnd &&
+      props.liveTruncated !== true &&
+      props.partialSnapshot !== true &&
+      !(props.blocks !== undefined && props.blocks.length > 0) &&
+      untracked(active) &&
+      untracked(isAppForeground) &&
+      !untracked(reduceMotion);
+    if (eligible && text.length > 0) {
+      pacer.reset("");
+      const first = pacer.setTarget(text, Date.now());
+      applyPacerStep(first);
+      if (first.active) ensurePacerRaf();
+    } else {
+      pacer.reset(text);
+      if (text !== untracked(pacedText)) pacedText.set(text);
+      if (untracked(catchingUp)) catchingUp.set(false);
+    }
+  };
+
+  untracked(() =>
+    initializeOwner(
+      props.id,
+      props.text,
+      props.streaming === true,
+      props.end?.status === "failed" || props.end?.status === "interrupted",
+    ),
+  );
+
+  effect(() => {
+    const id = props.id;
+    const turnId = props.turnId;
+    const hasContent = props.text.trim() !== "";
+    if (reduceMotion() || !active() || !isAppForeground() || props.liveTruncated === true) {
+      stopLift();
+      lastLiftId = id;
+      return;
+    }
+    if (!hasContent) return;
+    if (id === lastLiftId) return;
+    lastLiftId = id;
+    stopLift();
+    if (props.livePresentation?.consumeAssistantEntrance(id, turnId, untracked(freshLiveOwner))) {
+      ownerWasLive = true;
+      liftProgress.set(0);
+      liftAnim = Animated.timing(liftProgress, {
+        toValue: 1,
+        duration: 260,
+        easing: MESSAGE_ENTER_EASING,
+      });
+      void liftAnim.start();
+    }
+  });
+
+  effect(() => {
+    const id = props.id;
+    const text = props.text;
+    const isStreaming = props.streaming === true;
+    const isAbnormalEnd = props.end?.status === "failed" || props.end?.status === "interrupted";
+    const nextBaseline = props.livePresentation?.baselineVersion() ?? 0;
+
+    if (!ownerInitialized || id !== lastOwnerId) {
+      lastBaselineVersion = nextBaseline;
+      initializeOwner(id, text, isStreaming, isAbnormalEnd);
+      return;
+    }
+    // M5: reconnect `live.reset()` or retained hidden-list reactivation bumps `baselineVersion`:
+    // snap accumulated text immediately without replaying deltas that arrived while hidden/disconnected.
+    if (nextBaseline !== lastBaselineVersion) {
+      lastBaselineVersion = nextBaseline;
+      freshLiveOwner.set(false);
+      stopPacerRaf();
+      pacer.reset(text);
+      if (text !== untracked(pacedText)) pacedText.set(text);
+      if (untracked(catchingUp)) catchingUp.set(false);
+      return;
+    }
+    if (isStreaming) ownerWasLive = true;
+
+    const animAllowed = canAnimateStream();
+    const mustSnap = !animAllowed || isAbnormalEnd;
+
+    const now = Date.now();
+    const updated = pacer.setTarget(text, now);
+
+    if (mustSnap) {
+      stopPacerRaf();
+      applyPacerStep(pacer.snap());
+      return;
+    }
+
+    if (isStreaming) {
+      applyPacerStep(updated);
+      if (updated.active) ensurePacerRaf();
+      else stopPacerRaf();
+      return;
+    }
+
+    // Source streaming ended: allow bounded 160ms catch-up strictly for plain prose (no fenced code/UI blocks).
+    if (pacer.backlog > 0) {
+      if (!pacer.paused && hasMarkdownFence(text)) {
+        stopPacerRaf();
+        applyPacerStep(pacer.snap());
+        return;
+      }
+      const completing = pacer.markCompleting(now);
+      applyPacerStep(completing);
+      if (completing.active) ensurePacerRaf();
+      else stopPacerRaf();
+    } else {
+      stopPacerRaf();
+      applyPacerStep(updated);
+    }
+  });
+
+  const onSelectionStateChange = (sel: { hasSelection: boolean; dragging: boolean }) => {
+    if (sel.dragging === pacer.paused) return;
+    const now = Date.now();
+    pacer.setPaused(sel.dragging, now);
+    if (sel.dragging) {
+      stopPacerRaf();
+    } else if (pacer.backlog > 0) {
+      const streaming = untracked(() => props.streaming === true);
+      const text = untracked(() => props.text);
+      if (!streaming && (pacer.backlog <= 4 || hasMarkdownFence(text) || !untracked(canAnimateStream))) {
+        applyPacerStep(pacer.snap());
+      } else {
+        ensurePacerRaf();
+      }
+    }
+  };
+
+  const consumeBlockEntrance = (stableBlockKey: string) =>
+    props.liveTruncated !== true &&
+    (props.livePresentation?.consumeBlockEntrance(
+      props.id,
+      stableBlockKey,
+      props.streaming === true || untracked(catchingUp),
+    ) ??
+      false);
+
+  const seedOwnerBlocks = (stableBlockKeys: readonly string[]) => {
+    props.livePresentation?.seedOwnerBlocks(props.id, stableBlockKeys);
+  };
+
   return (
-    <View class="group">
+    <View class="group" style={{ transform: [{ translateY: liftY }] }}>
       <Markdown
-        text={props.text}
+        text={pacedText()}
         threadId={props.threadId}
         owner={props.id}
         recordedOnly={props.partialSnapshot === true}
         streaming={props.streaming}
+        presentationStreaming={!props.streaming && catchingUp()}
+        freshLiveOwner={freshLiveOwner()}
+        baselineVersion={props.livePresentation?.baselineVersion()}
+        seedOwnerBlocks={seedOwnerBlocks}
+        onSelectionStateChange={onSelectionStateChange}
+        consumeBlockEntrance={consumeBlockEntrance}
         liveTruncated={props.streaming ? props.liveTruncated : undefined}
         uiActionPort={actionPort()}
         searchQuery={props.searchQuery}
@@ -786,20 +1083,34 @@ export function AssistantRow(props: {
             owner={props.id}
             sourceText={props.text}
             blocks={blocks()}
+            consumeBlockEntrance={(key) =>
+              props.livePresentation?.consumeBlockEntrance(props.id, key, ownerWasLive) ?? false
+            }
           />
         )}
       </If>
-      <If when={!props.streaming}>
-        <If
-          when={props.commentary}
-          else={
-            <If when={props.end} else={<MessageActions text={props.text} align="start" />}>
-              {(turn) => <TurnEnd turn={turn()} reply={props.text} />}
+      {/* Reserve a uniform 36pt (`min-h-9`) action slot for non-commentary replies across streaming -> recorded -> TurnEnd
+          so normal replies never jump 0 -> 28 -> 36pt on finish. Empty while streaming (no hit/a11y targets). */}
+      <If
+        when={props.commentary}
+        else={
+          <View class="min-h-9">
+            <If when={!props.streaming}>
+              <If
+                when={props.end}
+                else={
+                  <View class="pb-2">
+                    <MessageActions text={props.text} align="start" />
+                  </View>
+                }
+              >
+                {(turn) => <TurnEnd turn={turn()} reply={props.text} />}
+              </If>
             </If>
-          }
-        >
-          <If when={props.end}>{(turn) => <TurnEnd turn={turn()} reply={props.text} />}</If>
-        </If>
+          </View>
+        }
+      >
+        <If when={!props.streaming ? props.end : null}>{(turn) => <TurnEnd turn={turn()} reply={props.text} />}</If>
       </If>
     </View>
   );
@@ -820,8 +1131,11 @@ export function ItemRow(props: {
   turn?: Turn;
   /** A user message that joined its turn while it ran, not the one that started it. */
   steered?: boolean;
+  /** True when a running `context_compaction` milestone was superseded by later activity or a steer. */
+  compactionSuperseded?: boolean;
   searchQuery?: string | null;
   searchActive?: boolean;
+  livePresentation?: LivePresentationHooks;
 }) {
   return (
     <View class="group">
@@ -852,6 +1166,7 @@ export function ItemRow(props: {
                 provider={turnProvider(m().threadId, m().turnId)}
                 searchQuery={props.searchQuery}
                 searchActive={props.searchActive}
+                livePresentation={props.livePresentation}
               />
               <If when={props.steeredInto}>
                 {(turn) => (
@@ -900,6 +1215,7 @@ export function ItemRow(props: {
         {(m) => (
           <AssistantRow
             id={m().id}
+            turnId={m().turnId}
             threadId={m().threadId}
             text={m().text}
             blocks={m().blocks}
@@ -908,6 +1224,7 @@ export function ItemRow(props: {
             end={props.end}
             searchQuery={props.searchQuery}
             searchActive={props.searchActive}
+            livePresentation={props.livePresentation}
           />
         )}
       </If>
@@ -917,7 +1234,9 @@ export function ItemRow(props: {
       <If when={asKind(props.item, "tool_call")}>
         {(m) => <ToolCallRow item={m()} liveOutput={props.liveOutput} approval={props.approval} />}
       </If>
-      <If when={asKind(props.item, "context_compaction")}>{(m) => <CompactionRow item={m()} />}</If>
+      <If when={asKind(props.item, "context_compaction")}>
+        {(m) => <CompactionRow item={m()} superseded={props.compactionSuperseded} />}
+      </If>
     </View>
   );
 }

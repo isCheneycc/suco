@@ -34,7 +34,7 @@ export {
   SubmenuRow,
 } from "./Menu.tsx";
 export { ErrorState, Hint } from "./StateView.tsx";
-export { SkillChip } from "./SkillChip.tsx";
+export { SKILL_DESCRIPTION_MAX_LINES, SkillChip } from "./SkillChip.tsx";
 export { RADIUS, SURFACE } from "./surfaces.ts";
 export { Tag, type TagTone } from "./Tag.tsx";
 export { Toggle } from "./Toggle.tsx";

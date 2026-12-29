@@ -10,10 +10,12 @@ import {
   matchesSide,
   draftDestination,
   activeTab,
+  clearWorkbenchReadingPositions,
   closeTab,
   collapse,
   conversationId,
   createWorkbench,
+  invalidateWorkbenchOffsets,
   openTab,
   pinTab,
   pruneWorkbench,
@@ -385,4 +387,89 @@ test("detaching an inspected child from delegations preserves both scroll offset
   const detached = openTab(w, { kind: "child", sourceThreadId: "owner", targetThreadId: "child-1" });
   const childPos = detached.positions.get(detached.activeTabId!);
   assert.deepEqual(childPos, { targetThreadId: "child-1", y: 420, anchorKey: "item:m-5", anchorOffset: 18 });
+});
+
+test("M4/N2/S2: preserves anchor-only reading positions across trim invalidation, savePosition, and child detachment", () => {
+  let w = createWorkbench("owner");
+  w = openTab(w, { kind: "delegations", sourceThreadId: "owner", inspectedChildId: "child-1" });
+  const delTabId = w.activeTabId!;
+  w = savePosition(
+    w,
+    delTabId,
+    "child-1",
+    null,
+    { key: "item:m-9", offset: 22 },
+    { far: true, fresh: true, endMark: { message: "item:m-30", row: "item:m-31" } },
+  );
+  // Anchor-only position (y: null) must be retained instead of deleted.
+  assert.deepEqual(w.positions.get(delTabId), {
+    targetThreadId: "child-1",
+    y: null,
+    anchorKey: "item:m-9",
+    anchorOffset: 22,
+    far: true,
+    fresh: true,
+    endMessage: "item:m-30",
+    endRow: "item:m-31",
+  });
+
+  // Detaching the inspected child transfers anchor-only position + far/fresh/endMark intact.
+  const detached = openTab(w, { kind: "child", sourceThreadId: "owner", targetThreadId: "child-1" });
+  const childTabId = detached.activeTabId!;
+  assert.deepEqual(detached.positions.get(childTabId), {
+    targetThreadId: "child-1",
+    y: null,
+    anchorKey: "item:m-9",
+    anchorOffset: 22,
+    far: true,
+    fresh: true,
+    endMessage: "item:m-30",
+    endRow: "item:m-31",
+  });
+
+  // Deleting occurs only when both y and anchor are invalid/empty.
+  const cleared = savePosition(detached, childTabId, "child-1", null, null);
+  assert.equal(cleared.positions.has(childTabId), false);
+
+  // invalidateWorkbenchOffsets clears pixel y while keeping anchored entries and removing offset-only entries.
+  let multi = createWorkbench("owner");
+  multi = openTab(multi, { kind: "side", sourceThreadId: "owner", targetThreadId: "side-anchored" });
+  const sideTabId = multi.activeTabId!;
+  multi = savePosition(
+    multi,
+    sideTabId,
+    "side-anchored",
+    880,
+    { key: "item:s-4", offset: 12 },
+    { far: true, fresh: false, endMark: { message: "item:s-9", row: "item:s-9" } },
+  );
+  multi = openTab(multi, { kind: "child", sourceThreadId: "owner", targetThreadId: "child-offset-only" });
+  const offsetOnlyTabId = multi.activeTabId!;
+  multi = savePosition(multi, offsetOnlyTabId, "child-offset-only", 640);
+  multi = openTab(multi, { kind: "child", sourceThreadId: "owner", targetThreadId: "child-untouched" });
+  const untouchedTabId = multi.activeTabId!;
+  multi = savePosition(multi, untouchedTabId, "child-untouched", 510, { key: "item:u-2", offset: 6 });
+
+  assert.equal(invalidateWorkbenchOffsets(multi, new Set(["other-thread"])), multi);
+  const invalidated = invalidateWorkbenchOffsets(multi, new Set(["side-anchored", "child-offset-only"]));
+  assert.deepEqual(invalidated.positions.get(sideTabId), {
+    targetThreadId: "side-anchored",
+    y: null,
+    anchorKey: "item:s-4",
+    anchorOffset: 12,
+    far: true,
+    fresh: false,
+    endMessage: "item:s-9",
+    endRow: "item:s-9",
+  });
+  assert.equal(invalidated.positions.has(offsetOnlyTabId), false);
+  assert.deepEqual(invalidated.positions.get(untouchedTabId), multi.positions.get(untouchedTabId));
+  // Repeating invalidation when y is already null is a no-op returning the exact same workbench reference.
+  assert.equal(invalidateWorkbenchOffsets(invalidated, new Set(["side-anchored"])), invalidated);
+
+  // clearWorkbenchReadingPositions drops only the target thread's saved positions.
+  assert.equal(clearWorkbenchReadingPositions(invalidated, "missing"), invalidated);
+  const afterReset = clearWorkbenchReadingPositions(invalidated, "side-anchored");
+  assert.equal(afterReset.positions.has(sideTabId), false);
+  assert.deepEqual(afterReset.positions.get(untouchedTabId), multi.positions.get(untouchedTabId));
 });

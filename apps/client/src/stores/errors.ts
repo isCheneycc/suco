@@ -56,6 +56,7 @@ const FIXED_REASON_KEYS: Readonly<Record<string, string>> = {
   resource_invalid: "errors.reason.resource_invalid",
   session_unavailable: "errors.reason.session_unavailable",
   permission_mode_changed: "errors.reason.permission_mode_changed",
+  permission_mode_unsupported: "errors.reason.permission_mode_unsupported",
   settings_corrupt: "errors.reason.settings_corrupt",
   settings_unsupported_version: "errors.reason.settings_unsupported_version",
   ui_action_already_submitted: "errors.reason.ui_action_already_submitted",
@@ -69,8 +70,13 @@ const FIXED_REASON_KEYS: Readonly<Record<string, string>> = {
 
 /** Parameterized Host reasons with exact 1-to-1 localized sentences; falls back to raw `message` if params are missing. */
 const PARAMETERIZED_REASON_SPECS: Readonly<Record<string, { key: string; required: readonly string[] }>> = {
+  mcp_status_unsupported: { key: "errors.reason.mcp_status_unsupported", required: ["name"] },
+  mcp_login_unsupported: { key: "errors.reason.mcp_login_unsupported", required: ["name"] },
+  mcp_login_pending: { key: "errors.reason.mcp_login_pending", required: ["name"] },
   provider_disabled: { key: "errors.reason.provider_disabled", required: ["name"] },
   provider_updating: { key: "errors.reason.provider_updating", required: ["name"] },
+  provider_rebind_required: { key: "errors.reason.provider_rebind_required", required: ["name"] },
+  provider_runtime_busy: { key: "errors.reason.provider_runtime_busy", required: ["name"] },
   provider_update_in_progress: { key: "errors.reason.provider_update_in_progress", required: ["name"] },
   provider_update_not_installed: { key: "errors.reason.provider_update_not_installed", required: ["name"] },
   provider_update_unsupported_install: { key: "errors.reason.provider_update_unsupported_install", required: ["name"] },
@@ -175,8 +181,11 @@ export function describeError(error: unknown): string {
  */
 export function formatTurnError(error: string | null | undefined, provider?: ProviderId | null): string | null {
   if (!error) return null;
-  if (provider !== undefined && provider !== null && provider !== "antigravity") return error;
   const parsed = parseHostTurnError(error);
+  if (parsed?.code === HOST_TURN_ERROR_CODES.mcpLoginPending) {
+    return tr("errors.reason.mcp_login_pending", { name: parsed.detail });
+  }
+  if (provider !== undefined && provider !== null && provider !== "antigravity") return error;
   if (parsed?.code === HOST_TURN_ERROR_CODES.antigravityAuthExpired) {
     return parsed.detail
       ? tr("message.antigravityAuthExpiredWithDetail", { detail: parsed.detail })

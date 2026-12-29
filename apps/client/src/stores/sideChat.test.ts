@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Item, PermissionMode, Task, Thread } from "@suco/protocol";
+import type { Item, PermissionMode, ProviderSnapshot, Task, Thread } from "@suco/protocol";
 import { withFallbackLocale } from "./i18n.ts";
 import {
+  activeSideChatOf,
   bringBackText,
   createPromoteTransferDeduper,
   latestReply,
@@ -11,9 +12,11 @@ import {
   parseSideCommand,
   planComposerDraftTransfer,
   reconcilePromotedDrafts,
+  resolveOwnerSideChatAvailability,
   resolvePromoteDraftConflictAction,
   resolveReopenSide,
   resolveSideTarget,
+  resolveWorkbenchSideChatAction,
   sideAutoSendPlan,
   sidePostConfirmDecision,
 } from "./sideChat.ts";
@@ -274,6 +277,119 @@ test("P2-02: resolveReopenSide only reuses lastSide when both side chat and owne
   assert.deepEqual(resolveReopenSide(null, threads, "main-a"), {
     kind: "open_main",
     ownerThreadId: "main-a",
+  });
+});
+
+function sideProviderSnapshot(provider: string, permissionModes: PermissionMode[]): ProviderSnapshot {
+  return {
+    provider,
+    displayName: provider === "grok" ? "Grok Build" : "Codex",
+    setup: null,
+    status: { state: "checking" },
+    models: null,
+    commands: null,
+    plugins: null,
+    discoveryError: null,
+    quota: null,
+    capabilities: {
+      steer: false,
+      permissionModes,
+      contextBreakdown: false,
+      promptSuggestions: false,
+      ultracode: false,
+      directGoalClear: false,
+      accent: "foreground",
+      mcpStatus: true,
+    },
+    updatedAt: 1,
+  };
+}
+
+test("S4: shared side-chat availability reopens an existing main side chat even without lastSide after switching main to Grok", () => {
+  const snapshots = [
+    sideProviderSnapshot("codex", ["plan", "ask", "auto", "review", "full"]),
+    sideProviderSnapshot("grok", ["full"]),
+  ];
+
+  const mainGrok: Thread = testThread("main-grok", {
+    title: "Main",
+    origin: "user",
+    model: { provider: "grok", model: "grok-4", effort: null, speed: null, ultracode: false },
+  });
+  const existingCodexSide: Thread = testThread("side-codex", {
+    title: "",
+    parentThreadId: "main-grok",
+    origin: "side",
+    permissionMode: "plan",
+    model: { provider: "codex", model: "gpt-6.2-sol", effort: null, speed: null, ultracode: false },
+  });
+  const childB: Thread = testThread("child-b", { title: "Child", parentThreadId: "main-grok", origin: "delegation" });
+  const childSide: Thread = testThread("side-child", { title: "", parentThreadId: "child-b", origin: "side" });
+  const lastChildSide = { kind: "side" as const, sourceThreadId: "child-b", targetThreadId: "side-child" };
+
+  const threadsWithExisting = new Map<string, Thread>([
+    [mainGrok.id, mainGrok],
+    [existingCodexSide.id, existingCodexSide],
+    [childB.id, childB],
+    [childSide.id, childSide],
+  ]);
+
+  assert.equal(activeSideChatOf(threadsWithExisting, mainGrok.id), existingCodexSide);
+
+  // Without lastSide, main switched to Grok still reopens its existing Codex side chat.
+  assert.deepEqual(resolveOwnerSideChatAvailability(mainGrok, threadsWithExisting, snapshots), {
+    kind: "reopen",
+    sideThread: existingCodexSide,
+  });
+  assert.deepEqual(resolveWorkbenchSideChatAction(null, threadsWithExisting, mainGrok, snapshots), {
+    kind: "open_main",
+    availability: { kind: "reopen", sideThread: existingCodexSide },
+  });
+
+  // Valid lastSide on a delegated child still reopens that child's side chat directly.
+  assert.deepEqual(resolveWorkbenchSideChatAction(lastChildSide, threadsWithExisting, mainGrok, snapshots), {
+    kind: "reopen_last",
+    tab: lastChildSide,
+    isMain: false,
+  });
+
+  // Stale lastSide (child archived) falls back to main's existing Codex side chat instead of disabling.
+  const staleThreads = new Map(threadsWithExisting);
+  staleThreads.set("child-b", { ...childB, archivedAt: 100 });
+  assert.deepEqual(resolveWorkbenchSideChatAction(lastChildSide, staleThreads, mainGrok, snapshots), {
+    kind: "open_main",
+    availability: { kind: "reopen", sideThread: existingCodexSide },
+  });
+
+  // No active side chat (or archived side chat) on Grok main -> unavailable (provider_unsupported).
+  const noSideThreads = new Map<string, Thread>([
+    [mainGrok.id, mainGrok],
+    [existingCodexSide.id, { ...existingCodexSide, archivedAt: 200 }],
+  ]);
+  assert.deepEqual(resolveWorkbenchSideChatAction(null, noSideThreads, mainGrok, snapshots), {
+    kind: "open_main",
+    availability: { kind: "unavailable", reason: "provider_unsupported" },
+  });
+
+  // Archived main thread -> unavailable (archived), not provider_unsupported.
+  const archivedMain: Thread = { ...mainGrok, archivedAt: 300 };
+  assert.deepEqual(
+    resolveWorkbenchSideChatAction(null, new Map([[archivedMain.id, archivedMain]]), archivedMain, snapshots),
+    {
+      kind: "open_main",
+      availability: { kind: "unavailable", reason: "archived" },
+    },
+  );
+
+  // Codex main with no side chat -> can create new side chat.
+  const mainCodex: Thread = testThread("main-codex", {
+    title: "Main",
+    origin: "user",
+    model: { provider: "codex", model: "gpt-6.2-sol", effort: null, speed: null, ultracode: false },
+  });
+  assert.deepEqual(resolveWorkbenchSideChatAction(null, new Map([[mainCodex.id, mainCodex]]), mainCodex, snapshots), {
+    kind: "open_main",
+    availability: { kind: "create" },
   });
 });
 

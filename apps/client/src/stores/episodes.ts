@@ -29,9 +29,21 @@ import {
   type ToolOutcome,
   toolRunning,
 } from "./conversation.ts";
-import { matchesPendingApprovalTool, mergeGenericCommandSteps, projectLiveEpisodeActivity } from "./liveActivity.ts";
-import { compactionLabel, isNativeAgentTool, type ToolLabelOptions } from "./toolDisplay.ts";
+import {
+  type LiveActivityInputStep,
+  matchesPendingApprovalTool,
+  mergeGenericCommandSteps,
+  projectLiveEpisodeActivity,
+} from "./liveActivity.ts";
+import { isNativeAgentTool, type ToolLabelOptions } from "./toolDisplay.ts";
 import { callStatus, groupTools, toolCallCounts, toolsOutcome, toolsSummary } from "./toolGroups.ts";
+import {
+  analyzeTurnSemantics,
+  isAbnormalTurnEnd,
+  isMaintenanceRow,
+  isTurnActive,
+  type TurnSemantics,
+} from "./turnSemantics.ts";
 import { tr, trPlural } from "./i18n.ts";
 
 export { liveReasoningLabel, reasoningPreview };
@@ -125,6 +137,8 @@ interface RawEpisode {
   episodeId: string;
   waveId: string | null;
   partialStart: boolean;
+  /** Whether this paginated partial episode may adopt active delegations whose launch row sits on an unloaded page. */
+  canAdoptUnloadedTasks: boolean;
   startedByWake: boolean;
   wakeTaskId: string | null;
   /** For steered episodes sharing a turn: start wall-clock timing at the steered message's timestamp. */
@@ -152,6 +166,8 @@ interface EpisodeContext {
   lastTurnEpisode: ReadonlyMap<string, number>;
   /** Single assigned episode index for each unloaded `partialStart` active task (prevents duplicate `active:` rows). */
   partialTaskOwner: ReadonlyMap<string, number>;
+  /** Shared per-turn semantic analysis (reply dispositions, maintenance supersession, active expectations). */
+  semantics: TurnSemantics;
   /** Optional display label formatter hooks (e.g. model display names). */
   labelOptions?: ToolLabelOptions;
 }
@@ -284,12 +300,38 @@ function wakeBelongsToEpisode(ep: RawEpisode | null, taskId: string, tasksById: 
   return ep.seenWaveIds.has(task.waveId);
 }
 
-function isTurnActive(turn: Turn): boolean {
-  return turn.status === "pending" || turn.status === "running";
+function isSubstantiveWorkRow(row: ConversationRow): boolean {
+  return row.kind !== "turnEnd" && !isMaintenanceRow(row);
 }
 
-function isSubstantiveWorkRow(row: ConversationRow): boolean {
-  return row.kind !== "turnEnd";
+function decorateMaintenanceRow(row: ConversationRow, semantics: TurnSemantics): ConversationRow {
+  if (isMaintenanceRow(row) && row.item.status === "running" && semantics.supersededMaintenanceIds.has(row.item.id)) {
+    return { ...row, compactionSuperseded: true };
+  }
+  return row;
+}
+
+type TailIndicator = { kind: "none" } | { kind: "working" } | { kind: "waiting"; count: number };
+
+function resolveEpisodeTailIndicator(params: {
+  ownedActiveExpectsContinue: boolean;
+  frontierHeldByVisible: boolean;
+  hasPending: boolean;
+  runningTaskCount: number;
+  pendingTaskCount: number;
+  hasTrailingLive: boolean;
+}): TailIndicator {
+  // Active maintenance milestone or live Computer Use surface holds the frontier until it finishes.
+  if (params.frontierHeldByVisible) {
+    return { kind: "none" };
+  }
+  if (params.hasTrailingLive || params.hasPending) {
+    return params.runningTaskCount > 0 ? { kind: "waiting", count: params.runningTaskCount } : { kind: "none" };
+  }
+  if (params.ownedActiveExpectsContinue) return { kind: "working" };
+  if (params.runningTaskCount > 0) return { kind: "waiting", count: params.runningTaskCount };
+  if (params.pendingTaskCount > 0) return { kind: "waiting", count: params.pendingTaskCount };
+  return { kind: "none" };
 }
 
 function collectEpisodeTurns(ep: RawEpisode, state: ConversationState): Turn[] {
@@ -338,6 +380,8 @@ interface WorkChunk {
   /** Opening work uses the episode id. Later segments are anchored to a delegation wave or progress message. */
   precedingAnchor: string | null;
   steps: EpisodeStep[];
+  /** Chronological live-preview input mirroring `steps` plus `external_boundary` markers for `outsideAfter` resource tools. */
+  activityTimeline: LiveActivityInputStep[];
   allCalls: ToolRow[];
   images: ResourceRef[];
   innerKeys: string[];
@@ -378,19 +422,22 @@ type TimelinePiece =
       row: ConversationRow;
       stableId: string;
       turnIds: Set<string>;
+      /** Delivered or preserved reply kept outside work folds (never splits mid-turn duration unless work follows). */
+      isReply?: boolean;
     };
 
 /**
  * Computes wall-clock duration for a single work segment in a delegation-segmented episode by summing each
  * contributing turn's active interval clipped at adjacent delegation wave boundaries. Never includes idle wait
  * gaps or delegation execution time, and returns `undefined` (falling back to `summarizeEpisode`) whenever a
- * required boundary cannot be cleanly determined.
+ * required boundary cannot be cleanly determined or when an unclipped turn ends with PostTurn maintenance.
  */
 function computeChunkDurationMs(
   ep: RawEpisode,
   pieces: readonly TimelinePiece[],
   chunkIdx: number,
   state: ConversationState,
+  trailingMaintenanceTurnIds?: ReadonlySet<string>,
 ): number | undefined {
   const chunk = pieces[chunkIdx];
   if (!chunk || chunk.kind !== "work" || chunk.turnIds.size === 0) return undefined;
@@ -453,7 +500,7 @@ function computeChunkDurationMs(
     let hasWorkAfter = false;
     for (let i = chunkIdx + 1; i < pieces.length; i++) {
       const p = pieces[i]!;
-      if (p.kind !== "wave" && p.turnIds.has(t.id)) {
+      if (p.kind !== "wave" && !(p.kind === "visible" && p.isReply) && p.turnIds.has(t.id)) {
         hasWorkAfter = true;
         break;
       }
@@ -471,12 +518,13 @@ function computeChunkDurationMs(
       const bound = nextWave.startBoundaryAt;
       if (bound !== null && Number.isFinite(bound) && bound >= start && (tEnd === null || bound <= tEnd)) {
         end = bound;
-      } else if (tEnd !== null && tEnd >= start) {
+      } else if (!trailingMaintenanceTurnIds?.has(t.id) && tEnd !== null && tEnd >= start) {
         end = tEnd;
       } else {
         return undefined;
       }
     } else {
+      if (trailingMaintenanceTurnIds?.has(t.id)) return undefined;
       if (tEnd === null || tEnd < start) return undefined;
       end = tEnd;
     }
@@ -518,6 +566,7 @@ function makeWorkChunk(precedingAnchor: string | null): WorkChunk {
     kind: "work",
     precedingAnchor,
     steps: [],
+    activityTimeline: [],
     allCalls: [],
     images: [],
     innerKeys: [],
@@ -526,6 +575,11 @@ function makeWorkChunk(precedingAnchor: string | null): WorkChunk {
     hasStreamingCommentary: false,
     turnIds: new Set(),
   };
+}
+
+function pushWorkStep(chunk: WorkChunk, step: EpisodeStep): void {
+  chunk.steps.push(step);
+  chunk.activityTimeline.push(step);
 }
 
 function isCleanDelegationApproval(record: RuntimeRequestRecord): boolean {
@@ -666,7 +720,6 @@ function isSilentDelegationNoise(
 function summarizeEpisode(steps: readonly EpisodeStep[]): string {
   const tools: ToolCall[] = [];
   let hasAnyTool = false;
-  let lastCompaction: Extract<Item, { kind: "context_compaction" }> | null = null;
   const collectTool = (step: Extract<EpisodeStep, { kind: "tool" }>) => {
     hasAnyTool = true;
     const row: ToolRow = {
@@ -684,14 +737,11 @@ function summarizeEpisode(steps: readonly EpisodeStep[]): string {
       collectTool(step);
     } else if (step.kind === "command_group") {
       for (const inner of step.items) collectTool(inner);
-    } else if (step.kind === "compaction") {
-      lastCompaction = step.item;
     }
   }
   const summary = toolsSummary(tools);
   if (summary !== "") return summary;
   if (hasAnyTool) return tr("tools.activity.tool");
-  if (lastCompaction) return compactionLabel(lastCompaction.status);
   return tr("conversation.reasoningProcess");
 }
 
@@ -708,10 +758,6 @@ function makeChecklistSnapshotRow(turn: Turn): Extract<ConversationRow, { kind: 
   };
 }
 
-function isAbnormalTurnEnd(turn: Turn): boolean {
-  return turn.status === "failed" || turn.status === "interrupted" || turn.undoneAt !== null;
-}
-
 function hasRowAbnormalEnd(row: ConversationRow): boolean {
   return (
     (row.kind === "turnEnd" && isAbnormalTurnEnd(row.turn)) ||
@@ -720,7 +766,7 @@ function hasRowAbnormalEnd(row: ConversationRow): boolean {
 }
 
 function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[]): void {
-  const { state, tasks, pending, epIndex, lastOwner, lastTurnEpisode } = ctx;
+  const { state, tasks, pending, epIndex, lastOwner, lastTurnEpisode, semantics } = ctx;
   const epTurns = collectEpisodeTurns(ep, state);
   const ownedTurns = epTurns.filter((t) => lastTurnEpisode.get(t.id) === epIndex);
   const endedChecklistTurns = ownedTurns.filter(
@@ -754,7 +800,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     if (ep.taskIds.has(t.id)) return true;
     if (ep.waveId !== null && t.waveId === ep.waveId) return true;
     if (ep.seenWaveIds.has(t.waveId)) return true;
-    if (ep.partialStart && state.hasMore && state.oldestOrdinal !== null && t.ordinal < state.oldestOrdinal) {
+    if (ep.canAdoptUnloadedTasks && state.hasMore && state.oldestOrdinal !== null && t.ordinal < state.oldestOrdinal) {
       return ctx.partialTaskOwner.get(t.id) === epIndex;
     }
     return false;
@@ -789,13 +835,22 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   const hasActiveTurn = epTurns.some(isTurnActive);
   const hasOwnedActiveTurn = ownedTurns.some(isTurnActive);
   const hasActivelyRunningTurn = ownedTurns.some((t) => isTurnActive(t) && t.interruptRequestedAt === null);
+  const ownedActiveSemantics = ownedTurns
+    .filter(isTurnActive)
+    .map((t) => semantics.activeTurns.get(t.id))
+    .filter((s): s is NonNullable<typeof s> => s !== undefined);
+  const ownedActiveExpectsContinue = ownedActiveSemantics.some(
+    (s) => s.expectation === "continue" && !s.hasActiveMaintenance,
+  );
+  const ownedHasActiveMaintenance = ownedActiveSemantics.some((s) => s.hasActiveMaintenance);
   // Never fold away an episode if ANY turn inside it failed or was interrupted (preserves original turn errors).
   const hasAbnormalTurn = epTurns.some((t) => t.status === "failed" || t.status === "interrupted");
 
   if (ep.body.length === 0) {
-    if (!hasAbnormalTurn && !hasPending && (hasActivelyRunningTurn || runningTaskCount > 0)) {
+    if (!hasAbnormalTurn && !hasPending && (ownedActiveExpectsContinue || runningTaskCount > 0)) {
       const liveActivity = projectLiveEpisodeActivity([], {
         hasActivelyRunningTurn,
+        allowIdleWorking: ownedActiveExpectsContinue,
         runningTaskCount,
         pendingTaskCount,
         hasStreamingReply: false,
@@ -847,16 +902,19 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     return;
   }
 
-  // Locate the final assistant reply at the tail (ignoring trailing turnEnd rows).
+  // Locate the final assistant reply at the tail, treating trailing `turnEnd` and maintenance rows as transparent.
   let tailIdx = ep.body.length - 1;
-  while (tailIdx >= 0 && ep.body[tailIdx]!.kind === "turnEnd") tailIdx--;
+  while (tailIdx >= 0 && (ep.body[tailIdx]!.kind === "turnEnd" || isMaintenanceRow(ep.body[tailIdx]!))) tailIdx--;
   const tail = tailIdx >= 0 ? ep.body[tailIdx]! : null;
+  const tailDisposition =
+    tail && tail.kind === "item" && tail.item.kind === "assistant_message"
+      ? semantics.assistantDisposition.get(tail.item.id)
+      : undefined;
   const finalReplyIdx =
     tail &&
     tail.kind === "item" &&
     tail.item.kind === "assistant_message" &&
-    tail.item.phase !== "commentary" &&
-    hasSubstantiveAssistantContent(tail.item)
+    (tailDisposition === "delivered" || (ep.endOverride !== null && tailDisposition === "preserved"))
       ? tailIdx
       : -1;
 
@@ -865,11 +923,10 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     (r) => r.kind === "item" && r.item.kind === "tool_call" && toolRunning(r.item, r.approval),
   );
   const hasRunningCompaction = ep.body.some(
-    (r) => r.kind === "item" && r.item.kind === "context_compaction" && r.item.status === "running",
+    (r) => isMaintenanceRow(r) && r.item.status === "running" && !semantics.supersededMaintenanceIds.has(r.item.id),
   );
   const isCompactionOnlyBody =
-    ep.body.some((r) => r.kind === "item" && r.item.kind === "context_compaction") &&
-    ep.body.every((r) => r.kind === "turnEnd" || (r.kind === "item" && r.item.kind === "context_compaction"));
+    ep.body.some(isMaintenanceRow) && ep.body.every((r) => r.kind === "turnEnd" || isMaintenanceRow(r));
 
   const tailAssistantIdx =
     tail &&
@@ -909,7 +966,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
 
   const endedIdle =
     (!hasActiveTurn || steeredDelegatedEnded) && !hasLive && !hasRunningTool && !hasRunningCompaction && !hasPending;
-  const endedSplitIdx = tailAssistantIdx >= 0 ? tailAssistantIdx : tailIdx + 1;
+  const endedSplitIdx = tailAssistantIdx >= 0 ? tailAssistantIdx : tailIdx >= 0 ? tailIdx + 1 : 0;
   // Fold work steps of an ended abnormal (`interrupted`/`failed`) episode or a silent tool-only completed episode
   // into a bounded single-level `EpisodeRow` (instead of falling back to legacy `ToolGroup` + loose reasoning),
   // while keeping terminal replies, standalone compaction-only turns, commentary (when no trailing reply exists),
@@ -1020,10 +1077,16 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     flatPos = 0;
     for (let i = 0; i < ep.body.length; i++) {
       const row = ep.body[i]!;
+      if (isMaintenanceRow(row)) {
+        out.push(decorateMaintenanceRow(row, semantics));
+        const tid = row.item.turnId;
+        if (!hasTurnEndRow.has(tid) && lastNonEndIndexByTurn.get(tid) === i) emitSnapshot(tid);
+        continue;
+      }
       const hasLaterWork = ep.body.slice(i + 1).some(isSubstantiveWorkRow);
       if (row.kind === "item" && row.item.kind === "assistant_message") {
-        const isCommentary =
-          row.item.phase === "commentary" || (i !== finalReplyIdx && (finalReplyIdx >= 0 || hasLaterWork));
+        const disp = semantics.assistantDisposition.get(row.item.id) ?? "progress";
+        const isCommentary = disp === "progress";
         if (isCommentary) {
           const keepEnd = row.end !== undefined && isAbnormalTurnEnd(row.end);
           out.push({
@@ -1138,12 +1201,19 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     if (turnId !== null) turnLastPieceIdx.set(turnId, pieces.length - 1);
   };
 
+  const turnHasPiece = (turnId: string): boolean => pieces.some((p) => p.turnIds.has(turnId));
+
   const recordSilentTurn = (turnId: string | null) => {
     if (turnId === null) return;
     noteTurnPiece(turnId);
     const last = pieces.at(-1);
-    if (last?.kind === "work") last.turnIds.add(turnId);
-    else pendingSilentTurns.add(turnId);
+    // A turn that already owns an earlier piece (work, wave, visible reply/activity) must not re-enter
+    // `pendingSilentTurns` or attach onto a later turn's work chunk after a boundary (`M1`).
+    if (last?.kind === "work") {
+      if (last.turnIds.has(turnId) || !turnHasPiece(turnId)) last.turnIds.add(turnId);
+    } else if (!turnHasPiece(turnId)) {
+      pendingSilentTurns.add(turnId);
+    }
   };
 
   const ensureWorkChunk = (progressKey?: string): WorkChunk => {
@@ -1273,11 +1343,12 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     // While live, completed tools with screenshots stay directly visible outside the single-line activity bar.
     if (!collapsed && !toolRunning(toolRow.item, toolRow.approval) && toolRow.item.resources?.length) {
       chunk.outsideAfter.push(toolRow);
+      chunk.activityTimeline.push({ kind: "external_boundary", key: toolRow.key });
       return;
     }
     chunk.allCalls.push(toolRow);
     if (collapsed && toolRow.item.resources?.length) chunk.images.push(...toolRow.item.resources);
-    chunk.steps.push({
+    pushWorkStep(chunk, {
       kind: "tool",
       key: toolRow.key,
       item: toolRow.item,
@@ -1292,6 +1363,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     if (row.kind === "activity" || (row.kind === "item" && row.standalone)) {
       const tid = row.kind === "activity" ? row.turnId : row.item.turnId;
       noteTurn(tid);
+      pendingSilentTurns.clear();
       pieces.push({ kind: "visible", row, stableId: "visible:" + row.key, turnIds: new Set([tid]) });
       noteTurnPiece(tid);
       continue;
@@ -1299,6 +1371,16 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     switch (row.kind) {
       case "turnEnd":
         noteTurn(row.turn.id);
+        pendingSilentTurns.delete(row.turn.id);
+        if (isAbnormalTurnEnd(row.turn)) {
+          pendingSilentTurns.clear();
+          pieces.push({
+            kind: "visible",
+            row,
+            stableId: "visible:" + row.key,
+            turnIds: new Set([row.turn.id]),
+          });
+        }
         noteTurnPiece(row.turn.id);
         // Benign intermediate turnEnds are superseded by the episode's live indicator or final reply TurnEnd.
         continue;
@@ -1308,7 +1390,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         chunk.turnIds.add(row.live.turnId);
         noteTurnPiece(row.live.turnId);
         if (row.live.kind === "reasoning") {
-          chunk.steps.push({ kind: "live_reasoning", key: row.key, live: row.live });
+          pushWorkStep(chunk, { kind: "live_reasoning", key: row.key, live: row.live });
           chunk.innerKeys.push(row.key);
         } else if (row.live.kind === "assistant_message") {
           // While working, process commentary streams visibly above the live activity line; folds once settled.
@@ -1329,21 +1411,49 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           const chunk = ensureWorkChunk();
           chunk.turnIds.add(item.turnId);
           noteTurnPiece(item.turnId);
-          chunk.steps.push({ kind: "wake", key: row.key, item });
+          pushWorkStep(chunk, { kind: "wake", key: row.key, item });
           chunk.innerKeys.push(row.key);
           continue;
         }
         if (item.kind === "assistant_message") {
+          const disp = semantics.assistantDisposition.get(item.id) ?? "progress";
+          if (disp === "delivered" || disp === "preserved") {
+            pendingSilentTurns.clear();
+            pieces.push({
+              kind: "visible",
+              row,
+              stableId: "visible:" + row.key,
+              turnIds: new Set([item.turnId]),
+              isReply: true,
+            });
+            noteTurnPiece(item.turnId);
+            continue;
+          }
           const chunk = ensureWorkChunk(row.key);
           chunk.turnIds.add(item.turnId);
           noteTurnPiece(item.turnId);
           if (settled || (foldedEnded && tailAssistantIdx >= 0)) {
-            chunk.steps.push({ kind: "commentary", key: row.key, item });
+            pushWorkStep(chunk, { kind: "commentary", key: row.key, item });
             chunk.innerKeys.push(row.key);
+            if (row.end && isAbnormalTurnEnd(row.end)) {
+              pendingSilentTurns.clear();
+              pieces.push({
+                kind: "visible",
+                row: { kind: "turnEnd", key: `end:${row.end.id}`, turn: row.end },
+                stableId: `visible:end:${row.end.id}`,
+                turnIds: new Set([row.end.id]),
+              });
+              noteTurnPiece(row.end.id);
+            }
           } else {
             // While working, or when an abnormal turn stopped without a trailing reply, keep recorded commentary
-            // visible above its work section so text the user may have stopped on never disappears into the fold.
-            chunk.outsideBefore.push({ ...row, commentary: true, end: undefined });
+            // visible above its work section so text the user may have stopped on never disappears into the fold,
+            // preserving any inline abnormal/undone TurnEnd notice.
+            chunk.outsideBefore.push({
+              ...row,
+              commentary: true,
+              end: row.end && isAbnormalTurnEnd(row.end) ? row.end : undefined,
+            });
           }
           continue;
         }
@@ -1351,7 +1461,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           const chunk = ensureWorkChunk();
           chunk.turnIds.add(item.turnId);
           noteTurnPiece(item.turnId);
-          chunk.steps.push({ kind: "reasoning", key: row.key, item });
+          pushWorkStep(chunk, { kind: "reasoning", key: row.key, item });
           chunk.innerKeys.push(row.key);
           continue;
         }
@@ -1359,12 +1469,15 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           handleToolRow(row as ToolRow);
           continue;
         }
-        if (item.kind === "context_compaction") {
-          const chunk = ensureWorkChunk();
-          chunk.turnIds.add(item.turnId);
+        if (isMaintenanceRow(row)) {
+          pendingSilentTurns.clear();
+          pieces.push({
+            kind: "visible",
+            row: decorateMaintenanceRow(row, semantics),
+            stableId: "visible:" + row.key,
+            turnIds: new Set([item.turnId]),
+          });
           noteTurnPiece(item.turnId);
-          chunk.steps.push({ kind: "compaction", key: row.key, item });
-          chunk.innerKeys.push(row.key);
           continue;
         }
         continue;
@@ -1377,7 +1490,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
             const chunk = ensureWorkChunk();
             chunk.turnIds.add(inner.item.turnId);
             noteTurnPiece(inner.item.turnId);
-            chunk.steps.push({ kind: "reasoning", key: inner.key, item: inner.item });
+            pushWorkStep(chunk, { kind: "reasoning", key: inner.key, item: inner.item });
             chunk.innerKeys.push(inner.key);
           } else if (inner.item.kind === "tool_call") {
             handleToolRow(inner as ToolRow);
@@ -1422,7 +1535,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           chunk.outsideBefore.push(row);
           continue;
         }
-        chunk.steps.push({ kind: "request", key: row.key, request: row.request });
+        pushWorkStep(chunk, { kind: "request", key: row.key, request: row.request });
         chunk.innerKeys.push(row.key);
         continue;
       }
@@ -1431,7 +1544,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         const chunk = ensureWorkChunk();
         chunk.turnIds.add(row.turn.id);
         noteTurnPiece(row.turn.id);
-        chunk.steps.push({
+        pushWorkStep(chunk, {
           kind: "switch",
           key: row.key,
           turn: row.turn,
@@ -1446,6 +1559,20 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     }
   }
 
+  const trailingMaintenanceTurnIds = new Set<string>();
+  const seenReplyTurnIds = new Set<string>();
+  for (const piece of pieces) {
+    if (piece.kind !== "visible") continue;
+    if (piece.isReply) {
+      for (const tid of piece.turnIds) seenReplyTurnIds.add(tid);
+    } else if (isMaintenanceRow(piece.row) && seenReplyTurnIds.has(piece.row.item.turnId)) {
+      trailingMaintenanceTurnIds.add(piece.row.item.turnId);
+    }
+  }
+  for (const row of trailingRows) {
+    if (isMaintenanceRow(row)) trailingMaintenanceTurnIds.add(row.item.turnId);
+  }
+
   // Record trailing turn positions (e.g. final reply in a silent wake turn) so existing trailing work chunks
   // include that turn's active time and checklists stay in their chronological post-wave slot (`M4`).
   for (const row of trailingRows) {
@@ -1458,10 +1585,35 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     }
   }
 
-  // Fast path for one work span, including settled episodes without delegations.
+  const hasTrailingReply = trailingRows.some(
+    (r) => r.kind === "live" || (r.kind === "item" && r.item.kind === "assistant_message"),
+  );
+  const hasTrailingLive = trailingRows.some((r) => r.kind === "live");
+  const hasTrailingActiveMaintenance = trailingRows.some(
+    (r) => isMaintenanceRow(r) && r.item.status === "running" && !semantics.supersededMaintenanceIds.has(r.item.id),
+  );
+  const lastPieceBeforeTail = pieces.at(-1);
+  const lastPieceHoldsLiveFrontier =
+    lastPieceBeforeTail?.kind === "visible" &&
+    ((lastPieceBeforeTail.row.kind === "activity" && lastPieceBeforeTail.row.live) ||
+      (isMaintenanceRow(lastPieceBeforeTail.row) &&
+        lastPieceBeforeTail.row.item.status === "running" &&
+        lastPieceBeforeTail.row.compactionSuperseded !== true));
+  const frontierHeldByVisible = ownedHasActiveMaintenance || hasTrailingActiveMaintenance || lastPieceHoldsLiveFrontier;
+  const tailIndicator = resolveEpisodeTailIndicator({
+    ownedActiveExpectsContinue,
+    frontierHeldByVisible,
+    hasPending,
+    runningTaskCount,
+    pendingTaskCount,
+    hasTrailingLive,
+  });
+
+  // Fast path for one work span, including settled episodes without delegations or mid-episode visible milestones.
   if (pieces.length === 0 || (pieces.length === 1 && pieces[0]?.kind === "work")) {
     const single = pieces[0]?.kind === "work" ? pieces[0] : makeWorkChunk(null);
     const outcomes = aggregateOutcomes(single.allCalls);
+    const hasTrailingMaintenance = trailingMaintenanceTurnIds.size > 0;
 
     if (collapsed) {
       if (foldedEnded && single.steps.length === 0) {
@@ -1487,7 +1639,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       if (foldedEnded) {
         for (const row of single.outsideBefore) out.push(row);
         const mergedSteps = mergeGenericCommandSteps(single.steps);
-        const durationMs = computeEpisodeDurationMs(ep, epTurns);
+        const durationMs = hasTrailingMaintenance ? undefined : computeEpisodeDurationMs(ep, epTurns);
         const summary =
           durationMs !== undefined
             ? formatWorkedLabel(durationMs)
@@ -1514,18 +1666,18 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
             out.push({ ...row, commentary: true });
             continue;
           }
-          out.push(row);
+          out.push(decorateMaintenanceRow(row, semantics));
         }
         return;
       }
 
       const settledChecklists = endedChecklistTurns.map((t) => t.checklist!);
       if (single.steps.length === 0 && settledChecklists.length === 0) {
-        for (const row of trailingRows) out.push(row);
+        for (const row of trailingRows) out.push(decorateMaintenanceRow(row, semantics));
         return;
       }
       const mergedSteps = mergeGenericCommandSteps(single.steps);
-      const durationMs = computeEpisodeDurationMs(ep, epTurns);
+      const durationMs = hasTrailingMaintenance ? undefined : computeEpisodeDurationMs(ep, epTurns);
       const baseSummary =
         durationMs !== undefined
           ? formatWorkedLabel(durationMs)
@@ -1552,15 +1704,17 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
             }
           : {}),
       });
-      for (const row of trailingRows) out.push(row);
+      for (const row of trailingRows) out.push(decorateMaintenanceRow(row, semantics));
       return;
     }
 
-    const liveActivity = projectLiveEpisodeActivity(single.steps, {
+    const liveActivity = projectLiveEpisodeActivity(single.activityTimeline, {
       hasActivelyRunningTurn,
+      allowIdleWorking: tailIndicator.kind === "working",
+      allowIdleWaiting: !frontierHeldByVisible,
       runningTaskCount,
       pendingTaskCount,
-      hasStreamingReply: trailingRows.length > 0,
+      hasStreamingReply: hasTrailingReply,
       hasStreamingCommentary: single.hasStreamingCommentary,
       hasPendingRequest: hasPending,
       pendingApprovalTools,
@@ -1587,8 +1741,8 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     }
     for (const row of single.outsideAfter) out.push(row);
     for (const row of trailingRows) {
-      if (row.kind === "turnEnd") continue;
-      out.push(row);
+      if (row.kind === "turnEnd" && !isAbnormalTurnEnd(row.turn)) continue;
+      out.push(decorateMaintenanceRow(row, semantics));
     }
     return;
   }
@@ -1618,6 +1772,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         request,
       }));
       next.steps.unshift(...prependedSteps);
+      next.activityTimeline.unshift(...prependedSteps);
       next.innerKeys.unshift(...piece.settledApprovals.map((request) => request.id));
     } else {
       const countByTask = new Map<string, number>();
@@ -1638,13 +1793,17 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
 
   const embedded = new Set<string>();
   if (collapsed) {
-    for (const row of trailingRows) {
-      if (row.kind !== "item" || row.item.kind !== "assistant_message") continue;
+    const recordEmbedded = (row: ConversationRow) => {
+      if (row.kind !== "item" || row.item.kind !== "assistant_message") return;
       const item = row.item;
       for (const [index, ref] of (item.resources ?? []).entries()) {
         if (item.embeddedAssets?.includes(index)) embedded.add(imageIdentityOf(ref));
       }
+    };
+    for (const piece of pieces) {
+      if (piece.kind === "visible" && piece.isReply) recordEmbedded(piece.row);
     }
+    for (const row of trailingRows) recordEmbedded(row);
   }
   // Collapsed-surface deduplication: prevents repeating identical thumbnails across collapsed work folds,
   // delegation waves, and embedded final-reply images while leaving expanded `ToolCallRow` attachments intact.
@@ -1706,9 +1865,25 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           }
         }
         if (targetIdx < 0) {
-          const anchor = Math.min(turnLastPieceIdx.get(turn.id) ?? pieces.length - 1, pieces.length - 1);
+          // Anchor right before this turn's own terminal boundary (last visible reply, or visible abnormal turnEnd
+          // when no reply piece exists) so a subsequent delegation wave, PostTurn compaction, or abnormal turnEnd
+          // never pushes the turn's checklist past its own reply (`M1`).
+          let scanStart = Math.min(turnLastPieceIdx.get(turn.id) ?? pieces.length - 1, pieces.length - 1);
+          let replyIdx = -1;
+          let endIdx = -1;
+          for (let i = pieces.length - 1; i >= 0; i--) {
+            const p = pieces[i]!;
+            if (p.kind !== "visible" || !p.turnIds.has(turn.id)) continue;
+            if (p.isReply) {
+              replyIdx = i;
+              break;
+            }
+            if (endIdx < 0 && p.row.kind === "turnEnd") endIdx = i;
+          }
+          if (replyIdx >= 0) scanStart = replyIdx - 1;
+          else if (endIdx >= 0) scanStart = endIdx - 1;
           let waveBefore = -1;
-          for (let i = anchor; i >= 0; i--) {
+          for (let i = scanStart; i >= 0; i--) {
             const p = pieces[i]!;
             if (p.kind !== "work") {
               waveBefore = i;
@@ -1737,7 +1912,8 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       if (!slotTurns || slotTurns.length === 0) return;
       const checklists = slotTurns.map((t) => t.checklist!);
       const annotation = episodeChecklistAnnotation(checklists);
-      const durationMs = computeEpisodeDurationMs(ep, slotTurns);
+      const hasSlotTrailingMaintenance = slotTurns.some((t) => trailingMaintenanceTurnIds.has(t.id));
+      const durationMs = hasSlotTrailingMaintenance ? undefined : computeEpisodeDurationMs(ep, slotTurns);
       const summary = durationMs !== undefined ? formatWorkedLabel(durationMs) : (annotation?.suffix ?? "");
       // A silent wake can put a work chunk at this same anchor. Keep the checklist's expansion independent.
       const segId = `checklist-slot:${slotTurns[0]!.id}`;
@@ -1770,7 +1946,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       const chunkChecklists = checklistsByPiece.get(i) ?? [];
       if (piece.steps.length > 0 || chunkChecklists.length > 0) {
         const mergedSteps = mergeGenericCommandSteps(piece.steps);
-        const durationMs = computeChunkDurationMs(ep, pieces, i, state);
+        const durationMs = computeChunkDurationMs(ep, pieces, i, state, trailingMaintenanceTurnIds);
         const baseSummary =
           durationMs !== undefined
             ? formatWorkedLabel(durationMs)
@@ -1810,18 +1986,19 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           out.push({ ...row, commentary: true });
           continue;
         }
-        out.push(row);
+        out.push(decorateMaintenanceRow(row, semantics));
       }
     } else {
-      for (const row of trailingRows) out.push(row);
+      for (const row of trailingRows) out.push(decorateMaintenanceRow(row, semantics));
     }
     return;
   }
 
-  // Active (in-progress) segmented episode: ensure a trailing work frontier exists after the final delegation wave.
-  const lastPiece = pieces.at(-1);
-  if (lastPiece?.kind === "wave" || (lastPiece?.kind === "visible" && lastPiece.row.kind === "item")) {
-    pieces.push(makeWorkChunk(lastPiece.stableId));
+  // Active (in-progress) segmented episode: apply the unified `tailIndicator` both when synthesizing a trailing
+  // empty chunk and when projecting an existing trailing work chunk, so active maintenance vs delegation waiting
+  // priority never depends on whether completed historical tools happen to sit before the reply (`M3`).
+  if (lastPieceBeforeTail && lastPieceBeforeTail.kind !== "work" && tailIndicator.kind !== "none") {
+    pieces.push(makeWorkChunk(lastPieceBeforeTail.stableId));
   }
   const lastIdx = pieces.length - 1;
 
@@ -1832,18 +2009,13 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     if (piece.kind !== "work") continue;
     const isLocalLive =
       piece.hasStreamingCommentary ||
-      piece.steps.some(
-        (s) =>
-          s.kind === "live_reasoning" ||
-          (s.kind === "tool" && toolRunning(s.item, s.approval)) ||
-          (s.kind === "compaction" && s.item.status === "running"),
-      );
+      piece.steps.some((s) => s.kind === "live_reasoning" || (s.kind === "tool" && toolRunning(s.item, s.approval)));
     if (isLocalLive) {
       earlierLive.add(i);
       liveChunkIndices.push(i);
     }
   }
-  liveChunkIndices.push(lastIdx);
+  if (lastIdx >= 0 && pieces[lastIdx]?.kind === "work") liveChunkIndices.push(lastIdx);
 
   // Match pending tool approvals ONCE globally across all live work chunks (`M5`).
   const assignedApprovals = assignPendingApprovalsToChunks(pieces, liveChunkIndices, pendingApprovalTools);
@@ -1857,8 +2029,9 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     const chunkHasPending =
       chunkApprovals.length > 0 ||
       piece.outsideAfter.some((r) => r.kind === "request" && isPendingBlockingRequest(r.request));
-    const liveActivity = projectLiveEpisodeActivity(piece.steps, {
+    const liveActivity = projectLiveEpisodeActivity(piece.activityTimeline, {
       hasActivelyRunningTurn,
+      allowIdleWorking: ownedActiveExpectsContinue,
       runningTaskCount: 0,
       pendingTaskCount: 0,
       hasStreamingReply: false,
@@ -1911,7 +2084,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         const durationMs =
           pieces[i - 1]?.kind === "work" || pieces[i + 1]?.kind === "work"
             ? undefined
-            : computeChunkDurationMs(ep, pieces, i, state);
+            : computeChunkDurationMs(ep, pieces, i, state, trailingMaintenanceTurnIds);
         const summary = durationMs !== undefined ? formatWorkedLabel(durationMs) : summarizeEpisode(mergedSteps);
         out.push({
           kind: "episode",
@@ -1935,11 +2108,13 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         trailingRows.length === 0;
       if (!suppressEmptyTrailing) {
         const trailingApprovals = assignedApprovals.get(i) ?? [];
-        const liveActivity = projectLiveEpisodeActivity(piece.steps, {
+        const liveActivity = projectLiveEpisodeActivity(piece.activityTimeline, {
           hasActivelyRunningTurn,
+          allowIdleWorking: tailIndicator.kind === "working",
+          allowIdleWaiting: !frontierHeldByVisible,
           runningTaskCount,
           pendingTaskCount,
-          hasStreamingReply: trailingRows.length > 0,
+          hasStreamingReply: hasTrailingReply,
           hasStreamingCommentary: piece.hasStreamingCommentary,
           hasPendingRequest: hasPending,
           pendingApprovalTools: trailingApprovals,
@@ -1969,8 +2144,8 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   }
 
   for (const row of trailingRows) {
-    if (row.kind === "turnEnd") continue;
-    out.push(row);
+    if (row.kind === "turnEnd" && !isAbnormalTurnEnd(row.turn)) continue;
+    out.push(decorateMaintenanceRow(row, semantics));
   }
 }
 
@@ -1980,15 +2155,18 @@ function startEpisode(
   turnId: string | null,
   opts: {
     partialStart?: boolean;
+    canAdoptUnloadedTasks?: boolean;
     startedByWake?: boolean;
     wakeTaskId?: string | null;
     startOverride?: TurnTimeBound | null;
   } = {},
 ): RawEpisode {
+  const partialStart = opts.partialStart === true;
   return {
     episodeId,
     waveId,
-    partialStart: opts.partialStart === true,
+    partialStart,
+    canAdoptUnloadedTasks: opts.canAdoptUnloadedTasks ?? partialStart,
     startedByWake: opts.startedByWake === true,
     wakeTaskId: opts.wakeTaskId ?? null,
     startOverride: opts.startOverride ?? null,
@@ -2015,6 +2193,17 @@ function startEpisode(
 export interface FoldEpisodesOptions {
   /** Optional label options forwarded to tool display formatters (e.g. model display names). */
   labelOptions?: ToolLabelOptions;
+  /** Precomputed per-turn semantic analysis (`buildRows`); computed automatically for direct callers when omitted. */
+  semantics?: TurnSemantics;
+}
+
+export interface FoldEpisodesResult {
+  readonly rows: ConversationRow[];
+  /**
+   * Active turn that still needs the fallback `thinking` tail row because neither its owning episode nor any
+   * emitted live activity / maintenance milestone already expresses its active frontier.
+   */
+  readonly needsThinkingTurn: Turn | null;
 }
 
 export function foldEpisodes(
@@ -2024,6 +2213,17 @@ export function foldEpisodes(
   pending: readonly RuntimeRequestRecord[],
   options: FoldEpisodesOptions = {},
 ): ConversationRow[] {
+  return foldEpisodesWithMeta(rows, state, tasks, pending, options).rows;
+}
+
+export function foldEpisodesWithMeta(
+  rows: readonly ConversationRow[],
+  state: ConversationState,
+  tasks: readonly Task[],
+  pending: readonly RuntimeRequestRecord[],
+  options: FoldEpisodesOptions = {},
+): FoldEpisodesResult {
+  const semantics = options.semantics ?? analyzeTurnSemantics(rows, state, pending);
   const tasksById = new Map(tasks.map((t) => [t.id, t]));
   const segments: Segment[] = [];
   let ep: RawEpisode | null = null;
@@ -2044,17 +2244,23 @@ export function foldEpisodes(
     const row = rows[i]!;
 
     if (row.kind === "divider" || row.kind === "queued" || row.kind === "queueHeld" || row.kind === "thinking") {
-      if (row.kind === "divider") seenRequestStart = true;
+      if (row.kind === "divider" && (ep !== null || !state.hasMore)) seenRequestStart = true;
       commitEp();
       pass(row);
       continue;
     }
 
     if (row.kind === "guest") {
-      seenRequestStart = true;
+      // A guest header at the top of a paginated history slice does not prove the guest turn's opening request
+      // was loaded; mark `partialStart` for duration protection without adopting unrelated unloaded delegations.
+      const partialGuestStart = state.hasMore && !seenRequestStart && ep === null;
+      if (!partialGuestStart) seenRequestStart = true;
       commitEp();
       pass(row);
-      ep = startEpisode(row.key, null, row.turn.id);
+      ep = startEpisode(row.key, null, row.turn.id, {
+        partialStart: partialGuestStart,
+        canAdoptUnloadedTasks: false,
+      });
       continue;
     }
 
@@ -2156,7 +2362,7 @@ export function foldEpisodes(
   for (const seg of segments) {
     if (seg.kind !== "episode") continue;
     const idx = episodeCounter++;
-    if (seg.ep.partialStart) partialEpisodes.push({ idx, ep: seg.ep });
+    if (seg.ep.canAdoptUnloadedTasks) partialEpisodes.push({ idx, ep: seg.ep });
     for (const taskId of seg.ep.taskIds) {
       lastOwner.set(taskId, idx);
       taskTouchCount.set(taskId, (taskTouchCount.get(taskId) ?? 0) + 1);
@@ -2184,14 +2390,17 @@ export function foldEpisodes(
   }
 
   const labelOptions = options.labelOptions;
+  const latestActive = semantics.latestActiveTurn;
+  let latestActiveHandled = false;
   const out: ConversationRow[] = [];
   episodeCounter = 0;
   for (const seg of segments) {
     if (seg.kind === "passthrough") {
-      out.push(seg.row);
+      out.push(decorateMaintenanceRow(seg.row, semantics));
       continue;
     }
     const epIndex = episodeCounter++;
+    const outStart = out.length;
     flushEpisode(
       seg.ep,
       {
@@ -2204,23 +2413,53 @@ export function foldEpisodes(
         taskTouchCount,
         lastTurnEpisode,
         partialTaskOwner,
+        semantics,
         labelOptions,
       },
       out,
     );
+    if (latestActive !== null && lastTurnEpisode.get(latestActive.turnId) === epIndex) {
+      const emitted = out.slice(outStart);
+      const lastEmitted = emitted.at(-1);
+      const handled =
+        emitted.some(
+          (r) =>
+            (r.kind === "episode" && r.spinning) ||
+            (r.kind === "activity" && r.live) ||
+            r.kind === "live" ||
+            (r.kind === "item" && r.item.kind === "tool_call" && toolRunning(r.item, r.approval)) ||
+            (isMaintenanceRow(r) && r.item.status === "running" && r.compactionSuperseded !== true),
+        ) ||
+        (lastEmitted?.kind === "task" && lastEmitted.task.status === "running");
+      if (handled) latestActiveHandled = true;
+    }
   }
 
   // Fallback tail indicator when main session is idle while waiting for running delegated tasks AND no live episode
   // row is already showing the waiting state (e.g. parent turn failed or page has no owning episode).
   const parentActive = [...state.turns.values()].some(isTurnActive);
   const hasPending = pending.some((r) => r.status === "pending");
-  const hasLiveEpisode = out.some((r) => r.kind === "episode" && r.live);
-  if (!parentActive && !hasPending && !hasLiveEpisode) {
+  const hasSpinningEpisode = out.some((r) => r.kind === "episode" && r.live && r.spinning);
+  if (!parentActive && !hasPending && !hasSpinningEpisode) {
     const runningTasks = tasks.filter((t) => t.requesterThreadId === state.threadId && t.status === "running").length;
     if (runningTasks > 0) out.push({ kind: "waiting", key: "waiting", count: runningTasks });
   }
 
-  return out;
+  let newestTurn: Turn | null = null;
+  for (const t of state.turns.values()) {
+    if (!newestTurn || t.ordinal > newestTurn.ordinal) newestTurn = t;
+  }
+  const needsThinkingTurn =
+    latestActive !== null &&
+    newestTurn !== null &&
+    newestTurn.id === latestActive.turnId &&
+    latestActive.expectation === "continue" &&
+    !latestActive.hasActiveMaintenance &&
+    !latestActiveHandled
+      ? newestTurn
+      : null;
+
+  return { rows: out, needsThinkingTurn };
 }
 
 /** Tool status helper re-exported for UI components rendering episode steps. */

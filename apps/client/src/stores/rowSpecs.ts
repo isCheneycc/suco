@@ -127,7 +127,7 @@ function cleanReasoningLine(raw: string): string {
   return line;
 }
 
-function latestReasoningLine(text: string): string | null {
+export function latestReasoningLine(text: string): string | null {
   const lines = text.split(/\r?\n/);
   for (let i = lines.length - 1; i >= 0; i--) {
     const cleaned = cleanReasoningLine(lines[i]!);
@@ -630,8 +630,6 @@ function episodeStepText(step: EpisodeStep, visibility: FindVisibility): string 
       return commandGroupVisibleEntries(step, visibility)
         .map((entry) => entry.text)
         .join("\n");
-    case "compaction":
-      return compactionLabel(step.item.status);
     case "request":
       return requestSearchableText(step.request);
     default:
@@ -674,28 +672,12 @@ export interface RowSpec<K extends ConversationRow["kind"] = ConversationRow["ki
   readonly prefetchMarkdown?: (row: ConversationRowOf<K>) => string | null;
 }
 
-/**
- * Whether an episode row has expandable body content beyond its header.
- * Returns `false` when a live episode contains only a single running `context_compaction` step already represented
- * by its live activity header (`action === "compaction"` with matching `sourceId`), avoiding a redundant disclosure.
- */
+/** Whether an episode row has expandable body content beyond its header. */
 export function episodeCanExpand(
-  episode: Pick<Extract<ConversationRow, { kind: "episode" }>, "live" | "liveActivity" | "steps" | "checklists">,
+  episode: Pick<Extract<ConversationRow, { kind: "episode" }>, "steps" | "checklists">,
 ): boolean {
   const checklists = episode.checklists ?? [];
-  if (checklists.length > 0) return true;
-  if (episode.steps.length === 0) return false;
-  if (
-    episode.live &&
-    episode.steps.length === 1 &&
-    episode.steps[0]!.kind === "compaction" &&
-    episode.steps[0]!.item.status === "running" &&
-    episode.liveActivity?.action === "compaction" &&
-    episode.liveActivity.sourceId === episode.steps[0]!.key
-  ) {
-    return false;
-  }
-  return true;
+  return checklists.length > 0 || episode.steps.length > 0;
 }
 
 export const ROW_SPECS = {
@@ -724,7 +706,7 @@ export const ROW_SPECS = {
           : toolLabel(item.tool);
       }
       if (item.kind === "context_compaction") {
-        return compactionLabel(item.status);
+        return compactionLabel(item.status, row.compactionSuperseded === true);
       }
       if (item.kind === "reasoning") {
         return reasoningVisibleText(item.id, item.text, false, visibility);
@@ -874,6 +856,13 @@ export const ROW_SPECS = {
           ...row.steps.map((step) => episodeStepText(step, visibility)),
         ].join("\n");
       }
+      const preview = row.live && hasBody ? (row.liveActivity?.preview ?? []) : [];
+      if (preview.length > 0) {
+        return [
+          head,
+          ...preview.map((entry) => (entry.statusLabel ? `${entry.label} ${entry.statusLabel}` : entry.label)),
+        ].join("\n");
+      }
       return head;
     },
   },
@@ -951,13 +940,7 @@ export function rowOrdinal(row: ConversationRow, turns?: ReadonlyMap<string, Tur
           continue;
         }
         let ord: number | undefined;
-        if (
-          step.kind === "commentary" ||
-          step.kind === "reasoning" ||
-          step.kind === "tool" ||
-          step.kind === "compaction" ||
-          step.kind === "wake"
-        ) {
+        if (step.kind === "commentary" || step.kind === "reasoning" || step.kind === "tool" || step.kind === "wake") {
           ord = step.item.ordinal;
         } else if (step.kind === "request") {
           ord = step.request.ordinal;

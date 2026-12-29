@@ -9,9 +9,16 @@ import { untracked } from "nsh";
 import { AlertDialog } from "nsh/base";
 
 import { connection, describeFailure } from "../../services/host.ts";
-import { orchestration } from "../../stores/host.ts";
+import { orchestration, providers } from "../../stores/host.ts";
+import { describeUnsupportedPermission, providerDisplayName } from "../../stores/providerMeta.ts";
 import { showToast } from "../../stores/toast.ts";
-import { bringBackText, resolveSideTarget, sideAutoSendPlan, sidePostConfirmDecision } from "../../stores/sideChat.ts";
+import {
+  bringBackText,
+  resolveOwnerSideChatAvailability,
+  resolveSideTarget,
+  sideAutoSendPlan,
+  sidePostConfirmDecision,
+} from "../../stores/sideChat.ts";
 import { matchesSide } from "../../stores/workbench.ts";
 import { shownTab } from "../../stores/workbenchState.ts";
 import { mainView } from "../../stores/ui.ts";
@@ -47,7 +54,15 @@ export async function openSideChat(
 ): Promise<{ opened: false; sent: false } | { opened: true; sent: boolean; sideThreadId: string }> {
   // The panel belongs to the conversation in the main view (a delegation's child in the panel may open its own).
   const failed = { opened: false, sent: false } as const;
-  if (untracked(orchestration).threads.get(ownerThreadId)?.origin === "side") return failed;
+  const currentState = untracked(orchestration);
+  const owner = currentState.threads.get(ownerThreadId);
+  if (!owner || owner.origin === "side") return failed;
+  const availability = resolveOwnerSideChatAvailability(owner, currentState.threads, untracked(providers));
+  if (availability.kind === "unavailable" && availability.reason === "provider_unsupported") {
+    const name = providerDisplayName(owner.model.provider, untracked(providers));
+    showToast(t("side.unsupportedProvider", { name }), { tone: "error" });
+    return failed;
+  }
   const view = untracked(mainView);
   let sideThreadId: string;
   try {
@@ -77,6 +92,15 @@ export async function openSideChat(
   const skills = options.skills ?? [];
   const plan = sideAutoSendPlan(question, resources.length, sideThread.permissionMode);
   if (plan.kind === "none") return { opened: true, sent: true, sideThreadId };
+  const sideIssue = describeUnsupportedPermission({
+    provider: sideThread.model.provider,
+    mode: sideThread.permissionMode,
+    snapshots: untracked(providers),
+  });
+  if (sideIssue) {
+    showToast(sideIssue.message, { tone: "error" });
+    return { opened: true, sent: false, sideThreadId };
+  }
   if (plan.kind === "send") {
     return {
       opened: true,

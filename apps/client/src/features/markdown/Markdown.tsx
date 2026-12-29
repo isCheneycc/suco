@@ -1,6 +1,20 @@
 // Shared Markdown renderer, code block view, link handling, and `<TextView>` search highlighting.
 // Intentionally zero dependencies on `Composer`, `sideChat`, `DelegationBlock`, `ApprovalDock`, `Message`, or `LegacyUiBlock`.
-import { cleanup, computed, effect, type JSX, openUrl, signal, Text, untracked, View } from "nsh";
+import {
+  Animated,
+  AnimatedValue,
+  cleanup,
+  computed,
+  Easing,
+  effect,
+  type JSX,
+  openUrl,
+  reduceMotion,
+  signal,
+  Text,
+  untracked,
+  View,
+} from "nsh";
 import {
   Button as BaseButton,
   TextView,
@@ -72,7 +86,11 @@ interface CodeBlockProps {
   inCard?: boolean;
   owner?: string;
   threadId?: string;
+  /** Play a single soft entrance animation when this code block appears live during streaming. */
+  animateEnter?: boolean;
 }
+
+const CODE_ENTER_EASING = Easing.bezier(0.23, 1, 0.32, 1);
 
 export function CodeBlockContent(props: CodeBlockProps) {
   const key = () => codeBlockKey(props.owner ?? "", props.block);
@@ -116,9 +134,22 @@ export function CodeBlockContent(props: CodeBlockProps) {
 
 /** `owner`: the message it is in, so it stays expanded while the list recycles the message's row. */
 export function CodeBlock(props: CodeBlockProps) {
+  const shouldAnimate = props.animateEnter === true && !untracked(reduceMotion);
+  const progress = shouldAnimate ? new AnimatedValue(0) : null;
+  const translateY = progress ? progress.interpolate({ inputRange: [0, 1], outputRange: [6, 0] }) : null;
+  if (progress) {
+    const anim = Animated.timing(progress, {
+      toValue: 1,
+      duration: 260,
+      easing: CODE_ENTER_EASING,
+    });
+    void anim.start();
+    cleanup(() => anim.stop());
+  }
   return (
     <View
       class={`group flex-row items-start gap-1 py-2 ${props.inCard ? "border-t border-border/70" : `${RADIUS.lg} border border-border bg-muted pl-3 pr-2`}`}
+      style={progress && translateY ? { opacity: progress, transform: [{ translateY }] } : undefined}
     >
       <View class="min-w-0 grow shrink gap-1">
         <If when={props.block.language}>
@@ -261,6 +292,18 @@ export interface MarkdownProps extends MarkdownContext {
   searchActive?: boolean;
   /** Optional custom-node override hook; return a non-null element to intercept before registry dispatch. */
   renderCustomNode?: (node: TextViewCustomNode) => JSX.Element | null;
+  /** True while local presentation pacing is still catching up after `streaming` became false (keeps live parser without polluting finalized cache). */
+  presentationStreaming?: boolean;
+  /** True only for a brand-new live-born assistant reply (skips existing-block pre-seeding on first mount). */
+  freshLiveOwner?: boolean;
+  /** Monotonic baseline version incremented on reconnect snapshot reset or retained list reactivation. */
+  baselineVersion?: number;
+  /** Seeds already-present code block keys on cold-mounted/recycled/reconnected owners so existing streaming blocks never re-animate. */
+  seedOwnerBlocks?: (stableBlockKeys: readonly string[]) => void;
+  /** Reports TextView selection state so callers can pause pacer while user drags a selection. */
+  onSelectionStateChange?: (state: { hasSelection: boolean; dragging: boolean }) => void;
+  /** One-shot live entrance check keyed by stable block occurrence (e.g. `code:0`). */
+  consumeBlockEntrance?: (stableBlockKey: string) => boolean;
 }
 
 // Keep the changing last code block in a stable slot. Extensions can independently
@@ -320,37 +363,101 @@ function streamingDocument(
 export function Markdown(props: MarkdownProps) {
   const folder = () =>
     props.folder !== undefined ? props.folder : props.threadId === undefined ? null : threadFolder(props.threadId);
-  const context = computed(() => {
+  // Keep unrelated session updates out of the asset contexts of every visible reply.
+  const ownerState = () => {
     const load = props.threadId && props.owner ? conversations().get(props.threadId) : null;
-    const item = load?.status === "ready" && props.owner ? load.state.items.get(props.owner) : undefined;
-    const message = item?.kind === "assistant_message" ? item : undefined;
-    const turnId = props.turnId ?? message?.turnId;
-    const workspaceId = turnId && load?.status === "ready" ? load.state.turns.get(turnId)?.workspaceId : undefined;
-    return {
+    return load?.status === "ready" ? load.state : undefined;
+  };
+  const ownerMessage = computed(() => {
+    const item = props.owner ? ownerState()?.items.get(props.owner) : undefined;
+    return item?.kind === "assistant_message" ? item : undefined;
+  });
+  const workspacePath = computed(() => {
+    if (props.workspacePath != null) return props.workspacePath;
+    const turnId = props.turnId ?? ownerMessage()?.turnId;
+    const workspaceId = turnId ? ownerState()?.turns.get(turnId)?.workspaceId : undefined;
+    return workspaceId ? orchestration().workspaces.get(workspaceId)?.path : folder();
+  });
+  const context = computed<MarkdownContext>((previous) => {
+    const message = ownerMessage();
+    const next = {
       sourceThreadId: props.threadId,
       threadId: props.threadId ?? props.previewThreadId,
-      turnId,
+      turnId: props.turnId ?? message?.turnId,
       assetWorkspaceId: props.assetWorkspaceId,
       previewThreadId: props.previewThreadId,
-      workspacePath:
-        props.workspacePath ?? (workspaceId ? orchestration().workspaces.get(workspaceId)?.path : folder()),
+      workspacePath: workspacePath(),
       recordedOnly: props.recordedOnly,
       streaming: props.streaming,
       resources: props.resources ?? message?.resources,
       assetTargets: props.assetTargets ?? message?.assetTargets,
     };
+    // A delegation can recompute its workspace binding without changing any
+    // Markdown input. The shape above is fixed and resource arrays are immutable.
+    if (previous) {
+      for (const key of Object.keys(next) as (keyof typeof next)[]) {
+        if (previous[key] !== next[key]) return next;
+      }
+      return previous;
+    }
+    return next;
   });
 
+  const sourceStreaming = () => props.streaming === true;
+  const parserStreaming = () => props.streaming === true || props.presentationStreaming === true;
+
   const projection = computed(() =>
-    props.streaming ? projectStreamingMarkdown(props.text) : markdownFenceSnapshot(props.text, false),
+    parserStreaming() ? projectStreamingMarkdown(props.text) : markdownFenceSnapshot(props.text, false),
   );
-  const streamingMarkdown = computed(() => (props.streaming ? projection().text : undefined));
-  const fenceSource = computed(() => ({ text: props.text, streaming: props.streaming === true }));
+  const streamingMarkdown = computed(() => (parserStreaming() ? projection().text : undefined));
+  const fenceSource = computed(() => ({ text: props.text, streaming: parserStreaming() }));
   const live = streamingDocument(streamingMarkdown, () => props.owner, fenceSource);
-  const finalizedDoc = computed(() => (props.streaming ? undefined : cachedReplyDocument(fenceSource())));
+  const finalizedDoc = computed(() => (parserStreaming() ? undefined : cachedReplyDocument(fenceSource())));
+  const baseDocument = computed(() => live()?.document ?? finalizedDoc());
+
+  // Seed already-present code block keys on cold mount, owner recycle, reconnect snapshot, or retained reactivation
+  // so pre-existing streaming code blocks never replay entrance animations while genuinely new blocks animate once.
+  const seedPreExistingCodeBlocks = (doc: TextViewDocument | undefined) => {
+    if (!doc || !props.seedOwnerBlocks) return;
+    let codeCount = 0;
+    let hasLiveCode = false;
+    for (const b of doc.blocks) {
+      if (b.type === "codeBlock") codeCount++;
+      else if (b.type === "custom" && b.name === LIVE_CODE) hasLiveCode = true;
+    }
+    const total = codeCount + (hasLiveCode ? 1 : 0);
+    if (total <= 0) return;
+    const keys: string[] = [];
+    for (let i = 0; i < total; i++) keys.push(`code:${i}`);
+    props.seedOwnerBlocks(keys);
+  };
+
+  let draggingSelection = false;
+  let lastSeedOwner = untracked(() => props.owner);
+  let lastSeedBaseline = untracked(() => props.baselineVersion ?? 0);
+  let blockBaselineInitialized = false;
+  effect(() => {
+    const owner = props.owner;
+    const baseline = props.baselineVersion ?? 0;
+    const ownerChanged = blockBaselineInitialized && owner !== lastSeedOwner;
+    const baselineChanged = blockBaselineInitialized && baseline !== lastSeedBaseline;
+    if (!blockBaselineInitialized || ownerChanged || baselineChanged) {
+      blockBaselineInitialized = true;
+      lastSeedOwner = owner;
+      lastSeedBaseline = baseline;
+      if (ownerChanged && draggingSelection) {
+        draggingSelection = false;
+        props.onSelectionStateChange?.({ hasSelection: false, dragging: false });
+      }
+      if (baselineChanged || props.freshLiveOwner !== true) {
+        seedPreExistingCodeBlocks(untracked(baseDocument));
+      }
+    }
+  });
+
   const searchMatches = computed<TextViewRange[] | undefined>(() => {
     const query = props.searchQuery?.trim();
-    if (!query || props.streaming) return undefined;
+    if (!query || parserStreaming()) return undefined;
     const doc = finalizedDoc();
     if (!doc) return undefined;
     // M6: filter to drawable prose spans before allocating the 128-match highlight quota.
@@ -368,7 +475,7 @@ export function Markdown(props: MarkdownProps) {
   let lastClaimOwner = untracked(() => props.owner);
   effect(() => {
     const nextOwner = props.owner;
-    const isStreaming = props.streaming === true;
+    const isStreaming = parserStreaming();
     if (!isStreaming || nextOwner !== lastClaimOwner) {
       lastClaimOwner = nextOwner;
       streamingTracker.clear();
@@ -392,12 +499,12 @@ export function Markdown(props: MarkdownProps) {
     owner: () => props.owner,
     inCard: () => props.inCard === true,
     inlineMaxWidth,
-    streaming: () => props.streaming === true,
-    liveTruncated: () => props.streaming === true && props.liveTruncated === true,
+    streaming: sourceStreaming,
+    liveTruncated: () => sourceStreaming() && props.liveTruncated === true,
     fenceState: (block) => markdownFenceState(projection(), block),
     assetContext: context,
     recordedOnly: () => props.recordedOnly === true,
-    uiActionPort: () => (props.streaming === true || props.recordedOnly === true ? undefined : props.uiActionPort),
+    uiActionPort: () => (sourceStreaming() || props.recordedOnly === true ? undefined : props.uiActionPort),
     fenceSource,
     external,
     claimOccurrenceIndex,
@@ -408,9 +515,28 @@ export function Markdown(props: MarkdownProps) {
   // outside active search, the key stays constant `"steady"` for zero rebuild overhead.
   const searchRenderKey = () => {
     const query = props.searchQuery?.trim();
-    if (!query || props.streaming) return "steady";
+    if (!query || parserStreaming()) return "steady";
     const doc = finalizedDoc();
     return doc ? `search:${props.owner ?? ""}:${documentIdentity(doc)}` : "steady";
+  };
+
+  const stableCodeIndexFor = (block?: TextViewCodeBlock): number => {
+    const blocks = untracked(baseDocument)?.blocks ?? [];
+    if (!block) {
+      // `LIVE_CODE` sits at the end after all preceding `codeBlock` entries.
+      let count = 0;
+      for (const b of blocks) if (b.type === "codeBlock") count++;
+      return count;
+    }
+    let idx = 0;
+    let fallbackIdx = -1;
+    for (const b of blocks) {
+      if (b.type !== "codeBlock") continue;
+      if (b === block) return idx;
+      if (fallbackIdx < 0 && b.language === block.language && b.code === block.code) fallbackIdx = idx;
+      idx++;
+    }
+    return fallbackIdx >= 0 ? fallbackIdx : idx;
   };
 
   const replyClasses = () => {
@@ -427,13 +553,17 @@ export function Markdown(props: MarkdownProps) {
     <Each of={[searchRenderKey()]} key={(k) => k}>
       {() => (
         <TextView
-          document={live()?.document ?? finalizedDoc()}
-          options={{ streaming: props.streaming ?? false }}
+          document={baseDocument()}
+          options={{ streaming: parserStreaming() }}
           searchMatches={searchMatches()}
           currentSearchMatch={currentSearchMatch()}
           selectable
           links="report"
           onLayout={({ bounds }) => updateInlineMaxWidth(bounds.size.width)}
+          onSelectionChange={({ text, dragging }) => {
+            draggingSelection = dragging;
+            props.onSelectionStateChange?.({ hasSelection: text !== "", dragging });
+          }}
           contextMenu={webLinkContextMenu(true)}
           onContextMenuSelect={onLinkMenuSelect}
           onLinkPress={({ url }) =>
@@ -447,6 +577,7 @@ export function Markdown(props: MarkdownProps) {
           )}
           renderCustom={(node) => {
             if (node.name === LIVE_CODE) {
+              const animateEnter = props.consumeBlockEntrance?.(`code:${stableCodeIndexFor()}`) ?? false;
               return (
                 <If when={live()?.code}>
                   {(code) => (
@@ -456,6 +587,7 @@ export function Markdown(props: MarkdownProps) {
                       owner={props.owner}
                       inCard={props.inCard}
                       threadId={stateThreadId()}
+                      animateEnter={animateEnter}
                     />
                   )}
                 </If>
@@ -467,7 +599,13 @@ export function Markdown(props: MarkdownProps) {
           }}
           renderCodeBlock={(block) =>
             renderMarkdownCodeBlock(block, nodeContext) ?? (
-              <CodeBlock block={block} owner={props.owner} inCard={props.inCard} threadId={stateThreadId()} />
+              <CodeBlock
+                block={block}
+                owner={props.owner}
+                inCard={props.inCard}
+                threadId={stateThreadId()}
+                animateEnter={props.consumeBlockEntrance?.(`code:${stableCodeIndexFor(block)}`) ?? false}
+              />
             )
           }
           class={`text-foreground ${readingFont()}`}

@@ -390,7 +390,16 @@
     "sidebarUpdateTooltip": "发现 %{list}，点击前往更新",
     "titleModelDisabledHint": "所选提供方已停用，自动生成标题暂不生效",
     "titleDiscoveryFailed": "读取模型失败：%{error}",
-    "titleDetectFailed": "检测失败：%{error}"
+    "titleDetectFailed": "检测失败：%{error}",
+    "rebindBlockedAccount": "%{name} 账号已变化，已暂停发送新消息，空闲后自动重连",
+    "rebindBlockedSource": "%{name} CLI 来源已变化，已暂停发送新消息，空闲后自动重连",
+    "permission": {
+      "onlySupported": "仅支持%{modes}",
+      "noneSupported": "暂不支持执行权限",
+      "unsupportedWithModes": "%{name} 仅支持%{supported}，当前权限为「%{current}」",
+      "unsupportedNone": "%{name} 暂不支持所选权限「%{current}」",
+      "unsupportedSideChat": "%{name} 暂不支持只读旁聊（需要「只读」权限）"
+    }
   },
   "notifications": {
     "runFailed": "运行失败",
@@ -688,6 +697,10 @@
       "effortModelLabel": "%{name} 的默认推理强度",
       "toggleModelOverridesA11y": "展开或折叠 %{name} 的模型默认推理强度",
       "statusVersionTooOldUnavailable": "版本过旧，暂不可用",
+      "statusRebindPending": "等待重连",
+      "pendingVersionDetail": "已检测到 v%{version}，空闲后自动切换",
+      "pendingAccountDetail": "账号已变化，已暂停发送新消息，空闲后自动重连",
+      "pendingSourceDetail": "CLI 来源已变化，已暂停发送新消息，空闲后自动重连",
       "bannerMinimum": "最低要求 v%{version}",
       "bannerNewVersion": "有新版本 v%{version}",
       "howToUpdate": "如何更新",
@@ -699,10 +712,15 @@
       "recheck": "重新检测",
       "recheckDone": "%{name} 检测完成 · v%{version}",
       "recheckDoneNoVersion": "%{name} 检测完成",
+      "recheckPendingVersion": "%{name} 已检测到 v%{version}，空闲后自动切换",
+      "recheckPendingAccount": "%{name} 账号已变化，空闲后自动重连",
+      "recheckPendingSource": "%{name} CLI 来源已变化，空闲后自动重连",
       "checkResultUpdates": {
         "one": "%{count} 个提供方有更新",
         "other": "%{count} 个提供方有更新"
       },
+      "checkResultPendingVersion": "本地 CLI 已变更，空闲后自动切换",
+      "checkResultPendingRebind": "已检测到账号或 CLI 来源变化，空闲后自动重连",
       "checkResultAllUpToDate": "所有已启用的提供方均为最新版本",
       "checkResultNoUpdates": "检查完成，未发现可用更新",
       "checkResultNoEnabled": "没有已启用的提供方",
@@ -742,6 +760,11 @@
       "defaultPermission": "默认权限",
       "perProviderGroup": "各 Provider",
       "nativeSetting": "原生设置：%{label}",
+      "nativeWithRestriction": "原生设置：%{label} · 仅支持%{supported}",
+      "unsupportedDefaultHint": "仅支持%{supported}；当前默认「%{current}」下无法运行，可在此单独选择",
+      "unsupportedOverrideHint": "当前设置「%{current}」不受支持；仅支持%{supported}",
+      "stricterFallbackHint": "当前提供方将按「%{mode}」执行",
+      "unsupportedOption": "%{label}（不支持）",
       "providerDefaultLabel": "%{name} 的默认模式",
       "delegationGroup": "委派",
       "delegationPermission": "被委派模型的权限",
@@ -802,16 +825,16 @@
       "exportAll": "导出全部对话",
       "exportAllHint": "包含委派记录，每个对话一个 Markdown 文件",
       "clearEnv": "清除执行环境数据",
-      "clearEnvHint": "删除所有设备共享的对话与输入暂存并恢复默认设置，无法恢复",
+      "clearEnvHint": "删除所有设备共享的对话与输入暂存并恢复默认设置（默认权限恢复为完全访问），无法恢复",
       "noTelemetry": "Suco 不收集使用数据。",
       "clearActiveWarning": {
         "one": "有 %{count} 个会话正在运行，请先停止",
         "other": "有 %{count} 个会话正在运行，请先停止"
       },
       "clearConfirmTitle": "清除执行环境数据",
-      "clearConfirmDesc": "将从环境 %{envId} 移除 %{projects} 个项目，删除 %{threads} 个会话及其消息、委派记录、输入暂存和附件，恢复默认设置并断开所有设备。项目文件和模型服务商的历史记录会保留。",
+      "clearConfirmDesc": "将从环境 %{envId} 移除 %{projects} 个项目，删除 %{threads} 个会话及其消息、委派记录、输入暂存和附件，恢复默认设置（默认权限恢复为完全访问）并断开所有设备。项目文件和模型服务商的历史记录会保留。",
       "clearSecondTitle": "确定清除吗？",
-      "clearSecondDesc": "清除后无法恢复。",
+      "clearSecondDesc": "清除后无法恢复，且默认权限将恢复为「完全访问」。",
       "clearDone": "已清除执行环境数据",
       "clearFailed": "清除失败：%{error}"
     },
@@ -965,6 +988,8 @@
     "refreshAll": "刷新全部额度",
     "refreshProvider": "刷新 %{name} 额度",
     "disconnected": "未连接",
+    "rebindPendingAccount": "账号已变化，重连后自动刷新额度",
+    "rebindPendingSource": "CLI 来源已变化，重连后自动刷新额度",
     "unavailableTitle": "连接失败，读不到额度",
     "emptyWindows": "没有额度窗口",
     "credits": "积分",
@@ -1065,8 +1090,13 @@
       "threads_running": "仍有会话正在运行，未执行删除",
       "antigravity_mcp_status_unsupported": "Antigravity ACP 暂不支持查询实时 MCP 服务状态，请在终端运行 agy 后使用 /mcp 查看",
       "antigravity_mcp_login_unsupported": "请在终端运行 agy 后使用 /mcp 登录该服务",
+      "mcp_status_unsupported": "%{name} 暂不支持实时查询 MCP 服务状态",
+      "mcp_login_unsupported": "%{name} 暂不支持通过 Suco 登录 MCP 服务",
+      "mcp_login_pending": "%{name} 正在等待 MCP 登录，请在浏览器中完成登录后重试",
       "provider_disabled": "%{name} 已在设置中停用，请先到「设置 › 提供方」开启",
       "provider_updating": "%{name} 正在更新中，请稍候完成后再试",
+      "provider_rebind_required": "%{name} 账号或安装来源已变化，请等提供方重连后再试",
+      "provider_runtime_busy": "%{name} 仍有任务或本地服务在运行，请等空闲后再试",
       "provider_install_changed": "CLI 安装已变化，请重新检测后再更新。",
       "provider_update_unavailable": "此 Host 未启用提供方 CLI 更新功能",
       "provider_update_in_progress": "%{name} 正在更新中，请稍候",
@@ -1080,6 +1110,7 @@
       "resource_invalid": "无法验证此资源",
       "session_unavailable": "会话引用已失效，请重新选择",
       "permission_mode_changed": "会话权限已变更，消息未发送，请确认后重试",
+      "permission_mode_unsupported": "当前模型不支持所选权限模式，请调整权限或更换模型后重试",
       "settings_corrupt": "本地设置文件已损坏，未覆盖原数据，请检查后重试",
       "settings_unsupported_version": "本地设置版本不受当前版本支持，未覆盖原数据",
       "ui_action_already_submitted": "该交互操作已提交，无需重复发送",
@@ -1155,6 +1186,7 @@
     "thinking": "正在思考",
     "thinkingWithLine": "思考：%{line}",
     "working": "正在处理",
+    "contextCompaction": "上下文压缩",
     "compactingContext": "正在压缩上下文",
     "contextCompacted": "已压缩上下文",
     "compactionFailed": "上下文压缩失败",
@@ -1215,8 +1247,10 @@
     "loading": "读取中…",
     "forbidden": "无权查看这个会话的记录",
     "loadFailed": "读不到会话记录：%{error}",
-    "scopeComputer": "整台电脑",
+    "scopeComputer": "项目内外",
     "scopeReadOnly": "只读",
+    "scopeGrok": "由 Grok 权限策略决定",
+    "scopeUnconfirmed": "权限尚未确认",
     "sessionFolder": "会话文件夹",
     "mcpCheckFailed": "读取 MCP 状态失败：%{error}",
     "goalSection": "目标",
@@ -1421,7 +1455,8 @@
     "bringBackSuccessTarget": "已带回 %{target}",
     "bringBackFailedTarget": "带回 %{target} 失败",
     "bringBackFailedTargetWithError": "带回 %{target} 失败：%{error}",
-    "bringBackTargetArchived": "%{target} 已归档，无法带回"
+    "bringBackTargetArchived": "%{target} 已归档，无法带回",
+    "unsupportedProvider": "%{name} 暂不支持旁聊"
   },
   "delegations": {
     "title": "委派",
@@ -1559,6 +1594,10 @@
     },
     "command": {
       "generic": "运行命令",
+      "runningCount": {
+        "one": "运行 %{count} 条命令",
+        "other": "运行 %{count} 条命令"
+      },
       "ranCount": {
         "one": "已运行 %{count} 条命令",
         "other": "已运行 %{count} 条命令"
@@ -2047,10 +2086,10 @@
     },
     "permissionHint": {
       "plan": "保留原有只读限制。选择其他档位可更改执行权限",
-      "ask": "修改文件、运行命令前都先问你",
-      "auto": "项目文件夹内的修改自动通过，越出范围或有风险的操作仍会询问",
-      "review": "原本要问你的操作先交给审查模型判断，有风险的会被拦下并转给你",
-      "full": "可读写整台电脑并联网。子任务按各自的权限执行"
+      "ask": "未预先允许的文件修改和命令执行需要你审批",
+      "auto": "自动允许修改项目内的文件，其他操作可能需要你审批",
+      "review": "由模型自动审查操作风险，必要时向你确认",
+      "full": "可读写项目外的文件、运行命令并联网。子任务按各自的权限执行"
     },
     "enableExtraBillingTitle": "开启 %{label}",
     "enableExtraBillingDesc": "%{label} 会按用量额外计费，不计入订阅额度。",
@@ -2062,6 +2101,8 @@
     "notInstalled": "未找到 CLI",
     "notLoggedIn": "未登录",
     "versionTooOld": "版本过旧",
+    "accountChanged": "账号已变化，等待重连",
+    "sourceChanged": "CLI 来源已变化，等待重连",
     "checkFailed": "检测失败",
     "loadingModelsA11y": "正在加载模型",
     "reasoningEffort": "推理强度",
@@ -2084,6 +2125,10 @@
     "isolatedWorktree": "独立 Worktree",
     "permissionMode": "权限模式",
     "sessionPermissionsHeader": "本对话的权限",
+    "permissionNativeHeader": "%{name} 原生支持：%{modes}",
+    "permissionSupported": "支持",
+    "permissionUnsupported": "不支持",
+    "permissionStricter": "按%{mode}执行",
     "defaultAndProviderPermissions": "默认模式与各 Provider 的设置"
   },
   "attachments": {
@@ -2151,6 +2196,15 @@
     "heldPermissionChanged": {
       "one": "权限已变更，%{count} 条待发消息已暂停，请确认后继续",
       "other": "权限已变更，%{count} 条待发消息已暂停，请确认后继续"
+    },
+    "pausedProviderChanged": "已暂停 · 提供方已变化",
+    "heldProviderAndPermissionChanged": {
+      "one": "账号或 CLI 来源及权限已变化，请核对后再恢复发送 %{count} 条消息",
+      "other": "账号或 CLI 来源及权限已变化，请核对后再恢复发送 %{count} 条消息"
+    },
+    "heldProviderChanged": {
+      "one": "账号或 CLI 来源已变化，请确认后再恢复发送 %{count} 条消息",
+      "other": "账号或 CLI 来源已变化，请确认后再恢复发送 %{count} 条消息"
     },
     "awaitingRelease": "等待指令",
     "releaseMessage": "允许运行",
@@ -2360,7 +2414,8 @@
     "noModelInstallNames": "没有可用模型，请先安装并登录 %{names}",
     "orJoiner": " 或 ",
     "noModelInstallGeneric": "没有可用模型，请先安装并登录编程 Agent",
-    "fullAccessToast": "已开启完全访问，当前会话可读写整台电脑并联网",
+    "fullAccessToast": "已选择完全访问。模型可读写项目外的文件、运行命令并联网。",
+    "fullAccessNextTurnToast": "下轮起使用完全访问。模型可读写项目外的文件、运行命令并联网。",
     "stop": "停止",
     "stopAllTasks": "停止全部任务",
     "enqueue": "加入排队",
@@ -2403,7 +2458,10 @@
     "backToBottomFresh": "回到底部，有新消息",
     "backToBottom": "回到底部",
     "loadingOlder": "正在加载更早的消息…",
-    "loadOlder": "加载更早的消息"
+    "loadOlder": "继续加载更早的消息",
+    "historyMemoryHint": "内存紧张，可用 ⌘F 查找消息",
+    "historyStart": "已到会话开头",
+    "stalledHistory": "未能取得更早的记录"
   },
   "message": {
     "diagram": "图形",

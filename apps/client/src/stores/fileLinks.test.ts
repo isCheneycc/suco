@@ -6,6 +6,7 @@ import {
   type DocBlock,
   type DocInline,
   FILE_REF_NODE,
+  INLINE_BLOCK_ATTR,
   WEB_ICON_NODE,
   formatFileTargetPath,
   INLINE_REF_BUBBLE_MAX_WIDTH,
@@ -560,4 +561,114 @@ test("partial ports stay inert at the stream edge while inline code spans always
     type: "paragraph",
     content: [{ type: "custom", name: ASSET_CHIP_NODE, text: path.code, attributes: { rawUrl: target } }],
   });
+});
+
+test("transformDocument stamps __sucoBlock on inline custom nodes inside headings and tables, not paragraphs", () => {
+  const doc: MarkdownDocument = {
+    blocks: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "link", url: "src/app.ts", content: [{ type: "text", text: "app.ts" }] },
+          { type: "custom", name: "skill", text: "$review", attributes: { name: "review" } },
+        ],
+      },
+      {
+        type: "heading",
+        level: 4,
+        content: [
+          { type: "link", url: "http://localhost:5173", content: [{ type: "text", text: "Dev" }] },
+          { type: "link", url: "https://example.com", content: [{ type: "text", text: "Site" }] },
+        ],
+      },
+      {
+        type: "table",
+        head: [{ content: [{ type: "link", url: "src/a.ts", content: [{ type: "text", text: "a.ts" }] }] }],
+        rows: [
+          [
+            {
+              content: [
+                { type: "link", url: "src/b.ts", content: [{ type: "text", text: "b.ts" }] },
+                { type: "custom", name: "session-link", text: "[t]", attributes: { id: "t1", label: "Title" } },
+              ],
+            },
+          ],
+        ],
+      },
+    ],
+  };
+  const out = transformDocument(doc);
+  const para = out.blocks[0] as Extract<DocBlock, { type: "paragraph" }>;
+  assert.equal((para.content[0] as Extract<DocInline, { type: "custom" }>).attributes?.[INLINE_BLOCK_ATTR], undefined);
+  assert.equal((para.content[1] as Extract<DocInline, { type: "custom" }>).attributes?.[INLINE_BLOCK_ATTR], undefined);
+
+  const heading = out.blocks[1] as Extract<DocBlock, { type: "heading" }>;
+  assert.equal((heading.content[0] as Extract<DocInline, { type: "custom" }>).attributes?.[INLINE_BLOCK_ATTR], "h4");
+  const webLink = heading.content[1] as Extract<DocInline, { type: "link" }>;
+  assert.equal((webLink.content[0] as Extract<DocInline, { type: "custom" }>).attributes?.[INLINE_BLOCK_ATTR], "h4");
+
+  const table = out.blocks[2] as Extract<DocBlock, { type: "table" }>;
+  assert.equal(
+    (table.head[0]!.content[0] as Extract<DocInline, { type: "custom" }>).attributes?.[INLINE_BLOCK_ATTR],
+    "th",
+  );
+  assert.equal(
+    (table.rows![0]![0]!.content[0] as Extract<DocInline, { type: "custom" }>).attributes?.[INLINE_BLOCK_ATTR],
+    "table",
+  );
+  assert.equal(
+    (table.rows![0]![0]!.content[1] as Extract<DocInline, { type: "custom" }>).attributes?.[INLINE_BLOCK_ATTR],
+    "table",
+  );
+});
+
+test("truncateInlineFileLabel reserves consistent tabular-nums suffix budgets including repeated 1s", () => {
+  const base = { maxWidth: 260, mono: false, fontSize: 15, chromeWidth: 26 };
+  const s101 = truncateInlineFileLabel("CHANGELOG-Command.md", { ...base, lineSuffix: ":101:11" });
+  const s111 = truncateInlineFileLabel("CHANGELOG-Command.md", { ...base, lineSuffix: ":111:11" });
+  const s1011 = truncateInlineFileLabel("CHANGELOG-Command.md", { ...base, lineSuffix: ":1011:11" });
+  assert.equal(s111, s101);
+  assert.ok(s101.includes("…"));
+  assert.ok(s101.endsWith(".md"));
+  assert.ok(s1011.includes("…"));
+  assert.ok(s1011.length < s101.length);
+});
+
+test("transformDocument stamps __sucoBlock on external image web-icons inside user-bubble headings and tables", () => {
+  const doc: MarkdownDocument = {
+    blocks: [
+      {
+        type: "heading",
+        level: 4,
+        content: [{ type: "image", src: "https://example.org/1.png", alt: "shot" }],
+      },
+      {
+        type: "table",
+        head: [
+          {
+            content: [
+              {
+                type: "link",
+                url: "https://example.org",
+                content: [{ type: "image", src: "small.png", alt: "shot" }],
+              },
+            ],
+          },
+        ],
+        rows: [[{ content: [{ type: "image", src: "https://example.org/2.png", alt: "row" }] }]],
+      },
+    ],
+  };
+  const out = transformDocument(doc, { files: false, inlineFileLinks: true });
+  const h4Link = (out.blocks[0] as Extract<DocBlock, { type: "heading" }>).content[0] as Extract<
+    DocInline,
+    { type: "link" }
+  >;
+  assert.equal((h4Link.content[0] as Extract<DocInline, { type: "custom" }>).attributes?.[INLINE_BLOCK_ATTR], "h4");
+
+  const table = out.blocks[1] as Extract<DocBlock, { type: "table" }>;
+  const thLink = table.head[0]!.content[0] as Extract<DocInline, { type: "link" }>;
+  assert.equal((thLink.content[0] as Extract<DocInline, { type: "custom" }>).attributes?.[INLINE_BLOCK_ATTR], "th");
+  const tdLink = table.rows![0]![0]!.content[0] as Extract<DocInline, { type: "link" }>;
+  assert.equal((tdLink.content[0] as Extract<DocInline, { type: "custom" }>).attributes?.[INLINE_BLOCK_ATTR], "table");
 });

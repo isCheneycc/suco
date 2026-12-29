@@ -71,6 +71,8 @@ async function run(
 }
 
 const newId = () => randomUUID();
+/** Generates a client message id so callers (e.g. Composer) can correlate sends with live turn anchoring. */
+export const newMessageId = newId;
 
 /** What became of a command: done, refused (shown to the user), or unknown (no answer came, so it may be done). */
 export type Outcome = "done" | "refused" | "unknown";
@@ -143,9 +145,11 @@ export async function sendMessage(
   expectedPermissionMode?: PermissionMode,
   /** Explicitly selected skill mentions (`[]` for none; distinguishes new messages from legacy records). */
   skills: readonly MessageSkillMention[] = [],
+  /** Optional caller-supplied id to correlate the live `turn.requested` event with post-RPC scroll intent. */
+  messageIdOverride?: string,
 ): Promise<boolean> {
   const current = deviceCache.capture();
-  const messageId = newId();
+  const messageId = messageIdOverride ?? newId();
   const skillList = [...skills];
   const sent = await run(
     {

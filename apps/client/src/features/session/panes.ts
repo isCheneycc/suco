@@ -6,9 +6,18 @@ import { cleanup, effect, type KeyBindingOptions, keymap, signal, untracked } fr
 import { bindShortcuts } from "../../platform/shortcuts.ts";
 import { closeTopModal, modalOpen } from "../../platform/modals.ts";
 import { type FocusDomain, type Pane, type PaneKey, resolvePane, routePaneKey } from "../../stores/paneRouting.ts";
-import { panel, shownTab, visibleConversation } from "../../stores/workbenchState.ts";
+import { mainReadingPositions, sideFollowEndTracker } from "../../stores/readingPosition.ts";
+import { createSendIntentTracker } from "../../stores/turnAnchor.ts";
+import { panel, resetWorkbenchReadingPosition, shownTab, visibleConversation } from "../../stores/workbenchState.ts";
 
 export type { Pane } from "../../stores/paneRouting.ts";
+
+export interface ScrollToEndOptions {
+  /** `"send"` yields to an already-active live turn anchor; `"manual"` (default) always jumps to the real bottom. */
+  readonly reason?: "manual" | "send";
+  readonly messageId?: string;
+  readonly steer?: boolean;
+}
 
 /** What a pane's message list does for the keys: its find bar. */
 export interface ListActions {
@@ -17,8 +26,10 @@ export interface ListActions {
   findOpen: () => boolean;
   /** Closes the find bar: `false` when it was not open. */
   dismissFind: () => boolean;
+  /** Returns `false` if a late post-send scroll echo was superseded by user reading takeover. */
+  shouldFollowSend?: (threadId: string, options: ScrollToEndOptions) => boolean;
   /** Scrolls to the end, where it follows the conversation again: only while it shows `threadId`. */
-  toEnd: (threadId: string) => void;
+  toEnd: (threadId: string, options?: ScrollToEndOptions) => void;
 }
 
 /** What a pane's composer does for the keys. */
@@ -36,6 +47,10 @@ export const activePane = signal<FocusDomain>("main");
 
 const lists = new Map<Pane, ListActions>();
 const composers = new Map<Pane, ComposerActions>();
+const sendIntents: Record<Pane, ReturnType<typeof createSendIntentTracker>> = {
+  main: createSendIntentTracker(),
+  side: createSendIntentTracker(),
+};
 /** Bumped as a pane's actions come and go, for what reads whether a pane is there. */
 const registered = signal(0);
 
@@ -77,9 +92,44 @@ export function paneEditorFocused(pane: Pane): boolean {
   return composers.get(pane)?.editorFocused() ?? false;
 }
 
+/** Records an active interactive send before the RPC starts (persists across thread switches until finished/expired). */
+export function notifyPaneSend(pane: Pane, threadId: string, messageId: string): void {
+  sendIntents[pane].beginSend(threadId, messageId, Date.now());
+}
+
+/** Checks & marks `turn.requested` matching an active uncancelled send intent without deleting the intent before RPC completes. */
+export function markPaneSendEvent(pane: Pane, threadId: string, messageId: string): boolean {
+  return sendIntents[pane].markEventSeen(threadId, messageId, Date.now());
+}
+
+/** Cancels any active in-flight send intents for `(pane, threadId)` when the user scrolls, drags, searches, or locates. */
+export function cancelPaneSendIntent(pane: Pane, threadId: string): void {
+  sendIntents[pane].cancelActiveSends(threadId);
+}
+
+/** Cleans up an interactive send intent once its RPC settles (success or failure). */
+export function finishPaneSend(pane: Pane, threadId: string, messageId: string): void {
+  sendIntents[pane].finishSend(threadId, messageId);
+}
+
 /** Scrolls the pane's conversation to its end: a message sent while the user read further up shows where it went. */
-export function scrollPaneToEnd(pane: Pane, threadId: string): void {
-  lists.get(pane)?.toEnd(threadId);
+export function scrollPaneToEnd(pane: Pane, threadId: string, options?: ScrollToEndOptions): void {
+  const list = lists.get(pane);
+  if (options?.reason === "send") {
+    const allowedByIntent = sendIntents[pane].isRpcFollowAllowed(threadId, options.messageId, Date.now());
+    if (!allowedByIntent || list?.shouldFollowSend?.(threadId, options) === false) {
+      if (options.messageId !== undefined) sendIntents[pane].finishSend(threadId, options.messageId);
+      return;
+    }
+    if (options.messageId !== undefined) sendIntents[pane].finishSend(threadId, options.messageId);
+  }
+  if (pane === "main") {
+    mainReadingPositions.requestFollowEnd(threadId);
+  } else {
+    resetWorkbenchReadingPosition(threadId);
+    sideFollowEndTracker.requestFollowEnd(threadId);
+  }
+  list?.toEnd(threadId, options);
 }
 
 /** Gives the pane's composer the focus (closing the side panel hands the keys back to the main one). */

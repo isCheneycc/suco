@@ -22,6 +22,7 @@ import {
   findRows,
   fromHistory,
   hasOrdinaryQueuedMessages,
+  isProviderChangedPause,
   isQuestionReplyEntry,
   prependHistory,
   queueRestoreBatches,
@@ -1688,5 +1689,54 @@ describe("rollback in the loaded record (PRD §7.2 D)", () => {
       batches.flat().map((e) => e.messageId),
       ["ord-held"],
     );
+  });
+
+  test("classifyHeldQueue, queueRows, and resumeQueuePlan hold provider_changed entries until explicit user resume", () => {
+    const providerChangedEntry = queued("q-prov", 1, {
+      pausedAt: 100,
+      pauseReason: "provider_changed",
+    });
+    const ordinaryStopped = queued("q-stop", 2, { pausedAt: 101, pauseReason: "stopped" });
+
+    assert.equal(isProviderChangedPause(providerChangedEntry.pauseReason), true);
+    assert.equal(isProviderChangedPause(ordinaryStopped.pauseReason), false);
+    assert.equal(isProviderChangedPause(null), false);
+
+    const rows = queueRows([providerChangedEntry, ordinaryStopped]);
+    assert.deepEqual(
+      rows.map((r) =>
+        r.kind === "queued"
+          ? [r.entry.id, r.status]
+          : r.kind === "queueHeld"
+            ? [r.kind, r.held.map((e) => e.id)]
+            : [r.kind],
+      ),
+      [
+        ["q-prov", "paused"],
+        ["q-stop", "paused"],
+        ["queueHeld", ["q-prov", "q-stop"]],
+      ],
+    );
+
+    const classified = classifyHeldQueue([providerChangedEntry, ordinaryStopped], "ask");
+    assert.deepEqual(
+      classified.providerChanged.map((e) => e.id),
+      ["q-prov"],
+    );
+    assert.deepEqual(
+      classified.resumable.map((e) => e.id),
+      ["q-prov", "q-stop"],
+    );
+
+    const threads = new Map([["t1", { permissionMode: "ask" as const }]]) as unknown as Parameters<
+      typeof resumeQueuePlan
+    >[0]["threads"];
+    assert.deepEqual(
+      resumeQueuePlan({ threads, queues: new Map([["t1", [providerChangedEntry, ordinaryStopped]]]) }, "t1"),
+      { entryIds: ["q-prov", "q-stop"] },
+    );
+
+    const restored = queueRestoreBatches([providerChangedEntry])[0]![0]!;
+    assert.equal(restored.pauseReason, "provider_changed");
   });
 });

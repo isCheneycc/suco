@@ -13,6 +13,7 @@ import {
   newMessageSince,
   type RowInputs,
 } from "./messageRows.ts";
+import { createHistoryBoundary, mergedHistoryIndex, visibleHistoryFloor } from "./historyPaging.ts";
 
 const MODEL = { provider: "claude", model: "m", effort: null, speed: null, ultracode: false } as const;
 
@@ -127,7 +128,7 @@ describe("message rows memo", () => {
     assert.equal(built, 2);
   });
 
-  test("patches streaming reasoning and live activity summary inside a live episode without rebuilding", () => {
+  test("patches streaming reasoning preview inside a live episode without rebuilding or overwriting header", () => {
     const state = fromHistory({
       sequence: 1,
       threadId: "t1",
@@ -147,16 +148,38 @@ describe("message rows memo", () => {
     assert.deepEqual(first, buildRows(inputs, [reason]));
     const ep1 = first.find((r) => r.kind === "episode");
     assert.ok(ep1?.kind === "episode" && ep1.live && ep1.spinning);
-    assert.equal(ep1.summary, "思考：第一步检查 runtime");
+    assert.equal(ep1.summary, "正在处理");
+    assert.equal(ep1.liveActivity?.preview[0]?.label, "第一步检查 runtime");
 
     reason.text += "\n第二步检查 episodes";
     const second = memo(deps, state, () => (built++, inputs), [reason]).rows;
     assert.equal(built, 1, "reasoning delta only: patched in place");
     assert.deepEqual(second, buildRows(inputs, [reason]));
     const ep2 = second.find((r) => r.kind === "episode");
-    assert.ok(ep2?.kind === "episode" && ep2.summary === "思考：第二步检查 episodes");
+    assert.ok(ep2?.kind === "episode" && ep2.summary === "正在处理");
+    assert.equal(ep2.liveActivity?.preview[0]?.label, "第二步检查 episodes");
     assert.notEqual(ep2, ep1);
     assert.equal(second[0], first[0]);
+
+    // Empty reasoning starts with no preview slot and transitions cleanly into a preview slot on first readable line.
+    const emptyReason = live("th2", "a", "   \n  ", "reasoning");
+    const memo2 = createRowSourceMemo();
+    let built2 = 0;
+    const f0 = memo2(deps, state, () => (built2++, inputs), [emptyReason]).rows;
+    assert.equal(built2, 1);
+    assert.deepEqual(f0, buildRows(inputs, [emptyReason]));
+    const epEmpty = f0.find((r) => r.kind === "episode");
+    assert.ok(epEmpty?.kind === "episode");
+    assert.deepEqual(epEmpty.liveActivity?.preview, []);
+
+    emptyReason.text = "开始定位根因";
+    const f1 = memo2(deps, state, () => (built2++, inputs), [emptyReason]).rows;
+    assert.equal(built2, 1, "empty -> non-empty reasoning delta patches without rebuilding");
+    assert.deepEqual(f1, buildRows(inputs, [emptyReason]));
+    const epFilled = f1.find((r) => r.kind === "episode");
+    assert.ok(epFilled?.kind === "episode");
+    assert.equal(epFilled.summary, "正在处理");
+    assert.equal(epFilled.liveActivity?.preview[0]?.label, "开始定位根因");
   });
 
   test("patches streaming commentary directly outside without rebuilding and emits no redundant episode bar", () => {
@@ -759,7 +782,11 @@ describe("MessageRowSnapshot ReadonlyListSource + spliceFrom", () => {
       first.map((r) => r.key),
       ["u1", "episode:u1", "delegations:task:k1", "episode:after:task:k1", "thinking"],
     );
-    assert.ok(first[3]?.kind === "episode" && first[3].summary === "思考：核对第一条审查意见");
+    assert.ok(
+      first[3]?.kind === "episode" &&
+        first[3].summary === "正在处理" &&
+        first[3].liveActivity?.preview[0]?.label === "核对第一条审查意见",
+    );
 
     reason.text += "\n核对第二条审查意见";
     const second = memo(deps, state, () => (built++, inputs), [reason]).rows;
@@ -768,7 +795,11 @@ describe("MessageRowSnapshot ReadonlyListSource + spliceFrom", () => {
     assert.equal(second[1], first[1], "pre-work settled episode reference stays identical");
     assert.equal(second[2], first[2], "delegation wave reference stays identical");
     assert.notEqual(second[3], first[3], "post-delegation live episode refreshes with updated reasoning");
-    assert.ok(second[3]?.kind === "episode" && second[3].summary === "思考：核对第二条审查意见");
+    assert.ok(
+      second[3]?.kind === "episode" &&
+        second[3].summary === "正在处理" &&
+        second[3].liveActivity?.preview[0]?.label === "核对第二条审查意见",
+    );
   });
 
   test("review S1: newMessageSince triggers on an independent follow-up wave without firing on same-wave counts or status updates", () => {
@@ -1051,4 +1082,65 @@ describe("computer activity in conversation history", () => {
     assert.equal(rows.find((r) => r.kind === "activity")?.live, false);
     assert.ok(rows.some((r) => r.kind === "episode" && r.episodeId === "steer" && r.spinning));
   });
+});
+
+test("history protects the visible exchange across a partial fold changing identity", () => {
+  const turns = [turn("a", 1, "completed")];
+  const tail = [command("c2", "a", 3, "completed"), command("c3", "a", 4, "completed"), reply("answer", "a", 5)];
+  const partial = buildRows(inputsOf(fromHistory({ ...history(), hasMore: true, turns, items: tail })), []);
+  const whole = rowsOf([user("u", "a", 1), command("c1", "a", 2, "completed"), ...tail], turns);
+  const target = whole.findIndex((row) => rowContainsKey(row, "c2"));
+  assert.ok(target > 0);
+  assert.equal(mergedHistoryIndex(partial[0]!, whole), target);
+  assert.equal(mergedHistoryIndex(whole[target]!, whole), null);
+  assert.equal(visibleHistoryFloor(whole, "answer"), 1);
+  assert.equal(visibleHistoryFloor(whole, "missing"), null);
+  assert.equal(visibleHistoryFloor(partial, "answer"), null);
+});
+
+test("a reader taking over a shared page keeps the last measured fold through repeated upward input", async () => {
+  const turns = [turn("a", 1, "completed")];
+  const tail = [command("c2", "a", 3, "completed"), command("c3", "a", 4, "completed"), reply("answer", "a", 5)];
+  const first = buildRows(inputsOf(fromHistory({ ...history(), hasMore: true, turns, items: tail })), [])[0]!;
+  const whole = rowsOf([user("u", "a", 1), command("c1", "a", 2, "completed"), ...tail], turns);
+  const target = whole.findIndex((row) => rowContainsKey(row, "c2"));
+  const edge = createHistoryBoundary();
+  const window = { top: 0, viewport: 600, content: 1200 };
+  let calls = 0;
+  const observe = (top: number, visible: string) =>
+    edge.observe([first], { ...window, top }, { index: 0, key: visible }, async () => {
+      calls++;
+      return { index: 0, offset: top - 56 };
+    });
+  observe(600, "answer");
+  observe(64, first.key);
+  observe(0, first.key);
+  observe(0, first.key);
+  assert.equal(calls, 2);
+  assert.deepEqual(await edge.merged(whole), { index: target, offset: -56 });
+  observe(0, first.key);
+  observe(300, "answer");
+  assert.equal(await edge.merged(whole), null);
+  observe(0, first.key);
+  const late = edge.merged(whole);
+  edge.clear();
+  assert.equal(await late, null);
+});
+
+test("a visible partial fold after a fresh-context separator can change identity during prepend", async () => {
+  const turns = [{ ...turn("a", 1, "completed"), freshContext: true }];
+  const tail = [command("c2", "a", 3, "completed"), command("c3", "a", 4, "completed"), reply("answer", "a", 5)];
+  const partial = buildRows(inputsOf(fromHistory({ ...history(), hasMore: true, turns, items: tail })), []);
+  const whole = rowsOf([user("u", "a", 1), command("c1", "a", 2, "completed"), ...tail], turns);
+  const index = partial.findIndex((row) => rowContainsKey(row, "c2"));
+  assert.equal(index, 1);
+  const visible = { index, key: partial[index]!.key };
+  const edge = createHistoryBoundary();
+  const window = { top: 90, viewport: 600, content: 900 };
+  edge.observe(partial, window, visible, async () => ({ index, offset: 6 }));
+  const anchor = await edge.merged(whole);
+  assert.ok(anchor && anchor.index > index && rowContainsKey(whole[anchor.index]!, "c2"));
+  assert.equal(anchor.offset, 6);
+  edge.observe(partial, window, visible, async () => ({ index: 0, offset: 6 }));
+  assert.equal(await edge.merged(whole), null);
 });

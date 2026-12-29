@@ -10,6 +10,7 @@ import { connection, describeFailure } from "../../services/host.ts";
 import { orchestration } from "../../stores/host.ts";
 import {
   canShowExternalUpdateGuide,
+  isProviderRebindPending,
   localVersionAction,
   providerDisplayName,
   providerUpdateBanner,
@@ -505,6 +506,7 @@ export function ProviderCliSettings(
                     <If
                       when={
                         runtime().externalUpdate?.mode === "checkAndUpdate" &&
+                        !isProviderRebindPending(props.snapshot) &&
                         !providerUpdateBanner(props.snapshot) &&
                         !runtimeNotice(id())
                       }

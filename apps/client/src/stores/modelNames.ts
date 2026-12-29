@@ -5,7 +5,7 @@ import type { ModelSelection, Task } from "@suco/protocol/client";
 import { CLIENT_STORAGE, readModelNamesStorage, serializeModelNames } from "./clientStorage.ts";
 import { taskSelection } from "./delegations.ts";
 import { orchestration, providers } from "./host.ts";
-import { providerDisplayName } from "./providerMeta.ts";
+import { isProviderRebindPending, providerDisplayName } from "./providerMeta.ts";
 
 const KEY = CLIENT_STORAGE.modelNames.key;
 const remembered = signal<Record<string, string>>({});
@@ -44,7 +44,7 @@ function catalogPending(provider: ModelSelection["provider"]): boolean {
   const list = providers();
   if (!list) return true;
   const snapshot = list.find((p) => p.provider === provider);
-  if (!snapshot || snapshot.models) return false;
+  if (!snapshot || snapshot.models || isProviderRebindPending(snapshot)) return false;
   return (
     snapshot.status.state === "checking" || (snapshot.status.state === "ready" && snapshot.discoveryError === null)
   );

@@ -17,6 +17,8 @@ export interface AssetRequest {
   turnId?: string;
   raw: string;
   streaming?: boolean;
+  /** Local authorization generation. Separate batches as well as cache hits across a rollback. */
+  accessVersion?: number;
 
   resources?: readonly ResourceRef[];
   assetTargets?: readonly string[];
@@ -231,7 +233,7 @@ export function createClientAssets(
             ? path.split("/").map(encodeURIComponent).join("/")
             : raw;
       if (loc.kind === "invalid" || loc.kind === "anchor") return { kind: "error", reason: "outside_scope" };
-      const id = JSON.stringify([threadId, turnId]);
+      const id = JSON.stringify([threadId, turnId, input.accessVersion]);
       const key = JSON.stringify([id, target]);
       const cached = cache.get(key);
       if (cached?.kind === "resolved" && (!cached.grant || cached.grant.expiresAt > Date.now() + 1000)) {

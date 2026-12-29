@@ -111,23 +111,73 @@ function withoutPosition(s: Workbench, id: number) {
   return positions;
 }
 
+export interface SavePositionMeta {
+  readonly far?: boolean;
+  readonly fresh?: boolean;
+  readonly endMark?: { readonly message: string | null; readonly row: string | null } | null;
+}
+
 export function savePosition(
   s: Workbench,
   id: number,
   targetThreadId: string,
   y: number | null,
-  anchor?: { key: string; offset: number } | null,
+  anchor?: { readonly key: string; readonly offset: number } | null,
+  meta?: SavePositionMeta,
 ): Workbench {
   if (conversationId(s.tabs.find((t) => t.id === id)) !== targetThreadId) return s;
-  const positions =
-    y === null
-      ? withoutPosition(s, id)
-      : new Map(s.positions).set(id, {
-          targetThreadId,
-          y,
-          ...(anchor ? { anchorKey: anchor.key, anchorOffset: anchor.offset } : {}),
-        });
-  return positions === s.positions ? s : { ...s, positions };
+  const validY = y !== null && Number.isFinite(y) ? y : null;
+  const validAnchor =
+    anchor && anchor.key !== ""
+      ? { key: anchor.key, offset: Number.isFinite(anchor.offset) ? anchor.offset : 0 }
+      : null;
+  if (validY === null && validAnchor === null) {
+    const positions = withoutPosition(s, id);
+    return positions === s.positions ? s : { ...s, positions };
+  }
+  const entry: SavedReadingPosition = {
+    targetThreadId,
+    y: validY,
+    ...(validAnchor ? { anchorKey: validAnchor.key, anchorOffset: validAnchor.offset } : {}),
+    ...(meta?.far !== undefined ? { far: meta.far } : {}),
+    ...(meta?.fresh !== undefined ? { fresh: meta.fresh } : {}),
+    ...(meta?.endMark ? { endMessage: meta.endMark.message, endRow: meta.endMark.row } : {}),
+  };
+  return { ...s, positions: new Map(s.positions).set(id, entry) };
+}
+
+/**
+ * Invalidates pixel `y` for saved positions whose history was evicted or trimmed while preserving row anchors.
+ * Entries without a valid `anchorKey` are removed; returns the original workbench when unchanged.
+ */
+export function invalidateWorkbenchOffsets(s: Workbench, threadIds: ReadonlySet<string>): Workbench {
+  if (threadIds.size === 0 || s.positions.size === 0) return s;
+  let positions: Map<number, SavedReadingPosition> | null = null;
+  for (const [id, pos] of s.positions) {
+    if (!threadIds.has(pos.targetThreadId)) continue;
+    if (pos.anchorKey !== undefined && pos.anchorKey !== "") {
+      if (pos.y !== null) {
+        positions ??= new Map(s.positions);
+        positions.set(id, { ...pos, y: null });
+      }
+    } else {
+      positions ??= new Map(s.positions);
+      positions.delete(id);
+    }
+  }
+  return positions === null ? s : { ...s, positions };
+}
+
+/** Removes all saved reading positions belonging to `threadId`; returns the original workbench when unchanged. */
+export function clearWorkbenchReadingPositions(s: Workbench, threadId: string): Workbench {
+  if (s.positions.size === 0) return s;
+  let positions: Map<number, SavedReadingPosition> | null = null;
+  for (const [id, pos] of s.positions) {
+    if (pos.targetThreadId !== threadId) continue;
+    positions ??= new Map(s.positions);
+    positions.delete(id);
+  }
+  return positions === null ? s : { ...s, positions };
 }
 
 export const sideOwner = (source: Thread) => (source.origin === "side" ? source.parentThreadId : source.id);
@@ -187,6 +237,13 @@ export function openTab(s: Workbench, request: TabRequest, preview = false): Wor
             position.targetThreadId,
             position.y,
             position.anchorKey !== undefined ? { key: position.anchorKey, offset: position.anchorOffset ?? 0 } : null,
+            {
+              ...(position.far !== undefined ? { far: position.far } : {}),
+              ...(position.fresh !== undefined ? { fresh: position.fresh } : {}),
+              ...(position.endMessage !== undefined || position.endRow !== undefined
+                ? { endMark: { message: position.endMessage ?? null, row: position.endRow ?? null } }
+                : {}),
+            },
           )
         : detached;
     }

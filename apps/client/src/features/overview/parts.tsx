@@ -1,5 +1,5 @@
 // Pieces the right panel's tabs share: a titled section and a label–value line.
-import { uiFont, uiText } from "../../platform/fonts.ts";
+import { uiText } from "../../platform/fonts.ts";
 import { Text, View, type JSX } from "nsh";
 import { Icon, type IconName, TooltipText } from "../../components/index.ts";
 
@@ -56,15 +56,7 @@ export function Line(props: {
   return (
     <View
       class="min-h-7 flex-row items-center gap-2"
-      tooltip={
-        props.tooltip ? (
-          <Text
-            class={`rounded-md corner-squircle bg-foreground px-2 py-1 ${uiFont()} ${uiText("xs")} text-background`}
-          >
-            {props.tooltip}
-          </Text>
-        ) : undefined
-      }
+      tooltip={props.tooltip ? <TooltipText text={props.tooltip} /> : undefined}
     >
       <If when={props.icon}>{(icon) => <Icon name={icon()} size={16} class="text-muted-foreground" />}</If>
       {/* The label keeps its width; a long value (a path) is the one cut. */}

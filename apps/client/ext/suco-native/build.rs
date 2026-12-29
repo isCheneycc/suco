@@ -36,6 +36,7 @@ fn main() {
         Err(_) => default_config.to_string(),
     };
 
+    let overlay = lucide_overlay(&swift_dir, &scratch_dir);
     let status = Command::new("swift")
         .arg("build")
         .arg("--package-path")
@@ -46,6 +47,8 @@ fn main() {
         .arg(&config)
         .arg("--product")
         .arg("SucoOpenUIMacOS")
+        .args(["-Xswiftc", "-vfsoverlay", "-Xswiftc"])
+        .arg(overlay)
         .status()
         .expect("failed to invoke `swift build` for SucoOpenUIMacOS");
     if !status.success() {
@@ -139,6 +142,55 @@ fn main() {
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
+}
+
+// OpenUI's Lucide renderer is private. Substitute only its drawing view in the compiler's
+// virtual file system, never in SwiftPM's checkout. Remove when upstream uses paths for icons.
+fn lucide_overlay(swift_dir: &Path, scratch: &Path) -> PathBuf {
+    fn sha256(data: &str) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    let status = Command::new("swift")
+        .args(["package", "--package-path"])
+        .arg(swift_dir)
+        .arg("--scratch-path")
+        .arg(scratch)
+        .args(["--force-resolved-versions", "resolve"])
+        .status()
+        .expect("resolve pinned Swift packages");
+    assert!(status.success(), "swift package resolve failed: {status}");
+
+    let original = scratch.join("checkouts/openui/packages/libraries/intelligent-ui-swift/Sources/OpenUIIntelligentUI/Media/LucideGlyph.swift");
+    let source = fs::read_to_string(&original).expect("read OpenUI LucideGlyph.swift");
+    assert_eq!(
+        sha256(&source),
+        "c3f6a3bae28d47be97eaae253a0d6b669c53e8aaf1a9274b2388036ae1041cc0",
+        "OpenUI LucideGlyph.swift changed. Recheck or remove the macOS icon overlay."
+    );
+    const VIEW: &str = include_str!("swift/overlays/LucidePaths.swift");
+    println!("cargo:rerun-if-changed=swift/overlays/LucidePaths.swift");
+    let (prefix, _) = source
+        .split_once("/// The strokes, redrawn")
+        .expect("LucideCanvas definition");
+    let patched = prefix.replace("LucideCanvas(", "LucidePaths(") + VIEW;
+    // The original input's mtime doesn't change on an overlay edit. Include the content
+    // hash in the compiler arguments so SwiftPM invalidates its prior build.
+    let dir = scratch.join(format!("lucide-{}", sha256(&patched)));
+    fs::create_dir_all(&dir).expect("create Lucide overlay directory");
+    let replacement = dir.join("LucideGlyph.swift");
+    let overlay = dir.join("overlay.json");
+    let mapping = serde_json::json!({
+        "version": 0, "use-external-names": false,
+        "roots": [{"type": "file", "name": original, "external-contents": replacement}]
+    });
+    fs::write(replacement, patched).expect("write Lucide drawing view");
+    fs::write(&overlay, mapping.to_string()).expect("write Swift VFS overlay");
+    overlay
 }
 
 fn emit_rerun_paths(swift_dir: &Path) {

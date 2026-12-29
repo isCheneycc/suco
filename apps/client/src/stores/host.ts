@@ -46,6 +46,8 @@ export const orchestrationSync = signal<{
 export const providers = signal<readonly ProviderSnapshot[] | null>(null);
 
 export const liveSessions = signal<ReadonlyMap<string, LiveSession>>(new Map());
+/** Monotonically bumped inside `live.reset` right after live snapshot items replace `liveItems`. */
+export const liveResetVersion = signal(0);
 /** What each thread's sessions loaded, kept after they close (`sessionPlugins.ts`). */
 export const sessionPlugins = signal<SessionPlugins>(new Map());
 
@@ -303,6 +305,7 @@ export const streamHandlers: StreamHandlers = {
         for (const item of state.items) setLiveItem(item);
         const nextSessions = new Map(state.sessions.map((s) => [s.threadId, s]));
         liveSessions.set(nextSessions);
+        liveResetVersion.set(untracked(liveResetVersion) + 1);
         messageQuestionSessions.onLiveReset(nextSessions, untracked(orchestration));
         sessionPlugins.set(withSessionPlugins(new Map(), state.sessions));
       });

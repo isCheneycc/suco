@@ -12,6 +12,7 @@ import {
   shownText,
 } from "@suco/protocol/client";
 import { visibleCyberPrograms } from "./effortPalette.ts";
+import { isProviderReadyForWork } from "./providerMeta.ts";
 import {
   CLIENT_STORAGE,
   formatStorageBlockedReason,
@@ -202,7 +203,7 @@ export function reconcileHomeModel(
   if (live === null) return choice;
   const snapshot = live.find((p) => p.provider === choice.provider);
   if (!snapshot) return null;
-  if (snapshot.status.state !== "ready" || snapshot.models === null || snapshot.discoveryError !== null) {
+  if (!isProviderReadyForWork(snapshot) || snapshot.models === null || snapshot.discoveryError !== null) {
     return choice;
   }
   const info = snapshot.models.find((m) => m.id === choice.model);

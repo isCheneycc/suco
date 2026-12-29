@@ -140,7 +140,6 @@ export function OverviewPanel(props: {
   });
   const context = computed(() => contextUsage(state(), thread()));
   const agents = computed(() => orderOverviewAgents(nativeAgents(state(), thread())));
-  const mode = () => liveSessions().get(thread().id)?.appliedPermissionMode ?? thread().permissionMode;
   const goal = () => {
     const g = liveSessions().get(thread().id)?.goal ?? null;
     return g && g.provider === thread().model.provider ? g : null;
@@ -191,7 +190,9 @@ export function OverviewPanel(props: {
   });
 
   const scope = () => {
-    const s = writableScope(mode());
+    const s = writableScope(thread(), liveSession(), orchestration().activeTurns.get(thread().id));
+    if (s === "unconfirmed") return t("overview.scopeUnconfirmed");
+    if (s === "grok") return t("overview.scopeGrok");
     if (s === "computer") return t("overview.scopeComputer");
     if (s === "none") return t("overview.scopeReadOnly");
     return project()?.name ?? t("overview.sessionFolder");
@@ -199,8 +200,9 @@ export function OverviewPanel(props: {
 
   const provider = () => thread().model.provider;
   const snapshot = () => providers()?.find((p) => p.provider === provider());
-  const mcpCapability = () => providerMcpStatusCapability(provider(), providers());
-  const servers = () => liveSessions().get(thread().id)?.mcpServers ?? null;
+  const liveSession = () => liveSessions().get(thread().id);
+  const mcpCapability = () => providerMcpStatusCapability(provider(), providers(), liveSession());
+  const servers = () => liveSession()?.mcpServers ?? null;
   // What the thread's last session of its provider loaded, else what the
   // provider reported.
   const plugins = () => pluginsFor(sessionPlugins(), thread().id, provider(), snapshot()?.plugins ?? null);

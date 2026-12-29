@@ -2,6 +2,19 @@
 // requests on reconnect or publish speculative failures as opened conversations.
 import type { OrchestrationEvent, ThreadHistory, UnknownEvent } from "@suco/protocol/client";
 import { applyConversationEvent, type ConversationState, fromHistory } from "./conversation.ts";
+import { deferredError } from "./errors.ts";
+
+export const STALLED_HISTORY = deferredError("messageList.stalledHistory");
+
+/** hasMore promises a usable, strictly earlier boundary for the next request. */
+export function checkHistoryProgress(
+  state: Pick<ConversationState, "oldestOrdinal" | "hasMore">,
+  before: number | null,
+) {
+  if (state.hasMore && (state.oldestOrdinal === null || (before !== null && state.oldestOrdinal >= before))) {
+    throw STALLED_HISTORY;
+  }
+}
 
 type Event = OrchestrationEvent | UnknownEvent;
 
@@ -45,6 +58,7 @@ export function createHistoryLoader(
       const page = await read(id);
       if (pending.get(id) !== mine) return;
       let state = fromHistory(page);
+      checkHistoryProgress(state, null);
       for (const event of mine.held) state = applyConversationEvent(state, event);
       if (mine.speculative) {
         warm = state;

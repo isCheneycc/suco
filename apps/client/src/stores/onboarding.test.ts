@@ -18,7 +18,7 @@ import {
 
 const DEFAULT_CAPABILITIES: ProviderSnapshot["capabilities"] = {
   steer: false,
-  planMode: false,
+  permissionModes: [],
   contextBreakdown: false,
   promptSuggestions: false,
   ultracode: false,
@@ -64,8 +64,10 @@ describe("parseOnboardingWebMessage", () => {
       { nonce, type: "close" },
       { nonce, type: "recheck" },
       { nonce, type: "recheckProvider", provider: "codex" },
+      { nonce, type: "providerSetup", provider: "grok", action: "login" },
       { nonce, type: "copySetup", provider: "codex", requestId: "c1" },
       { nonce, type: "copySetup", provider: "antigravity", requestId: "c2" },
+      { nonce, type: "copySetup", provider: "grok", requestId: "c3" },
       { nonce, type: "pageError", message: "boom" },
     ]) {
       assert.deepEqual(parseOnboardingWebMessage(JSON.stringify(msg), nonce), msg);
@@ -206,6 +208,32 @@ describe("deriveOnboardingProviders & canStartOnboarding", () => {
     assert.equal(oldSummary.items[0]?.setupCommand, "upgrade codex");
   });
 
+  test("includes Grok Build in onboarding providers, unlocks Start when Grok is ready, and resolves icon and setup commands", () => {
+    const grokReady: ProviderSnapshot[] = [
+      snapshot("codex", "Codex", { state: "not_installed", message: "missing" }),
+      snapshot("antigravity", "Antigravity", { state: "not_installed", message: "missing" }),
+      snapshot("grok", "Grok Build", {
+        state: "ready",
+        version: "2.0.25",
+        executable: "/usr/local/bin/grok",
+        account: { label: "dev@x.ai", plan: null, billing: "unknown" },
+      }),
+    ];
+    const summary = deriveOnboardingProviders(grokReady, []);
+    assert.equal(summary.hasReady, true);
+    assert.equal(canStartOnboarding(grokReady, []), true);
+    assert.equal(needsHomeProviderConnect(grokReady, []), false);
+    assert.equal(summary.items[0]?.id, "grok");
+    assert.equal(summary.items[0]?.name, "Grok Build");
+    assert.equal(summary.items[0]?.icon, "grok");
+
+    const grokLogin = [
+      snapshot("grok", "Grok Build", { state: "not_logged_in", version: "2.0.25", message: "Grok login required" }),
+    ];
+    assert.equal(resolveSetupCommand(grokLogin, "grok"), "login grok");
+    assert.equal(resolveSetupCommand(grokLogin, "grok", ["grok"]), null);
+  });
+
   test("overlays active recheck state and preserves RPC refresh failures", () => {
     const readyCodex = snapshot("codex", "Codex", {
       state: "ready",
@@ -330,6 +358,14 @@ describe("deriveOnboardingProviders & canStartOnboarding", () => {
     assert.equal(reconnected.summaryKind, "ready");
     assert.equal(reconnected.hasReady, true);
     assert.equal(canStartOnboarding(readyList, [], true), true);
+
+    // pendingSwitch account/source blocks ready start without falsely flagging uninstalled/connect banner.
+    const rebindList: ProviderSnapshot[] = [{ ...readyList[0]!, pendingSwitch: { reason: "account" } }, readyList[1]!];
+    assert.equal(canStartOnboarding(rebindList, [], true), false);
+    assert.equal(needsHomeProviderConnect(rebindList, []), false);
+    const derivedRebind = deriveOnboardingProviders(rebindList, [], new Set(), new Map(), 2, null);
+    assert.equal(derivedRebind.hasReady, false);
+    assert.equal(derivedRebind.items.find((i) => i.id === "codex")?.tone, "warning");
   });
 });
 
@@ -482,6 +518,7 @@ describe("buildOnboardingHtml", () => {
     assert.ok(html.includes('id="i-attach"'));
     assert.ok(html.includes('id="i-at"'));
     assert.ok(html.includes('id="i-lock"'));
+    assert.ok(html.includes('<symbol id="x"'));
     assert.ok(html.includes(".popup.pop-right{"));
     assert.ok(html.includes("function swatchBackdrop("));
     assert.ok(html.includes('class="sw-pri"'));

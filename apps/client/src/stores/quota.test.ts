@@ -253,6 +253,29 @@ test("quotaBodyKind preserves existing ok/unavailable bodies during checking and
   assert.equal(quotaBodyKind(providerSnap("antigravity", "not_installed", null)), "disconnected");
   assert.equal(quotaBodyKind(providerSnap("antigravity", "error", unavailableQuota)), "disconnected");
   assert.equal(quotaBodyKind(providerSnap("antigravity", "version_too_old", null)), "disconnected");
+
+  // pendingSwitch.version preserves existing quota; account/source hides stale quota immediately.
+  const versionPending = {
+    ...providerSnap("antigravity", "ready", okQuota),
+    pendingSwitch: { reason: "version", detectedVersion: "1.6.5" },
+  } as ProviderSnapshot;
+  const accountPending = {
+    ...providerSnap("antigravity", "ready", okQuota),
+    pendingSwitch: { reason: "account" },
+  } as ProviderSnapshot;
+  const sourcePending = {
+    ...providerSnap("antigravity", "ready", okQuota),
+    pendingSwitch: { reason: "source" },
+  } as ProviderSnapshot;
+  assert.equal(quotaBodyKind(versionPending), "ok");
+  assert.equal(quotaBodyKind(accountPending), "rebind_pending");
+  assert.equal(quotaBodyKind(sourcePending), "rebind_pending");
+  assert.equal(peakPercent([versionPending]), 25);
+  assert.equal(peakPercent([accountPending, sourcePending]), null);
+  assert.equal(minRemainingPercent([accountPending]), null);
+  assert.equal(latestUpdatedAt([versionPending]), 100_000);
+  assert.equal(latestUpdatedAt([accountPending, sourcePending]), null);
+  assert.equal(quotaHeaderMeta([accountPending], [accountPending], 120_000), null);
 });
 
 test("reset cells express remaining time independently of the quota level", () => {

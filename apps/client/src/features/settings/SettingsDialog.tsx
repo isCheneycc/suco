@@ -166,21 +166,28 @@ import {
 } from "../session/Pickers.tsx";
 import {
   applyDisabledProviderOverrides,
+  describePermissionRestriction,
   enabledProviders,
   firstUpdateTargetProvider,
   formatProviderUpdateError,
+  formatSupportedPermissionModes,
   hasProviderUpdateAttention,
   isProviderDisabled,
+  isProviderRebindPending,
   providerCurrentVersion,
   providerDisplayName,
   providerNativeModeLabel,
+  providerPendingSwitchDetail,
+  providerPermissionChoiceModes,
   providerPermissionOverride,
+  providerPermissionSupport,
   summarizeProviderRefresh,
   summarizeProviderUpdateCheck,
 } from "../../stores/providerMeta.ts";
 import {
   isExplicitTitleModel,
   isTitleGenerationEnabled,
+  providerSupportsTitleModel,
   resolveDisplayedTitleModel,
   resolveTitleModelAvailability,
   resolveTitleModelOnEnable,
@@ -894,6 +901,12 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
   const titleAvailability = () => resolveTitleModelAvailability(providers(), settings().disabledProviders);
   const displayedTitleModel = () =>
     resolveDisplayedTitleModel(titleSetting(), providers(), settings().disabledProviders);
+  const titlePickerModel = () => {
+    const selected = displayedTitleModel();
+    if (selected) return selected;
+    const available = titleAvailability();
+    return available.kind === "manual" ? available.reference : null;
+  };
   const titleDisabledHint = () => titleModelDisabledHint(titleSetting(), settings().disabledProviders);
   const titleEmptyState = () => {
     const avail = titleAvailability();
@@ -981,7 +994,7 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
         <If when={titleEnabled()}>
           <Row label={t("settings.conversation.titleModel")} hint={titleDisabledHint()}>
             <If
-              when={displayedTitleModel()}
+              when={titlePickerModel()}
               else={
                 <Text class={`${uiText("xs")} ${titleEmptyState().error ? "text-destructive" : "text-faint"}`}>
                   {titleEmptyState().text}
@@ -991,6 +1004,8 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
               {(m) => (
                 <ModelPicker
                   liveOnly
+                  providerFilter={providerSupportsTitleModel}
+                  unselected={!displayedTitleModel()}
                   hideExtendedCapabilities
                   independentEffort
                   selection={m()}
@@ -1055,6 +1070,9 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
 
 function providerStatusText(snapshot: ProviderSnapshot, disabled: boolean, refreshing: boolean) {
   if (disabled) return { text: t("settings.providers.statusDisabled"), tone: "text-faint", dot: null as string | null };
+  if (!refreshing && isProviderRebindPending(snapshot)) {
+    return { text: t("settings.providers.statusRebindPending"), tone: "text-warning", dot: "bg-warning" };
+  }
   switch (refreshing ? "checking" : snapshot.status.state) {
     case "ready":
       return { text: t("settings.providers.statusReady"), tone: "text-muted-foreground", dot: "bg-success" };
@@ -1283,7 +1301,10 @@ function Providers(props: {
                     const header = () => runtimeHeader(snapshot());
                     const isRefreshing = () => refreshing().has(p());
                     const status = () => providerStatusText(header(), disabled(), isRefreshing());
-                    const version = () => (disabled() ? null : providerCurrentVersion(header()));
+                    const version = () =>
+                      disabled() || isProviderRebindPending(header()) ? null : providerCurrentVersion(header());
+                    const pendingDetail = () =>
+                      disabled() || detecting() ? null : providerPendingSwitchDetail(snapshot());
                     const update = () => (disabled() ? null : (snapshot().update ?? null));
                     const isUpdating = () => runtimeBusy(p());
                     const detecting = () => !disabled() && (isRefreshing() || snapshot().status.state === "checking");
@@ -1366,6 +1387,18 @@ function Providers(props: {
                           </View>
                         </View>
 
+                        <If when={pendingDetail()}>
+                          {(detail) => (
+                            <View class="pl-[32px]">
+                              <Text
+                                class={`${uiText("xs", 400, 18)} ${isProviderRebindPending(snapshot()) ? "text-warning" : "text-muted-foreground"}`}
+                              >
+                                {detail()}
+                              </Text>
+                            </View>
+                          )}
+                        </If>
+
                         <If when={statusDetail()}>
                           {(d) => (
                             <View
@@ -1444,11 +1477,6 @@ function Providers(props: {
   );
 }
 
-const providerItems = () => [
-  { value: "", title: t("settings.permissions.followDefault") },
-  ...PERMISSION_ORDER.map((m) => ({ value: m, title: PERMISSION_LABELS[m] })),
-];
-
 function Permissions() {
   const providerMode = (p: ProviderId) =>
     providerPermissionOverride(settings().providerPermissionModes, p) ?? settings().defaultPermissionMode;
@@ -1489,19 +1517,66 @@ function Permissions() {
                   {(snapshot) => {
                     const p = () => snapshot().provider;
                     const name = () => providerDisplayName(p(), [snapshot()]);
-                    const native = () => providerNativeModeLabel(p(), providerMode(p()), [snapshot()]);
+                    const override = () => providerPermissionOverride(settings().providerPermissionModes, p());
+                    const effectiveMode = () => providerMode(p());
+                    const support = () => providerPermissionSupport(p(), effectiveMode(), [snapshot()]);
+                    const native = () => providerNativeModeLabel(p(), effectiveMode(), [snapshot()]);
+                    const restriction = () => describePermissionRestriction(p(), [snapshot()]);
+                    const items = () => [
+                      { value: "", title: t("settings.permissions.followDefault") },
+                      ...providerPermissionChoiceModes(p(), override(), [snapshot()]).map(({ mode, supported }) => ({
+                        value: mode,
+                        title: supported
+                          ? PERMISSION_LABELS[mode]
+                          : t("settings.permissions.unsupportedOption", { label: PERMISSION_LABELS[mode] }),
+                      })),
+                    ];
+                    const rowHint = (): { text: string; mono: boolean } | null => {
+                      const s = support();
+                      if (s.state === "unsupported") {
+                        const supportedText = formatSupportedPermissionModes(s.supportedModes);
+                        if (!supportedText) {
+                          return { text: t("provider.permission.noneSupported"), mono: false };
+                        }
+                        return {
+                          text: t(
+                            override() === null
+                              ? "settings.permissions.unsupportedDefaultHint"
+                              : "settings.permissions.unsupportedOverrideHint",
+                            { supported: supportedText, current: PERMISSION_LABELS[effectiveMode()] },
+                          ),
+                          mono: false,
+                        };
+                      }
+                      if (s.state === "stricter") {
+                        return {
+                          text: t("settings.permissions.stricterFallbackHint", { mode: PERMISSION_LABELS[s.mode] }),
+                          mono: false,
+                        };
+                      }
+                      const nativeLabel = native();
+                      if (nativeLabel && restriction()) {
+                        return {
+                          text: t("settings.permissions.nativeWithRestriction", {
+                            label: nativeLabel,
+                            supported: formatSupportedPermissionModes(snapshot().capabilities.permissionModes),
+                          }),
+                          mono: true,
+                        };
+                      }
+                      if (nativeLabel)
+                        return { text: t("settings.permissions.nativeSetting", { label: nativeLabel }), mono: true };
+                      const restrict = restriction();
+                      return restrict ? { text: restrict, mono: false } : null;
+                    };
                     return (
-                      <Row
-                        label={name()}
-                        hint={native() ? t("settings.permissions.nativeSetting", { label: native()! }) : undefined}
-                        mono
-                      >
+                      <Row label={name()} hint={rowHint()?.text} mono={rowHint()?.mono}>
                         <Choice
                           label={t("settings.permissions.providerDefaultLabel", { name: name() })}
-                          items={providerItems()}
+                          items={items()}
                           listClass="max-h-56"
-                          placeholder={PERMISSION_LABELS[providerMode(p())]}
-                          value={providerPermissionOverride(settings().providerPermissionModes, p()) ?? ""}
+                          placeholder={PERMISSION_LABELS[effectiveMode()]}
+                          value={override() ?? ""}
                           onChange={(value) =>
                             void updateSettings({
                               // This provider only: the Host merges it into the saved ones.

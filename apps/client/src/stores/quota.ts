@@ -2,6 +2,7 @@
 // is. Pure (no NSH imports) so node:test can cover it.
 import type { ProviderSnapshot, QuotaWindow } from "@suco/protocol/client";
 import { tr, trPlural } from "./i18n.ts";
+import { isProviderRebindPending } from "./providerMeta.ts";
 
 /** A window at or past this share is shown in the warning color, at `QUOTA_DANGER` in the danger color. */
 export const QUOTA_WARNING = 80;
@@ -82,7 +83,7 @@ export function remainingPercent(usedPercent: number): number {
 export function peakPercent(snapshots: readonly ProviderSnapshot[] | null): number | null {
   let peak: number | null = null;
   for (const s of snapshots ?? []) {
-    if (s.quota?.state !== "ok") continue;
+    if (isProviderRebindPending(s) || s.quota?.state !== "ok") continue;
     for (const w of s.quota.windows) if (peak === null || w.usedPercent > peak) peak = w.usedPercent;
   }
   return peak;
@@ -107,19 +108,22 @@ export function updatedText(updatedAt: number, now: number): string {
 export function latestUpdatedAt(snapshots: readonly ProviderSnapshot[] | null): number | null {
   let latest: number | null = null;
   for (const s of snapshots ?? []) {
+    if (isProviderRebindPending(s)) continue;
     const at = s.quota?.updatedAt;
     if (at !== undefined && (latest === null || at > latest)) latest = at;
   }
   return latest;
 }
 
-export type QuotaBodyKind = "loading" | "disconnected" | "unavailable" | "ok" | "none";
+export type QuotaBodyKind = "loading" | "disconnected" | "rebind_pending" | "unavailable" | "ok" | "none";
 
 /**
  * Which body state a provider quota card renders. Keeps existing `ok` / `unavailable` content visible even if
- * `status.state` briefly enters `"checking"` during a background full refresh, preventing card height jumps.
+ * `status.state` briefly enters `"checking"` during a background full refresh, preventing card height jumps,
+ * while hiding stale quota immediately when an account/source rebind is pending.
  */
 export function quotaBodyKind(snapshot: ProviderSnapshot): QuotaBodyKind {
+  if (isProviderRebindPending(snapshot)) return "rebind_pending";
   const state = snapshot.status.state;
   if (state !== "ready" && state !== "checking") return "disconnected";
   if (snapshot.quota?.state === "ok") return "ok";

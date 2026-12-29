@@ -1,6 +1,6 @@
 // Virtualized sidebar. Each cell owns the spacing around its card, with the tree line spanning the whole cell.
 import { copyText } from "../session/messageCopy.ts";
-import { uiFont, uiText } from "../../platform/fonts.ts";
+import { uiText } from "../../platform/fonts.ts";
 import { hasThreadTextDraft } from "../../platform/drafts.ts";
 import { activeLocale, t, tp } from "../../platform/i18n.ts";
 import {
@@ -20,7 +20,7 @@ import {
   View,
   type JSX,
 } from "nsh";
-import { Button, Input, Tooltip } from "nsh/base";
+import { Button, Input } from "nsh/base";
 import type { Project, Thread, ThreadGroup } from "@suco/protocol/client";
 import {
   Chevron,
@@ -36,7 +36,6 @@ import {
   SubmenuRow,
   TooltipText,
 } from "../../components/index.ts";
-import { TOOLTIP_ENDING, TOOLTIP_MOTION, TOOLTIP_STARTING } from "../../components/motion.ts";
 import { prefetchConversation } from "../../stores/conversations.ts";
 import { deferredSwitch } from "../../stores/threadSwitch.ts";
 import { sameWorkbenchFrame } from "../../stores/workbenchState.ts";
@@ -506,17 +505,7 @@ function foldButtonLabel(row: Extract<SidebarRow, { kind: "thread" }>): string {
 
 /** Tooltip placed 4pt outside the sidebar's right border (8pt row inset + 4pt gap). */
 function SidebarEdgeTooltip(props: { text: string }) {
-  return (
-    <Tooltip
-      placement="right"
-      offset={12}
-      class={`rounded-md corner-squircle bg-foreground px-2 py-1 ${TOOLTIP_MOTION} ${uiFont()}`}
-      startingClass={TOOLTIP_STARTING}
-      endingClass={TOOLTIP_ENDING}
-    >
-      <Text class={`${uiText("xs")} text-background`}>{props.text}</Text>
-    </Tooltip>
-  );
+  return <TooltipText text={props.text} placement="right" offset={12} />;
 }
 
 /** Inline rename input replacing only line 1 in place so 2-line height and the left tree track stay unbroken. */

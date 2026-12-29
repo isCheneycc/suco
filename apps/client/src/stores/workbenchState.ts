@@ -1,14 +1,16 @@
 // NSH bridge. Selection follows the main view synchronously, including before effects run on an owner change.
 import { computed, signal, untracked, windowSize } from "nsh";
-import { addProtectedConversations, scheduleConversationPrune } from "./conversations.ts";
+import { addProtectedConversations, onConversationInvalidated, scheduleConversationPrune } from "./conversations.ts";
 import { deviceCache } from "./host.ts";
 import { notifyTabClosed } from "./memoryGovernor.ts";
 import { workbenchLayout } from "./workbenchLayout.ts";
 import { layout, layoutForSession, mainView, SIDEBAR_DRAWER_BELOW } from "./ui.ts";
 import {
   activeTab,
+  clearWorkbenchReadingPositions,
   conversationId,
   createWorkbench,
+  invalidateWorkbenchOffsets,
   pruneWorkbench,
   revealActiveFile,
   savePosition,
@@ -19,6 +21,9 @@ export interface LiveReadingSnapshot {
   readonly targetThreadId: string;
   readonly y: number | null;
   readonly anchor: { readonly key: string; readonly offset: number } | null;
+  readonly far?: boolean;
+  readonly fresh?: boolean;
+  readonly endMark?: { readonly message: string | null; readonly row: string | null } | null;
 }
 
 const liveReadingSnapshots = new Map<string, () => LiveReadingSnapshot>();
@@ -46,7 +51,15 @@ export function flushWorkbenchReadingSnapshot(owner: string, tabId: number): voi
   const read = liveReadingSnapshots.get(snapshotKey(owner, tabId));
   if (!read) return;
   const snap = read();
-  updateWorkbench((s) => savePosition(s, tabId, snap.targetThreadId, snap.y, snap.anchor), owner);
+  updateWorkbench(
+    (s) =>
+      savePosition(s, tabId, snap.targetThreadId, snap.y, snap.anchor, {
+        ...(snap.far !== undefined ? { far: snap.far } : {}),
+        ...(snap.fresh !== undefined ? { fresh: snap.fresh } : {}),
+        ...(snap.endMark !== undefined ? { endMark: snap.endMark } : {}),
+      }),
+    owner,
+  );
 }
 
 const stacks = signal<ReadonlyMap<string, Workbench>>(new Map());
@@ -153,6 +166,35 @@ export function sameWorkbenchFrame(targetThreadId: string): boolean {
     current.dockedOverview === target.dockedOverview
   );
 }
+
+/** Clears any saved workbench reading positions for `threadId` across all main-session stacks. */
+export function resetWorkbenchReadingPosition(threadId: string): void {
+  const all = untracked(stacks);
+  let next: Map<string, Workbench> | null = null;
+  for (const [owner, s] of all) {
+    const updated = clearWorkbenchReadingPositions(s, threadId);
+    if (updated !== s) {
+      next ??= new Map(all);
+      next.set(owner, updated);
+    }
+  }
+  if (next !== null) stacks.set(next);
+}
+
+onConversationInvalidated(({ evicted, trimmed }) => {
+  if (evicted.length === 0 && trimmed.length === 0) return;
+  const affected = new Set([...evicted, ...trimmed]);
+  const all = untracked(stacks);
+  let next: Map<string, Workbench> | null = null;
+  for (const [owner, s] of all) {
+    const updated = invalidateWorkbenchOffsets(s, affected);
+    if (updated !== s) {
+      next ??= new Map(all);
+      next.set(owner, updated);
+    }
+  }
+  if (next !== null) stacks.set(next);
+});
 
 deviceCache.onClear(() => {
   stacks.set(new Map());

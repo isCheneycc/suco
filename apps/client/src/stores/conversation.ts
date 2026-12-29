@@ -20,6 +20,15 @@ import {
 import type { LiveEpisodeActivity } from "./liveActivity.ts";
 import { isPendingBlockingRequest, requestPendingSurface } from "./requestSpecs.ts";
 import {
+  analyzeTurnSemantics,
+  findFallbackTurnEndTargetIndex,
+  hasAssistantContent,
+  hasSubstantiveAssistantContent,
+  type HiddenTurnActivity,
+  isDelegateCall,
+  type TurnSemantics,
+} from "./turnSemantics.ts";
+import {
   CODE_FOLD_LINES,
   codeBlockKey,
   EPISODE_CHECKLIST_REVEAL_KEY,
@@ -27,6 +36,7 @@ import {
   findEpisodeMatchKey,
   findRows,
   type FindVisibility,
+  latestReasoningLine,
   liveReasoningDisplay,
   liveReasoningLabel,
   type MarkdownSegment,
@@ -48,6 +58,10 @@ export {
   findEpisodeMatchKey,
   findRows,
   type FindVisibility,
+  hasAssistantContent,
+  hasSubstantiveAssistantContent,
+  isDelegateCall,
+  latestReasoningLine,
   liveReasoningDisplay,
   liveReasoningLabel,
   type MarkdownSegment,
@@ -321,7 +335,6 @@ export type EpisodeStep =
         nativeAgent?: boolean;
       }[];
     }
-  | { kind: "compaction"; key: string; item: Extract<Item, { kind: "context_compaction" }> }
   | { kind: "request"; key: string; request: RuntimeRequestRecord }
   | { kind: "wake"; key: string; item: Extract<Item, { kind: "user_message" }> }
   | { kind: "switch"; key: string; turn: Turn; from: ModelSelection | null; otherConversation: boolean };
@@ -352,6 +365,8 @@ export type ConversationRow =
       steered?: boolean;
       /** An exceptional tool result kept visible even after the surrounding work settles. */
       standalone?: boolean;
+      /** A running maintenance item (`context_compaction`) superseded by later activity or a steer boundary. */
+      compactionSuperseded?: boolean;
       /** A tool call's approval, answered, recorded right after it: the tool's row says how it ended. */
       approval?: RuntimeRequestRecord;
     }
@@ -614,15 +629,21 @@ export function sameTool(a: ToolCall, b: ToolCall): boolean {
  * streaming shown with its live text where it was recorded when it started (so a message steered in meanwhile comes after it), and after each finished turn its end (status, usage, time). Streaming text not
  * recorded yet goes after its turn's recorded rows. `live` is every live item (other threads' are ignored).
  */
-export function conversationRows(
+/**
+ * Normalized conversation rows together with lightweight ordering evidence for substantive turn activities hidden
+ * during normalization (`delegate_task` calls and Dock-surface pending requests) so `analyzeTurnSemantics` reuses
+ * this exact ordering pass instead of rebuilding a second timeline sorter.
+ */
+export function conversationRowsWithEvidence(
   state: ConversationState,
   live: Iterable<LiveItem>,
   entries: readonly ConversationEntry[] = orderedEntries(state),
   tasks: readonly Task[] = [],
-): ConversationRow[] {
+): { rows: ConversationRow[]; hiddenActivity: HiddenTurnActivity[] } {
   const streaming = new Map<string, LiveItem>();
   const toolOutput = new Map<string, string>();
   const unrecorded = new Map<string, LiveItem[]>();
+  const hiddenActivity: HiddenTurnActivity[] = [];
   for (const item of live) {
     if (item.threadId !== state.threadId) continue;
     if (item.kind === "tool_output") toolOutput.set(item.itemId, item.text);
@@ -704,6 +725,14 @@ export function conversationRows(
     if ("request" in entry) {
       // Dock-surface pending requests (e.g. `user_input`) render exclusively in ComposerDock Layer 4 (zero duplication).
       if (entry.request.status === "pending" && requestPendingSurface(entry.request) === "dock") {
+        if (entry.request.turnId !== null) {
+          hiddenActivity.push({
+            turnId: entry.request.turnId,
+            ordinal: entry.request.ordinal,
+            kind: "dock_request",
+            blocking: isPendingBlockingRequest(entry.request),
+          });
+        }
         continue;
       }
       const asked = entry.request.request;
@@ -730,7 +759,11 @@ export function conversationRows(
     const item = entry.item;
     // The agent's delegate_task call shows as the delegation block instead; an invite_reply call shows as its tool
     // row, so the note it left the invited model is not shown again as a message.
-    if (isDelegateCall(item) || (item.kind === "user_message" && item.guest?.invitedBy === "agent")) continue;
+    if (isDelegateCall(item)) {
+      hiddenActivity.push({ turnId: item.turnId, ordinal: item.ordinal, kind: "delegation_call" });
+      continue;
+    }
+    if (item.kind === "user_message" && item.guest?.invitedBy === "agent") continue;
     // Recorded empty when it started: its live text until the full text is recorded. One cut off before its text
     // came (a Host restart) has nothing to show.
     if (item.kind !== "user_message") flushHeader();
@@ -760,25 +793,24 @@ export function conversationRows(
     if (!state.turns.has(turnId) && state.items.size > 0) continue;
     for (const item of items) rows.push({ kind: "live", key: item.itemId, live: item });
   }
-  return rows;
-}
-
-/** True when a recorded `assistant_message` holds any displayable text or structured `blocks` (R2-M1). */
-export function hasAssistantContent(item: Extract<Item, { kind: "assistant_message" }>): boolean {
-  return item.text !== "" || (item.blocks?.length ?? 0) > 0;
-}
-
-/** True when a recorded `assistant_message` holds non-whitespace text or structured `blocks` (R2-M1). */
-export function hasSubstantiveAssistantContent(item: Extract<Item, { kind: "assistant_message" }>): boolean {
-  return item.text.trim() !== "" || (item.blocks?.length ?? 0) > 0;
+  return { rows, hiddenActivity };
 }
 
 /**
- * The newest turn, when its model is at work and the rows end on nothing that shows it: not streaming text (it shows
- * its own "正在思考…" for reasoning), a running command or a running delegation, and while none of its requests waits
- * for the user.
- * Not once stop was pressed (the composer says it is stopping).
+ * The rows of the loaded conversation: items and requests in thread order, a reply or reasoning that is still
+ * streaming shown with its live text where it was recorded when it started (so a message steered in meanwhile comes
+ * after it), and after each finished turn its end (status, usage, time). Streaming text not recorded yet goes after
+ * its turn's recorded rows. `live` is every live item (other threads' are ignored).
  */
+export function conversationRows(
+  state: ConversationState,
+  live: Iterable<LiveItem>,
+  entries: readonly ConversationEntry[] = orderedEntries(state),
+  tasks: readonly Task[] = [],
+): ConversationRow[] {
+  return conversationRowsWithEvidence(state, live, entries, tasks).rows;
+}
+
 /**
  * Whether a tool call shows as running: it runs, and its approval (`approval` on its row) was not turned down,
  * withdrawn or let lapse (the tool's own end comes a moment after: the row says so at once).
@@ -788,6 +820,10 @@ export function toolRunning(item: Extract<Item, { kind: "tool_call" }>, approval
   return approval === undefined || (approval.status === "answered" && approval.answer?.kind === "approve");
 }
 
+/**
+ * Lightweight standalone fallback for callers without episode projection context: shares `analyzeTurnSemantics`
+ * rules for active continuation intent, blocking requests, and active maintenance milestones.
+ */
 export function thinkingTurn(
   state: ConversationState,
   rows: readonly ConversationRow[],
@@ -796,19 +832,19 @@ export function thinkingTurn(
 ): Turn | null {
   let latest: Turn | null = null;
   for (const turn of state.turns.values()) if (!latest || turn.ordinal > latest.ordinal) latest = turn;
-  if (!latest || (latest.status !== "pending" && latest.status !== "running") || latest.interruptRequestedAt !== null)
+  if (!latest || (latest.status !== "pending" && latest.status !== "running") || latest.interruptRequestedAt !== null) {
     return null;
-  // Any blocking request of the turn still open waits on the user, wherever its row is (one answered after it may come last).
-  for (const request of [...state.requests.values(), ...pending]) {
-    if (request.turnId === latest.id && isPendingBlockingRequest(request)) return null;
   }
+  const semantics = analyzeTurnSemantics(rows, state, pending);
+  const active = semantics.activeTurns.get(latest.id);
+  if (!active || active.expectation !== "continue" || active.hasActiveMaintenance) return null;
   const last = rows.at(-1);
   switch (last?.kind) {
     case "live":
       return null;
+    case "activity":
+      return last.live ? null : latest;
     case "item":
-      if (last.item.kind === "assistant_message" && last.item.phase === "final") return null;
-      if (last.item.kind === "context_compaction" && last.item.status === "running") return null;
       return last.item.kind === "tool_call" && toolRunning(last.item, last.approval) ? null : latest;
     case "task":
       return last.task.status === "running" ? null : latest;
@@ -819,39 +855,43 @@ export function thinkingTurn(
 
 /**
  * Each finished turn's end folded into the reply it ends with, when it ends with one: its time, usage and actions
- * show under that reply, on hovering it. A turn ending otherwise (a command, a delegation, a stop) keeps its end row.
+ * show under that reply, on hovering it. Preserves adjacent attachment (including abnormal turns), attaches across
+ * trailing maintenance milestones on normal non-undone turns, and leaves other ends as their own `turnEnd` rows.
+ * Note: calling without precomputed `semantics` inspects visible `rows` only (hidden activity is unavailable).
  */
-export function attachEnds(rows: readonly ConversationRow[]): ConversationRow[] {
+export function attachEnds(rows: readonly ConversationRow[], semantics?: TurnSemantics): ConversationRow[] {
   const out: ConversationRow[] = [];
   for (const row of rows) {
-    const prev = out.at(-1);
-    if (
-      row.kind === "turnEnd" &&
-      prev?.kind === "item" &&
-      prev.item.kind === "assistant_message" &&
-      prev.item.turnId === row.turn.id
-    ) {
-      out[out.length - 1] = { ...prev, end: row.turn };
-      continue;
+    if (row.kind === "turnEnd") {
+      if (semantics) {
+        const targetId = semantics.turnEndTargetByTurn.get(row.turn.id);
+        if (targetId !== undefined) {
+          let attached = false;
+          for (let i = out.length - 1; i >= 0; i--) {
+            const candidate = out[i]!;
+            if (candidate.kind === "item" && candidate.item.id === targetId) {
+              out[i] = { ...candidate, end: row.turn };
+              attached = true;
+              break;
+            }
+          }
+          if (attached) continue;
+        }
+        out.push(row);
+        continue;
+      }
+      const targetIdx = findFallbackTurnEndTargetIndex(out, row.turn);
+      if (targetIdx >= 0) {
+        const candidate = out[targetIdx]!;
+        if (candidate.kind === "item") {
+          out[targetIdx] = { ...candidate, end: row.turn };
+          continue;
+        }
+      }
     }
     out.push(row);
   }
   return out;
-}
-
-/** A Suco MCP delegate_task call: the delegation block shows it. */
-/**
- * A Suco `delegate_task` call that worked (or is still going): its delegation block shows it. One that failed keeps
- * its row, with the error, since no block came of it.
- */
-export function isDelegateCall(item: Item): boolean {
-  return (
-    item.kind === "tool_call" &&
-    item.tool.kind === "mcp" &&
-    item.tool.server === "suco" &&
-    item.tool.tool === "delegate_task" &&
-    (item.status === "running" || (item.status === "completed" && !item.output?.startsWith("error:")))
-  );
 }
 
 /** Which provider conversation of the thread a turn runs in: the thread's own, or a guest model's. */
@@ -864,9 +904,17 @@ export function rowText(row: ConversationRow, visibility: FindVisibility = {}): 
   return rowSearchableText(row, visibility);
 }
 
+export const PROVIDER_CHANGED_PAUSE_REASON = "provider_changed" as const;
+
+export function isProviderChangedPause(reason: QueueEntry["pauseReason"] | string | null | undefined): boolean {
+  return reason === PROVIDER_CHANGED_PAUSE_REASON;
+}
+
 export interface QueueHeldPresentation {
   /** Held entries that `queue.resume` can resume right now. */
   resumable: QueueEntry[];
+  /** Held entries paused because the target provider's account or CLI installation changed. */
+  providerChanged: QueueEntry[];
   /** Held entries paused because a selected skill was unavailable or ambiguous for the target model/workspace. */
   skillUnavailable: QueueEntry[];
   /** Held entries paused because skill verification failed transiently (e.g. provider checking timeout / discovery error). */
@@ -876,14 +924,15 @@ export interface QueueHeldPresentation {
 }
 
 /**
- * Classifies held queue entries so the banner surfaces permission-change, skill-unavailability, or transient
- * skill-check-failure guidance alongside Resume / Edit / Clear actions.
+ * Classifies held queue entries so the banner surfaces provider-change, permission-change, skill-unavailability,
+ * or transient skill-check-failure guidance alongside Resume / Edit / Clear actions.
  */
 export function classifyHeldQueue(
   held: readonly QueueEntry[],
   threadPermissionMode: PermissionMode | undefined,
 ): QueueHeldPresentation {
   const resumable = [...held];
+  const providerChanged = held.filter((entry) => isProviderChangedPause(entry.pauseReason));
   const skillUnavailable = held.filter((entry) => entry.pauseReason === "skill_unavailable");
   const skillCheckFailed = held.filter((entry) => entry.pauseReason === "skill_check_failed");
   const permissionChanged = resumable.some(
@@ -893,5 +942,5 @@ export function classifyHeldQueue(
         threadPermissionMode != null &&
         e.expectedPermissionMode !== threadPermissionMode),
   );
-  return { resumable, skillUnavailable, skillCheckFailed, permissionChanged };
+  return { resumable, providerChanged, skillUnavailable, skillCheckFailed, permissionChanged };
 }

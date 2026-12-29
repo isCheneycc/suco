@@ -4,6 +4,8 @@ import { touchMapLru } from "../../stores/boundedCache.ts";
 
 export interface ImageRequest {
   asset: string;
+  /** Immutable content version. Absent for an unpinned workspace path. */
+  version?: string;
   endpoint: { port: number };
   attempt: number;
   live: ContentTarget["live"];
@@ -40,6 +42,7 @@ export function sameImageRequestIdentity(a: ImageRequest, b: ImageRequest): bool
   return (
     a.endpoint === b.endpoint &&
     a.asset === b.asset &&
+    a.version === b.version &&
     a.attempt === b.attempt &&
     a.filePath === b.filePath &&
     sameLive(a.live, b.live)
@@ -55,8 +58,17 @@ function sameLive(a: ImageRequest["live"], b: ImageRequest["live"]) {
 }
 
 /** Each welcome publishes a fresh endpoint object, even when the Host keeps its port. */
-export function canKeepImage(previous: GrantedImage, next: ImageRequest, failure: string | null, now: number) {
-  return failure === null && previous.valid() && previous.expiresAt > now && sameImageRequestIdentity(previous, next);
+export function canKeepImage(
+  previous: GrantedImage,
+  next: ImageRequest,
+  failure: string | null,
+  now: number,
+  displayed?: GrantedImage,
+) {
+  if (failure !== null || !previous.valid() || !sameImageRequestIdentity(previous, next)) return false;
+  // An expired ticket cannot authorize a read. Only the native view that finished
+  // decoding this exact grant can keep showing an immutable snapshot.
+  return previous.expiresAt > now || (previous === displayed && !!next.version && !next.live);
 }
 
 /**
@@ -123,6 +135,15 @@ export function createImageGrantCache(maxEntries = 128): ImageGrantCache {
       entries.clear();
     },
   };
+}
+
+/** A failed managed read is terminal for this instance and attempt. The shared
+ * URL cache may evict its entry at any time; only a different request retries. */
+export function imageFailureForRequest(
+  failure: { request: ImageRequest; reason: string } | undefined,
+  next: ImageRequest,
+) {
+  return failure && sameImageRequestIdentity(failure.request, next) ? failure.reason : null;
 }
 
 /** Drop just this load's error. An object URL belongs to a local draft, not to the Host ticket cache. */

@@ -7,7 +7,8 @@ import type { MarkdownExtension, TextViewCodeBlock, TextViewCustomNode, TextView
 import { type Effort, modelMentionsIn, type ProviderId } from "@suco/protocol/client";
 import { Icon, ProviderIcon, SkillChip, TooltipText } from "../../components/index.ts";
 import { openInEditor } from "../../platform/editor.ts";
-import { codeFont, codeText, readingFont, replyStyle } from "../../platform/fonts.ts";
+import { codeFont, codeText, inlineMetrics, inlineTextClass, readingFont } from "../../platform/fonts.ts";
+import { isInlineBlockKind, type InlineBlockKind, type InlineHost } from "../../stores/typography.ts";
 import { t } from "../../platform/i18n.ts";
 import { contentVisible } from "../../platform/visibility.ts";
 import { connection } from "../../services/host.ts";
@@ -16,6 +17,7 @@ import {
   ASSET_CHIP_NODE,
   FILE_REF_NODE,
   formatFileTargetPath,
+  INLINE_BLOCK_ATTR,
   INLINE_REF_BUBBLE_MAX_WIDTH,
   INLINE_REF_MAX_WIDTH,
   LOCAL_PORT_NODE,
@@ -68,6 +70,8 @@ export interface MarkdownNodeContext {
   readonly commands?: () => ReadonlySet<string>;
   /** Reactive asset resolution context for `asset-card` / `asset-chip` nodes (M5). */
   readonly assetContext?: () => MarkdownContext;
+  /** Queued session links have no read grant until delivery. */
+  readonly pendingDelivery?: () => boolean;
   /** True when rendering a recorded-only summary whose original workspace/worktree is unavailable (M2). */
   readonly recordedOnly?: () => boolean;
   /** Reactive DIP port for OpenUI card submit buttons (omitted while streaming / read-only). */
@@ -121,6 +125,7 @@ function FileRefNodeView(props: {
   folder: () => string | null;
   threadId: () => string | undefined;
   inBubble?: boolean;
+  block?: InlineBlockKind;
   maxWidth?: () => number;
 }) {
   const active = contentVisible();
@@ -178,14 +183,28 @@ function FileRefNodeView(props: {
         void openContextMenu({ x: e.pagePosition.x, y: e.pagePosition.y });
       }}
     >
-      <InlineFileLabel label={displayLabel} path={path} category={category} maxWidth={widthCap()} />
+      <InlineFileLabel
+        label={displayLabel}
+        path={path}
+        category={category}
+        maxWidth={widthCap()}
+        host={props.inBubble ? "message" : "reply"}
+        block={props.block}
+      />
     </View>
   );
 }
 
 /** A picked model in a sent message: its provider's mark and its name. */
-function ModelPiece(props: { provider: ProviderId; label: string; effort?: Effort }) {
+function ModelPiece(props: {
+  provider: ProviderId;
+  label: string;
+  effort?: Effort;
+  host?: InlineHost;
+  block?: InlineBlockKind;
+}) {
   const short = () => withoutProvider(props.label, providerDisplayName(props.provider, providers()));
+  const inline = () => inlineMetrics(props.host ?? "message", props.block);
   return (
     <Text
       copyText={short()}
@@ -198,10 +217,13 @@ function ModelPiece(props: { provider: ProviderId; label: string; effort?: Effor
       }}
       accessibilityLabel={props.label}
     >
-      <ProviderIcon provider={props.provider} size={14} /> {short()}
+      <ProviderIcon provider={props.provider} size={inline().standaloneProviderIconSize} /> {short()}
       <If when={props.effort}>
         {(effort) => (
-          <Text class="text-xs text-muted-foreground">
+          <Text
+            class="text-muted-foreground"
+            style={{ fontSize: inline().detail.size, fontWeight: inline().detail.weight }}
+          >
             {"  "}
             {t(`picker.effort.${effort()}`)}
           </Text>
@@ -377,6 +399,12 @@ export function renderMarkdownCodeBlock(block: TextViewCodeBlock, ctx: MarkdownN
   );
 }
 
+const hostOf = (ctx: MarkdownNodeContext): InlineHost => (ctx.inBubble ? "message" : "reply");
+const blockOf = (node: TextViewCustomNode): InlineBlockKind => {
+  const raw = node.attributes?.[INLINE_BLOCK_ATTR];
+  return isInlineBlockKind(raw) ? raw : "body";
+};
+
 // Built-in core custom node registrations (all read live accessors so `<TextView>` reuse never leaks stale context).
 registerMarkdownCustomNode(LOCAL_PORT_NODE, (node, ctx) => (
   <LocalPortLink
@@ -386,14 +414,23 @@ registerMarkdownCustomNode(LOCAL_PORT_NODE, (node, ctx) => (
     threadId={ctx.threadId()}
     maxWidth={ctx.inlineMaxWidth?.(420) ?? INLINE_REF_MAX_WIDTH}
     open={ctx.external}
+    host={hostOf(ctx)}
+    block={blockOf(node)}
   />
 ));
 
-registerMarkdownCustomNode(WEB_ICON_NODE, () => (
-  <View class="pointer-events-none pr-[3px]" style={{ verticalAlign: "middle", translate: [0, -1.5] }} copyText="">
-    <Icon name="globe" size={replyStyle().size >= 16 ? 16 : 14} class="text-link" />
-  </View>
-));
+registerMarkdownCustomNode(WEB_ICON_NODE, (node, ctx) => {
+  const inline = () => inlineMetrics(hostOf(ctx), blockOf(node));
+  return (
+    <View
+      class="pointer-events-none pr-[3px]"
+      style={{ verticalAlign: "middle", translate: [0, inline().middleIconOffsetY] }}
+      copyText=""
+    >
+      <Icon name="globe" size={inline().standaloneIconSize} class="text-link" />
+    </View>
+  );
+});
 
 registerMarkdownCustomNode(FILE_REF_NODE, (node, ctx) => (
   <FileRefNodeView
@@ -401,6 +438,7 @@ registerMarkdownCustomNode(FILE_REF_NODE, (node, ctx) => (
     folder={ctx.folder}
     threadId={ctx.threadId}
     inBubble={ctx.inBubble}
+    block={blockOf(node)}
     maxWidth={ctx.inlineMaxWidth}
   />
 ));
@@ -426,44 +464,62 @@ registerMarkdownCustomNode(ASSET_CHIP_NODE, (node, ctx) => {
   const getContext = ctx.assetContext;
   const openExternal = ctx.external;
   return (
-    <MarkdownAsset
-      raw={node.attributes?.rawUrl ?? ""}
-      label={node.text}
-      chip
-      inBubble={ctx.inBubble}
-      maxWidth={ctx.inlineMaxWidth}
-      context={getContext()}
-      external={openExternal}
-    />
+    <If when={!ctx.pendingDelivery?.()} else={<Text copyText={node.text}>{node.text}</Text>}>
+      <MarkdownAsset
+        raw={node.attributes?.rawUrl ?? ""}
+        label={node.text}
+        chip
+        inBubble={ctx.inBubble}
+        block={blockOf(node)}
+        maxWidth={ctx.inlineMaxWidth}
+        context={getContext()}
+        external={openExternal}
+      />
+    </If>
   );
 });
 
-registerMarkdownCustomNode("session-link", (node) => {
+registerMarkdownCustomNode("session-link", (node, ctx) => {
   const id = node.attributes?.id ?? "";
   const target = () => orchestration().threads.get(id);
+  const inline = () => inlineMetrics(hostOf(ctx), blockOf(node));
+  const widthCap = () => ctx.inlineMaxWidth?.() ?? (ctx.inBubble ? INLINE_REF_BUBBLE_MAX_WIDTH : INLINE_REF_MAX_WIDTH);
   return (
     <BaseButton
       disabled={!target()}
       tooltip={<TooltipText text={[target()?.title, id].filter(Boolean).join("\n")} />}
       onPress={() => openThread(id)}
-      class="flex-row items-center gap-1 rounded px-1 bg-primary/10 hover:bg-primary/20"
+      style={{ maxWidth: widthCap() }}
+      class="min-w-0 flex-row items-center gap-1 rounded bg-primary/10 px-1 hover:bg-primary/20"
     >
-      <Icon name="sessionLink" size={12} class="text-primary" />
-      <Text copyText={node.text} class="text-primary">
+      <Icon name="sessionLink" size={inline().compactIconSize} class="shrink-0 text-primary" />
+      <Text
+        copyText={node.text}
+        class={`line-clamp-1 min-w-0 shrink ${readingFont()} ${inlineTextClass(inline().label)} text-primary`}
+      >
         {node.attributes?.label}
       </Text>
     </BaseButton>
   );
 });
 
-registerMarkdownCustomNode(SKILL_NODE, (node) => {
+registerMarkdownCustomNode(SKILL_NODE, (node, ctx) => {
   const raw = node.text ?? "";
   const name = node.attributes?.name ?? "";
   if (!name) return <Text copyText={raw}>{raw}</Text>;
-  return <SkillChip name={name} description={node.attributes?.description || undefined} copyText={raw} inMessage />;
+  return (
+    <SkillChip
+      name={name}
+      description={node.attributes?.description || undefined}
+      copyText={raw}
+      inMessage
+      host={hostOf(ctx)}
+      block={blockOf(node)}
+    />
+  );
 });
 
-registerMarkdownCustomNode("model", (node) => {
+registerMarkdownCustomNode("model", (node, ctx) => {
   const attr = (i: string) => node.attributes?.[i] ?? "";
   const provider = attr("2") as ProviderId;
   return (
@@ -471,6 +527,8 @@ registerMarkdownCustomNode("model", (node) => {
       provider={provider}
       effort={modelMentionsIn(node.text ?? "")[0]?.effort}
       label={attr("1").trim() || attr("3")}
+      host={hostOf(ctx)}
+      block={blockOf(node)}
     />
   );
 });

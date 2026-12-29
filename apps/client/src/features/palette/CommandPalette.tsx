@@ -28,12 +28,14 @@ import {
   type PaletteRow,
   paletteEntries,
 } from "../../stores/commandPalette.ts";
-import { orchestration } from "../../stores/host.ts";
+import { orchestration, providers } from "../../stores/host.ts";
+import { resolveOwnerSideChatAvailability } from "../../stores/sideChat.ts";
 import { tasksUnder } from "../../stores/sidebarModel.ts";
 import { showToast } from "../../stores/toast.ts";
 import {
   appearance,
   expandGroup,
+  favoriteModels,
   mainView,
   openArchived,
   openHome,
@@ -95,6 +97,7 @@ function modelChoices(): ModelChoice[] | null {
     p.models.map((m) => ({
       key: `model:${p.provider}:${m.id}`,
       provider: p.provider,
+      providerName: p.name,
       label: m.label,
       full: `${p.name} ${m.label}`,
       id: m.id,
@@ -199,13 +202,16 @@ export function CommandPalette() {
       workspaces: state.workspaces,
       tasks,
       models: hasQuery ? modelChoices() : null,
+      favorites: favoriteModels(),
       messages: messages(),
       appearance: appearance(),
       rightPanel: thread !== undefined,
       tabCount: workbench()?.tabs.length,
       rightShown: panel().expanded || panel().dockedOverview || overviewFloatingShown(),
       fork: thread !== undefined,
-      side: thread !== undefined && thread.archivedAt === null && thread.origin !== "side",
+      side:
+        thread !== undefined &&
+        resolveOwnerSideChatAvailability(thread, state.threads, providers()).kind !== "unavailable",
       shortcuts: shortcuts(),
       sidebarMode: sidebarMode(),
     });

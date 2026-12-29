@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   canKeepImage,
+  imageFailureForRequest,
   canReuseGrant,
   createImageGrantCache,
   GRANT_REUSE_MARGIN_MS,
@@ -214,4 +215,45 @@ test("repeated prune across 0-60s every 5s preserves valid grants so remounts on
   );
   assert.equal(cache.prune(65_000), 0);
   assert.equal(cache.get(imgReq, () => null, 65_000)?.url, "http://127.0.0.1:4300/img-2");
+});
+
+test("only the loaded, still mounted snapshot survives ticket expiry, never a new read", () => {
+  const snapshot = { ...granted, live: undefined, version: "digest" };
+  assert.equal(canKeepImage(snapshot, snapshot, null, 101, snapshot), true);
+  assert.equal(canKeepImage(snapshot, snapshot, null, 101), false);
+  assert.equal(canKeepImage(snapshot, snapshot, null, 101, { ...snapshot }), false);
+  assert.equal(canReuseGrant(snapshot, snapshot, null, 101), false);
+  for (const mutable of [granted, { ...snapshot, version: undefined }, { ...granted, version: "v1" }]) {
+    assert.equal(canKeepImage(mutable, mutable, null, 101, mutable), false);
+  }
+});
+
+test("retaining decoded pixels still requires the same resource, attempt and authorization", () => {
+  const shown = { ...granted, live: undefined, version: "v1" };
+  for (const change of [
+    { endpoint: { ...request.endpoint } },
+    { version: "v2" },
+    { asset: "another" },
+    { filePath: "other.png" },
+    { attempt: 1 },
+    { live: request.live },
+  ]) {
+    assert.equal(canKeepImage(shown, { ...shown, ...change }, null, 101, shown), false);
+  }
+  assert.equal(canKeepImage(shown, shown, "decoder failed", 101, shown), false);
+  const revoked = { ...shown, valid: () => false };
+  assert.equal(canKeepImage(revoked, revoked, null, 101, revoked), false);
+});
+
+test("a terminal decoder error survives ticket eviction until an explicit retry or source change", () => {
+  const cache = createImageGrantCache();
+  const failed = { ...granted, url: "first", live: undefined, version: "v1" };
+  cache.set(failed);
+  const terminal = { request: failed, reason: "" };
+  cache.prune(101);
+  assert.equal(cache.size(), 0);
+  assert.equal(imageFailureForRequest(terminal, { ...failed }), "");
+  assert.equal(imageFailureForRequest(terminal, { ...failed, attempt: 1 }), null);
+  assert.equal(imageFailureForRequest(terminal, { ...failed, endpoint: { ...failed.endpoint } }), null);
+  assert.equal(imageFailureForRequest(terminal, { ...failed, version: "v2" }), null);
 });

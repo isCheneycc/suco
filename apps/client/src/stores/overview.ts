@@ -5,8 +5,8 @@ import type {
   ContextCategory,
   Effort,
   Item,
+  LiveSession,
   ModelSelection,
-  PermissionMode,
   ProviderId,
   Task,
   Thread,
@@ -833,9 +833,25 @@ export function orderOverviewAgents(agents: readonly NativeAgent[]): NativeAgent
     .map((entry) => entry.agent);
 }
 
-/** Where the agent may write: `computer` for full access, `none` for plan, else the working folder. */
-export function writableScope(mode: PermissionMode): "computer" | "none" | "folder" {
+/** During a turn the running provider owns the policy. An idle process may be replaced before the next turn. */
+export function writableScope(
+  thread: Pick<Thread, "model" | "permissionMode">,
+  session?: Pick<LiveSession, "state" | "provider" | "appliedPermissionMode">,
+  active?: Pick<Turn, "model" | "status">,
+): "computer" | "none" | "folder" | "grok" | "unconfirmed" {
+  if (session?.state === "opening" || (session?.state === "open" && session.appliedPermissionMode === null)) {
+    return "unconfirmed";
+  }
+  if (
+    active &&
+    (active.status !== "running" || session?.state !== "open" || active.model.provider !== session.provider)
+  ) {
+    return "unconfirmed";
+  }
+  const mode = active ? session?.appliedPermissionMode : thread.permissionMode;
+  if (!mode) return "unconfirmed";
   if (mode === "full") return "computer";
   if (mode === "plan") return "none";
+  if ((active ?? thread).model.provider === "grok") return "grok";
   return "folder";
 }

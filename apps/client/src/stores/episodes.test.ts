@@ -126,6 +126,25 @@ const toolCall = (
   ...patch,
 });
 
+const compactionStepItem = (id: string, ordinal: number, status: "running" | "completed" | "failed"): Item => ({
+  id,
+  threadId: "t1",
+  turnId: "t1",
+  ordinal,
+  createdAt: 20_000,
+  updatedAt: 25_000,
+  kind: "context_compaction",
+  status,
+});
+
+const readHtmlTool = (id: string, ordinal: number) =>
+  toolCall(id, "t1", ordinal, {
+    kind: "command",
+    command: "cat v17.html",
+    cwd: null,
+    actions: [{ type: "read", name: "v17.html", path: "v17.html" }],
+  });
+
 const makeTask = (id: string, ordinal: number, patch: Partial<Task> = {}): Task => ({
   id,
   requesterThreadId: "t1",
@@ -630,7 +649,9 @@ describe("foldEpisodes", () => {
     );
     const u2WaveLive = whileRunning.find((r) => r.kind === "delegations" && r.key === "delegations:followup:fu1");
     assert.ok(u2WaveLive?.kind === "delegations" && u2WaveLive.delegations[0]?.superseded === undefined);
-    const ep2Live = whileRunning.find((r) => r.kind === "episode" && r.episodeId === "after:followup:fu1");
+    const m2Live = whileRunning.find((r) => r.key === "m2");
+    assert.ok(m2Live?.kind === "item" && m2Live.commentary !== true, "completed turn t3 reply m2 stays visible");
+    const ep2Live = whileRunning.find((r) => r.kind === "episode" && r.episodeId === "after:visible:m2");
     assert.ok(
       ep2Live?.kind === "episode" &&
         ep2Live.live === true &&
@@ -1387,6 +1408,11 @@ describe("foldEpisodes", () => {
       ],
     );
     assert.ok(rows.some((r) => r.key === "u1"));
+    const preSteerReply = rows.find((r) => r.key === "r0");
+    assert.ok(
+      preSteerReply?.kind === "item" && preSteerReply.commentary !== true,
+      "pre-steer unphased reply stays preserved outside folds",
+    );
     assert.ok(
       rows.some((r) => r.key === "u2"),
       "steered user message stays top-level visible",
@@ -1619,7 +1645,8 @@ describe("foldEpisodes", () => {
       duringTool[2]?.kind === "episode" &&
         duringTool[2].live &&
         duringTool[2].spinning &&
-        duringTool[2].summary === "正在读取 package.json" &&
+        duringTool[2].summary === "正在处理" &&
+        duringTool[2].liveActivity?.preview[0]?.label === "读取 package.json" &&
         duringTool[2].steps.map((s) => s.key).join(",") === "c1",
     );
 
@@ -1787,7 +1814,8 @@ describe("foldEpisodes", () => {
       step1[1]?.kind === "episode" &&
         step1[1].live &&
         step1[1].spinning &&
-        step1[1].summary === "思考：先读 package.json" &&
+        step1[1].summary === "正在处理" &&
+        step1[1].liveActivity?.preview[0]?.label === "先读 package.json" &&
         step1[1].steps.length === 1 &&
         step1[1].steps[0]!.kind === "live_reasoning",
     );
@@ -1818,7 +1846,8 @@ describe("foldEpisodes", () => {
     );
     assert.ok(
       stepRead[1]?.kind === "episode" &&
-        stepRead[1].summary === "正在读取 package.json" &&
+        stepRead[1].summary === "正在处理" &&
+        stepRead[1].liveActivity?.preview.map((p) => p.label).join(",") === "读取 package.json" &&
         stepRead[1].steps.length === 2,
     );
 
@@ -1841,7 +1870,10 @@ describe("foldEpisodes", () => {
       ["u1", "episode:u1", "thinking"],
     );
     assert.ok(
-      stepWeb[1]?.kind === "episode" && stepWeb[1].summary === "正在搜索 nsh list" && stepWeb[1].steps.length === 3,
+      stepWeb[1]?.kind === "episode" &&
+        stepWeb[1].summary === "正在处理" &&
+        stepWeb[1].liveActivity?.preview.map((p) => p.label).join("|") === "读取 package.json|搜索 nsh list" &&
+        stepWeb[1].steps.length === 3,
     );
 
     const stepMcp = build(
@@ -1858,7 +1890,11 @@ describe("foldEpisodes", () => {
         ),
       ],
     );
-    assert.ok(stepMcp[1]?.kind === "episode" && stepMcp[1].summary === "正在调用工具");
+    assert.ok(
+      stepMcp[1]?.kind === "episode" &&
+        stepMcp[1].summary === "正在处理" &&
+        stepMcp[1].liveActivity?.preview.at(-1)?.key === "cMcp",
+    );
 
     // 4) Interactive exclusions while live: active DelegationBlock and completed image tool stay outside;
     //    pending dock-surface tool_approval renders exclusively in ComposerDock (zero timeline duplication);
@@ -3013,7 +3049,8 @@ describe("foldEpisodes", () => {
     );
     const wakingEp = wakingRows[3]!;
     assert.ok(wakingEp.kind === "episode" && wakingEp.live && wakingEp.spinning);
-    assert.equal(wakingEp.summary, "思考：核实 Astra 的每条审查意见");
+    assert.equal(wakingEp.summary, "正在处理");
+    assert.equal(wakingEp.liveActivity?.preview.at(-1)?.label, "核实 Astra 的每条审查意见");
 
     // Step 3: parent finishes with final reply -> settles into `[delegations] -> [用时 xx >] -> [rFinal]`
     // with duration summing only active parent time: t1 post-wave [11s..13s] (2s) + t2 [102s..142s] (40s) = 42s!
@@ -3091,7 +3128,13 @@ describe("foldEpisodes", () => {
     const p1Pre = phase1[1]!;
     const p1Post = phase1[3]!;
     assert.ok(p1Pre.kind === "episode" && !p1Pre.live && p1Pre.summary === "用时 15 秒");
-    assert.ok(p1Post.kind === "episode" && p1Post.live && p1Post.spinning && p1Post.summary === "正在运行命令");
+    assert.ok(
+      p1Post.kind === "episode" &&
+        p1Post.live &&
+        p1Post.spinning &&
+        p1Post.summary === "正在处理" &&
+        p1Post.liveActivity?.preview[0]?.label === "运行命令",
+    );
 
     // Phase 2: parallel k2 joins wave 1 -> wave key and post-wave episode key stay completely stable!
     const k2Run = makeTask("k2", 3.5, {
@@ -3221,7 +3264,13 @@ describe("foldEpisodes", () => {
       ["u1", "episode:u1", "delegations:task:k1", "thinking"],
     );
     const ep0 = rows[1]!;
-    assert.ok(ep0.kind === "episode" && ep0.live && ep0.spinning && ep0.summary === "正在运行命令");
+    assert.ok(
+      ep0.kind === "episode" &&
+        ep0.live &&
+        ep0.spinning &&
+        ep0.summary === "正在处理" &&
+        ep0.liveActivity?.preview[0]?.label === "运行命令",
+    );
   });
 
   test("review M1: settled delegation_approval never splits parallel delegation wave or shifts post-wave keys, and retains denied/repeated approvals", () => {
@@ -3250,6 +3299,25 @@ describe("foldEpisodes", () => {
       beforeApproval.map((r) => r.key),
       ["u1", "delegations:task:k1", "episode:after:task:k1", "thinking"],
     );
+    const beforeEp = beforeApproval[2]!;
+    assert.ok(
+      beforeEp.kind === "episode" && beforeEp.live && beforeEp.spinning && beforeEp.summary === "等待委派回复",
+      "turnId:null delegation approval keeps sibling running delegation in waiting state even with completed tool",
+    );
+    assert.equal(beforeApproval.find((r) => r.kind === "thinking")?.turn, null);
+
+    // Same approval + running sibling delegation with ZERO post-wave tools also shows waiting bar and no thinking.
+    const beforeApprovalNoTools = build([t1], [userMsg("u1", "t1", 1)], {
+      tasks: [k1Pending, k2Run],
+      requests: [pendingReq],
+      pending: [pendingReq],
+    });
+    const noToolEp = beforeApprovalNoTools.find((r) => r.kind === "episode");
+    assert.ok(
+      noToolEp?.kind === "episode" && noToolEp.live && noToolEp.spinning && noToolEp.summary === "等待委派回复",
+      "turnId:null delegation approval keeps sibling running delegation waiting without post-wave tools",
+    );
+    assert.equal(beforeApprovalNoTools.find((r) => r.kind === "thinking")?.turn, null);
 
     // Approve K1: settled delegation_approval at ordinal 3 must NOT split [K1, K2] or change episode:after:task:k1!
     const approvedReq = makeDelegationApproval("req-del-1", 3, "answered", { kind: "approve", scope: "once" });
@@ -3535,7 +3603,8 @@ describe("foldEpisodes", () => {
       epPost?.kind === "episode" &&
         epPost.liveActivity?.runningCount === 1 &&
         epPost.spinning === true &&
-        epPost.summary === "正在运行命令",
+        epPost.summary === "正在处理" &&
+        epPost.liveActivity?.preview[0]?.label === "运行命令",
       "post-wave running command B is not falsely suppressed by command A's pending approval",
     );
 
@@ -3822,5 +3891,782 @@ describe("foldEpisodes", () => {
     assert.deepEqual(findRows(folded, "Release Dashboard"), []);
     assert.deepEqual(findRows(folded, "Canary Summary"), []);
     assert.deepEqual(findRows(folded, "Throughput"), [2]);
+  });
+
+  test("multi-turn delegation preserves delivered Turn 1 reply (phased and unphased), deduplicates embedded images, and keeps flat fallback clean", () => {
+    const imgRef: ArtifactRef = {
+      environmentId: "env",
+      artifactId: "art-v17",
+      revisionId: "rev-v17",
+      manifestId: "manifest-v17",
+      entryPath: "v17.png",
+      artifactKind: "image",
+      kind: "artifact_revision",
+      title: "v17.png",
+      mime: "image/png",
+      size: 1200,
+      blobDigest: "a".repeat(64),
+    };
+    const t1 = turn("t1", 1, { startedAt: 10_000, completedAt: 40_000 });
+    const t2 = turn("t2", 2, { requestedBy: "system", startedAt: 130_000, completedAt: 154_000 });
+    const doneTask = makeTask("k6", 3, {
+      status: "completed",
+      createdAt: 28_000,
+      startedAt: 30_000,
+      completedAt: 130_000,
+      workMs: 100_000,
+    });
+    const t1Reply: Item = {
+      id: "r1",
+      threadId: "t1",
+      turnId: "t1",
+      ordinal: 4,
+      createdAt: 35_000,
+      updatedAt: 40_000,
+      kind: "assistant_message",
+      text: "V17 五段完整回复",
+      resources: [imgRef],
+      embeddedAssets: [0],
+      // Unphased (Antigravity/Grok style) at end of completed Turn 1
+    };
+    const toolWithImg: Item = {
+      id: "c1",
+      threadId: "t1",
+      turnId: "t1",
+      ordinal: 2,
+      createdAt: 12_000,
+      updatedAt: 18_000,
+      kind: "tool_call",
+      tool: { kind: "command", command: "node shot.mjs", cwd: null },
+      status: "completed",
+      output: "ok",
+      resources: [imgRef],
+    };
+
+    // Settled multi-turn episode: Turn 1's reply MUST stay visible outside folds with its own TurnEnd,
+    // its embedded image deduplicates against pre-work tool thumbnails, and Turn 2's fold times only Turn 2.
+    const settled = build(
+      [t1, t2],
+      [
+        userMsg("u1", "t1", 1),
+        toolWithImg,
+        t1Reply,
+        userMsg("w6", "t2", 5, { origin: "system", taskId: "k6" }),
+        toolCall("ts6", "t2", 6, { kind: "mcp", server: "suco", tool: "task_status", input: { taskId: "k6" } }),
+        toolCall("c2", "t2", 7, { kind: "command", command: "pnpm check", cwd: null }),
+        assistant("r2", "t2", 8, "V17 独立审查已通过。", "final"),
+      ],
+      { tasks: [doneTask] },
+    );
+    assert.deepEqual(
+      settled.map((r) => r.key),
+      ["u1", "episode:u1", "delegations:task:k6", "r1", "episode:after:visible:r1", "r2", "thinking"],
+    );
+    const ep1 = settled[1]!;
+    const r1Row = settled[3]!;
+    const ep2 = settled[4]!;
+    assert.ok(ep1.kind === "episode" && ep1.images.length === 0, "embedded image in Turn 1 visible reply deduplicates");
+    assert.ok(r1Row.kind === "item" && r1Row.commentary !== true && r1Row.end?.id === "t1");
+    assert.ok(ep2.kind === "episode" && ep2.live === false && ep2.summary === "用时 24 秒");
+
+    // Flat fallback (Turn 2 has no final reply) also preserves Turn 1's delivered reply without demoting to commentary.
+    const flatFallback = build(
+      [t1, t2],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "command", command: "ls", cwd: null }),
+        assistant("r1-final", "t1", 4, "第一轮明确 final 回复", "final"),
+        userMsg("w6", "t2", 5, { origin: "system", taskId: "k6" }),
+        toolCall("c2", "t2", 7, { kind: "command", command: "pnpm check", cwd: null }),
+      ],
+      { tasks: [doneTask] },
+    );
+    const flatR1 = flatFallback.find((r) => r.key === "r1-final");
+    assert.ok(flatR1?.kind === "item" && flatR1.commentary !== true && flatR1.end?.id === "t1");
+  });
+
+  test("mid-turn auto-compaction splits work chunks cleanly, avoids header hijack, and keeps PostTurn final reply + TurnEnd intact", () => {
+    const running = turn("t1", 1, { status: "running", startedAt: 10_000, completedAt: null });
+
+    // 1) Mid-turn compaction running after reads: reads settle into their own chunk, compaction stands alone, NO extra "正在处理".
+    const duringCompact = build(
+      [running],
+      [userMsg("u1", "t1", 1), readHtmlTool("c1", 2), compactionStepItem("cmp1", 3, "running")],
+    );
+    assert.deepEqual(
+      duringCompact.map((r) => r.key),
+      ["u1", "episode:u1", "cmp1", "thinking"],
+    );
+    assert.ok(
+      duringCompact[1]!.kind === "episode" &&
+        duringCompact[1]!.live === false &&
+        duringCompact[1]!.summary === "读取文件",
+    );
+    assert.ok(duringCompact[3]!.kind === "thinking" && duringCompact[3]!.turn === null);
+
+    // 2) Stale running compaction superseded by later read: degrades to neutral "上下文压缩" & ⌘F matches it, next chunk spins.
+    const superseded = build(
+      [running],
+      [userMsg("u1", "t1", 1), readHtmlTool("c1", 2), compactionStepItem("cmp1", 3, "running"), readHtmlTool("c2", 4)],
+    );
+    assert.deepEqual(
+      superseded.map((r) => r.key),
+      ["u1", "episode:u1", "cmp1", "episode:after:visible:cmp1", "thinking"],
+    );
+    const supCmp = superseded[2]!;
+    assert.ok(supCmp.kind === "item" && supCmp.compactionSuperseded === true);
+    assert.deepEqual(findRows(superseded, "上下文压缩"), [2]);
+    assert.deepEqual(findRows(superseded, "正在压缩上下文"), []);
+    assert.ok(
+      superseded[3]!.kind === "episode" && superseded[3]!.spinning === true && superseded[3]!.summary === "正在处理",
+    );
+
+    // 3) Settled mid-turn compaction keeps both chunks cleanly separated and falls back conservatively to action summaries.
+    const done = turn("t1", 1, { startedAt: 10_000, completedAt: 50_000 });
+    const settledMid = build(
+      [done],
+      [
+        userMsg("u1", "t1", 1),
+        readHtmlTool("c1", 2),
+        compactionStepItem("cmp1", 3, "completed"),
+        readHtmlTool("c2", 4),
+        assistant("r1", "t1", 5, "已完成", "final"),
+      ],
+    );
+    assert.deepEqual(
+      settledMid.map((r) => r.key),
+      ["u1", "episode:u1", "cmp1", "episode:after:visible:cmp1", "r1", "thinking"],
+    );
+    assert.ok(settledMid[1]!.kind === "episode" && settledMid[1]!.summary === "读取文件");
+    assert.ok(settledMid[3]!.kind === "episode" && settledMid[3]!.summary === "读取文件");
+
+    // 4) PostTurn compaction after final reply: running -> completed (before turnEnd) -> settled keep identical keys,
+    //    ZERO "正在处理" flash, formal reply stays formal with TurnEnd attached on normal completion.
+    const postRunning = build(
+      [running],
+      [
+        userMsg("u1", "t1", 1),
+        readHtmlTool("c1", 2),
+        assistant("rf", "t1", 3, "最终答案", "final"),
+        compactionStepItem("cmpPost", 4, "running"),
+      ],
+    );
+    const postDoneBeforeTurnEnd = build(
+      [running],
+      [
+        userMsg("u1", "t1", 1),
+        readHtmlTool("c1", 2),
+        assistant("rf", "t1", 3, "最终答案", "final"),
+        compactionStepItem("cmpPost", 4, "completed"),
+      ],
+    );
+    const postSettled = build(
+      [done],
+      [
+        userMsg("u1", "t1", 1),
+        readHtmlTool("c1", 2),
+        assistant("rf", "t1", 3, "最终答案", "final"),
+        compactionStepItem("cmpPost", 4, "completed"),
+      ],
+    );
+    for (const rows of [postRunning, postDoneBeforeTurnEnd, postSettled]) {
+      assert.deepEqual(
+        rows.map((r) => r.key),
+        ["u1", "episode:u1", "rf", "cmpPost", "thinking"],
+      );
+      assert.ok(rows[4]!.kind === "thinking" && rows[4]!.turn === null);
+    }
+    const postFinalRow = postSettled[2]!;
+    assert.ok(postFinalRow.kind === "item" && postFinalRow.commentary !== true && postFinalRow.end?.id === "t1");
+    assert.ok(postSettled[1]!.kind === "episode" && postSettled[1]!.summary === "读取文件");
+
+    // 5) Abnormal PostTurn compaction failure leaves TurnEnd explicit at bottom without attaching across failed compaction.
+    const failedTurn = turn("t1", 1, {
+      status: "failed",
+      error: "compaction failed",
+      startedAt: 10_000,
+      completedAt: 50_000,
+    });
+    const postFailed = build(
+      [failedTurn],
+      [
+        userMsg("u1", "t1", 1),
+        readHtmlTool("c1", 2),
+        assistant("rf", "t1", 3, "最终答案", "final"),
+        compactionStepItem("cmpPost", 4, "failed"),
+      ],
+    );
+    assert.deepEqual(
+      postFailed.map((r) => r.key),
+      ["u1", "episode:u1", "rf", "cmpPost", "end:t1", "thinking"],
+    );
+    assert.ok(postFailed[2]!.kind === "item" && postFailed[2]!.end === undefined && postFailed[2]!.commentary !== true);
+
+    // 6) Manual /compact completed before turnEnd never flashes a working row or thinking indicator.
+    const manualCompactDone = build(
+      [running],
+      [userMsg("u1", "t1", 1, { text: "/compact" }), compactionStepItem("cmpMan", 2, "completed")],
+    );
+    assert.deepEqual(
+      manualCompactDone.map((r) => r.key),
+      ["u1", "cmpMan", "thinking"],
+    );
+    assert.ok(manualCompactDone[2]!.kind === "thinking" && manualCompactDone[2]!.turn === null);
+
+    // 7) Unphased progress message at the tail of a still-running turn keeps a live working indicator after it.
+    const unphasedRunning = build(
+      [running],
+      [userMsg("u1", "t1", 1), readHtmlTool("c1", 2), assistant("mTail", "t1", 3, "准备继续分析")],
+    );
+    assert.deepEqual(
+      unphasedRunning.map((r) => r.key),
+      ["u1", "episode:u1", "mTail", "episode:after:message:mTail", "thinking"],
+    );
+    assert.ok(
+      unphasedRunning[3]!.kind === "episode" &&
+        unphasedRunning[3]!.spinning === true &&
+        unphasedRunning[3]!.summary === "正在处理",
+    );
+  });
+
+  test("review M1 + S1: silent task_status never leaks Turn 1 checklist or corrupts Turn 2 duration, and segmented PostTurn compaction avoids inflating work duration", () => {
+    const checklist1 = {
+      steps: [{ title: "T1 核查", status: "completed" as const }],
+      explanation: null,
+      updatedAt: 15_000,
+    };
+    const checklist2 = {
+      steps: [{ title: "T2 复核", status: "completed" as const }],
+      explanation: null,
+      updatedAt: 45_000,
+    };
+    const t1 = turn("t1", 1, { startedAt: 10_000, completedAt: 20_000, checklist: checklist1 });
+    const t2 = turn("t2", 2, { requestedBy: "system", startedAt: 50_000, completedAt: 80_000 });
+    const k1 = makeTask("k1", 3, {
+      status: "completed",
+      createdAt: 13_000,
+      startedAt: 13_000,
+      completedAt: 50_000,
+      workMs: 37_000,
+    });
+
+    // 1) Turn 1 checklist + delegation + clean task_status + formal reply + Turn 2 work.
+    const withSilentStatus = build(
+      [t1, t2],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "command", command: "ls", cwd: null }),
+        toolCall("ts1", "t1", 3.5, { kind: "mcp", server: "suco", tool: "task_status", input: { taskId: "k1" } }),
+        assistant("r1", "t1", 4, "Turn 1 正式回复", "final"),
+        userMsg("w1", "t2", 5, { origin: "system", taskId: "k1" }),
+        toolCall("c2", "t2", 6, { kind: "command", command: "pnpm check", cwd: null }),
+        assistant("r2", "t2", 7, "Turn 2 正式回复", "final"),
+      ],
+      { tasks: [k1] },
+    );
+    const ep1 = withSilentStatus.find((r) => r.kind === "episode" && r.episodeId === "u1");
+    const ep2 = withSilentStatus.find((r) => r.kind === "episode" && r.episodeId === "after:visible:r1");
+    assert.ok(ep1?.kind === "episode" && ep1.summary === "用时 3 秒" && ep1.checklists?.length === 1);
+    assert.ok(ep2?.kind === "episode" && ep2.summary === "用时 30 秒" && (ep2.checklists?.length ?? 0) === 0);
+
+    // 2) Three-turn delegation where Turn 2 has only wake + checklist + formal reply (no work steps), followed by Turn 3 work.
+    const t2Mid = turn("t2", 2, {
+      requestedBy: "system",
+      startedAt: 50_000,
+      completedAt: 54_000,
+      checklist: checklist2,
+    });
+    const t3 = turn("t3", 3, { requestedBy: "system", startedAt: 90_000, completedAt: 100_000 });
+    const k2 = makeTask("k2", 6, {
+      status: "completed",
+      createdAt: 54_000,
+      startedAt: 54_000,
+      completedAt: 90_000,
+      workMs: 36_000,
+    });
+    const threeTurns = build(
+      [t1, t2Mid, t3],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "command", command: "ls", cwd: null }),
+        userMsg("w1", "t2", 4, { origin: "system", taskId: "k1" }),
+        assistant("r2", "t2", 5, "Turn 2 回复", "final"),
+        userMsg("w2", "t3", 7, { origin: "system", taskId: "k2" }),
+        toolCall("c3", "t3", 8, { kind: "command", command: "pnpm test", cwd: null }),
+        assistant("r3", "t3", 9, "Turn 3 回复", "final"),
+      ],
+      { tasks: [k1, k2] },
+    );
+    const t2ChecklistIdx = threeTurns.findIndex((r) => r.kind === "episode" && r.episodeId === "checklist-slot:t2");
+    const r2Idx = threeTurns.findIndex((r) => r.key === "r2");
+    const ep3 = threeTurns.find((r) => r.kind === "episode" && r.episodeId === "after:task:k2");
+    assert.equal(threeTurns.filter((r) => r.kind === "episode" && (r.checklists?.length ?? 0) > 0).length, 2);
+    assert.equal(t2ChecklistIdx + 1, r2Idx, "Turn 2 slot checklist sits directly before Turn 2 reply");
+    assert.ok(ep3?.kind === "episode" && ep3.summary === "用时 10 秒" && (ep3.checklists?.length ?? 0) === 0);
+
+    // 3) S1: Segmented Turn 2 ending with PostTurn compaction falls back to action summary (never counts compaction time),
+    //    while Turn 1's earlier clean work duration stays intact.
+    const t2PostCompact = turn("t2", 2, { requestedBy: "system", startedAt: 60_000, completedAt: 90_000 });
+    const segPostCompact = build(
+      [t1, t2PostCompact],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "command", command: "ls", cwd: null }),
+        assistant("r1", "t1", 4, "Turn 1 回复", "final"),
+        userMsg("w1", "t2", 5, { origin: "system", taskId: "k1" }),
+        toolCall("c2", "t2", 6, { kind: "command", command: "pnpm check", cwd: null }),
+        assistant("r2", "t2", 7, "Turn 2 回复", "final"),
+        {
+          id: "cmpT2",
+          threadId: "t1",
+          turnId: "t2",
+          ordinal: 8,
+          createdAt: 64_000,
+          updatedAt: 90_000,
+          kind: "context_compaction",
+          status: "completed",
+        },
+      ],
+      { tasks: [k1] },
+    );
+    const segEp1 = segPostCompact.find((r) => r.kind === "episode" && r.episodeId === "u1");
+    const segEp2 = segPostCompact.find((r) => r.kind === "episode" && r.episodeId === "after:visible:r1");
+    assert.ok(segEp1?.kind === "episode" && segEp1.summary === "用时 3 秒");
+    assert.ok(segEp2?.kind === "episode" && segEp2.summary === "运行命令");
+
+    // 4) Intermediate Turn 2 with checklist + formal reply + PostTurn compaction before Turn 3:
+    //    checklist still anchors right before r2 (never after cmp2), omits PostTurn compaction time, and appears once.
+    const t2MidCompact = turn("t2", 2, {
+      requestedBy: "system",
+      startedAt: 50_000,
+      completedAt: 85_000,
+      checklist: checklist2,
+    });
+    const midCompact = build(
+      [t1, t2MidCompact, t3],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "command", command: "ls", cwd: null }),
+        userMsg("w1", "t2", 4, { origin: "system", taskId: "k1" }),
+        assistant("r2", "t2", 5, "Turn 2 回复", "final"),
+        {
+          id: "cmpT2Mid",
+          threadId: "t1",
+          turnId: "t2",
+          ordinal: 5.5,
+          createdAt: 54_000,
+          updatedAt: 85_000,
+          kind: "context_compaction",
+          status: "completed",
+        },
+        userMsg("w2", "t3", 7, { origin: "system", taskId: "k2" }),
+        toolCall("c3", "t3", 8, { kind: "command", command: "pnpm test", cwd: null }),
+        assistant("r3", "t3", 9, "Turn 3 回复", "final"),
+      ],
+      { tasks: [k1, k2] },
+    );
+    const t2MidChecklistIdx = midCompact.findIndex((r) => r.kind === "episode" && r.episodeId === "checklist-slot:t2");
+    const t2MidRow = midCompact[t2MidChecklistIdx];
+    const r2MidIdx = midCompact.findIndex((r) => r.key === "r2");
+    const cmpMidIdx = midCompact.findIndex((r) => r.key === "cmpT2Mid");
+    const ep3Mid = midCompact.find((r) => r.kind === "episode" && r.episodeId === "after:task:k2");
+    assert.equal(midCompact.filter((r) => r.kind === "episode" && r.episodeId === "checklist-slot:t2").length, 1);
+    assert.equal(midCompact.filter((r) => r.kind === "episode" && (r.checklists?.length ?? 0) > 0).length, 2);
+    assert.equal(t2MidChecklistIdx + 1, r2MidIdx);
+    assert.ok(r2MidIdx < cmpMidIdx);
+    assert.ok(t2MidRow?.kind === "episode" && !t2MidRow.summary.startsWith("用时"));
+    assert.ok(ep3Mid?.kind === "episode" && ep3Mid.summary === "用时 10 秒" && (ep3Mid.checklists?.length ?? 0) === 0);
+  });
+
+  test("review M2: undone turn with PostTurn compaction preserves its standalone TurnEnd across active delegation and subsequent wake turns", () => {
+    const t1Undone = turn("t1", 1, { startedAt: 10_000, completedAt: 30_000, undoneAt: 35_000 });
+    const t2Done = turn("t2", 2, { requestedBy: "system", startedAt: 60_000, completedAt: 70_000 });
+    const runningTask = makeTask("k1", 3, { status: "running", startedAt: 20_000, completedAt: null, workMs: 0 });
+    const doneTask = makeTask("k1", 3, { status: "completed", startedAt: 20_000, completedAt: 60_000, workMs: 40_000 });
+
+    for (const phase of ["final", undefined] as const) {
+      // 1) Running delegation after undone Turn 1 + PostTurn compaction -> standalone end:t1 appears once.
+      const whileWaiting = build(
+        [t1Undone],
+        [
+          userMsg("u1", "t1", 1),
+          toolCall("c1", "t1", 2, { kind: "command", command: "ls", cwd: null }),
+          assistant("r1", "t1", 4, "第一轮回答", phase),
+          compactionStepItem("cmp1", 5, "completed"),
+        ],
+        { tasks: [runningTask] },
+      );
+      assert.equal(
+        whileWaiting.filter((r) => r.kind === "turnEnd" && r.turn.id === "t1" && r.turn.undoneAt === 35_000).length,
+        1,
+      );
+
+      // 2) After Turn 2 completes in the same delegation wave -> standalone end:t1 still appears once after cmp1.
+      const afterWake = build(
+        [t1Undone, t2Done],
+        [
+          userMsg("u1", "t1", 1),
+          toolCall("c1", "t1", 2, { kind: "command", command: "ls", cwd: null }),
+          assistant("r1", "t1", 4, "第一轮回答", phase),
+          compactionStepItem("cmp1", 5, "completed"),
+          userMsg("w1", "t2", 6, { origin: "system", taskId: "k1" }),
+          toolCall("c2", "t2", 7, { kind: "command", command: "pnpm check", cwd: null }),
+          assistant("r2", "t2", 8, "第二轮回答", "final"),
+        ],
+        { tasks: [doneTask] },
+      );
+      const endMatches = afterWake.filter((r) => r.kind === "turnEnd" && r.turn.id === "t1");
+      assert.equal(endMatches.length, 1);
+      assert.ok(afterWake.findIndex((r) => r.key === "cmp1") < afterWake.findIndex((r) => r.key === "end:t1"));
+    }
+  });
+
+  test("review M3: active PostTurn compaction consistently holds focus over delegation waiting regardless of preceding completed tools", () => {
+    const running = turn("t1", 1, { status: "running", startedAt: 10_000, completedAt: null });
+    const done = turn("t1", 1, { status: "completed", startedAt: 10_000, completedAt: 40_000 });
+    const runningTask = makeTask("k1", 2, { status: "running", startedAt: 12_000, completedAt: null, workMs: 0 });
+
+    const runStages = (withCompletedTool: boolean) => {
+      const midItems = withCompletedTool ? [readHtmlTool("cRead", 3)] : [];
+      const compacting = build(
+        [running],
+        [
+          userMsg("u1", "t1", 1),
+          ...midItems,
+          assistant("rf", "t1", 4, "已回答", "final"),
+          compactionStepItem("cmp", 5, "running"),
+        ],
+        { tasks: [runningTask] },
+      );
+      const compactedBeforeEnd = build(
+        [running],
+        [
+          userMsg("u1", "t1", 1),
+          ...midItems,
+          assistant("rf", "t1", 4, "已回答", "final"),
+          compactionStepItem("cmp", 5, "completed"),
+        ],
+        { tasks: [runningTask] },
+      );
+      const afterTurnEnd = build(
+        [done],
+        [
+          userMsg("u1", "t1", 1),
+          ...midItems,
+          assistant("rf", "t1", 4, "已回答", "final"),
+          compactionStepItem("cmp", 5, "completed"),
+        ],
+        { tasks: [runningTask] },
+      );
+      return { compacting, compactedBeforeEnd, afterTurnEnd };
+    };
+
+    for (const withCompletedTool of [false, true]) {
+      const { compacting, compactedBeforeEnd, afterTurnEnd } = runStages(withCompletedTool);
+      // While compaction is running: ZERO spinning episode rows (compaction holds focus cleanly), thinking is null.
+      assert.equal(
+        compacting.some((r) => r.kind === "episode" && r.spinning),
+        false,
+        `withCompletedTool=${withCompletedTool}: no spinning delegation wait beside active compaction`,
+      );
+      assert.equal(compacting.find((r) => r.kind === "thinking")?.turn, null);
+
+      // Once compaction completes (before and after turnEnd): delegation waiting resumes consistently!
+      for (const rows of [compactedBeforeEnd, afterTurnEnd]) {
+        const waitingEp = rows.find((r) => r.kind === "episode" && r.spinning);
+        assert.ok(
+          waitingEp?.kind === "episode" && waitingEp.summary === "等待委派回复",
+          `withCompletedTool=${withCompletedTool}: delegation waiting resumes after compaction finishes`,
+        );
+        assert.equal(rows.find((r) => r.kind === "thinking")?.turn, null);
+      }
+    }
+  });
+
+  test("review S3: paginated history starting at a guest header marks partialStart until older page loads", () => {
+    const guestTurn = turn("tGuest", 5, {
+      startedAt: 10_000,
+      completedAt: 50_000,
+      guest: {
+        model: ASTRA,
+        invitedBy: "user",
+        inviter: null,
+        fromTurnId: null,
+        chain: 0,
+        requestId: null,
+        asOf: 0,
+      },
+    });
+    const partialState = fromHistory({
+      sequence: 1,
+      threadId: "t1",
+      turns: [guestTurn],
+      items: [
+        toolCall("cLate", "tGuest", 12, { kind: "command", command: "pnpm check", cwd: null }),
+        assistant("rGuest", "tGuest", 13, "访客回复", "final"),
+      ],
+      requests: [],
+      hasMore: true,
+    });
+    const partialRows = buildRows(
+      {
+        state: partialState,
+        entries: orderedEntries(partialState),
+        tasks: [],
+        pending: [],
+        clearPending: false,
+        queue: [],
+      },
+      [],
+    );
+    const partialEp = partialRows.find((r) => r.kind === "episode");
+    assert.ok(partialEp?.kind === "episode" && partialEp.summary === "运行命令");
+
+    const fullState = fromHistory({
+      sequence: 2,
+      threadId: "t1",
+      turns: [guestTurn],
+      items: [
+        userMsg("uGuest", "tGuest", 11),
+        toolCall("cLate", "tGuest", 12, { kind: "command", command: "pnpm check", cwd: null }),
+        assistant("rGuest", "tGuest", 13, "访客回复", "final"),
+      ],
+      requests: [],
+      hasMore: false,
+    });
+    const fullRows = buildRows(
+      {
+        state: fullState,
+        entries: orderedEntries(fullState),
+        tasks: [],
+        pending: [],
+        clearPending: false,
+        queue: [],
+      },
+      [],
+    );
+    const fullEp = fullRows.find((r) => r.kind === "episode");
+    assert.ok(fullEp?.kind === "episode" && fullEp.summary === "用时 40 秒");
+  });
+
+  test("review R2 M1: silent task_status AFTER visible computer activity or formal reply never leaks Turn 1 checklist into Turn 2", () => {
+    const checklist1 = {
+      steps: [{ title: "T1 步骤", status: "completed" as const }],
+      explanation: null,
+      updatedAt: 18_000,
+    };
+    const t1 = turn("t1", 1, { startedAt: 10_000, completedAt: 20_000, checklist: checklist1 });
+    const t2 = turn("t2", 2, { requestedBy: "system", startedAt: 50_000, completedAt: 65_000 });
+    const k1 = makeTask("k1", 2, {
+      status: "completed",
+      createdAt: 12_000,
+      startedAt: 12_000,
+      completedAt: 50_000,
+      workMs: 38_000,
+    });
+
+    // 1) Computer activity -> silent task_status -> Turn 1 ends -> Turn 2 wake + tool + reply.
+    const afterActivity = build(
+      [t1, t2],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("cua1", "t1", 3, { kind: "mcp", server: "cua_repl", tool: "js", input: {} }),
+        toolCall("ts1", "t1", 3.5, { kind: "mcp", server: "suco", tool: "task_status", input: { taskId: "k1" } }),
+        userMsg("w1", "t2", 4, { origin: "system", taskId: "k1" }),
+        toolCall("c2", "t2", 5, {
+          kind: "command",
+          command: "cat a.ts",
+          cwd: null,
+          actions: [{ type: "read", name: "a.ts", path: "a.ts" }],
+        }),
+        assistant("r2", "t2", 6, "Turn 2 完成", "final"),
+      ],
+      { tasks: [k1] },
+    );
+    const t1ActSlot = afterActivity.find((r) => r.kind === "episode" && r.episodeId === "checklist-slot:t1");
+    const t2ActEp = afterActivity.find((r) => r.kind === "episode" && r.innerKeys.includes("c2"));
+    assert.ok(t1ActSlot?.kind === "episode" && t1ActSlot.checklists?.length === 1);
+    assert.ok(
+      t2ActEp?.kind === "episode" && t2ActEp.summary === "用时 15 秒" && (t2ActEp.checklists?.length ?? 0) === 0,
+    );
+
+    // 2) Formal reply -> silent task_status -> Turn 1 ends -> Turn 2 wake + tool + reply.
+    const afterReply = build(
+      [t1, t2],
+      [
+        userMsg("u1", "t1", 1),
+        assistant("r1", "t1", 3, "Turn 1 回复", "final"),
+        toolCall("ts1", "t1", 3.5, { kind: "mcp", server: "suco", tool: "task_status", input: { taskId: "k1" } }),
+        userMsg("w1", "t2", 4, { origin: "system", taskId: "k1" }),
+        toolCall("c2", "t2", 5, {
+          kind: "command",
+          command: "cat a.ts",
+          cwd: null,
+          actions: [{ type: "read", name: "a.ts", path: "a.ts" }],
+        }),
+        assistant("r2", "t2", 6, "Turn 2 完成", "final"),
+      ],
+      { tasks: [k1] },
+    );
+    const t1ReplySlotIdx = afterReply.findIndex((r) => r.kind === "episode" && r.episodeId === "checklist-slot:t1");
+    const r1Idx = afterReply.findIndex((r) => r.key === "r1");
+    const t2ReplyEp = afterReply.find((r) => r.kind === "episode" && r.innerKeys.includes("c2"));
+    assert.equal(t1ReplySlotIdx + 1, r1Idx);
+    assert.ok(
+      t2ReplyEp?.kind === "episode" && t2ReplyEp.summary === "用时 15 秒" && (t2ReplyEp.checklists?.length ?? 0) === 0,
+    );
+  });
+
+  test("review R2 M3 + N3: paginated guest episode stays settled and never adopts an unrelated unloaded delegation", () => {
+    const guestChecklist = {
+      steps: [{ title: "核对结论", status: "completed" as const }],
+      explanation: null,
+      updatedAt: 45_000,
+    };
+    const guestTurn = turn("tGuest", 5, {
+      startedAt: 10_000,
+      completedAt: 50_000,
+      freshContext: true,
+      checklist: guestChecklist,
+      guest: {
+        model: ASTRA,
+        invitedBy: "user",
+        inviter: null,
+        fromTurnId: null,
+        chain: 0,
+        requestId: null,
+        asOf: 0,
+      },
+    });
+    const oldUnloadedTask = makeTask("kOld", 1, {
+      waveId: "uOld",
+      status: "running",
+      createdAt: 1_000,
+      startedAt: 1_000,
+      completedAt: null,
+      workMs: 0,
+    });
+    const partialState = fromHistory({
+      sequence: 1,
+      threadId: "t1",
+      turns: [guestTurn],
+      items: [
+        toolCall("cLate", "tGuest", 12, { kind: "command", command: "pnpm check", cwd: null }),
+        assistant("rGuest", "tGuest", 13, "访客回复", "final"),
+      ],
+      requests: [],
+      hasMore: true,
+    });
+    const rows = buildRows(
+      {
+        state: partialState,
+        entries: orderedEntries(partialState),
+        tasks: [oldUnloadedTask],
+        pending: [],
+        clearPending: false,
+        queue: [],
+      },
+      [],
+    );
+    const guestEp = rows.find((r) => r.kind === "episode" && r.episodeId === "guest:tGuest");
+    assert.ok(
+      guestEp?.kind === "episode" &&
+        !guestEp.live &&
+        guestEp.summary === "运行命令" &&
+        guestEp.checklists?.length === 1,
+      "guest episode stays settled, keeps its checklist, and avoids partial duration even with top-of-page divider",
+    );
+    assert.equal(
+      rows.some((r) => r.kind === "delegations" && r.delegations.some((d) => d.task.id === "kOld")),
+      false,
+      "guest episode must not adopt unrelated unloaded delegation",
+    );
+    assert.equal(
+      rows.some((r) => r.kind === "waiting"),
+      true,
+      "unrelated unloaded running delegation remains visible via thread-level waiting fallback",
+    );
+  });
+
+  test("review R2 S1 + S2 + S3: undone commentary retains TurnEnd, invalid wave bound guards PostTurn duration, and streaming commentary keeps delegation wait", () => {
+    // S1: Undone turn ending with adjacent commentary keeps its undone TurnEnd both while delegation runs and after settle.
+    const t1Undone = turn("t1", 1, { startedAt: 10_000, completedAt: 20_000, undoneAt: 25_000 });
+    const t2Done = turn("t2", 2, { requestedBy: "system", startedAt: 50_000, completedAt: 60_000 });
+    const runningTask = makeTask("k1", 3, { status: "running", startedAt: 15_000, completedAt: null, workMs: 0 });
+    const doneTask = makeTask("k1", 3, { status: "completed", startedAt: 15_000, completedAt: 50_000, workMs: 35_000 });
+
+    const liveUndoneCommentary = build(
+      [t1Undone],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "command", command: "ls", cwd: null }),
+        assistant("cm1", "t1", 4, "先说明进展", "commentary"),
+      ],
+      { tasks: [runningTask] },
+    );
+    const liveCmRow = liveUndoneCommentary.find((r) => r.key === "cm1");
+    assert.ok(liveCmRow?.kind === "item" && liveCmRow.end?.id === "t1" && liveCmRow.end.undoneAt === 25_000);
+
+    const settledUndoneCommentary = build(
+      [t1Undone, t2Done],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "command", command: "ls", cwd: null }),
+        assistant("cm1", "t1", 4, "先说明进展", "commentary"),
+        userMsg("w1", "t2", 5, { origin: "system", taskId: "k1" }),
+        toolCall("c2", "t2", 6, { kind: "command", command: "pnpm check", cwd: null }),
+        assistant("r2", "t2", 7, "最终答复", "final"),
+      ],
+      { tasks: [doneTask] },
+    );
+    assert.equal(
+      settledUndoneCommentary.filter((r) => r.kind === "turnEnd" && r.turn.id === "t1" && r.turn.undoneAt === 25_000)
+        .length,
+      1,
+    );
+
+    // S2: Invalid wave startBoundaryAt (< turn startedAt) with PostTurn compaction falls back to action summary instead of tEnd.
+    const tCompact = turn("t1", 1, { startedAt: 10_000, completedAt: 29_000 });
+    const badBoundTask = makeTask("kBad", 3, {
+      status: "completed",
+      createdAt: 9_000,
+      startedAt: 9_000,
+      completedAt: 15_000,
+      workMs: 6_000,
+    });
+    const invalidBoundRows = build(
+      [tCompact],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "command", command: "ls", cwd: null }),
+        assistant("r1", "t1", 4, "答复", "final"),
+        compactionStepItem("cmpBad", 5, "completed"),
+      ],
+      { tasks: [badBoundTask] },
+    );
+    const badBoundEp = invalidBoundRows.find((r) => r.kind === "episode" && r.episodeId === "u1");
+    assert.ok(badBoundEp?.kind === "episode" && badBoundEp.summary === "运行命令");
+
+    // S3: Streaming commentary on a running turn with a running delegation still shows delegation waiting.
+    const tRun = turn("t1", 1, { status: "running", startedAt: 10_000, completedAt: null });
+    const streamCommentaryRows = build([tRun], [userMsg("u1", "t1", 1)], {
+      tasks: [runningTask],
+      live: [
+        {
+          threadId: "t1",
+          turnId: "t1",
+          itemId: "live-cm",
+          kind: "assistant_message",
+          phase: "commentary",
+          text: "正在同步进展…",
+          truncated: false,
+        },
+      ],
+    });
+    const streamWaitEp = streamCommentaryRows.find((r) => r.kind === "episode" && r.spinning);
+    assert.ok(
+      streamWaitEp?.kind === "episode" && streamWaitEp.summary === "等待委派回复",
+      "streaming commentary preserves delegation waiting indicator when no active maintenance holds focus",
+    );
   });
 });

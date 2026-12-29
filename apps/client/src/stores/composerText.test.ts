@@ -10,6 +10,7 @@ import {
 } from "@suco/protocol";
 import {
   atModelEntries,
+  atModelEntriesResult,
   browseHistory,
   carrySelection,
   countSkillTags,
@@ -17,6 +18,7 @@ import {
   entryGroup,
   fileEntries,
   filterEntries,
+  filterMenuEntries,
   formattedDoc,
   hasTags,
   hasVisibleContent,
@@ -87,6 +89,10 @@ test("Suco's commands switch among the provider's models and turn the first usab
   assert.deepEqual(
     sucoEntries([], selection("m1", null), { inConversation: true }).map((e) => e.label),
     ["/goal", "/compact", "/clear", "/fork", "/side", "/btw"],
+  );
+  assert.deepEqual(
+    sucoEntries([], selection("m1", null), { inConversation: true, sideSupported: false }).map((e) => e.label),
+    ["/goal", "/compact", "/clear", "/fork"],
   );
   assert.deepEqual(
     sucoEntries([], selection("m1", null), { inConversation: true, goal: true }).map((e) => e.label),
@@ -173,30 +179,178 @@ test("with nothing typed, a long list keeps some of every group: many commands d
   assert.deepEqual(filterEntries(few, ""), few);
 });
 
-test("skill prefixes outrank shorter word and substring matches before the menu limit", () => {
-  const entries = skillEntries([
+test("skill prefixes outrank shorter word and substring matches before the menu limit on both $ and /", () => {
+  const commands = [
     ...Array.from({ length: 60 }, (_, i) => native(`lark-${i}`, "skill")),
     native("review-agent", "skill"),
     native("animated-tutorial", "skill"),
-  ]);
-  assert.equal(filterEntries(entries, "")[0]?.label, "$lark-0");
-  const matches = filterEntries(entries, "a");
-  assert.equal(matches.length, 50);
+  ];
+  const skillOnly = skillEntries(commands);
+  assert.equal(filterEntries(skillOnly, "")[0]?.label, "$lark-0");
+  const dollarMatches = filterEntries(skillOnly, "a");
+  assert.equal(dollarMatches.length, 50);
   assert.deepEqual(
-    matches.slice(0, 3).map((e) => e.label),
+    dollarMatches.slice(0, 3).map((e) => e.label),
+    ["$animated-tutorial", "$review-agent", "$lark-0"],
+  );
+
+  // Adding Suco commands on `/` must keep `$animated-tutorial` ranked first before truncation.
+  const suco = sucoEntries(MODELS, selection("m1", null), { inConversation: true });
+  const slashMatches = filterEntries(slashEntries(commands, { atStart: false, suco }), "a");
+  assert.equal(slashMatches.length, 50);
+  assert.equal(slashMatches[0]?.label, "$animated-tutorial");
+  assert.deepEqual(
+    slashMatches
+      .filter((e) => e.kind === "tag" && e.tag.kind === "skill")
+      .slice(0, 3)
+      .map((e) => e.label),
     ["$animated-tutorial", "$review-agent", "$lark-0"],
   );
 });
 
-test("skill search ranks canonical names, keeping hints for display only", () => {
-  const entries = skillEntries([
+test("mixed / and $ menus rank skills identically and ignore unmatched sibling commands", () => {
+  const names = [
+    "vercel:routing-middleware",
+    "animation-performance",
+    "vercel:runtime-cache",
+    "ez-admin-new-module",
+    "code-simplify",
+    "impeccable",
+    "imagegen",
+    "animate",
+  ];
+  const expected = [
+    "$imagegen",
+    "$impeccable",
+    "$animate",
+    "$code-simplify",
+    "$vercel:runtime-cache",
+    "$animation-performance",
+    "$ez-admin-new-module",
+    "$vercel:routing-middleware",
+  ];
+  const commands = [native("review", "command"), ...names.map((name) => native(name, "skill"))];
+  const suco = sucoEntries(
+    [{ ...MODELS[0]!, id: "gpt-6.3-astra", label: "GPT-6.3-Astra" }],
+    selection("gpt-6.3-astra", null),
+    { inConversation: true },
+  );
+
+  assert.deepEqual(
+    filterEntries(skillEntries(commands), "im").map((e) => e.label),
+    expected,
+  );
+  assert.deepEqual(
+    filterEntries(slashEntries(commands, { atStart: false, suco }), "im").map((e) => e.label),
+    expected,
+  );
+  assert.deepEqual(
+    filterEntries(slashEntries(commands, { atStart: true, suco }), "im").map((e) => e.label),
+    expected,
+  );
+
+  // Invariant: adding an unmatched entry (`/clear`) never flips the relative order of matched skills.
+  const pair = skillEntries([native("animate", "skill"), native("imagegen", "skill")]);
+  const clear = sucoEntries([], selection("m1", null), { inConversation: true }).find((e) => e.label === "/clear")!;
+  assert.deepEqual(
+    filterEntries(pair, "im").map((e) => e.label),
+    ["$imagegen", "$animate"],
+  );
+  assert.deepEqual(
+    filterEntries([clear, ...pair], "im").map((e) => e.label),
+    ["$imagegen", "$animate"],
+  );
+});
+
+test("skill and native command search ranks canonical names, keeping argument hints display-only", () => {
+  const commands = [
     ...["a-t", "cat", "cat:atlas", "attribution", "atom"].map((name) => native(name, "skill")),
     { ...native("at", "skill"), argumentHint: "<target>" },
     { ...native("run", "skill"), argumentHint: "<at>" },
+    { ...native("check", "command"), argumentHint: "<at>" },
+  ];
+  assert.deepEqual(
+    filterEntries(skillEntries(commands), "AT").map((e) => e.label),
+    ["$at <target>", "$atom", "$attribution", "$cat:atlas", "$cat", "$a-t"],
+  );
+  assert.deepEqual(
+    filterEntries(slashEntries(commands, { atStart: true, suco: [] }), "AT").map((e) => e.label),
+    ["$at <target>", "$atom", "$attribution", "$cat:atlas", "$cat", "$a-t"],
+  );
+});
+
+test("suco commands search prefix-stripped strings and rank naturally alongside skills", () => {
+  const models: ModelInfo[] = [
+    {
+      id: "gpt-6.3-astra",
+      label: "GPT-6.3-Astra",
+      efforts: [],
+      defaultEffort: null,
+      speeds: [tier("fast", true), tier("turbo", true)],
+      isDefault: true,
+    },
+  ];
+  const suco = sucoEntries(models, selection("gpt-6.3-astra", "fast"), { inConversation: true, goal: true });
+  const commands = [native("gpt-helper", "skill"), native("inspect-memory", "skill"), native("tiny-arm", "skill")];
+  const mixed = slashEntries(commands, { atStart: true, suco });
+
+  assert.deepEqual(
+    filterEntries(mixed, "gpt").map((e) => e.label),
+    ["$gpt-helper", "/model GPT-6.3-Astra"],
+  );
+  assert.deepEqual(
+    filterEntries(mixed, "clear").map((e) => e.label),
+    ["/clear", "/goal clear"],
+  );
+  assert.deepEqual(
+    filterEntries(mixed, "modelgpt").map((e) => e.label),
+    ["/model GPT-6.3-Astra"],
+  );
+  assert.deepEqual(
+    filterEntries(mixed, "turbo").map((e) => e.label),
+    ["/fast turbo"],
+  );
+  // Within subsequence tier, acronym word-start matches outrank shorter scattered letters.
+  assert.deepEqual(
+    filterEntries(mixed, "im").map((e) => e.label),
+    ["$inspect-memory", "$tiny-arm"],
+  );
+  // Explicit `$` sigil in `/` narrows to skills in original order (or ranks skills with the remaining needle).
+  assert.deepEqual(
+    filterEntries(mixed, "$").map((e) => e.label),
+    ["$gpt-helper", "$inspect-memory", "$tiny-arm"],
+  );
+  assert.deepEqual(
+    filterEntries(mixed, "$gpt").map((e) => e.label),
+    ["$gpt-helper"],
+  );
+});
+
+test("filterMenuEntries reports exact truncation at 49, 50, and 51 items and preserves duplicate-skill order", () => {
+  const make = (n: number) => skillEntries(Array.from({ length: n }, (_, i) => native(`item-${i}`, "skill")));
+  assert.equal(filterMenuEntries(make(49), "").truncated, false);
+  assert.equal(filterMenuEntries(make(50), "").truncated, false);
+  assert.equal(filterMenuEntries(make(51), "").truncated, true);
+  assert.equal(filterMenuEntries(make(49), "item").truncated, false);
+  assert.equal(filterMenuEntries(make(50), "item").truncated, false);
+  assert.equal(filterMenuEntries(make(51), "item").truncated, true);
+  assert.equal(filterMenuEntries(make(51), "item").entries.length, 50);
+
+  // Non-positive limits always return an empty slice and report truncation only when at least one item matched.
+  assert.deepEqual(filterMenuEntries(make(5), "", 0), { entries: [], truncated: true });
+  assert.deepEqual(filterMenuEntries(make(5), "", -1), { entries: [], truncated: true });
+  assert.deepEqual(filterMenuEntries(make(5), "item", 0), { entries: [], truncated: true });
+  assert.deepEqual(filterMenuEntries(make(5), "item", -1), { entries: [], truncated: true });
+  assert.deepEqual(filterMenuEntries(make(5), "zz", 0), { entries: [], truncated: false });
+  assert.deepEqual(filterMenuEntries(make(5), "zz", -1), { entries: [], truncated: false });
+
+  const dupes = skillEntries([
+    { ...native("deploy", "skill", "project"), identity: "file:proj" },
+    { ...native("deploy", "skill", "user"), identity: "file:user" },
   ]);
   assert.deepEqual(
-    filterEntries(entries, "AT").map((e) => e.label),
-    ["$at <target>", "$atom", "$attribution", "$cat:atlas", "$cat", "$a-t"],
+    filterEntries(dupes, "dep").map((e) => e.key),
+    ["skill:deploy:file:proj", "skill:deploy:file:user"],
   );
 });
 
@@ -1001,12 +1155,13 @@ test("atModelEntries ranks favorites ahead at equal search relevance while keepi
     ["model:codex:gpt-5"],
   );
 
-  // A strictly better match relevance still beats a lower-relevance favorite.
+  // A strictly better match relevance still beats a lower-relevance favorite, while noisy cross-field
+  // provider+model subsequences (e.g. `Antigravity` + `Pro` on `"gp"`) no longer produce false matches.
   const relevanceModels = modelEntries([
     {
       provider: "antigravity",
       name: "Antigravity",
-      models: [makeModel("pro", "Pro")],
+      models: [makeModel("pro", "Pro"), makeModel("mega-gpt", "Mega GPT")],
     },
     {
       provider: "codex",
@@ -1014,11 +1169,72 @@ test("atModelEntries ranks favorites ahead at equal search relevance while keepi
       models: [makeModel("gpt", "GPT")],
     },
   ]);
-  // Query "gp": "Codex GPT" matches consecutively at word start (higher relevance) than "Antigravity Pro" (g...P).
-  const relevance = atModelEntries(relevanceModels, [{ provider: "antigravity", model: "pro" }], "gp");
+  const relevance = atModelEntries(
+    relevanceModels,
+    [
+      { provider: "antigravity", model: "pro" },
+      { provider: "antigravity", model: "mega-gpt" },
+    ],
+    "gp",
+  );
   assert.deepEqual(
     relevance.map((e) => e.key),
-    ["model:codex:gpt", "model:antigravity:pro"],
+    ["model:codex:gpt", "model:antigravity:mega-gpt"],
+  );
+
+  // Lowercase length tiebreaking stays aligned with fuzzyScore for Unicode characters whose length expands on lowercasing.
+  const unicodeModels = modelEntries([
+    {
+      provider: "codex",
+      name: "Codex",
+      models: [makeModel("dotted", "GPT-\u0130"), makeModel("ascii", "GPT-X")],
+    },
+  ]);
+  assert.deepEqual(
+    atModelEntries(unicodeModels, [], "gpt").map((e) => e.key),
+    ["model:codex:ascii", "model:codex:dotted"],
+  );
+});
+
+test("atModelEntriesResult ranks Grok models ahead of Grok Build third-party models and reports exact truncation", () => {
+  const grokModels = modelEntries([
+    {
+      provider: "grok",
+      name: "Grok Build",
+      models: [
+        makeModel("auto", "Auto"),
+        makeModel("grok-4.7", "Grok 4.7"),
+        makeModel("grok-4.6", "Grok 4.6"),
+        makeModel("composer-2.5", "Composer 2.5"),
+        makeModel("claude-opus-5.6", "Claude Opus 5.6"),
+        makeModel("gpt-5.5", "GPT-5.5"),
+        makeModel("kimi-k3", "Kimi K3"),
+        makeModel("glm-5.2", "GLM 5.2"),
+        ...Array.from({ length: 52 }, (_, i) => makeModel(`m-${i}`, `M${i}`)),
+      ],
+    },
+  ]);
+
+  const empty = atModelEntriesResult(grokModels, [], "");
+  assert.deepEqual(
+    empty.entries.map((e) => e.label),
+    ["Auto", "Grok 4.7", "Grok 4.6"],
+  );
+  assert.equal(empty.truncated, false);
+
+  const grok = atModelEntriesResult(grokModels, [{ provider: "grok", model: "auto" }], "grok");
+  assert.deepEqual(
+    grok.entries.map((e) => e.label),
+    ["Grok 4.7", "Grok 4.6"],
+  );
+  assert.equal(grok.truncated, false);
+
+  const fullProvider = atModelEntriesResult(grokModels, [], "grokbuild");
+  assert.equal(fullProvider.entries.length, 50);
+  assert.equal(fullProvider.truncated, true);
+  assert.deepEqual(
+    fullProvider.entries.slice(0, 5).map((e) => e.label),
+    ["Auto", "Grok 4.7", "Grok 4.6", "Composer 2.5", "Claude Opus 5.6"],
   );
 });
 

@@ -17,10 +17,11 @@ import {
   SKILL_DESCRIPTION_MAX_LENGTH,
   validateMessageSkillMentions,
 } from "@suco/protocol/client";
-import { fuzzyFilter, fuzzyScore } from "@suco/shared";
+import { compareNameMatches, matchName, NAME_MATCH_RANK, type NameMatch } from "@suco/shared";
 import type { FavoriteModel } from "./favoriteModels.ts";
 import { tr } from "./i18n.ts";
 import { sessionSpans, withoutProvider } from "./mentions.ts";
+import { type SearchableModel, searchModels } from "./modelSearch.ts";
 
 /**
  * An inline tag in the composer: a provider command, a skill, a file, a model named for delegation (`@model`), or
@@ -145,6 +146,8 @@ export function sucoEntries(
     inConversation: boolean;
     goal?: boolean;
     side?: boolean;
+    /** Whether opening a side chat is supported for the active conversation (defaults to true). */
+    sideSupported?: boolean;
     worktree?: "enable" | "cancel";
     /** Full catalog metadata for `selection.model` so `/fast` still works when the active model is hidden from `/model`. */
     currentModel?: ModelInfo;
@@ -232,20 +235,24 @@ export function sucoEntries(
         detail: tr("composerMenu.forkDetail"),
         action: { type: "fork" },
       },
-      {
-        kind: "suco",
-        key: "suco:side",
-        label: "/side",
-        detail: tr("composerMenu.sideDetail"),
-        action: { type: "side" },
-      },
-      {
-        kind: "suco",
-        key: "suco:btw",
-        label: "/btw",
-        detail: tr("composerMenu.sideDetail"),
-        action: { type: "side" },
-      },
+      ...(options.sideSupported !== false
+        ? [
+            {
+              kind: "suco" as const,
+              key: "suco:side",
+              label: "/side",
+              detail: tr("composerMenu.sideDetail"),
+              action: { type: "side" as const },
+            },
+            {
+              kind: "suco" as const,
+              key: "suco:btw",
+              label: "/btw",
+              detail: tr("composerMenu.sideDetail"),
+              action: { type: "side" as const },
+            },
+          ]
+        : []),
     );
   }
   return entries;
@@ -496,34 +503,35 @@ export function threadTags(doc: DocNode): string[] {
 }
 
 /**
- * `@` menu models for `query`, putting available `favorites` (in the user's favorite order) first:
- * - Empty `query`: all available favorites first, then non-favorite models topping each provider up to `perProvider`
- *   (counting favorites already shown for that provider), capped at `MENU_LIMIT`.
- * - Non-empty `query`: fuzzy-matched across every model (never omitting non-favorites), ranking higher match relevance
- *   first and prioritizing favorites (in favorite order) at equal relevance.
+ * `@` menu models for `query`, returning both the bounded slice and whether more eligible models matched:
+ * - Empty `query`: all available favorites first (in favorite order), then non-favorite models topping each provider
+ *   up to `perProvider` (counting favorites already shown for that provider), capped at `MENU_LIMIT`.
+ * - Non-empty `query`: ranked via the shared `searchModels` kernel (model names strictly ahead of provider names,
+ *   favorites breaking ties at equal relevance, partial-provider noise suppressed when strong model matches exist).
  */
-export function atModelEntries(
+export function atModelEntriesResult(
   entries: readonly MenuEntry[],
   favorites: readonly FavoriteModel[],
   query: string,
   perProvider = MODELS_UNFILTERED,
-): MenuEntry[] {
+): FilteredMenuEntries {
   const byKey = new Map<string, MenuEntry>();
   for (const entry of entries) {
     if (!byKey.has(entry.key)) byKey.set(entry.key, entry);
   }
-  const favEntries: MenuEntry[] = [];
-  const favKeys = new Set<string>();
-  for (const fav of favorites) {
-    const key = `model:${fav.provider}:${fav.model}`;
-    if (favKeys.has(key)) continue;
-    const entry = byKey.get(key);
-    if (!entry) continue;
-    favKeys.add(key);
-    favEntries.push(entry);
-  }
-  const otherEntries = entries.filter((entry) => !favKeys.has(entry.key));
+  const uniqueEntries = [...byKey.values()];
   if (query === "") {
+    const favEntries: MenuEntry[] = [];
+    const favKeys = new Set<string>();
+    for (const fav of favorites) {
+      const key = `model:${fav.provider}:${fav.model}`;
+      if (favKeys.has(key)) continue;
+      const entry = byKey.get(key);
+      if (!entry) continue;
+      favKeys.add(key);
+      favEntries.push(entry);
+    }
+    const otherEntries = uniqueEntries.filter((entry) => !favKeys.has(entry.key));
     const shown: Record<string, number> = {};
     const result: MenuEntry[] = [];
     for (const entry of favEntries) {
@@ -537,42 +545,97 @@ export function atModelEntries(
       shown[provider] = (shown[provider] ?? 0) + 1;
       result.push(entry);
     }
-    return result.slice(0, MENU_LIMIT);
+    return { entries: result.slice(0, MENU_LIMIT), truncated: result.length > MENU_LIMIT };
   }
-  const ordered = [...favEntries, ...otherEntries];
-  const scored: { entry: MenuEntry; base: number; score: number; favorite: boolean; index: number }[] = [];
-  ordered.forEach((entry, index) => {
-    const text = (entry.kind === "tag" && entry.search) || entry.label;
-    const score = fuzzyScore(text, query);
-    if (score === null) return;
-    // `fuzzyScore` subtracts `text.length / 1000` only as a length tiebreaker on top of integer match relevance.
-    // Recover the base relevance so favorites win ties among equally good matches regardless of name length.
-    const base = Math.round(score + text.length / 1000);
-    scored.push({ entry, base, score, favorite: index < favEntries.length, index });
+  const searchable: SearchableModel<MenuEntry>[] = [];
+  for (const entry of uniqueEntries) {
+    if (entry.kind !== "tag" || !entry.provider) continue;
+    searchable.push({
+      item: entry,
+      provider: entry.provider,
+      providerName: entry.tag.detail,
+      label: entry.label,
+      key: entry.key,
+    });
+  }
+  const { items, truncated } = searchModels(searchable, query, {
+    favorites,
+    limit: MENU_LIMIT,
+    partialProviderLimit: perProvider,
   });
-  scored.sort(
-    (a, b) =>
-      b.base - a.base ||
-      Number(b.favorite) - Number(a.favorite) ||
-      (a.favorite ? a.index - b.index : b.score - a.score || a.index - b.index),
-  );
-  return scored.slice(0, MENU_LIMIT).map((s) => s.entry);
+  return { entries: items, truncated };
 }
 
-function isSkillEntry(entry: MenuEntry): entry is Extract<MenuEntry, { kind: "tag" }> & { tag: { kind: "skill" } } {
-  return entry.kind === "tag" && entry.tag.kind === "skill";
+/** `@` menu models for `query` (see `atModelEntriesResult` for exact truncation metadata). */
+export function atModelEntries(
+  entries: readonly MenuEntry[],
+  favorites: readonly FavoriteModel[],
+  query: string,
+  perProvider = MODELS_UNFILTERED,
+): MenuEntry[] {
+  return atModelEntriesResult(entries, favorites, query, perProvider).entries;
 }
 
-/** A later occurrence can start a word even when the first one doesn't (e.g. "at" in "cat:atlas"). */
-function skillMatchRank(name: string, query: string): number | null {
-  if (name === query) return 0;
-  if (name.startsWith(query)) return 1;
-  const first = name.indexOf(query);
-  if (first < 0) return fuzzyScore(name, query) === null ? null : 4;
-  for (let i = first; i >= 0; i = name.indexOf(query, i + 1)) {
-    if ("/\\-_. :".includes(name[i - 1]!)) return 2;
+export interface FilteredMenuEntries {
+  entries: MenuEntry[];
+  /** True only when more matching entries existed than `limit` allowed. */
+  truncated: boolean;
+}
+
+/**
+ * Searchable canonical text and optional display trigger sigil for a menu entry.
+ * Skills and native commands search their canonical name only (keeping argument hints display-only);
+ * Suco commands search the prefix-stripped command string (including model/speed/subcommand terms).
+ */
+function entrySearchTarget(entry: MenuEntry): { prefix: string; text: string } {
+  if (entry.kind === "suco") {
+    return { prefix: "/", text: entry.label.startsWith("/") ? entry.label.slice(1) : entry.label };
   }
-  return 3;
+  if (entry.tag.kind === "skill") {
+    return { prefix: "$", text: entry.tag.skillName ?? entry.tag.label };
+  }
+  if (entry.tag.kind === "command") {
+    const raw = entry.tag.text;
+    return { prefix: "/", text: raw.startsWith("/") ? raw.slice(1) : raw };
+  }
+  return { prefix: "", text: entry.search || entry.label };
+}
+
+/**
+ * Filters and ranks menu entries against `query` using the same five-tier name matcher regardless of what
+ * other entry kinds sit in the list, then truncates to `limit` and reports whether any match was omitted.
+ * With nothing typed, a list too long to show whole keeps some of every group (60 commands must not hide the skills).
+ */
+export function filterMenuEntries(
+  entries: readonly MenuEntry[],
+  query: string,
+  limit = MENU_LIMIT,
+): FilteredMenuEntries {
+  const cap = limit > 0 ? Math.floor(limit) : 0;
+  if (query === "") {
+    return { entries: someOfEachGroup(entries, cap), truncated: entries.length > cap };
+  }
+  const matches: { entry: MenuEntry; match: NameMatch; index: number }[] = [];
+  entries.forEach((entry, index) => {
+    const { prefix, text } = entrySearchTarget(entry);
+    const needle = prefix && query.startsWith(prefix) ? query.slice(prefix.length) : query;
+    if (needle === "") {
+      // Query is the entry's exact display sigil (e.g. `/$`): keep all entries of that kind in original order.
+      matches.push({
+        entry,
+        match: { kind: "prefix", rank: NAME_MATCH_RANK.prefix, subsequenceScore: 0, length: 0 },
+        index,
+      });
+      return;
+    }
+    const match = matchName(text, needle);
+    if (match !== null) matches.push({ entry, match, index });
+  });
+  matches.sort((a, b) => compareNameMatches(a.match, b.match) || a.index - b.index);
+  return {
+    entries: matches.slice(0, cap).map((m) => m.entry),
+    truncated: matches.length > cap,
+  };
 }
 
 /**
@@ -580,21 +643,7 @@ function skillMatchRank(name: string, query: string): number | null {
  * nothing typed, a list too long to show whole keeps some of every group (60 commands must not hide the skills).
  */
 export function filterEntries(entries: readonly MenuEntry[], query: string): MenuEntry[] {
-  if (query === "") return someOfEachGroup(entries, MENU_LIMIT);
-  // The $ menu and skill re-selection search names only, without the display prefix or argument hints.
-  if (entries.every(isSkillEntry)) {
-    const needle = query.replace(/^\$/, "").toLowerCase();
-    if (!needle) return entries.slice(0, MENU_LIMIT);
-    const matches = [];
-    for (const entry of entries) {
-      const name = entry.tag.label.toLowerCase();
-      const rank = skillMatchRank(name, needle);
-      if (rank !== null) matches.push({ entry, rank, length: name.length });
-    }
-    matches.sort((a, b) => a.rank - b.rank || a.length - b.length);
-    return matches.slice(0, MENU_LIMIT).map((match) => match.entry);
-  }
-  return fuzzyFilter(entries, query, (e) => (e.kind === "tag" && e.search) || e.label, MENU_LIMIT);
+  return filterMenuEntries(entries, query).entries;
 }
 
 /** At most `limit` of `entries`, in order, places shared out among their groups in turn. */

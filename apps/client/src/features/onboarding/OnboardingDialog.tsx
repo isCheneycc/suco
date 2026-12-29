@@ -48,7 +48,7 @@ import {
 } from "../../stores/onboarding.ts";
 import { providerDisplayName } from "../../stores/providerMeta.ts";
 import { showToast } from "../../stores/toast.ts";
-import { antigravitySetup, runAntigravitySetup, settingUpAntigravity } from "../settings/runtimeSetup.ts";
+import { onboardingProviderSetups, runProviderSetup, settingUpAnyOnboarding } from "../settings/runtimeSetup.ts";
 import { updateSettings } from "../settings/actions.ts";
 import { fileFocus } from "../workbench/openFile.ts";
 import { activeOnboardingMode, closeOnboardingReplay, firstLaunchDismissed, onboardingOpen } from "./actions.ts";
@@ -203,6 +203,7 @@ function OnboardingSession(props: { mode: OnboardingMode }) {
 
   const webState = computed<OnboardingWebState>(() => {
     const summary = providerSummary();
+    const setups = onboardingProviderSetups();
     return {
       locale: activeLocale(),
       version: APP_VERSION,
@@ -213,8 +214,9 @@ function OnboardingSession(props: { mode: OnboardingMode }) {
       providersLoaded: summary.loaded,
       providers: summary.items,
       hasReady: summary.hasReady,
-      agySetup: antigravitySetup(),
-      checkingAny: summary.checkingAny || settingUpAntigravity(),
+      providerSetups: setups,
+      agySetup: setups.antigravity ?? null,
+      checkingAny: summary.checkingAny || settingUpAnyOnboarding(),
       canRecheck: summary.loaded && summary.refreshableIds.length > 0 && connection.status().phase === "ready",
       providersError: globalError() ?? offlineError(),
       recheckNotice: recheckNotice(),
@@ -229,7 +231,7 @@ function OnboardingSession(props: { mode: OnboardingMode }) {
     targetIds: readonly ProviderId[],
     options: { showNoChangeNotice: boolean; showErrorToast: boolean },
   ) => {
-    if (rechecking || settingUpAntigravity()) return;
+    if (rechecking || settingUpAnyOnboarding()) return;
     if (connection.status().phase !== "ready") {
       if (options.showNoChangeNotice) {
         globalError.set(t("onboarding.providersOffline"));
@@ -458,7 +460,18 @@ function OnboardingSession(props: { mode: OnboardingMode }) {
         break;
       case "agySetup":
         if (untracked(currentStep) === 2 && untracked(webReady) && !untracked(webviewError) && !rechecking) {
-          void runAntigravitySetup(message.action);
+          void runProviderSetup("antigravity", message.action);
+        }
+        break;
+      case "providerSetup":
+        if (
+          isOnboardingProvider(message.provider) &&
+          untracked(currentStep) === 2 &&
+          untracked(webReady) &&
+          !untracked(webviewError) &&
+          !rechecking
+        ) {
+          void runProviderSetup(message.provider, message.action);
         }
         break;
       case "copySetup":
@@ -668,7 +681,12 @@ function OnboardingFallback(props: {
                         </View>
                       )}
                     </If>
-                    <If when={row().id === "antigravity" ? props.state.agySetup : null}>
+                    <If
+                      when={
+                        props.state.providerSetups?.[row().id] ??
+                        (row().id === "antigravity" ? props.state.agySetup : null)
+                      }
+                    >
                       {(setup) => (
                         <View class="gap-1">
                           <If when={setup().message}>
@@ -677,14 +695,19 @@ function OnboardingFallback(props: {
                           <Button
                             label={setup().label}
                             disabled={setup().disabled}
-                            onPress={() => void runAntigravitySetup(setup().action)}
+                            onPress={() => void runProviderSetup(row().id, setup().action)}
                           />
                         </View>
                       )}
                     </If>
                     <If
                       when={
-                        !(row().id === "antigravity" && props.state.agySetup?.action === "cancel") && row().setupCommand
+                        !(
+                          (
+                            props.state.providerSetups?.[row().id] ??
+                            (row().id === "antigravity" ? props.state.agySetup : null)
+                          )?.action === "cancel"
+                        ) && row().setupCommand
                       }
                     >
                       {(cmd) => (

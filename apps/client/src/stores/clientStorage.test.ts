@@ -55,7 +55,7 @@ describe("CLIENT_STORAGE registry and envelope helpers", () => {
     ]);
     assert.equal(new Set(keys).size, 10);
     for (const [name, spec] of entries) {
-      assert.equal(spec.version, name === "providerCache" ? 2 : 1);
+      assert.equal(spec.version, name === "providerCache" ? 3 : 1);
       assert.doesNotMatch(spec.key, /\.v\d+$/);
     }
   });

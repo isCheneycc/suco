@@ -1,4 +1,4 @@
-// Device-local SWR persistence of provider model catalogs over NSH `Storage` (key `"suco.providerCache"`, `schemaVersion: 2`).
+// Device-local SWR persistence of provider model catalogs over NSH `Storage` (key `"suco.providerCache"`, `schemaVersion: 3`).
 // Speeds up initial Home model picker rendering; live snapshots always take precedence and Settings/Quota/Onboarding
 // read live `providers()` directly so real status is never obscured.
 import { effect, signal, Storage, untracked } from "nsh";

@@ -15,6 +15,10 @@ test("describeError translates stable reason and code fields in both zh-CN and e
       "会话权限已变更，消息未发送，请确认后重试",
     );
     assert.equal(
+      describeError({ reason: "permission_mode_unsupported", message: "raw" }),
+      "当前模型不支持所选权限模式，请调整权限或更换模型后重试",
+    );
+    assert.equal(
       describeError({ reason: "settings_corrupt", message: "raw" }),
       "本地设置文件已损坏，未覆盖原数据，请检查后重试",
     );
@@ -71,6 +75,10 @@ test("describeError translates stable reason and code fields in both zh-CN and e
     assert.equal(
       describeError({ reason: "permission_mode_changed", message: "raw" }),
       "Session permission changed. Message was not sent; review and try again.",
+    );
+    assert.equal(
+      describeError({ reason: "permission_mode_unsupported", message: "raw" }),
+      "The selected model does not support this permission mode. Adjust permissions or switch models and try again.",
     );
     assert.equal(
       describeError({ reason: "settings_corrupt", message: "raw" }),
@@ -179,7 +187,18 @@ test("describeError re-translates structured request/connection error details af
 });
 
 test("describeError translates Host MCP/CLI update structured reasons with pluralization and safe fallback", () => {
+  const reasonParams = { name: "Grok Build" };
+  assert.equal(
+    withFallbackLocale("zh-CN", () =>
+      describeError({ reason: "mcp_status_unsupported", reasonParams, message: "raw" }),
+    ),
+    "Grok Build 暂不支持实时查询 MCP 服务状态",
+  );
   withFallbackLocale("en", () => {
+    assert.equal(
+      describeError({ reason: "mcp_login_unsupported", reasonParams, message: "raw" }),
+      "Grok Build does not support MCP sign-in through Suco.",
+    );
     assert.equal(
       describeError({ reason: "antigravity_mcp_status_unsupported", message: "legacy zh" }),
       "Antigravity ACP does not support live MCP status queries. Run agy in your terminal and use /mcp to check.",
@@ -196,6 +215,19 @@ test("describeError translates Host MCP/CLI update structured reasons with plura
       describeError({ reason: "provider_updating", reasonParams: { name: "Codex" }, message: "legacy" }),
       "Codex is currently updating. Please wait until it finishes.",
     );
+    assert.equal(
+      describeError({ reason: "provider_rebind_required", reasonParams: { name: "Antigravity" }, message: "legacy" }),
+      "Antigravity account or installation source changed. Try again after Suco reconnects.",
+    );
+    assert.equal(
+      describeError({ reason: "provider_runtime_busy", reasonParams: { name: "Codex" }, message: "legacy" }),
+      "Codex still has running tasks or local services. Try again when idle.",
+    );
+    assert.equal(
+      describeError({ reason: "provider_rebind_required", reasonParams: {}, message: "raw rebind" }),
+      "raw rebind",
+    );
+    assert.equal(describeError({ reason: "provider_runtime_busy", reasonParams: {}, message: "raw busy" }), "raw busy");
     assert.equal(
       describeError({ reason: "provider_update_unavailable", message: "legacy" }),
       "Provider CLI updates are not enabled on this Host.",
@@ -259,6 +291,31 @@ test("describeError translates Host MCP/CLI update structured reasons with plura
         message: "legacy",
       }),
       "当前有 2 个使用 Codex 的会话正在运行，请先停止后再更新",
+    );
+    assert.equal(
+      describeError({ reason: "provider_rebind_required", reasonParams: { name: "Antigravity" }, message: "legacy" }),
+      "Antigravity 账号或安装来源已变化，请等提供方重连后再试",
+    );
+    assert.equal(
+      describeError({ reason: "provider_runtime_busy", reasonParams: { name: "Codex" }, message: "legacy" }),
+      "Codex 仍有任务或本地服务在运行，请等空闲后再试",
+    );
+  });
+});
+
+test("MCP sign-in identifies the original provider even on a failed guest turn", () => {
+  const stored = formatHostTurnError(HOST_TURN_ERROR_CODES.mcpLoginPending, "Codex");
+  const failure = { reason: "mcp_login_pending", reasonParams: { name: "Codex" }, message: stored };
+  withFallbackLocale("zh-CN", () => {
+    const expected = "Codex 正在等待 MCP 登录，请在浏览器中完成登录后重试";
+    assert.equal(describeError(failure), expected);
+    assert.equal(formatTurnError(stored, "antigravity"), expected);
+    assert.equal(formatTurnError(stored, "codex"), expected);
+  });
+  withFallbackLocale("en", () => {
+    assert.equal(
+      formatTurnError(stored, "grok"),
+      "Codex is waiting for MCP sign-in. Complete it in your browser, then try again.",
     );
   });
 });

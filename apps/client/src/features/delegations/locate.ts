@@ -5,7 +5,7 @@
 import { batch, signal } from "nsh";
 import type { Task } from "@suco/protocol/client";
 import { describeFailure } from "../../services/host.ts";
-import { loadOlder, pauseConversationTrim, retryConversation } from "../../stores/conversations.ts";
+import { beginHistoryNavigation, retryConversation } from "../../stores/conversations.ts";
 import { panel, revealMain } from "../../layouts/panels.ts";
 import { drawers, mainView, openThread } from "../../stores/ui.ts";
 import { t } from "../../platform/i18n.ts";
@@ -32,10 +32,10 @@ export const locating = signal<Locating | null>(null);
 /** The message list's row key of what is located. */
 export const rowKeyOf = (target: LocateTarget) => (target.kind === "task" ? `task:${target.taskId}` : target.itemId);
 
-function locate(target: LocateTarget, threadId: string, ordinal: number): void {
+function locate(target: LocateTarget, threadId: string, ordinal: number, retry = false): void {
   // Pause any armed post-search trim immediately (before an in-flight RPC can truncate the located target)
   // while preserving the stored baseline floor for later recovery once the user returns to the bottom.
-  pauseConversationTrim(threadId);
+  beginHistoryNavigation(threadId, ordinal, retry);
   // A retained list must see the target on activation, before it decides whether to scroll to the end.
   batch(() => {
     const view = mainView();
@@ -61,11 +61,9 @@ export function retryLocate(): void {
   const current = locating();
   if (current?.phase !== "failed" || current.retry === null) return;
   const { target, threadId, ordinal, retry } = current;
-  // The load starts first (it clears the failure it retries), then the locate goes on: the other way round, the
-  // message list would see the old failure still there and stop again at once.
+  // Re-evaluate the target against the current range. Another reader may already have fetched it.
   if (retry === "history") retryConversation(threadId);
-  else void loadOlder(threadId);
-  locate(target, threadId, ordinal);
+  locate(target, threadId, ordinal, true);
 }
 
 /**

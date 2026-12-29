@@ -16,7 +16,7 @@ import {
   type StorageInvalidReason,
 } from "./clientStorage.ts";
 import { type HiddenModel, visibleModelsForProvider } from "./hiddenModels.ts";
-import { isProviderDisabled } from "./providerMeta.ts";
+import { isProviderDisabled, isProviderReadyForWork, isProviderRebindPending } from "./providerMeta.ts";
 
 export const PROVIDER_CACHE_STORAGE_KEY = CLIENT_STORAGE.providerCache.key;
 
@@ -157,7 +157,7 @@ export function selectAutoDefaultModel(
   if (hidden.length > 0) {
     for (const snapshot of snapshots) {
       if (isProviderDisabled(snapshot.provider, disabledProviders)) continue;
-      if (snapshot.status.state !== "ready" || !snapshot.models?.length) continue;
+      if (!isProviderReadyForWork(snapshot) || !snapshot.models?.length) continue;
       const visible = visibleModelsForProvider(snapshot.models, snapshot.provider, hidden);
       if (visible.length === 0) continue;
       const model = visible.find((m) => m.isDefault) ?? visible[0]!;
@@ -166,7 +166,7 @@ export function selectAutoDefaultModel(
   }
   for (const snapshot of snapshots) {
     if (isProviderDisabled(snapshot.provider, disabledProviders)) continue;
-    if (snapshot.status.state !== "ready" || !snapshot.models?.length) continue;
+    if (!isProviderReadyForWork(snapshot) || !snapshot.models?.length) continue;
     const model = snapshot.models.find((m) => m.isDefault) ?? snapshot.models[0]!;
     return { provider: snapshot.provider, model: model.id, effort: null, speed: null, ultracode: false };
   }
@@ -194,7 +194,7 @@ export function mergeLiveIntoProviderCache(
       if (kept) nextProviders.push(kept);
       continue;
     }
-    if (s.status.state === "ready" && s.models !== null && s.models.length > 0 && s.discoveryError === null) {
+    if (isProviderReadyForWork(s) && s.models !== null && s.models.length > 0 && s.discoveryError === null) {
       nextProviders.push({
         provider: s.provider,
         displayName: s.displayName,
@@ -203,6 +203,7 @@ export function mergeLiveIntoProviderCache(
       });
       continue;
     }
+    if (isProviderRebindPending(s)) continue;
     const pending =
       s.status.state === "checking" || (s.status.state === "ready" && s.models === null && s.discoveryError === null);
     if (pending) {
@@ -273,6 +274,10 @@ export function effectiveModelProviders(
   const result: ProviderSnapshot[] = [];
   for (const s of live) {
     if (isProviderDisabled(s.provider, disabledProviders)) continue;
+    if (isProviderRebindPending(s)) {
+      result.push(s);
+      continue;
+    }
     const pending =
       s.status.state === "checking" || (s.status.state === "ready" && s.models === null && s.discoveryError === null);
     if (pending) {
@@ -309,6 +314,7 @@ export function isProviderRejectedByLive(
   if (live === null) return false;
   const snapshot = live.find((p) => p.provider === provider);
   if (!snapshot) return true;
+  if (isProviderRebindPending(snapshot)) return true;
   if (snapshot.status.state === "checking") return false;
   if (snapshot.status.state !== "ready") return true;
   if (snapshot.discoveryError !== null) return true;

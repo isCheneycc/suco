@@ -238,6 +238,85 @@ describe("palette entries", () => {
     assert.ok(!groups(input({ query: "sol", models: null })).includes("models"));
   });
 
+  test("models prioritize model names over provider names, respect favorites, and preserve Grok Build catalog order", () => {
+    const models = [
+      {
+        key: "model:grok:auto",
+        provider: "grok" as const,
+        providerName: "Grok Build",
+        label: "Auto",
+        full: "Grok Build Auto",
+        id: "auto",
+      },
+      {
+        key: "model:grok:grok-4.7",
+        provider: "grok" as const,
+        providerName: "Grok Build",
+        label: "Grok 4.7",
+        full: "Grok Build Grok 4.7",
+        id: "grok-4.7",
+      },
+      {
+        key: "model:grok:grok-4.6",
+        provider: "grok" as const,
+        providerName: "Grok Build",
+        label: "Grok 4.6",
+        full: "Grok Build Grok 4.6",
+        id: "grok-4.6",
+      },
+      {
+        key: "model:grok:composer-2.5",
+        provider: "grok" as const,
+        providerName: "Grok Build",
+        label: "Composer 2.5",
+        full: "Grok Build Composer 2.5",
+        id: "composer-2.5",
+      },
+      {
+        key: "model:grok:claude-opus-5.6",
+        provider: "grok" as const,
+        providerName: "Grok Build",
+        label: "Claude Opus 5.6",
+        full: "Grok Build Claude Opus 5.6",
+        id: "claude-opus-5.6",
+      },
+      ...Array.from({ length: 20 }, (_, i) => ({
+        key: `model:grok:short-${i}`,
+        provider: "grok" as const,
+        providerName: "Grok Build",
+        label: `G${i}`,
+        full: `Grok Build G${i}`,
+        id: `short-${i}`,
+      })),
+    ];
+
+    // Searching `grok` surfaces `Grok 4.7` / `Grok 4.6` rather than 12 shorter unrelated Grok Build models.
+    const grokHits = paletteEntries(
+      input({ query: "grok", models, favorites: [{ provider: "grok", model: "grok-4.6" }] }),
+    ).filter((e) => e.group === "models");
+    assert.deepEqual(
+      grokHits.map((e) => e.row.title),
+      ["@Grok 4.6", "@Grok 4.7"],
+    );
+
+    // Space-separated cross-field query works in ⌘K.
+    const crossHits = paletteEntries(input({ query: "grok claude", models })).filter((e) => e.group === "models");
+    assert.deepEqual(
+      crossHits.map((e) => e.row.title),
+      ["@Claude Opus 5.6"],
+    );
+
+    // Full provider display name (`grok build`) puts favorites first and preserves catalog order up to MODEL_LIMIT (12).
+    const providerHits = paletteEntries(
+      input({ query: "grok build", models, favorites: [{ provider: "grok", model: "claude-opus-5.6" }] }),
+    ).filter((e) => e.group === "models");
+    assert.equal(providerHits.length, 12);
+    assert.deepEqual(
+      providerHits.slice(0, 5).map((e) => e.row.title),
+      ["@Claude Opus 5.6", "@Auto", "@Grok 4.7", "@Grok 4.6", "@Composer 2.5"],
+    );
+  });
+
   test("the message search's states each show as their own line, a failure never as nothing found", () => {
     assert.deepEqual(at({ phase: "idle" }), []);
     const loading = at({ phase: "loading", query: "日志" });

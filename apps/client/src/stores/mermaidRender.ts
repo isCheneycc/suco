@@ -50,6 +50,25 @@ export interface MermaidDisplaySize {
   readonly aspectRatio: number;
 }
 
+export interface MermaidNaturalSize {
+  readonly source: string;
+  readonly naturalWidth: number;
+  readonly naturalHeight: number;
+}
+
+export interface MermaidPlaceholderInput {
+  readonly lastSize: MermaidNaturalSize | null;
+  readonly currentSource: string;
+  readonly hasDisplayed: boolean;
+  readonly sourceMode: boolean;
+  readonly eligible: boolean;
+  readonly hasAuthEnv: boolean;
+  readonly visible: boolean;
+  readonly loading: boolean;
+  readonly zoomed: boolean;
+  readonly columnWidth: number;
+}
+
 /**
  * Computes exact aspect-ratio-preserving display dimensions for a rendered Mermaid SVG.
  * - Normal mode: fit the entire graph into the message column, without enlarging small diagrams.
@@ -85,6 +104,23 @@ export function computeMermaidDisplaySize(
     scale,
     aspectRatio: naturalWidth / naturalHeight,
   };
+}
+
+/**
+ * Resolves a lightweight height-preserving placeholder box while a previously rendered Mermaid diagram
+ * has temporarily released its native image lease (e.g. when its session is hidden).
+ * Holds only natural dimensions with zero image/SVG/Blob memory retention.
+ */
+export function resolveMermaidPlaceholderSize(input: MermaidPlaceholderInput): MermaidDisplaySize | null {
+  if (input.hasDisplayed || input.sourceMode || !input.eligible || !input.hasAuthEnv) return null;
+  if (input.visible && !input.loading) return null;
+  if (!input.lastSize || input.lastSize.source !== input.currentSource) return null;
+  return computeMermaidDisplaySize(
+    input.lastSize.naturalWidth,
+    input.lastSize.naturalHeight,
+    input.zoomed,
+    input.columnWidth,
+  );
 }
 
 export function nextMermaidBusyRetryDelay(

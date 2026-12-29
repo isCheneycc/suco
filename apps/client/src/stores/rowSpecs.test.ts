@@ -759,4 +759,104 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     assert.ok(liveText.includes("说明"));
     assert.equal(liveText.includes("STREAMING_RAW_DSL"), false);
   });
+
+  test("collapsed live episode rowSearchableText covers header + visible preview entries (including command count and status notes) while excluding hidden steps", () => {
+    const collapsedLiveEpisode: ConversationRow = {
+      kind: "episode",
+      key: "episode:u1",
+      episodeId: "u1",
+      live: true,
+      spinning: true,
+      summary: "正在处理",
+      liveActivity: {
+        mode: "working",
+        action: "working",
+        sourceId: null,
+        display: { kind: "plain", actionKey: "working", text: "正在处理" },
+        headline: "正在处理",
+        runningCount: 1,
+        spinning: true,
+        preview: [
+          {
+            key: "c1",
+            kind: "command_group",
+            icon: "terminal",
+            label: "运行 3 条命令",
+            countDisplay: { before: "运行 ", count: 3, countText: "3", after: " 条命令", text: "运行 3 条命令" },
+            status: "completed",
+            statusLabel: null,
+          },
+          {
+            key: "cFail",
+            kind: "tool",
+            icon: "diff",
+            label: "修改 EpisodeRow.tsx",
+            status: "failed",
+            statusLabel: "失败",
+          },
+          {
+            key: "live-reasoning:th2",
+            kind: "reasoning",
+            icon: "inProgress",
+            label: "核对滚动窗口动画",
+            status: "running",
+            statusLabel: null,
+            reasoningStepKey: "th2",
+          },
+        ],
+      },
+      outcomes: [],
+      steps: [
+        {
+          kind: "tool",
+          key: "cOld",
+          liveOutput: null,
+          item: {
+            id: "cOld",
+            threadId: "t1",
+            turnId: "turn-1",
+            ordinal: 1,
+            createdAt: 1,
+            updatedAt: 2,
+            kind: "tool_call",
+            tool: { kind: "other", name: "Read", input: { file_path: "src/ScrolledOutSecret.ts" } },
+            status: "completed",
+            output: "hidden-output",
+          },
+        },
+        {
+          kind: "tool",
+          key: "cFail",
+          liveOutput: null,
+          item: {
+            id: "cFail",
+            threadId: "t1",
+            turnId: "turn-1",
+            ordinal: 2,
+            createdAt: 3,
+            updatedAt: 4,
+            kind: "tool_call",
+            tool: { kind: "file_change", changes: [{ path: "EpisodeRow.tsx", change: "modify" }] },
+            status: "failed",
+            output: "err",
+          },
+        },
+      ],
+      images: [],
+      innerKeys: ["cOld", "cFail", "th2"],
+    };
+
+    const collapsedText = rowSearchableText(collapsedLiveEpisode, { isEpisodeOpen: () => false });
+    assert.ok(collapsedText.includes("正在处理"));
+    assert.ok(collapsedText.includes("运行 3 条命令"));
+    assert.ok(collapsedText.includes("修改 EpisodeRow.tsx 失败"));
+    assert.ok(collapsedText.includes("核对滚动窗口动画"));
+    assert.equal(collapsedText.includes("ScrolledOutSecret.ts"), false, "scrolled-out step must stay hidden");
+    assert.equal(collapsedText.includes("hidden-output"), false);
+
+    // Expanded episode searches full expanded steps instead of the collapsed preview slice.
+    const expandedText = rowSearchableText(collapsedLiveEpisode, { isEpisodeOpen: () => true });
+    assert.ok(expandedText.includes("ScrolledOutSecret.ts"));
+    assert.equal(expandedText.includes("核对滚动窗口动画"), false);
+  });
 });

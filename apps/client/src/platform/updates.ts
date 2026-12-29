@@ -99,7 +99,7 @@ export function devProviderUpdatePreviewSnapshots(
       quota: null,
       capabilities: {
         steer: false,
-        planMode: false,
+        permissionModes: [],
         contextBreakdown: false,
         promptSuggestions: false,
         ultracode: false,

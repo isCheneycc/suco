@@ -1,9 +1,10 @@
-import type { ProviderSnapshot } from "@suco/protocol/client";
+import type { ProviderId, ProviderSnapshot } from "@suco/protocol/client";
 import { randomUUID } from "crypto";
 import { computed, signal } from "nsh";
 import { t } from "../../platform/i18n.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { onOrchestrationReset, orchestration, providers } from "../../stores/host.ts";
+import { ONBOARDING_PROVIDERS, type OnboardingProviderSetup } from "../../stores/onboarding.ts";
 import { runtimeNoticeResolved, runtimeSuccessMessage, runtimeRetryAction } from "../../stores/providerMeta.ts";
 import { showToast } from "../../stores/toast.ts";
 
@@ -149,11 +150,9 @@ export async function runRuntime(provider: string, action: Action, targetId?: st
   }
 }
 
-// Keep the existing onboarding WebView bridge narrow. Only the native client
-// chooses the provider, validates the visible action and owns the request id.
-export const settingUpAntigravity = () => runtimeBusy("antigravity");
-export const antigravitySetup = computed(() => {
-  const provider = "antigravity";
+// Keep the onboarding WebView bridge narrow. Only the native client chooses
+// the provider, validates the visible action and owns the request id.
+function providerSetupState(provider: ProviderId): OnboardingProviderSetup | null {
   const snap = providers()?.find((p) => p.provider === provider);
   if (!snap || orchestration().settings.disabledProviders.includes(provider)) return null;
   if (runtimeBusy(provider) && !canCancelRuntime(snap)) return null;
@@ -167,13 +166,37 @@ export const antigravitySetup = computed(() => {
   if (!action) return null;
   return {
     action,
-    label: t(action === "cancel" ? "common.cancel" : action === "login" ? "agySetup.login" : "runtime.install"),
+    label: t(
+      action === "cancel"
+        ? "common.cancel"
+        : action === "login"
+          ? provider === "antigravity"
+            ? "agySetup.login"
+            : "runtime.signIn"
+          : "runtime.install",
+    ),
     message: progressText(provider) || runtimeNotice(provider)?.text || "",
     disabled: !!cancelling(provider) || connection.status().phase !== "ready",
     manual: t("agySetup.manual"),
-  } as const;
+  };
+}
+
+export const settingUpAnyOnboarding = () => ONBOARDING_PROVIDERS.some((id) => runtimeBusy(id));
+export const onboardingProviderSetups = computed<Partial<Record<ProviderId, OnboardingProviderSetup>>>(() => {
+  const result: Partial<Record<ProviderId, OnboardingProviderSetup>> = {};
+  for (const id of ONBOARDING_PROVIDERS) {
+    const setup = providerSetupState(id);
+    if (setup) result[id] = setup;
+  }
+  return result;
 });
+export function runProviderSetup(provider: ProviderId, action: "install" | "login" | "cancel") {
+  const state = onboardingProviderSetups()[provider];
+  if (state && !state.disabled && state.action === action) return runRuntime(provider, action);
+}
+
+export const settingUpAntigravity = () => runtimeBusy("antigravity");
+export const antigravitySetup = computed(() => onboardingProviderSetups().antigravity ?? null);
 export function runAntigravitySetup(action: "install" | "login" | "cancel") {
-  const state = antigravitySetup();
-  if (state && !state.disabled && state.action === action) return runRuntime("antigravity", action);
+  return runProviderSetup("antigravity", action);
 }

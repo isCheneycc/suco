@@ -10,6 +10,7 @@ import {
   nextMermaidBusyRetryDelay,
   resolveMermaidAuthTransition,
   resolveMermaidBlockEligibility,
+  resolveMermaidPlaceholderSize,
 } from "./mermaidRender.ts";
 import { MERMAID_MAX_DIAGRAMS_PER_MESSAGE } from "./mermaid.ts";
 import {
@@ -369,5 +370,84 @@ describe("mermaidRender auth and environment transitions", () => {
       hasReadScope: false,
     });
     assert.deepEqual(incompatible, { action: "clear", canRequest: false, activeEnvKey: null });
+  });
+});
+
+describe("mermaidRender hidden placeholder sizing", () => {
+  test("preserves exact display dimensions while hidden lease is released or while visible diagram is loading", () => {
+    const hiddenBase = {
+      lastSize: { source: "graph LR\nA-->B", naturalWidth: 1200, naturalHeight: 360 },
+      currentSource: "graph LR\nA-->B",
+      hasDisplayed: false,
+      sourceMode: false,
+      eligible: true,
+      hasAuthEnv: true,
+      visible: false,
+      loading: false,
+      zoomed: false,
+      columnWidth: 810.8,
+    } as const;
+
+    const ph = resolveMermaidPlaceholderSize(hiddenBase);
+    assert.deepEqual(ph, computeMermaidDisplaySize(1200, 360, false, 810.8));
+    assert.deepEqual(
+      resolveMermaidPlaceholderSize({ ...hiddenBase, zoomed: true }),
+      computeMermaidDisplaySize(1200, 360, true, 810.8),
+    );
+    // Visible + actively loading/retrying holds height to prevent flashing back to source code.
+    assert.deepEqual(
+      resolveMermaidPlaceholderSize({ ...hiddenBase, visible: true, loading: true }),
+      computeMermaidDisplaySize(1200, 360, false, 810.8),
+    );
+  });
+
+  test("M5: exits blank placeholder immediately when visible and not loading (failure, exhausted retry, or lease failure)", () => {
+    const base = {
+      lastSize: { source: "graph LR\nA-->B", naturalWidth: 800, naturalHeight: 400 },
+      currentSource: "graph LR\nA-->B",
+      hasDisplayed: false,
+      sourceMode: false,
+      eligible: true,
+      hasAuthEnv: true,
+      visible: true,
+      loading: false,
+      zoomed: false,
+      columnWidth: 640,
+    } as const;
+
+    // Visible with no in-flight request or busy retry must return null so <CodeBlock> fallback renders.
+    assert.equal(resolveMermaidPlaceholderSize(base), null);
+
+    // Recovering into a new visible load or hiding again resumes placeholder sizing if lastSize is still present.
+    assert.deepEqual(
+      resolveMermaidPlaceholderSize({ ...base, loading: true }),
+      computeMermaidDisplaySize(800, 400, false, 640),
+    );
+    assert.deepEqual(
+      resolveMermaidPlaceholderSize({ ...base, visible: false }),
+      computeMermaidDisplaySize(800, 400, false, 640),
+    );
+  });
+
+  test("returns null when live image is shown, source tab is active, source changed, or block is ineligible/unauthed", () => {
+    const base = {
+      lastSize: { source: "graph LR\nA-->B", naturalWidth: 800, naturalHeight: 400 },
+      currentSource: "graph LR\nA-->B",
+      hasDisplayed: false,
+      sourceMode: false,
+      eligible: true,
+      hasAuthEnv: true,
+      visible: false,
+      loading: false,
+      zoomed: false,
+      columnWidth: 640,
+    } as const;
+
+    assert.equal(resolveMermaidPlaceholderSize({ ...base, hasDisplayed: true }), null);
+    assert.equal(resolveMermaidPlaceholderSize({ ...base, sourceMode: true }), null);
+    assert.equal(resolveMermaidPlaceholderSize({ ...base, eligible: false }), null);
+    assert.equal(resolveMermaidPlaceholderSize({ ...base, hasAuthEnv: false }), null);
+    assert.equal(resolveMermaidPlaceholderSize({ ...base, lastSize: null }), null);
+    assert.equal(resolveMermaidPlaceholderSize({ ...base, currentSource: "graph TD\nA-->C" }), null);
   });
 });

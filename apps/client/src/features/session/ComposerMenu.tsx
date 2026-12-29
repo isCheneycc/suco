@@ -4,7 +4,7 @@
 import { mentionEfforts, rememberMentionEffort, openThread } from "../../stores/ui.ts";
 import { orchestration } from "../../stores/host.ts";
 import { randomUUID } from "crypto";
-import { uiFont, uiText } from "../../platform/fonts.ts";
+import { composerInline, inlineTextClass, readingFont, uiFont, uiText } from "../../platform/fonts.ts";
 import { cleanup, effect, signal, Text, untracked, View, windowSize } from "nsh";
 import {
   Button as BaseButton,
@@ -19,13 +19,15 @@ import {
 import {
   Button,
   Icon,
+  MenuHeader,
   PanelDivider,
   PanelRow,
   PopupPanel,
   ProviderIcon,
-  RADIUS,
+  SKILL_DESCRIPTION_MAX_LINES,
   SkillChip,
   SURFACE,
+  TooltipText,
 } from "../../components/index.ts";
 import { dismissOnNewModal } from "../../platform/modals.ts";
 import { showToast } from "../../stores/toast.ts";
@@ -33,12 +35,13 @@ import type { FavoriteModel } from "../../stores/favoriteModels.ts";
 import { ensureWorkspaceCommands, getCommandCatalog, skillCatalogState } from "../../stores/workspaceCommands.ts";
 import { createTagClipboard } from "./composerClipboard.ts";
 import {
-  atModelEntries,
+  atModelEntriesResult,
   countSkillTags,
   type DocNode,
   entryGroup,
   fileEntries,
-  filterEntries,
+  type FilteredMenuEntries,
+  filterMenuEntries,
   MENU_LIMIT,
   type MenuEntry,
   type MenuTrigger,
@@ -98,14 +101,6 @@ const TAG_MODE_HINTS: Record<TagMode, string> = {
 };
 const TAG_MODE_ICONS = { auto: "at", reply: "reply", delegate: "delegate" } as const;
 
-function TagTooltip(props: { text: string }) {
-  return (
-    <View class={`max-w-[360px] ${RADIUS.md} bg-foreground px-2 py-1 ${uiFont()}`}>
-      <Text class={`${uiText("xs")} text-background`}>{props.text}</Text>
-    </View>
-  );
-}
-
 function effortOptions(text: string) {
   const mention = modelMentionsIn(text)[0];
   if (!mention) return null;
@@ -144,21 +139,37 @@ function TagChip(props: RichNodeViewProps) {
   const label = () => String(props.node.attrs.label ?? "");
   const chip = () =>
     kind() === "skill" ? (
-      <SkillChip name={label()} description={detail() || undefined} selected={props.selected} />
+      <SkillChip name={label()} description={detail() || undefined} selected={props.selected} host="composer" />
     ) : (
       <View
-        class={`flex-row items-center gap-1 rounded px-1 ${props.selected ? "bg-primary/25" : "bg-primary/10"}`}
+        class={`max-w-[260px] min-w-0 flex-row items-center gap-1 rounded px-1 ${props.selected ? "bg-primary/25" : "bg-primary/10"}`}
         // A model's logo says its provider; its own menu would sit under the tooltip.
-        tooltip={detail() && !model() ? <TagTooltip text={detail()} /> : undefined}
+        tooltip={detail() && !model() ? <TooltipText text={detail()} /> : undefined}
       >
         <If when={kind() === "thread"}>
-          <Icon name="sessionLink" size={12} class="text-primary" />
+          <Icon name="sessionLink" size={composerInline().iconSize} class="shrink-0 text-primary" />
         </If>
-        <If when={model()}>{(m) => <ProviderIcon provider={m().provider} size={13} />}</If>
-        <Text class={`${uiText("sm")} text-primary`}>{label()}</Text>
-        <If when={model()?.mode}>{(mode) => <Icon name={TAG_MODE_ICONS[mode()]} size={12} class="text-primary" />}</If>
+        <If when={model()}>
+          {(m) => <ProviderIcon provider={m().provider} size={composerInline().providerIconSize} />}
+        </If>
+        <Text
+          class={`line-clamp-1 min-w-0 shrink ${readingFont()} ${inlineTextClass(composerInline().label)} text-primary`}
+        >
+          {label()}
+        </Text>
+        <If when={model()?.mode}>
+          {(mode) => (
+            <Icon name={TAG_MODE_ICONS[mode()]} size={composerInline().iconSize} class="shrink-0 text-primary" />
+          )}
+        </If>
         <If when={model()?.effort}>
-          {(effort) => <Text class={`ml-0.5 ${uiText(12)} text-muted-foreground`}>{EFFORT_LABELS[effort()]}</Text>}
+          {(effort) => (
+            <Text
+              class={`ml-0.5 shrink-0 ${readingFont()} ${inlineTextClass(composerInline().detail)} text-muted-foreground`}
+            >
+              {EFFORT_LABELS[effort()]}
+            </Text>
+          )}
         </If>
       </View>
     );
@@ -191,6 +202,7 @@ function TagChip(props: RichNodeViewProps) {
         align="start"
         wide
       >
+        <MenuHeader text={label()} />
         <Each of={TAG_MODES}>
           {(mode) => (
             <PanelRow
@@ -479,7 +491,9 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
         (result) => {
           const current = menu();
           if (request !== fileRequest || current?.trigger !== "at") return;
-          const nextEntries = [...atEntries(current.query), ...fileEntries(result.paths)];
+          const models = atEntries(current.query);
+          const paths = result.paths.slice(0, MENU_LIMIT);
+          const nextEntries = [...models.entries, ...fileEntries(paths)];
           open({
             ...current,
             commands: "ready",
@@ -488,21 +502,21 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
             index: current.index < nextEntries.length ? current.index : 0,
             loading: false,
             error: null,
-            truncated: result.truncated,
+            truncated: models.truncated || result.truncated || result.paths.length > MENU_LIMIT,
           });
         },
         (error: unknown) => {
           const current = menu();
           if (request !== fileRequest || current?.trigger !== "at") return;
-          const nextEntries = atEntries(current.query);
+          const models = atEntries(current.query);
           const message = error instanceof Error ? error.message : String(error);
           open({
             ...current,
-            entries: nextEntries,
-            index: current.index < nextEntries.length ? current.index : 0,
+            entries: models.entries,
+            index: current.index < models.entries.length ? current.index : 0,
             loading: false,
             error: message,
-            truncated: false,
+            truncated: models.truncated,
           });
         },
       );
@@ -510,7 +524,8 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
   };
 
   /** What `@` lists before the Host's files: the models (`@` a conversation is not offered for now). */
-  const atEntries = (query: string): MenuEntry[] => atModelEntries(context.models(), context.favorites(), query);
+  const atEntries = (query: string): FilteredMenuEntries =>
+    atModelEntriesResult(context.models(), context.favorites(), query);
 
   // Resolve the provider catalog via the shared reactive workspace-commands cache.
   // Reopening `/` or `$` refreshes the workspace catalog once in the background (stale-while-revalidate)
@@ -541,16 +556,16 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
       disabledProviders: context.disabledProviders(),
     });
 
-  const entriesFor = (trigger: "slash" | "skill", query: string, atStart: boolean): MenuEntry[] => {
+  const entriesFor = (trigger: "slash" | "skill", query: string, atStart: boolean): FilteredMenuEntries => {
     const provider = context.provider();
-    if (!provider) return [];
+    if (!provider) return { entries: [], truncated: false };
     const list = catalog()?.commands ?? null;
     if (trigger === "skill") {
-      return filterEntries(skillEntries(list), query);
+      return filterMenuEntries(skillEntries(list), query);
     }
     // `/model <name>` for every model would fill the list: they show once something is typed.
     const suco = query ? context.suco() : context.suco().filter((e) => e.kind !== "suco" || e.action.type !== "model");
-    return filterEntries(slashEntries(list, { atStart, suco }), query);
+    return filterMenuEntries(slashEntries(list, { atStart, suco }), query);
   };
 
   /** The `/` or `$` list for `query`, with whether the provider's commands are known. */
@@ -565,7 +580,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
             ? "error"
             : "ready";
     const atStart = from <= 1;
-    const entries = entriesFor(trigger, query, atStart);
+    const { entries, truncated } = entriesFor(trigger, query, atStart);
     return {
       trigger,
       query,
@@ -574,7 +589,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
       modelMode: "auto",
       loading: false,
       error: null,
-      truncated: false,
+      truncated,
       commands: status,
       emptySkillLabel:
         cat?.status === "ready" && cat.pendingSession && !cat.commands.length
@@ -643,16 +658,17 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
     if (!current || current.trigger !== trigger || current.query !== query) {
       if (trigger === "at") {
         // The last query's files are not this one's: nothing to pick until this answer comes.
+        const models = atEntries(query);
         current = {
           trigger,
           query,
           // Models are known right away; files follow from the Host.
-          entries: atEntries(query),
+          entries: models.entries,
           index: 0,
           modelMode: current?.trigger === "at" ? current.modelMode : "auto",
           loading: true,
           error: null,
-          truncated: false,
+          truncated: models.truncated,
           commands: "ready",
           commandsError: null,
         };
@@ -766,10 +782,16 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
             const locked = () => state.modelMode !== "auto";
             const description = () => {
               const item = entry();
-              return item.kind === "tag" && item.tag.kind === "skill" ? item.tag.detail : "";
+              return item.kind === "tag" && item.tag.kind === "skill" ? (item.tag.detail?.trim() ?? "") : "";
             };
             return (
-              <View tooltip={description() ? <TagTooltip text={description()} /> : undefined}>
+              <View
+                tooltip={
+                  description() ? (
+                    <TooltipText text={description()} maxLines={SKILL_DESCRIPTION_MAX_LINES} />
+                  ) : undefined
+                }
+              >
                 <If when={i() === 0 || entryGroup(shown[i() - 1]!) !== entryGroup(entry())}>
                   <Text class={headingClass}>{entryGroup(entry())}</Text>
                 </If>
@@ -918,7 +940,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
             </Text>
           )}
         </If>
-        <If when={state.truncated || state.entries.length >= MENU_LIMIT}>
+        <If when={state.truncated}>
           <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>{t("composerMenu.truncatedHint")}</Text>
         </If>
         <If when={state.trigger === "at"}>

@@ -1,12 +1,17 @@
 // Provider self-description and capability lookups from `ProviderSnapshot[]`. Pure (no NSH imports) so node:test
 // covers it; components pass `providers()` so unknown or uninstalled historical providers still degrade cleanly.
-import type {
-  PermissionMode,
-  ProviderId,
-  ProviderSnapshot,
-  ProviderUpdateErrorCode,
-  ProviderUpdateInfo,
+import {
+  resolvePermissionMode,
+  SelectablePermissionMode,
+  type LiveSession,
+  type PermissionMode,
+  type ProviderId,
+  type ProviderSnapshot,
+  type ProviderUpdateErrorCode,
+  type ProviderUpdateInfo,
+  type Turn,
 } from "@suco/protocol/client";
+import { isNewerVersion } from "@suco/shared";
 import { currentLocale, tr, trPlural } from "./i18n.ts";
 
 export type ProviderCapabilities = ProviderSnapshot["capabilities"];
@@ -14,7 +19,7 @@ export type ProviderAccent = ProviderCapabilities["accent"];
 
 const DEFAULT_CAPABILITIES: ProviderCapabilities = {
   steer: false,
-  planMode: false,
+  permissionModes: [],
   contextBreakdown: false,
   promptSuggestions: false,
   ultracode: false,
@@ -23,8 +28,15 @@ const DEFAULT_CAPABILITIES: ProviderCapabilities = {
   mcpStatus: true,
 };
 
+const BUILTIN_PROVIDER_NAMES: Readonly<Record<string, string>> = {
+  codex: "Codex",
+  antigravity: "Antigravity",
+  grok: "Grok Build",
+};
+
 /** Capitalizes a provider id (`"gemini"` → `"Gemini"`) when no snapshot or `displayName` is available. */
 export function fallbackProviderName(provider: ProviderId): string {
+  if (Object.hasOwn(BUILTIN_PROVIDER_NAMES, provider)) return BUILTIN_PROVIDER_NAMES[provider]!;
   return provider ? `${provider[0]!.toUpperCase()}${provider.slice(1)}` : provider;
 }
 
@@ -95,6 +107,187 @@ export function providerPermissionOverride(
   return modes[provider] ?? null;
 }
 
+const SELECTABLE_PERMISSION_MODES: readonly PermissionMode[] = SelectablePermissionMode.options;
+
+function permissionModeLabel(mode: PermissionMode): string {
+  switch (mode) {
+    case "plan":
+      return tr("picker.permission.plan");
+    case "ask":
+      return tr("picker.permission.ask");
+    case "auto":
+      return tr("picker.permission.auto");
+    case "review":
+      return tr("picker.permission.review");
+    case "full":
+      return tr("picker.permission.full");
+  }
+}
+
+/**
+ * Permission modes declared by `provider`, or `null` when snapshots have not loaded yet.
+ * Unknown or missing providers fail closed to `[]` (`DEFAULT_CAPABILITIES.permissionModes`).
+ */
+export function providerPermissionModes(
+  provider: ProviderId | null | undefined,
+  snapshots?: readonly ProviderSnapshot[] | null,
+): readonly PermissionMode[] | null {
+  if (!provider || !snapshots) return null;
+  return providerCapabilities(provider, snapshots).permissionModes;
+}
+
+/** Selectable execution permission modes natively declared by `provider`, or `null` while loading. */
+export function providerSupportedSelectableModes(
+  provider: ProviderId | null | undefined,
+  snapshots?: readonly ProviderSnapshot[] | null,
+): PermissionMode[] | null {
+  const modes = providerPermissionModes(provider, snapshots);
+  if (modes === null) return null;
+  return SELECTABLE_PERMISSION_MODES.filter((mode) => modes.includes(mode));
+}
+
+export type ProviderPermissionSupport =
+  | { state: "loading" }
+  | { state: "exact"; mode: PermissionMode; supportedModes: readonly PermissionMode[] }
+  | { state: "stricter"; mode: PermissionMode; supportedModes: readonly PermissionMode[] }
+  | {
+      state: "unsupported";
+      reason: "not_supported" | "would_degrade_to_plan";
+      supportedModes: readonly PermissionMode[];
+    };
+
+/**
+ * Evaluates whether `provider` can execute `mode` using the shared protocol `resolvePermissionMode` rule.
+ * Never escalates or silently degrades a write request to read-only `plan`.
+ */
+export function providerPermissionSupport(
+  provider: ProviderId | null | undefined,
+  mode: PermissionMode,
+  snapshots?: readonly ProviderSnapshot[] | null,
+): ProviderPermissionSupport {
+  const supportedModes = providerPermissionModes(provider, snapshots);
+  if (supportedModes === null) return { state: "loading" };
+  const resolved = resolvePermissionMode(mode, supportedModes);
+  if (resolved.kind !== "unsupported") return { state: resolved.kind, mode: resolved.mode, supportedModes };
+  return { state: "unsupported", reason: resolved.reason, supportedModes };
+}
+
+/** Side chats require read-only `plan` mode support. */
+export function providerSupportsSideChat(
+  provider: ProviderId | null | undefined,
+  snapshots?: readonly ProviderSnapshot[] | null,
+): "loading" | "supported" | "unsupported" {
+  const support = providerPermissionSupport(provider, "plan", snapshots);
+  if (support.state === "loading") return "loading";
+  return support.state === "unsupported" ? "unsupported" : "supported";
+}
+
+/** Formats selectable supported modes into a localized list (e.g. `"完全访问"` / `"Full access"`). */
+export function formatSupportedPermissionModes(modes: readonly PermissionMode[]): string {
+  const sep = currentLocale() === "en" ? ", " : "、";
+  return SELECTABLE_PERMISSION_MODES.filter((mode) => modes.includes(mode))
+    .map(permissionModeLabel)
+    .join(sep);
+}
+
+/**
+ * Concise localized restriction label when a provider supports only a strict subset of selectable execution modes
+ * (e.g. `"仅支持完全访问"`), or `null` when all selectable modes are supported or still loading.
+ */
+export function describePermissionRestriction(
+  provider: ProviderId | null | undefined,
+  snapshots?: readonly ProviderSnapshot[] | null,
+): string | null {
+  const selectable = providerSupportedSelectableModes(provider, snapshots);
+  if (selectable === null || selectable.length === SELECTABLE_PERMISSION_MODES.length) return null;
+  if (selectable.length === 0) return tr("provider.permission.noneSupported");
+  return tr("provider.permission.onlySupported", { modes: formatSupportedPermissionModes(selectable) });
+}
+
+export interface UnsupportedPermissionFeedback {
+  provider: ProviderId;
+  message: string;
+}
+
+/** The provider blocking submission and the message to show when the user tries to send. */
+export function describeUnsupportedPermission(args: {
+  provider: ProviderId | null | undefined;
+  mode: PermissionMode;
+  snapshots?: readonly ProviderSnapshot[] | null;
+}): UnsupportedPermissionFeedback | null {
+  const { provider, mode, snapshots } = args;
+  if (!provider) return null;
+  const support = providerPermissionSupport(provider, mode, snapshots);
+  if (support.state !== "unsupported") return null;
+  const name = providerDisplayName(provider, snapshots);
+  if (mode === "plan") return { provider, message: tr("provider.permission.unsupportedSideChat", { name }) };
+  const supported = formatSupportedPermissionModes(support.supportedModes);
+  const current = permissionModeLabel(mode);
+  return {
+    provider,
+    message: supported
+      ? tr("provider.permission.unsupportedWithModes", { name, supported, current })
+      : tr("provider.permission.unsupportedNone", { name, current }),
+  };
+}
+
+/**
+ * Shared permission check for the permission picker and submission.
+ * - On Home (`hasThread === false`), validates the session-creating main model FIRST (before any worktree or
+ *   thread creation), then validates the first-turn target when it uses a different provider (e.g. `@model;reply`).
+ * - In an existing thread (`hasThread === true`), validates only the actual turn target.
+ */
+export function describeComposerPermissionIssue(args: {
+  hasThread: boolean;
+  sessionProvider: ProviderId | null | undefined;
+  turnProvider: ProviderId | null | undefined;
+  mode: PermissionMode;
+  snapshots?: readonly ProviderSnapshot[] | null;
+}): UnsupportedPermissionFeedback | null {
+  const { hasThread, sessionProvider, turnProvider, mode, snapshots } = args;
+  const target = turnProvider ?? sessionProvider;
+  if (!hasThread && sessionProvider && sessionProvider !== target) {
+    const issue = describeUnsupportedPermission({ provider: sessionProvider, mode, snapshots });
+    if (issue) return issue;
+  }
+  return describeUnsupportedPermission({ provider: target, mode, snapshots });
+}
+
+/**
+ * Modes listed in Settings › Permissions for one provider: its natively supported selectable modes, plus any
+ * currently saved unsupported override so existing settings stay visible and explicitly flagged instead of vanishing.
+ */
+export function providerPermissionChoiceModes(
+  provider: ProviderId,
+  currentOverride: PermissionMode | null,
+  snapshots?: readonly ProviderSnapshot[] | null,
+): { mode: PermissionMode; supported: boolean }[] {
+  const selectable = providerSupportedSelectableModes(provider, snapshots);
+  const supported = selectable ?? [...SELECTABLE_PERMISSION_MODES];
+  const items = supported.map((mode) => ({ mode, supported: true }));
+  if (
+    currentOverride !== null &&
+    SELECTABLE_PERMISSION_MODES.includes(currentOverride) &&
+    !supported.includes(currentOverride)
+  ) {
+    items.unshift({ mode: currentOverride, supported: false });
+  }
+  return items;
+}
+
+/** Grok binds permissions at launch and Codex binds them per turn. A selection cannot change a running turn. */
+export function fullAccessStartsNextTurn(
+  turn: Pick<Turn, "status" | "model"> | undefined,
+  session: Pick<LiveSession, "provider" | "state" | "appliedPermissionMode"> | undefined,
+): boolean {
+  if (turn?.status !== "running" || session?.state !== "open" || turn.model.provider !== session.provider) return false;
+  return (
+    (session.provider === "grok" || session.provider === "codex") &&
+    session.appliedPermissionMode !== null &&
+    session.appliedPermissionMode !== "full"
+  );
+}
+
 export type ProviderMcpStatusCapability =
   | { state: "loading" }
   | { state: "supported" }
@@ -108,9 +301,11 @@ export type ProviderMcpStatusCapability =
 export function providerMcpStatusCapability(
   provider: ProviderId | null | undefined,
   snapshots?: readonly ProviderSnapshot[] | null,
+  session?: Pick<LiveSession, "provider" | "state"> | null,
 ): ProviderMcpStatusCapability {
   if (!snapshots) return { state: "loading" };
-  const caps = providerCapabilities(provider, snapshots);
+  // The Host queries an open guest runtime in preference to the main session's next model.
+  const caps = providerCapabilities(session?.state === "open" ? (session.provider ?? provider) : provider, snapshots);
   if (caps.mcpStatus === false) {
     if (caps.mcpStatusHintCode === "antigravity_acp_unsupported") {
       return { state: "unsupported", hint: tr("provider.mcpHint.antigravityAcpUnsupported") };
@@ -147,6 +342,85 @@ export function providerCurrentVersion(snapshot: ProviderSnapshot | null | undef
   return "version" in snapshot.status ? snapshot.status.version : null;
 }
 
+/** True when the provider detected an account or CLI source change and pauses new work until rebind completes. */
+export function isProviderRebindPending(snapshot: Pick<ProviderSnapshot, "pendingSwitch"> | null | undefined): boolean {
+  const pending = snapshot?.pendingSwitch;
+  return pending?.reason === "account" || pending?.reason === "source";
+}
+
+/**
+ * True when `snapshot` can accept new work (new sessions, models, commands, quota):
+ * - `pendingSwitch.reason === "version"` stays ready on the existing binding.
+ * - `pendingSwitch.reason === "account" | "source"` pauses new work so stale state is never reused.
+ */
+export function isProviderReadyForWork(
+  snapshot: Pick<ProviderSnapshot, "status" | "pendingSwitch"> | null | undefined,
+): boolean {
+  return snapshot?.status.state === "ready" && !isProviderRebindPending(snapshot);
+}
+
+/**
+ * Installed CLI version on disk when known: prefers `pendingSwitch.detectedVersion` over the older running
+ * `status.version` while a version switch waits for active work to become idle.
+ */
+export function providerInstalledVersion(snapshot: ProviderSnapshot | null | undefined): string | null {
+  if (!snapshot) return null;
+  if (snapshot.pendingSwitch?.reason === "version") {
+    const detected = snapshot.pendingSwitch.detectedVersion.trim();
+    if (detected) return detected;
+  }
+  return providerCurrentVersion(snapshot);
+}
+
+/**
+ * Localized detail line for `snapshot.pendingSwitch`, or `null` when no switch is pending.
+ */
+export function providerPendingSwitchDetail(
+  snapshot: Pick<ProviderSnapshot, "pendingSwitch"> | null | undefined,
+): string | null {
+  const pending = snapshot?.pendingSwitch;
+  if (!pending) return null;
+  if (pending.reason === "version") {
+    return tr("settings.providers.pendingVersionDetail", { version: pending.detectedVersion });
+  }
+  if (pending.reason === "account") {
+    return tr("settings.providers.pendingAccountDetail");
+  }
+  return tr("settings.providers.pendingSourceDetail");
+}
+
+/**
+ * Localized block reason when a new submission targets a provider whose account or CLI source changed.
+ * Version-only `pendingSwitch` continues on the existing binding and returns `null`.
+ */
+export function describeProviderRebindBlock(
+  provider: ProviderId | null | undefined,
+  snapshots: readonly ProviderSnapshot[] | null | undefined,
+): string | null {
+  if (!provider || !snapshots) return null;
+  const snapshot = findProvider(snapshots, provider);
+  if (!isProviderRebindPending(snapshot)) return null;
+  const name = providerDisplayName(provider, snapshots);
+  return snapshot!.pendingSwitch!.reason === "account"
+    ? tr("provider.rebindBlockedAccount", { name })
+    : tr("provider.rebindBlockedSource", { name });
+}
+
+/**
+ * True only when `snapshot.update` reports a newer upstream release AND the actual installed version on disk
+ * (including `pendingSwitch.detectedVersion`) is confirmed behind upstream. Suppressed while an account/source
+ * rebind is pending so stale pre-rebind update info never renders a spurious upgrade entry.
+ */
+export function providerHasAvailableUpdate(snapshot: ProviderSnapshot | null | undefined): boolean {
+  if (!snapshot || isProviderRebindPending(snapshot)) return false;
+  const info = snapshot.update;
+  const latestVersion = info?.latestVersion?.trim();
+  if (!info || info.error || !info.hasUpdate || !latestVersion) return false;
+  const installed = providerInstalledVersion(snapshot);
+  // The Host also supports providers that publish update information before a local version is known.
+  return !installed || isNewerVersion(installed, latestVersion);
+}
+
 /**
  * Applies a batch of provider enable/disable overrides (`true` = enabled, `false` = disabled)
  * onto an existing `disabledProviders` list without clobbering unrelated entries.
@@ -164,13 +438,16 @@ export function applyDisabledProviderOverrides(
 }
 
 /**
- * True only when both the local installed version and upstream version are known and no update is pending.
- * Never reports "up to date" for uninstalled, errored, or version-unknown providers.
+ * True only when both the local installed version and upstream version are known, no update is pending,
+ * and no runtime switch is awaiting idle completion. Never reports "up to date" for uninstalled, errored,
+ * pending-switch, or version-unknown providers.
  */
 export function isProviderUpToDate(
   currentVersion: string | null,
   info: ProviderUpdateInfo | null | undefined,
+  pendingSwitch?: ProviderSnapshot["pendingSwitch"],
 ): boolean {
+  if (pendingSwitch) return false;
   return (
     currentVersion !== null &&
     info !== null &&
@@ -239,16 +516,15 @@ export interface UpdatableProvider {
   latestVersion: string;
 }
 
-/** Enabled providers whose last update check succeeded and reported a newer upstream CLI version. */
+/** Enabled providers whose last update check succeeded and confirmed a newer upstream CLI version than installed. */
 export function updatableProviders(
   snapshots: readonly ProviderSnapshot[] | null | undefined,
   disabledProviders?: readonly ProviderId[] | null,
 ): UpdatableProvider[] {
   const result: UpdatableProvider[] = [];
   for (const snapshot of enabledProviders(snapshots, disabledProviders)) {
-    const update = snapshot.update;
-    const latestVersion = update?.latestVersion?.trim();
-    if (!update || update.error || !update.hasUpdate || !latestVersion) continue;
+    if (!providerHasAvailableUpdate(snapshot)) continue;
+    const latestVersion = snapshot.update!.latestVersion!.trim();
     result.push({
       provider: snapshot.provider,
       displayName: providerDisplayName(snapshot.provider, [snapshot]),
@@ -323,10 +599,8 @@ export function providerUpdateBanner(snapshot: ProviderSnapshot | null | undefin
     const latest = snapshot.update && !snapshot.update.error ? snapshot.update.latestVersion?.trim() || null : null;
     return { kind: "minimum", minimum: snapshot.status.minimum, latestVersion: latest };
   }
-  const info = snapshot.update;
-  const latestVersion = info?.latestVersion?.trim();
-  if (info && !info.error && info.hasUpdate && latestVersion) {
-    return { kind: "update", latestVersion };
+  if (providerHasAvailableUpdate(snapshot)) {
+    return { kind: "update", latestVersion: snapshot.update!.latestVersion!.trim() };
   }
   return null;
 }
@@ -364,6 +638,7 @@ export function firstUpdateTargetProvider(
 const OFFICIAL_CLI_GUIDES: Readonly<Record<string, string>> = {
   codex: "https://developers.openai.com/codex/cli/",
   antigravity: "https://antigravity.google/cli",
+  grok: "https://docs.grok.com/build/cli",
 };
 
 /** Official CLI upgrade/install documentation URL for built-in providers, or `null` for unknown ones. */
@@ -417,7 +692,15 @@ export function summarizeProviderUpdateCheck(
   if (hasError) {
     return { message: tr("settings.providers.checkResultPartialError"), tone: "error" };
   }
-  const allConfirmedUpToDate = enabled.every((s) => isProviderUpToDate(providerCurrentVersion(s), s.update));
+  if (enabled.some(isProviderRebindPending)) {
+    return { message: tr("settings.providers.checkResultPendingRebind") };
+  }
+  if (enabled.some((s) => s.pendingSwitch?.reason === "version")) {
+    return { message: tr("settings.providers.checkResultPendingVersion") };
+  }
+  const allConfirmedUpToDate = enabled.every((s) =>
+    isProviderUpToDate(providerCurrentVersion(s), s.update, s.pendingSwitch),
+  );
   if (allConfirmedUpToDate) {
     return { message: tr("settings.providers.checkResultAllUpToDate") };
   }
@@ -432,6 +715,20 @@ export function summarizeProviderRefresh(snapshot: ProviderSnapshot): { message:
       message: tr("settings.providers.refreshFailed", { name: display, error: snapshot.status.message }),
       tone: "error",
     };
+  }
+  if (snapshot.pendingSwitch?.reason === "version") {
+    return {
+      message: tr("settings.providers.recheckPendingVersion", {
+        name: display,
+        version: snapshot.pendingSwitch.detectedVersion,
+      }),
+    };
+  }
+  if (snapshot.pendingSwitch?.reason === "account") {
+    return { message: tr("settings.providers.recheckPendingAccount", { name: display }) };
+  }
+  if (snapshot.pendingSwitch?.reason === "source") {
+    return { message: tr("settings.providers.recheckPendingSource", { name: display }) };
   }
   const ver = providerCurrentVersion(snapshot);
   return {

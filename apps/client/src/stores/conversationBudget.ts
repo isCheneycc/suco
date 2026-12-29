@@ -545,3 +545,26 @@ export class TrimBaselineTracker {
     this.#entries.clear();
   }
 }
+
+/** A reader's hard floor takes precedence over the soft search baseline. Do not consume
+ * that baseline while any reader still has an unsettled or unknown visible range. */
+export function planHistoryTrim(
+  baselines: TrimBaselineTracker,
+  threadId: string,
+  options: TrimHistoryOptions,
+  loadingOlder: boolean,
+  readerFloors: readonly (number | null)[],
+): TrimHistoryOptions | null {
+  let protectedFloor = Infinity;
+  for (const floor of readerFloors) {
+    if (floor === null) return null;
+    protectedFloor = Math.min(protectedFloor, floor);
+  }
+  const decision = baselines.request(threadId, options.minOrdinal, loadingOlder);
+  if (decision.mode === "defer") return null;
+  // An explicit tail budget may reclaim an already oversized pre-search cache.
+  const budgeted = options.maxEntries !== undefined || options.maxBytes !== undefined;
+  const target = budgeted ? options.minOrdinal : decision.minOrdinal;
+  const minOrdinal = Math.min(target ?? Infinity, protectedFloor);
+  return Number.isFinite(minOrdinal) ? { ...options, minOrdinal } : options;
+}

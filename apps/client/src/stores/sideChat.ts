@@ -1,8 +1,9 @@
 // Side chats ("旁聊", `/side` and `/btw`): the composer's command, the reply "带回主对话" takes, what the
 // main conversation gets, writable-side auto-send confirmation rules, receiver resolution, and promote draft transfer. Pure.
-import type { Item, PermissionMode, Task, Thread } from "@suco/protocol/client";
+import type { Item, PermissionMode, ProviderSnapshot, Task, Thread } from "@suco/protocol/client";
 import type { DocNode } from "./composerText.ts";
 import type { StoredDraft } from "./drafts.ts";
+import { providerSupportsSideChat } from "./providerMeta.ts";
 import { untitledSession } from "./sidebarModel.ts";
 
 /** `/side 问题` or `/btw 问题` (the whole message): the question, `""` for the command alone; `null`: not one. */
@@ -125,6 +126,48 @@ export function resolveSideTarget(
   };
 }
 
+/** Finds the active (unarchived) side chat belonging to `ownerThreadId`, or `undefined` when none exists. */
+export function activeSideChatOf(
+  threads: Iterable<Thread> | ReadonlyMap<string, Thread>,
+  ownerThreadId: string | null | undefined,
+): Thread | undefined {
+  if (!ownerThreadId) return undefined;
+  const list = threads instanceof Map ? threads.values() : threads;
+  for (const candidate of list) {
+    if (candidate.origin === "side" && candidate.parentThreadId === ownerThreadId && candidate.archivedAt === null) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+export type SideChatAvailability =
+  | { kind: "reopen"; sideThread: Thread }
+  | { kind: "create" }
+  | { kind: "unavailable"; reason: "missing" | "side_thread" | "archived" | "provider_unsupported" };
+
+/**
+ * Shared availability check for opening or reopening an owner session's side chat across Workbench, Command
+ * Palette, Composer, and `openSideChat`:
+ * - Reopens an existing active side chat even if the owner later switched to a provider without `plan` support.
+ * - Requires `plan` support only when creating a brand-new side chat.
+ */
+export function resolveOwnerSideChatAvailability(
+  owner: Thread | null | undefined,
+  threads: Iterable<Thread> | ReadonlyMap<string, Thread>,
+  snapshots?: readonly ProviderSnapshot[] | null,
+): SideChatAvailability {
+  if (!owner) return { kind: "unavailable", reason: "missing" };
+  if (owner.origin === "side") return { kind: "unavailable", reason: "side_thread" };
+  if (owner.archivedAt !== null) return { kind: "unavailable", reason: "archived" };
+  const existing = activeSideChatOf(threads, owner.id);
+  if (existing) return { kind: "reopen", sideThread: existing };
+  if (providerSupportsSideChat(owner.model.provider, snapshots) === "unsupported") {
+    return { kind: "unavailable", reason: "provider_unsupported" };
+  }
+  return { kind: "create" };
+}
+
 export type ReopenSideResolution<T extends { sourceThreadId: string; targetThreadId: string }> =
   | { kind: "reopen"; tab: T; isMain: boolean }
   | { kind: "open_main"; ownerThreadId: string | null };
@@ -152,6 +195,31 @@ export function resolveReopenSide<T extends { sourceThreadId: string; targetThre
     }
   }
   return { kind: "open_main", ownerThreadId: mainThreadId };
+}
+
+export type WorkbenchSideChatAction<T extends { sourceThreadId: string; targetThreadId: string }> =
+  | { kind: "reopen_last"; tab: T; isMain: boolean }
+  | { kind: "open_main"; availability: SideChatAvailability };
+
+/**
+ * Resolves the workbench "+" Side Chat entry: reopens valid `lastSide` when available; otherwise evaluates
+ * the main session's real side-chat availability (including reopening an existing main side chat when
+ * `lastSide` is absent and the main session switched to a provider without `plan` support).
+ */
+export function resolveWorkbenchSideChatAction<T extends { sourceThreadId: string; targetThreadId: string }>(
+  lastSide: T | null | undefined,
+  threads: ReadonlyMap<string, Thread>,
+  mainThread: Thread | null | undefined,
+  snapshots?: readonly ProviderSnapshot[] | null,
+): WorkbenchSideChatAction<T> {
+  const plan = resolveReopenSide(lastSide, threads, mainThread?.id ?? null);
+  if (plan.kind === "reopen") {
+    return { kind: "reopen_last", tab: plan.tab, isMain: plan.isMain };
+  }
+  return {
+    kind: "open_main",
+    availability: resolveOwnerSideChatAvailability(mainThread, threads, snapshots),
+  };
 }
 
 /** The side chat's latest reply with text (what the panel's "带回主对话" takes); `null`: none yet. */

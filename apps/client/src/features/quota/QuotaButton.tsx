@@ -35,7 +35,7 @@ import {
   windowLabel,
 } from "../../stores/quota.ts";
 import { showToast } from "../../stores/toast.ts";
-import { enabledProviders, providerDisplayName } from "../../stores/providerMeta.ts";
+import { enabledProviders, isProviderRebindPending, providerDisplayName } from "../../stores/providerMeta.ts";
 import { dismissOnNewModal } from "../../platform/modals.ts";
 import { withShortcut } from "../../platform/shortcuts.ts";
 
@@ -302,7 +302,7 @@ function ProviderQuota(props: { snapshot: ProviderSnapshot; now: number; refresh
   };
   const providerName = () => providerDisplayName(props.snapshot.provider, [props.snapshot]);
   const bodyKind = computed(() => quotaBodyKind(props.snapshot));
-  const plan = computed(() => ok()?.plan ?? null);
+  const plan = computed(() => (isProviderRebindPending(props.snapshot) ? null : (ok()?.plan ?? null)));
   const windows = () => ok()?.windows ?? [];
   const credits = () => ok()?.credits ?? null;
   const cards = () => (props.snapshot.provider === "codex" ? ok()?.resetCredits : undefined);
@@ -338,6 +338,16 @@ function ProviderQuota(props: { snapshot: ProviderSnapshot; now: number; refresh
             return <QuotaWindowSkeleton />;
           case "disconnected":
             return <Text class={`${uiText(12.5)} text-muted-foreground`}>{t("quota.disconnected")}</Text>;
+          case "rebind_pending":
+            return (
+              <Text class={`${uiText(12.5)} text-warning`}>
+                {t(
+                  props.snapshot.pendingSwitch?.reason === "account"
+                    ? "quota.rebindPendingAccount"
+                    : "quota.rebindPendingSource",
+                )}
+              </Text>
+            );
           case "unavailable":
             return (
               <View class={`gap-0.5 ${RADIUS.md} bg-destructive/10 px-2.5 py-2`}>

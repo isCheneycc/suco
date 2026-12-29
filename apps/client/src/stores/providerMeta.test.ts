@@ -17,23 +17,51 @@ import {
   summarizeProviderRefresh,
   summarizeProviderUpdateCheck,
   applyDisabledProviderOverrides,
+  describeComposerPermissionIssue,
+  describePermissionRestriction,
+  describeProviderRebindBlock,
+  describeUnsupportedPermission,
   enabledProviders,
   fallbackProviderName,
+  fullAccessStartsNextTurn,
   formatProviderUpdateError,
+  formatSupportedPermissionModes,
   isProviderDisabled,
+  isProviderReadyForWork,
+  isProviderRebindPending,
   isProviderUpToDate,
   providerAccent,
   providerCapabilities,
   providerCurrentVersion,
   providerDirectGoalClear,
   providerDisplayName,
+  providerHasAvailableUpdate,
   providerInlineUpdateAction,
+  providerInstalledVersion,
   providerMcpStatusCapability,
   providerNativeModeLabel,
+  providerPendingSwitchDetail,
+  providerPermissionChoiceModes,
+  providerPermissionModes,
   providerPermissionOverride,
+  providerPermissionSupport,
+  providerSupportedSelectableModes,
+  providerSupportsSideChat,
   providerUpdateButtonLabel,
   updatableProviders,
 } from "./providerMeta.ts";
+
+test("Full Access takes effect next turn only for a confirmed, running, turn-bound policy", () => {
+  const model = { provider: "grok", model: "auto", effort: null, speed: null, ultracode: false };
+  const turn = { status: "running", model } as const;
+  const applied = { state: "open", provider: model.provider, appliedPermissionMode: "ask" } as const;
+  assert.equal(fullAccessStartsNextTurn(turn, applied), true);
+  assert.equal(fullAccessStartsNextTurn({ ...turn, status: "pending" }, applied), false);
+  assert.equal(fullAccessStartsNextTurn(turn, { ...applied, appliedPermissionMode: "full" }), false);
+  assert.equal(fullAccessStartsNextTurn(turn, { ...applied, appliedPermissionMode: null }), false);
+  assert.equal(fullAccessStartsNextTurn(turn, { ...applied, provider: "codex" }), false);
+  assert.equal(fullAccessStartsNextTurn(undefined, applied), false);
+});
 
 const SNAPSHOTS: ProviderSnapshot[] = [
   {
@@ -48,7 +76,7 @@ const SNAPSHOTS: ProviderSnapshot[] = [
     quota: null,
     capabilities: {
       steer: true,
-      planMode: true,
+      permissionModes: ["plan", "ask", "auto", "review", "full"],
       contextBreakdown: true,
       promptSuggestions: true,
       ultracode: false,
@@ -71,7 +99,7 @@ const SNAPSHOTS: ProviderSnapshot[] = [
     quota: null,
     capabilities: {
       steer: true,
-      planMode: true,
+      permissionModes: ["plan", "ask", "auto", "review", "full"],
       contextBreakdown: false,
       promptSuggestions: false,
       ultracode: false,
@@ -100,7 +128,7 @@ const SNAPSHOTS: ProviderSnapshot[] = [
     quota: null,
     capabilities: {
       steer: false,
-      planMode: true,
+      permissionModes: ["plan", "ask", "auto", "review", "full"],
       contextBreakdown: false,
       promptSuggestions: false,
       ultracode: false,
@@ -118,7 +146,197 @@ test("providerDisplayName reads snapshot displayName and falls back to capitaliz
   assert.equal(providerDisplayName("gemini", SNAPSHOTS), "Gemini CLI");
   assert.equal(providerDisplayName("opencode", SNAPSHOTS), "Opencode");
   assert.equal(providerDisplayName("acp-v1", null), "Acp-v1");
+  assert.equal(providerDisplayName("grok", null), "Grok Build");
+  assert.equal(fallbackProviderName("grok"), "Grok Build");
   assert.equal(fallbackProviderName("claude"), "Claude");
+  assert.equal(providerOfficialGuideUrl("grok"), "https://docs.grok.com/build/cli");
+});
+
+test("permission capability helpers fail closed offline, evaluate full-only Grok, and reject incompatible modes", () => {
+  // Offline / unknown provider fails closed to empty permissionModes.
+  assert.deepEqual(providerCapabilities("unknown", null).permissionModes, []);
+  assert.equal(providerPermissionModes("grok", null), null);
+  assert.equal(providerSupportedSelectableModes("grok", null), null);
+  assert.deepEqual(providerPermissionSupport("grok", "ask", null), { state: "loading" });
+  assert.equal(providerSupportsSideChat("grok", null), "loading");
+
+  const grokSnapshot: ProviderSnapshot = {
+    provider: "grok",
+    displayName: "Grok Build",
+    setup: null,
+    status: { state: "checking" },
+    models: null,
+    commands: null,
+    plugins: null,
+    discoveryError: null,
+    quota: null,
+    capabilities: {
+      steer: false,
+      permissionModes: ["full"],
+      contextBreakdown: false,
+      promptSuggestions: false,
+      ultracode: false,
+      directGoalClear: false,
+      accent: "foreground",
+      mcpStatus: false,
+    },
+    updatedAt: 1,
+  };
+  const planOnlySnapshot: ProviderSnapshot = {
+    ...grokSnapshot,
+    provider: "readonly",
+    displayName: "ReadOnly",
+    capabilities: { ...grokSnapshot.capabilities, permissionModes: ["plan"] },
+  };
+  const askOnlySnapshot: ProviderSnapshot = {
+    ...grokSnapshot,
+    provider: "strict",
+    displayName: "Strict",
+    capabilities: { ...grokSnapshot.capabilities, permissionModes: ["plan", "ask"] },
+  };
+  const all = [...SNAPSHOTS, grokSnapshot, planOnlySnapshot, askOnlySnapshot];
+
+  // Grok Build: exact on full, unsupported on ask/auto/review/plan, no side chat.
+  assert.deepEqual(providerSupportedSelectableModes("grok", all), ["full"]);
+  assert.deepEqual(providerPermissionSupport("grok", "full", all), {
+    state: "exact",
+    mode: "full",
+    supportedModes: ["full"],
+  });
+  assert.deepEqual(providerPermissionSupport("grok", "ask", all), {
+    state: "unsupported",
+    reason: "not_supported",
+    supportedModes: ["full"],
+  });
+  assert.deepEqual(providerPermissionSupport("grok", "plan", all), {
+    state: "unsupported",
+    reason: "not_supported",
+    supportedModes: ["full"],
+  });
+  assert.equal(providerSupportsSideChat("grok", all), "unsupported");
+  assert.equal(providerSupportsSideChat("codex", all), "supported");
+
+  // Never silently degrade a write request to plan.
+  assert.deepEqual(providerPermissionSupport("readonly", "ask", all), {
+    state: "unsupported",
+    reason: "would_degrade_to_plan",
+    supportedModes: ["plan"],
+  });
+  // Stricter fallback stays allowed when non-plan stricter mode exists.
+  assert.deepEqual(providerPermissionSupport("strict", "full", all), {
+    state: "stricter",
+    mode: "ask",
+    supportedModes: ["plan", "ask"],
+  });
+  // Unknown provider after snapshots loaded -> fails closed.
+  assert.deepEqual(providerPermissionSupport("removed", "full", all), {
+    state: "unsupported",
+    reason: "not_supported",
+    supportedModes: [],
+  });
+
+  // Settings › Permissions choice list keeps supported modes and preserves an existing unsupported override.
+  assert.deepEqual(providerPermissionChoiceModes("grok", null, all), [{ mode: "full", supported: true }]);
+  assert.deepEqual(providerPermissionChoiceModes("grok", "ask", all), [
+    { mode: "ask", supported: false },
+    { mode: "full", supported: true },
+  ]);
+
+  withFallbackLocale("zh-CN", () => {
+    assert.equal(formatSupportedPermissionModes(["full"]), "完全访问");
+    assert.equal(describePermissionRestriction("codex", all), null);
+    assert.equal(describePermissionRestriction("grok", all), "仅支持完全访问");
+    assert.equal(describePermissionRestriction("readonly", all), "暂不支持执行权限");
+    assert.equal(describeUnsupportedPermission({ provider: "grok", mode: "full", snapshots: all }), null);
+    assert.deepEqual(describeUnsupportedPermission({ provider: "grok", mode: "ask", snapshots: all }), {
+      provider: "grok",
+      message: "Grok Build 仅支持完全访问，当前权限为「审批」",
+    });
+    assert.deepEqual(describeUnsupportedPermission({ provider: "grok", mode: "plan", snapshots: all }), {
+      provider: "grok",
+      message: "Grok Build 暂不支持只读旁聊（需要「只读」权限）",
+    });
+  });
+
+  withFallbackLocale("en", () => {
+    assert.equal(formatSupportedPermissionModes(["full"]), "Full Access");
+    assert.equal(describePermissionRestriction("grok", all), "Full Access only");
+    assert.deepEqual(describeUnsupportedPermission({ provider: "grok", mode: "ask", snapshots: all }), {
+      provider: "grok",
+      message: "Grok Build only supports Full Access (current: Ask)",
+    });
+    assert.deepEqual(describeUnsupportedPermission({ provider: "grok", mode: "plan", snapshots: all }), {
+      provider: "grok",
+      message: "Grok Build does not support read-only side chat (requires Read Only mode)",
+    });
+  });
+
+  // Home checks session-creating main model first, then first-turn target; existing threads check turn target only.
+  withFallbackLocale("en", () => {
+    // Home: main Grok + one-turn Codex under ask -> blocked on Grok (session creation checked first).
+    const homeGrokMainCodexTurn = describeComposerPermissionIssue({
+      hasThread: false,
+      sessionProvider: "grok",
+      turnProvider: "codex",
+      mode: "ask",
+      snapshots: all,
+    });
+    assert.equal(homeGrokMainCodexTurn?.provider, "grok");
+
+    // Home: main Codex + one-turn Grok under ask -> blocked on Grok (first-turn target also checked).
+    const homeCodexMainGrokTurn = describeComposerPermissionIssue({
+      hasThread: false,
+      sessionProvider: "codex",
+      turnProvider: "grok",
+      mode: "ask",
+      snapshots: all,
+    });
+    assert.equal(homeCodexMainGrokTurn?.provider, "grok");
+
+    // Home: when both session creation and first turn are unsupported, session creation takes priority.
+    const homeBothUnsupported = describeComposerPermissionIssue({
+      hasThread: false,
+      sessionProvider: "grok",
+      turnProvider: "readonly",
+      mode: "ask",
+      snapshots: all,
+    });
+    assert.equal(homeBothUnsupported?.provider, "grok");
+
+    // Home: full passes both Grok main and Codex first turn.
+    assert.equal(
+      describeComposerPermissionIssue({
+        hasThread: false,
+        sessionProvider: "grok",
+        turnProvider: "codex",
+        mode: "full",
+        snapshots: all,
+      }),
+      null,
+    );
+
+    // Existing thread: Grok thread + one-turn Codex under ask -> allowed (checks actual turn target only).
+    assert.equal(
+      describeComposerPermissionIssue({
+        hasThread: true,
+        sessionProvider: "grok",
+        turnProvider: "codex",
+        mode: "ask",
+        snapshots: all,
+      }),
+      null,
+    );
+
+    // Existing thread: Codex thread + one-turn Grok under ask -> blocked on Grok.
+    const threadCodexMainGrokTurn = describeComposerPermissionIssue({
+      hasThread: true,
+      sessionProvider: "codex",
+      turnProvider: "grok",
+      mode: "ask",
+      snapshots: all,
+    });
+    assert.equal(threadCodexMainGrokTurn?.provider, "grok");
+  });
 });
 
 test("capability accessors return declared values and safe defaults for unknown providers", () => {
@@ -151,6 +369,13 @@ test("providerPermissionOverride ignores Object.prototype keys like constructor 
   assert.equal(providerPermissionOverride(withCtor, "constructor"), "plan");
   assert.equal(providerPermissionOverride({ codex: "auto" }, "codex"), "auto");
   assert.equal(providerPermissionOverride({ codex: null }, "codex"), null);
+});
+
+test("MCP status uses the active guest, then falls back to the main provider after it closes", () => {
+  const active = { state: "open", provider: "gemini" } as const;
+  assert.equal(providerMcpStatusCapability("codex", SNAPSHOTS, active).state, "unsupported");
+  assert.equal(providerMcpStatusCapability("gemini", SNAPSHOTS, { ...active, provider: "codex" }).state, "supported");
+  assert.equal(providerMcpStatusCapability("codex", SNAPSHOTS, { ...active, state: "closed" }).state, "supported");
 });
 
 test("providerMcpStatusCapability distinguishes loading snapshots, unsupported hints, and legacy defaults", () => {
@@ -704,6 +929,149 @@ test("summarizeProviderRefresh reports status.error as error rather than a false
     assert.deepEqual(summarizeProviderRefresh(errSnap), {
       message: "Failed to check Codex: exit code 1",
       tone: "error",
+    });
+  });
+});
+
+test("pendingSwitch version keeps provider ready, prevents false up-to-date and spurious update icons, and surfaces real upstream updates", () => {
+  const agyBase: ProviderSnapshot = {
+    ...SNAPSHOTS[2]!,
+    provider: "antigravity",
+    displayName: "Antigravity",
+    status: readyStatus("1.6.4"),
+  };
+
+  // Disk already upgraded to 1.6.5 matching upstream 1.6.5: stays ready, no fake upgrade icon, and NOT reported up-to-date yet.
+  const caughtUpDisk: ProviderSnapshot = {
+    ...agyBase,
+    pendingSwitch: { reason: "version", detectedVersion: "1.6.5" },
+    update: { latestVersion: "1.6.5", hasUpdate: true, canUpdate: true, checkedAt: 1, error: null },
+  };
+  assert.equal(isProviderRebindPending(caughtUpDisk), false);
+  assert.equal(isProviderReadyForWork(caughtUpDisk), true);
+  assert.equal(providerInstalledVersion(caughtUpDisk), "1.6.5");
+  assert.equal(providerHasAvailableUpdate(caughtUpDisk), false);
+  assert.equal(providerUpdateBanner(caughtUpDisk), null);
+  assert.deepEqual(updatableProviders([caughtUpDisk], []), []);
+  assert.equal(hasProviderUpdateAttention([caughtUpDisk], []), false);
+  assert.equal(
+    isProviderUpToDate("1.6.4", { ...caughtUpDisk.update!, hasUpdate: false }, caughtUpDisk.pendingSwitch),
+    false,
+  );
+  assert.equal(describeProviderRebindBlock("antigravity", [caughtUpDisk]), null);
+
+  // Disk ahead of upstream (1.6.6 vs 1.6.5) or upstream is a prerelease (1.6.6-beta.1): no upgrade entry.
+  const aheadDisk: ProviderSnapshot = {
+    ...agyBase,
+    pendingSwitch: { reason: "version", detectedVersion: "1.6.6" },
+    update: { latestVersion: "1.6.5", hasUpdate: true, canUpdate: true, checkedAt: 1, error: null },
+  };
+  const prereleaseUpstream: ProviderSnapshot = {
+    ...agyBase,
+    pendingSwitch: { reason: "version", detectedVersion: "1.6.5" },
+    update: { latestVersion: "1.6.6-beta.1", hasUpdate: true, canUpdate: true, checkedAt: 1, error: null },
+  };
+  assert.equal(providerHasAvailableUpdate(aheadDisk), false);
+  assert.equal(providerHasAvailableUpdate(prereleaseUpstream), false);
+
+  // Disk 1.6.5 is genuinely behind upstream 1.6.6: upgrade entry IS shown.
+  const stillBehind: ProviderSnapshot = {
+    ...agyBase,
+    pendingSwitch: { reason: "version", detectedVersion: "1.6.5" },
+    update: { latestVersion: "1.6.6", hasUpdate: true, canUpdate: true, checkedAt: 1, error: null },
+  };
+  assert.equal(providerHasAvailableUpdate(stillBehind), true);
+  assert.deepEqual(providerUpdateBanner(stillBehind), { kind: "update", latestVersion: "1.6.6" });
+  assert.deepEqual(updatableProviders([stillBehind], []), [
+    { provider: "antigravity", displayName: "Antigravity", latestVersion: "1.6.6" },
+  ]);
+
+  withFallbackLocale("zh-CN", () => {
+    assert.equal(providerPendingSwitchDetail(caughtUpDisk), "已检测到 v1.6.5，空闲后自动切换");
+    assert.deepEqual(summarizeProviderRefresh(caughtUpDisk), {
+      message: "Antigravity 已检测到 v1.6.5，空闲后自动切换",
+    });
+    assert.deepEqual(summarizeProviderUpdateCheck([caughtUpDisk], []), {
+      message: "本地 CLI 已变更，空闲后自动切换",
+    });
+    assert.deepEqual(summarizeProviderUpdateCheck([stillBehind], []), {
+      message: "1 个提供方有更新",
+    });
+  });
+
+  withFallbackLocale("en", () => {
+    assert.equal(providerPendingSwitchDetail(caughtUpDisk), "Detected v1.6.5. Suco will switch when idle.");
+    assert.deepEqual(summarizeProviderRefresh(caughtUpDisk), {
+      message: "Antigravity detected v1.6.5. Suco will switch when idle.",
+    });
+    assert.deepEqual(summarizeProviderUpdateCheck([caughtUpDisk], []), {
+      message: "Local CLI change detected. Suco will switch when idle.",
+    });
+  });
+});
+
+test("pendingSwitch account/source pauses new work, suppresses stale updates, and reports rebind feedback", () => {
+  const accountChanged: ProviderSnapshot = {
+    ...SNAPSHOTS[1]!,
+    status: readyStatus("0.179.0"),
+    pendingSwitch: { reason: "account" },
+    update: { latestVersion: "0.180.0", hasUpdate: true, canUpdate: true, checkedAt: 1, error: null },
+  };
+  const sourceChanged: ProviderSnapshot = {
+    ...SNAPSHOTS[2]!,
+    provider: "antigravity",
+    displayName: "Antigravity",
+    status: readyStatus("1.6.4"),
+    pendingSwitch: { reason: "source" },
+    update: { latestVersion: "1.6.5", hasUpdate: true, canUpdate: true, checkedAt: 1, error: null },
+  };
+
+  for (const snap of [accountChanged, sourceChanged]) {
+    assert.equal(isProviderRebindPending(snap), true);
+    assert.equal(isProviderReadyForWork(snap), false);
+    assert.equal(providerHasAvailableUpdate(snap), false);
+    assert.equal(providerUpdateBanner(snap), null);
+    assert.equal(isProviderUpToDate("1.0.0", { ...snap.update!, hasUpdate: false }, snap.pendingSwitch), false);
+  }
+  assert.deepEqual(updatableProviders([accountChanged, sourceChanged], []), []);
+
+  withFallbackLocale("zh-CN", () => {
+    assert.equal(
+      describeProviderRebindBlock("codex", [accountChanged]),
+      "Codex 账号已变化，已暂停发送新消息，空闲后自动重连",
+    );
+    assert.equal(
+      describeProviderRebindBlock("antigravity", [sourceChanged]),
+      "Antigravity CLI 来源已变化，已暂停发送新消息，空闲后自动重连",
+    );
+    assert.deepEqual(summarizeProviderRefresh(accountChanged), {
+      message: "Codex 账号已变化，空闲后自动重连",
+    });
+    assert.deepEqual(summarizeProviderRefresh(sourceChanged), {
+      message: "Antigravity CLI 来源已变化，空闲后自动重连",
+    });
+    assert.deepEqual(summarizeProviderUpdateCheck([accountChanged], []), {
+      message: "已检测到账号或 CLI 来源变化，空闲后自动重连",
+    });
+  });
+
+  withFallbackLocale("en", () => {
+    assert.equal(
+      describeProviderRebindBlock("codex", [accountChanged]),
+      "Codex account changed. New messages are paused. Suco will reconnect when idle.",
+    );
+    assert.equal(
+      describeProviderRebindBlock("antigravity", [sourceChanged]),
+      "Antigravity CLI source changed. New messages are paused. Suco will reconnect when idle.",
+    );
+    assert.deepEqual(summarizeProviderRefresh(accountChanged), {
+      message: "Codex account changed. Suco will reconnect when idle.",
+    });
+    assert.deepEqual(summarizeProviderRefresh(sourceChanged), {
+      message: "Antigravity CLI source changed. Suco will reconnect when idle.",
+    });
+    assert.deepEqual(summarizeProviderUpdateCheck([sourceChanged], []), {
+      message: "Account or CLI source change detected. Suco will reconnect when idle.",
     });
   });
 });

@@ -58,10 +58,14 @@ export type TabRequestOf<K extends TabRequest["kind"]> = Extract<TabRequest, { k
 
 export interface SavedReadingPosition {
   readonly targetThreadId: string;
-  readonly y: number;
+  readonly y: number | null;
   /** Stable row key + in-row offset captured via `ListRef.measureScrollPosition()` for height-resilient restore. */
   readonly anchorKey?: string;
   readonly anchorOffset?: number;
+  readonly far?: boolean;
+  readonly fresh?: boolean;
+  readonly endMessage?: string | null;
+  readonly endRow?: string | null;
 }
 
 export const SHARED_FILE_SLOT = "workspace-file";

@@ -8,7 +8,12 @@ import type { NativeCommand, ProviderId, ProviderSnapshot, RpcParams } from "@su
 
 import { connection, describeFailure } from "../services/host.ts";
 import { liveSessions, deviceCache, orchestration, providers } from "./host.ts";
-import { isProviderDisabled } from "./providerMeta.ts";
+import {
+  isProviderDisabled,
+  isProviderReadyForWork,
+  isProviderRebindPending,
+  providerPendingSwitchDetail,
+} from "./providerMeta.ts";
 
 export type CommandCatalogState =
   | { status: "loading"; commands: readonly NativeCommand[] | null; error: null }
@@ -72,7 +77,7 @@ export function commandTargetFor(
 ): RpcParams<"providers.workspaceCommands"> | null {
   if (!provider || isProviderDisabled(provider, disabledProviders)) return null;
   const snapshot = snapshots?.find((p) => p.provider === provider);
-  if (!snapshot || snapshot.status.state !== "ready") return null;
+  if (!snapshot || !isProviderReadyForWork(snapshot)) return null;
   return context.threadId
     ? { provider, threadId: context.threadId, ...(context.unbound ? { unbound: true } : {}) }
     : { provider, projectId: context.projectId };
@@ -112,8 +117,12 @@ function catalogRevision(target: RpcParams<"providers.workspaceCommands">, snaps
         })()
       : "";
   const statusPart = snapshot.status.state === "ready" ? snapshot.status.version : snapshot.status.state;
+  const switchPart =
+    snapshot.pendingSwitch?.reason === "version"
+      ? `version:${snapshot.pendingSwitch.detectedVersion}`
+      : (snapshot.pendingSwitch?.reason ?? "");
   const errorPart = snapshot.discoveryError ?? "";
-  return `${statusPart}|${commandsToken(snapshot.commands)}|${errorPart}|${workspacePart}|${sessionPart}`;
+  return `${statusPart}|${switchPart}|${commandsToken(snapshot.commands)}|${errorPart}|${workspacePart}|${sessionPart}`;
 }
 
 /**
@@ -132,6 +141,13 @@ export function snapshotCatalogState(
   if (!snapshots) return { status: "loading", commands: null, error: null };
   const snapshot = snapshots.find((p) => p.provider === provider);
   if (!snapshot) return { status: "unavailable", commands: null, error: `${provider} is unavailable` };
+  if (isProviderRebindPending(snapshot)) {
+    return {
+      status: "unavailable",
+      commands: null,
+      error: providerPendingSwitchDetail(snapshot) ?? `${provider} is rebinding`,
+    };
+  }
   const status = snapshot.status;
   if (status.state === "checking") {
     return { status: "loading", commands: snapshot.commands, error: null };
@@ -172,7 +188,7 @@ export function getCommandCatalog(
   if (
     !target ||
     !snapshot ||
-    snapshot.status.state !== "ready" ||
+    !isProviderReadyForWork(snapshot) ||
     isProviderDisabled(provider, options.disabledProviders)
   ) {
     return snapshotCatalogState(provider, snaps, options.disabledProviders);
@@ -206,7 +222,7 @@ export function ensureWorkspaceCommands(
   const snapshot = snaps?.find((p) => p.provider === target.provider);
   if (
     !snapshot ||
-    snapshot.status.state !== "ready" ||
+    !isProviderReadyForWork(snapshot) ||
     isProviderDisabled(target.provider, options.disabledProviders)
   ) {
     return Promise.resolve(snapshotCatalogState(target.provider, snaps, options.disabledProviders));
