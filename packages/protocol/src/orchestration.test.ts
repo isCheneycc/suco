@@ -5,6 +5,7 @@ import {
   CHECKLIST_EXPLANATION_MAX_LENGTH,
   CHECKLIST_STEP_TITLE_MAX_LENGTH,
   CHECKLIST_STEPS_MAX,
+  ClientCommand,
   Command,
   CommandEnvelope,
   CommandRejectionCode,
@@ -13,6 +14,7 @@ import {
   cutText,
   decodeOrchestrationEvent,
   GROUP_NAME_MAX_LENGTH,
+  InternalCommand,
   isWellFormedText,
   LiveSession,
   MESSAGE_QUESTION_ANSWER_MAX_LENGTH,
@@ -21,11 +23,14 @@ import {
   MESSAGE_QUESTION_TITLE_MAX_LENGTH,
   MESSAGE_QUESTIONS_MAX,
   MessageQuestions,
+  OrchestrationEvent,
   OrchestrationSnapshot,
+  PauseReason,
   PersistedAssistantMessageContent,
   PROTOCOL_VERSION,
   QuestionReplyRef,
   QueueEntry,
+  QueueRestoreEntry,
   RpcMethods,
   RuntimeAnswer,
   RuntimeRequest,
@@ -152,7 +157,7 @@ test("cutText never ends in half a surrogate pair, and counts the ellipsis towar
 });
 
 test("TurnChecklist, turn.setChecklist, and turn.checklistUpdated validate limits, explicit clears, and defaults", () => {
-  assert.equal(PROTOCOL_VERSION, 54);
+  assert.equal(PROTOCOL_VERSION, 56);
 
   const parsed = TurnChecklist.parse({
     steps: [
@@ -244,7 +249,7 @@ test("TurnChecklist, turn.setChecklist, and turn.checklistUpdated validate limit
 });
 
 test("v21 user_input request/answer schemas and request.pauseAutoResolve enforce limits and safety invariants", () => {
-  assert.equal(PROTOCOL_VERSION, 54);
+  assert.equal(PROTOCOL_VERSION, 56);
 
   const parsedReq = RuntimeRequest.parse({
     kind: "user_input",
@@ -578,7 +583,7 @@ test("v42 composer stash schemas enforce document structure, byte cap, well-form
 });
 
 test("v49 message questions, replyMessageQuestion strict schema, LiveSession.messageQuestions, and queue.removed reason", () => {
-  assert.equal(PROTOCOL_VERSION, 54);
+  assert.equal(PROTOCOL_VERSION, 56);
   assert.deepEqual(CommandScopes["thread.replyMessageQuestion"], ["write", "exec"]);
   for (const code of [
     "question_not_found",
@@ -781,7 +786,7 @@ test("v49 message questions, replyMessageQuestion strict schema, LiveSession.mes
 });
 
 test("v51 context_compaction ItemContent and ProviderItemContent validate statuses", () => {
-  assert.equal(PROTOCOL_VERSION, 54);
+  assert.equal(PROTOCOL_VERSION, 56);
   for (const status of ["running", "completed", "failed", "interrupted"] as const) {
     const cmd = Command.parse({
       type: "item.record",
@@ -824,4 +829,59 @@ test("v51 context_compaction ItemContent and ProviderItemContent validate status
     }).success,
     false,
   );
+});
+
+test("v56 PauseReason provider_changed and internal-only queue.pauseForProviderChange contract", () => {
+  assert.equal(PROTOCOL_VERSION, 56);
+  assert.equal(PauseReason.parse("provider_changed"), "provider_changed");
+
+  // Internal-only command accepted by InternalCommand / Command, rejected by ClientCommand / CommandEnvelope.
+  const cmd = { type: "queue.pauseForProviderChange", provider: "antigravity" } as const;
+  assert.deepEqual(InternalCommand.parse(cmd), cmd);
+  assert.deepEqual(Command.parse(cmd), cmd);
+  assert.equal(ClientCommand.safeParse(cmd).success, false);
+  assert.equal(CommandEnvelope.safeParse({ commandId: "client-1", command: cmd }).success, false);
+  assert.equal(Object.hasOwn(CommandScopes, "queue.pauseForProviderChange"), false);
+
+  // Strict validation: invalid provider ids and extra fields are rejected.
+  assert.equal(InternalCommand.safeParse({ type: "queue.pauseForProviderChange", provider: "" }).success, false);
+  assert.equal(InternalCommand.safeParse({ type: "queue.pauseForProviderChange", provider: "BAD ID" }).success, false);
+  assert.equal(
+    InternalCommand.safeParse({ type: "queue.pauseForProviderChange", provider: "codex", extra: true }).success,
+    false,
+  );
+
+  // QueueEntry, QueueRestoreEntry, and queue.paused event accept provider_changed.
+  const entry = QueueEntry.parse({
+    id: "q1",
+    threadId: "t1",
+    text: "follow up",
+    resources: [],
+    position: 1,
+    steering: false,
+    pausedAt: 1000,
+    pauseReason: "provider_changed",
+    createdAt: 900,
+  });
+  assert.equal(entry.pauseReason, "provider_changed");
+
+  const restored = QueueRestoreEntry.parse({
+    messageId: "q1",
+    text: "follow up",
+    resources: [],
+    references: [],
+    position: 1,
+    pauseReason: "provider_changed",
+  });
+  assert.equal(restored.pauseReason, "provider_changed");
+
+  const pausedEvent = {
+    sequence: 15,
+    eventId: "e15",
+    occurredAt: 1000,
+    commandId: "suco:provider-change:1",
+    type: "queue.paused",
+    payload: { threadId: "t1", entryIds: ["q1"], pausedAt: 1000, reason: "provider_changed" },
+  };
+  assert.deepEqual(decodeOrchestrationEvent(pausedEvent), OrchestrationEvent.parse(pausedEvent));
 });

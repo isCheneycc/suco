@@ -23,6 +23,8 @@ const Mime = z
   .refine((m) => !/\p{Cc}/u.test(m));
 const Name = text().min(1).max(255);
 const ArtifactKind = z.enum(["html", "image", "file", "bundle"]);
+export const ArtifactRole = z.enum(["deliverable", "capture"]);
+export type ArtifactRole = z.infer<typeof ArtifactRole>;
 export const BlobRef = z.object({ environmentId: EnvironmentId, digest: Digest, size: Size });
 export type BlobRef = z.infer<typeof BlobRef>;
 export const BlobMeta = BlobRef.extend({ createdAt: Timestamp });
@@ -65,6 +67,7 @@ export const Artifact = z.object({
   turnId: Id.nullable(),
   title: Name,
   kind: ArtifactKind,
+  role: ArtifactRole.default("deliverable"),
   headRevisionId: z.uuid(),
   createdAt: Timestamp,
   updatedAt: Timestamp,

@@ -1,6 +1,7 @@
 import type { ProviderRuntimeSpec, RuntimeLaunchSpec } from "../runtimes/contract.ts";
 import type { DetectionResult } from "./detection.ts";
 import type {
+  ArtifactRole,
   AssistantMessagePhase,
   RpcResult,
   ChecklistStep,
@@ -30,7 +31,7 @@ import type {
   ToolCall,
   ToolStatus,
 } from "@suco/protocol";
-import { TOOL_IMAGES_MAX } from "@suco/protocol";
+import { isLightweightModel, TOOL_IMAGES_MAX } from "@suco/protocol";
 import type { InputPart, SkillDiscovery } from "../skills/contract.ts";
 
 // The harness adapter contract. Orchestration reads capabilities, never provider names.
@@ -52,9 +53,14 @@ export interface RuleFileInput {
 }
 
 export type CliVersionProbe =
-  | { state: "ok"; version: string; executable: string }
+  | { state: "ok"; version: string; executable: string; fileIdentity?: string }
   | { state: "not_installed" }
-  | { state: "error"; message: string };
+  | { state: "error"; message: string; reason?: "provider_install_changed" };
+
+/** A policy refusal or a possibly delivered one-off request must not trigger another model call. */
+export class NonRetryableCompletionError extends Error {
+  override name = "NonRetryableCompletionError";
+}
 
 export interface CompleteOptions {
   /** Specific model to run with; omitted lets the adapter pick its lightest model. */
@@ -65,13 +71,7 @@ export interface CompleteOptions {
   speed?: string | null;
 }
 
-const LIGHTWEIGHT_MODEL_TOKENS = new Set(["mini", "luna", "hydrogen", "flash", "lite"]);
-const EFFORT_LOWEST_ORDER: readonly string[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
-
-export function isLightweightModel(model: ModelInfo): boolean {
-  const tokens = `${model.id} ${model.label}`.toLowerCase().split(/[^a-z0-9]+/);
-  return tokens.some((token) => LIGHTWEIGHT_MODEL_TOKENS.has(token));
-}
+export { lowestEffort } from "@suco/protocol";
 
 /**
  * Picks a provider's lightweight model for one-off tasks (such as conversation titles): prefers models whose id or
@@ -83,23 +83,22 @@ export function pickLightweightModel(models: readonly ModelInfo[]): ModelInfo | 
   return models.find(isLightweightModel) ?? models.at(-1) ?? models[0] ?? null;
 }
 
-/** Picks the lowest reasoning effort supported by `model`, or `null` when the model has no effort levels. */
-export function lowestEffort(model: ModelInfo | undefined): Effort | null {
-  if (!model || model.efforts.length === 0) return null;
-  for (const effort of EFFORT_LOWEST_ORDER) {
-    if (model.efforts.includes(effort as Effort)) return effort as Effort;
-  }
-  return model.efforts[0] ?? null;
-}
-
 export interface CliDetectionOptions {
   launch?: RuntimeLaunchSpec | null;
-  /** Close idle sessions and the shared process before changing executables. */
-  beforeSwitch?: () => Promise<void>;
+  /** The resolver already ran the provider-specific probe for this exact launch. */
+  probedVersion?: string;
+  /** Synchronous recheck after async preparation, before starting or adopting a candidate. */
+  isCurrentInstallation?: () => boolean;
+  /** A false result leaves the previous binding and catalog intact. The identity never leaves the Host. */
+  beforeCommit?: (observed: DetectionResult, accountKey: string | null) => Promise<boolean>;
 }
 
 export interface HarnessAdapter {
   readonly runtime?: ProviderRuntimeSpec;
+  /** Account detection can run against a candidate without attaching to a shared process. */
+  readonly independentAccountProbe?: boolean;
+  /** Discovery and quota spawn standalone CLIs. Stagger background probes across such adapters. */
+  readonly staggerBackgroundProbes?: boolean;
   login?(input: { executable: string; signal: AbortSignal; authorize: () => void }): Promise<void>;
   readonly provider: ProviderId;
   /** Human-readable provider name shown in the UI (e.g. `"Codex"`, `"Antigravity"`). */
@@ -138,7 +137,7 @@ export interface HarnessAdapter {
    * When `options` omits `model` or `effort`, the adapter picks its lightest model and lowest effort.
    * Absent when the provider has no cheap way to do it.
    */
-  complete?(prompt: string, options?: CompleteOptions): Promise<string>;
+  complete?(prompt: string, options?: CompleteOptions, authorizeNative?: () => void): Promise<string>;
   /**
    * Whether a turn with this text can carry a handoff package; absent: always. Inline context can disrupt slash commands.
    */
@@ -213,8 +212,9 @@ export interface OpenSessionInput {
   /** Receives every normalized event of this session, in order. */
   onEvent: (event: HarnessEvent) => void;
   /**
-   * A side chat's session ("旁聊"): temporary, never kept by the provider nor resumed (`resume` is
-   * `null`; the Host never binds its id). Opened with `suco` null: a side chat delegates nothing.
+   * A side chat's session ("旁聊"): the Host never binds or resumes its native id (`resume` is
+   * `null`). Use ephemeral sessions when supported. Some CLIs, including Grok, keep their own history.
+   * Opened with `suco` null: a side chat delegates nothing.
    */
   side?: SideSessionInput;
 }
@@ -382,6 +382,14 @@ export class ResumeUnavailable extends Error {
   }
 }
 
+/** The launch policy expired before any prompt was sent. Throw only after the old process has been reclaimed. */
+export class LaunchPermissionChanged extends Error {
+  constructor() {
+    super("The permission mode changed while opening the session");
+    this.name = "LaunchPermissionChanged";
+  }
+}
+
 /** `prepareHandoff` got no answer (a timeout, a lost connection): the provider may hold the package or not. */
 export class HandoffDeliveryUnknown extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -417,6 +425,14 @@ export class RequestDeliveryError extends Error {
 }
 
 export interface SessionRuntime {
+  /** Outstanding native work that needs this process even after the initiating RPC returned. */
+  readonly busy?: boolean;
+  /** Browser sign-in must keep its notification route even if the next turn requests another binding. */
+  readonly mcpLoginPending?: boolean;
+  /** Opening acknowledgement. Runtimes whose mode can drift also signal changes via session.permissionsChanged. */
+  readonly appliedPermissionMode?: AppliedPermissionMode;
+  /** True when the resolved policy must be selected at launch. Reopen before dispatching the next turn. */
+  requiresReopenForPermissionMode?(mode: PermissionMode): boolean;
   /** Live processes owned and stoppable by this runtime only. */
   readonly localServices?: {
     list(): Promise<RpcResult<"localServices.list">>;
@@ -465,7 +481,12 @@ export interface SessionRuntime {
   setPermissionMode(mode: PermissionMode): Promise<AppliedPermissionMode>;
   setModel(
     selection: ModelSelection,
-    options?: { effortSource?: EffortSource; effortOverrides?: Readonly<Record<string, Effort>> },
+    options?: {
+      effortSource?: EffortSource;
+      effortOverrides?: Readonly<Record<string, Effort>>;
+      /** Check the issuing device and active turn before continuing a multi-step native reconfiguration. */
+      authorizeNative?: () => void;
+    },
   ): Promise<void>;
   /**
    * True when the open session can safely clear a previously set non-null effort back to `null` in place
@@ -504,9 +525,13 @@ export interface SessionRuntime {
 /** Normalized events. Item ids are the provider's, unique within a session. */
 /**
  * An image a tool gave the agent: its bytes (base64, as the provider sent them), or the image file it looked at
- * (`base64`: the same image, should the file not be there).
+ * (`base64`: the same image, should the file not be there). Adapters mark intentional generative outputs with
+ * `role: "deliverable"`; observational captures (screenshots, `view_image`, generic MCP images) omit `role` and
+ * default to `"capture"`.
  */
-export type ToolImage = { kind: "bytes"; base64: string } | { kind: "file"; path: string; base64?: string };
+export type ToolImage =
+  | { kind: "bytes"; base64: string; role?: ArtifactRole }
+  | { kind: "file"; path: string; base64?: string; role?: ArtifactRole };
 
 /**
  * The images among a tool result's content blocks, at most `TOOL_IMAGES_MAX`: MCP's (`{ type: "image", data }`) and
@@ -572,6 +597,7 @@ export type HarnessEvent =
   | { type: "request.opened"; turnId: string | null; requestId: string; request: RuntimeRequest }
   | { type: "request.resolved"; requestId: string; status?: "cancelled" | "expired" }
   | { type: "mcp.updated"; servers: McpServer[] }
+  | { type: "session.permissionsChanged" }
   | { type: "commands.updated"; names: string[] }
   | { type: "plugins.updated"; plugins: Plugin[] }
   | { type: "mcp.loginCompleted"; server: string; success: boolean; error: string | null }
@@ -579,8 +605,8 @@ export type HarnessEvent =
   | { type: "goal.updated"; goal: HarnessGoal | null }
   /** Provider-agnostic progress checklist snapshot for the running turn (empty `steps` clears it). */
   | { type: "checklist.updated"; turnId: string; steps: ChecklistStep[]; explanation: string | null }
-  /** The provider process died or the session became unusable. The Host marks the running turn failed. */
-  | { type: "session.failed"; message: string };
+  /** If execution may still be in flight, the Host must confirm forceStop before ending the failed turn. */
+  | { type: "session.failed"; message: string; requiresForceStop?: true };
 
 /** A goal as an adapter reports it (`ThreadGoal` without the provider, which the Host adds). */
 export type HarnessGoal = Omit<ThreadGoal, "provider">;

@@ -617,6 +617,11 @@ const internalCommandSchemas = [
   }),
   /** Whether the steer reached the provider is unknown (its session failed first): the message waits, paused. */
   z.object({ type: z.literal("queue.markSteerUncertain"), threadId: Id, messageId: Id }),
+  /**
+   * Provider account or runtime source changed: pauses unpaused, non-steering queued messages targeting
+   * `provider` (including guest overrides and delegated follow-ups) with `provider_changed` until explicitly resumed.
+   */
+  z.strictObject({ type: z.literal("queue.pauseForProviderChange"), provider: ProviderId }),
   /** Creates or replaces an item the provider reported. */
   z.object({
     type: z.literal("item.record"),
@@ -860,6 +865,8 @@ export const CommandRejectionCode = z.enum([
   "already_reported_in_turn",
   /** `thread.sendMessage` / `queue.resume` refused because `thread.permissionMode` no longer matches `expectedPermissionMode`. */
   "permission_mode_changed",
+  /** The target cannot execute this request within the grant. */
+  "permission_mode_unsupported",
   /** Persisted Host settings row is unreadable or structurally invalid; refusing silent overwrite. */
   "settings_corrupt",
   /** Persisted Host settings row uses a newer `schemaVersion` than this Host supports; refusing silent overwrite. */

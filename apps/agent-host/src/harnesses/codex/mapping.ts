@@ -396,12 +396,15 @@ export const CODEX_TOOL_CODECS: CodexToolCodecRegistry = {
       return "interrupted";
     },
     toImages(item) {
-      if (item.failure || str(item.status) === "failed") return [];
+      const status = str(item.status);
+      if (item.failure || status === "failed") return [];
+      // Only a completed imageGeneration result is a deliverable; partial/interrupted images stay captures.
+      const role = status === "completed" ? ("deliverable" as const) : ("capture" as const);
       // Where Codex saved it, the image itself (base64) should the file not be there; else the image alone.
       const saved = str(item.savedPath);
       const result = str(item.result) || undefined;
-      if (saved) return [{ kind: "file", path: saved, ...(result ? { base64: result } : {}) }];
-      return result ? [{ kind: "bytes", base64: result }] : [];
+      if (saved) return [{ kind: "file", path: saved, ...(result ? { base64: result } : {}), role }];
+      return result ? [{ kind: "bytes", base64: result, role }] : [];
     },
   },
   // Codex's own sub-agents: `spawnAgent` starts one; `wait`, `sendInput`… talk to it.

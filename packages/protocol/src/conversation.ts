@@ -50,13 +50,17 @@ export const HOST_STOP_REASONS = {
  */
 export const HOST_TURN_ERROR_CODES = {
   antigravityAuthExpired: "antigravity_auth_expired",
+  mcpLoginPending: "mcp_login_pending",
 } as const;
 export type HostTurnErrorCode = (typeof HOST_TURN_ERROR_CODES)[keyof typeof HOST_TURN_ERROR_CODES];
 
 const ANTIGRAVITY_AUTH_EXPIRED_EN_PREFIX = "Antigravity authentication expired; run `agy login` in your terminal";
 const ANTIGRAVITY_AUTH_EXPIRED_LEGACY_ZH = /^Antigravity 登录状态已失效，请在终端运行 agy login 重新登录（([\s\S]*)）$/;
 
+const MCP_LOGIN_PENDING_SUFFIX = " is waiting for MCP sign-in. Complete it in your browser, then try again.";
+
 export function formatHostTurnError(code: HostTurnErrorCode, detail?: string | null): string {
+  if (code === HOST_TURN_ERROR_CODES.mcpLoginPending) return (detail || "The provider") + MCP_LOGIN_PENDING_SUFFIX;
   if (code === HOST_TURN_ERROR_CODES.antigravityAuthExpired) {
     return detail !== undefined && detail !== null && detail.length > 0
       ? `${ANTIGRAVITY_AUTH_EXPIRED_EN_PREFIX} (${detail})`
@@ -69,6 +73,9 @@ export function parseHostTurnError(
   error: string | null | undefined,
 ): { code: HostTurnErrorCode; detail: string } | null {
   if (!error) return null;
+  if (error.endsWith(MCP_LOGIN_PENDING_SUFFIX) && error.length > MCP_LOGIN_PENDING_SUFFIX.length) {
+    return { code: HOST_TURN_ERROR_CODES.mcpLoginPending, detail: error.slice(0, -MCP_LOGIN_PENDING_SUFFIX.length) };
+  }
   if (error === ANTIGRAVITY_AUTH_EXPIRED_EN_PREFIX) {
     return { code: HOST_TURN_ERROR_CODES.antigravityAuthExpired, detail: "" };
   }
@@ -722,7 +729,9 @@ export type Item = z.infer<typeof Item>;
 
 /**
  * Why a queued message waits for the user: they stopped the turn, the Host restarted, a "send now" may or may
- * not have reached the provider (its session failed before confirming), or the conversation was archived.
+ * not have reached the provider (its session failed before confirming), the conversation was archived, the
+ * permission mode changed, skill verification failed, a cross-session delivery awaits release, or the target
+ * provider's account/runtime source changed.
  */
 export const PauseReason = z.enum([
   "stopped",
@@ -733,6 +742,7 @@ export const PauseReason = z.enum([
   "skill_unavailable",
   "skill_check_failed",
   "awaiting_release",
+  "provider_changed",
 ]);
 export type PauseReason = z.infer<typeof PauseReason>;
 

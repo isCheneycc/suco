@@ -1,6 +1,6 @@
 // Version checks for the provider CLIs. Minimums are the versions Suco was verified against.
 
-export const MINIMUM_VERSIONS = { codex: "0.172.0", antigravity: "1.5.26" } as const;
+export const MINIMUM_VERSIONS = { codex: "0.172.0", antigravity: "1.5.26", grok: "2.0.25" } as const;
 
 /** First `x.y.z` in a `--version` output such as "1.6.4" or "codex-cli 0.172.0". */
 export function parseVersion(output: string): string | null {

@@ -1,23 +1,6 @@
 // Wire types for Antigravity ACP (`agy acp`, ACP v1 over NDJSON stdio, tested against agy 1.5.28).
 
-export type JsonRpcId = string | number;
-
-export interface JsonRpcErrorObject {
-  code: number;
-  message: string;
-  data?: unknown;
-}
-
-export interface AcpNotification {
-  method: string;
-  params: Record<string, unknown>;
-}
-
-export interface AcpServerRequest {
-  id: JsonRpcId;
-  method: string;
-  params: Record<string, unknown>;
-}
+export type { AcpNotification, AcpServerRequest, JsonRpcErrorObject, JsonRpcId } from "../acp/jsonRpcClient.ts";
 
 export const ACP_ERROR_CODES = {
   AUTH_REQUIRED: -32000,

@@ -127,7 +127,7 @@ export class FakeAdapter implements HarnessAdapter {
     if (options.setup) this.setup = options.setup;
     this.capabilities = {
       steer: true,
-      planMode: true,
+      permissionModes: ["plan", "ask", "auto", "review", "full"],
       contextBreakdown: false,
       promptSuggestions: false,
       ultracode: false,

@@ -5,6 +5,8 @@ import { accountCheckError, type DetectionResult } from "../detection.ts";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { isDeepStrictEqual } from "node:util";
+import type { RuntimeLaunchSpec } from "../../runtimes/contract.ts";
 import {
   parseGoalCommand,
   resetEligibility,
@@ -86,6 +88,18 @@ type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj => (v && typeof v === "object" ? (v as Obj) : {});
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 const arr = (v: unknown): Obj[] => (Array.isArray(v) ? v.map(obj) : []);
+
+/** Internal account identity for Host lifecycle checks; never exposed in snapshots or logs. */
+function codexAccountKey(account: Obj): string | null {
+  const type = str(account.type)?.trim();
+  if (!type) return null;
+  const rawId = account.accountId ?? account.userId ?? account.id;
+  const id = typeof rawId === "string" || typeof rawId === "number" ? String(rawId).trim() : "";
+  if (id) return `${type}:id:${id}`;
+  const email = str(account.email)?.trim().toLowerCase();
+  if (email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return `${type}:email:${email}`;
+  return null;
+}
 
 /** The account feature flag behind each Codex service tier (`experimentalFeature/list`). */
 const TIER_FEATURES: Record<string, string> = { priority: "fast_mode", ultrafast: "ultrafast_mode" };
@@ -194,7 +208,7 @@ export class CodexAdapter implements HarnessAdapter {
   } as const;
   readonly capabilities: HarnessCapabilities = {
     steer: true,
-    planMode: true,
+    permissionModes: ["plan", "ask", "auto", "review", "full"],
     contextBreakdown: false,
     promptSuggestions: true,
     ultracode: false,
@@ -226,12 +240,16 @@ export class CodexAdapter implements HarnessAdapter {
   readonly #quotaListeners = new Set<(quota: Quota) => void>();
   readonly #commandListeners = new Set<(commands: NativeCommand[]) => void>();
   #executable: string | null = null;
-  #launch?: import("../../runtimes/contract.ts").RuntimeLaunchSpec | null;
+  #launch?: RuntimeLaunchSpec | null;
   #completeCwd: string | null = null;
   // Queued native work and completions still opening must not outlive close().
   #lifetime = new AbortController();
+  #closeGeneration = 0;
   #server: Promise<CodexAppServer> | null = null;
   #liveServer: CodexAppServer | null = null;
+  #serverLaunch: { executable: string; argsPrefix: readonly string[]; env: Readonly<Record<string, string>> } | null =
+    null;
+  readonly #candidateServers = new Set<CodexAppServer>();
   #idleTimer: NodeJS.Timeout | null = null;
   /** An intentional idle close in progress: `#ensureServer()`, `restart()`, and `close()` wait for it. */
   #idleClosing: Promise<void> | null = null;
@@ -297,6 +315,7 @@ export class CodexAdapter implements HarnessAdapter {
     this.#cancelIdleTimer();
     this.#server = null;
     this.#liveServer = null;
+    this.#serverLaunch = null;
     this.#intentionalExits.add(server);
     const closing = (async () => {
       try {
@@ -323,7 +342,7 @@ export class CodexAdapter implements HarnessAdapter {
 
   constructor(options: CodexAdapterOptions) {
     this.#options = options;
-    this.runtime = codexRuntime(options.processes);
+    this.runtime = codexRuntime(options.processes, options.path);
     this.login = createCliLogin(options.processes, { shellPath: options.path });
     this.#now = options.now ?? Date.now;
     this.#completeTimeoutMs = options.completeTimeoutMs ?? COMPLETE_TIMEOUT_MS;
@@ -368,64 +387,151 @@ export class CodexAdapter implements HarnessAdapter {
   }
 
   async detect(options?: CliDetectionOptions): Promise<DetectionResult> {
-    // Always invalidate the cached model catalog on re-detection: a workspace switch or server-side entitlement
-    // change can occur even when `account/read` reports the same type/email/planType.
-    this.#invalidateCatalog();
+    // Unconditional callers expect immediate catalog invalidation so concurrent turns wait for re-discovery.
+    // When `beforeCommit` or `isCurrentInstallation` is supplied, preserve the existing binding and catalog until allowed.
+    if (!options?.beforeCommit && !options?.isCurrentInstallation) this.#invalidateCatalog();
     this.#activeOps++;
     this.#cancelIdleTimer();
+    const lifetime = this.#lifetime.signal;
     const work = (async (): Promise<DetectionResult> => {
       let checkingAccount = false;
+      let candidateServer: CodexAppServer | null = null;
+      let observed: DetectionResult;
+      let accountKey: string | null = null;
+      let executable: string | null = null;
+      const candidateLaunch = options?.launch;
       try {
         const path = await this.#options.path();
-        const executable =
-          options?.launch === undefined ? systemPath(this.runtime.systemBinaryNames, path) : options.launch?.command;
-        if (this.#server && executable !== this.#executable) await options?.beforeSwitch?.();
-        this.#launch = options?.launch;
+        executable =
+          candidateLaunch === undefined
+            ? systemPath(this.runtime.systemBinaryNames, path)
+            : (candidateLaunch?.command ?? null);
         if (!executable) {
-          this.#executable = null;
-          return { state: "not_installed", message: "codex was not found on the login shell's PATH" };
+          observed = { state: "not_installed", message: "codex was not found on the login shell's PATH" };
+        } else {
+          let version: string | null =
+            candidateLaunch && typeof options?.probedVersion === "string" && options.probedVersion.length > 0
+              ? options.probedVersion
+              : null;
+          if (!version) {
+            const result = await this.#options.processes.run({
+              command: executable,
+              args: [...(candidateLaunch?.argsPrefix ?? []), "--version"],
+              label: "codex --version",
+              env: { ...process.env, PATH: path, ...candidateLaunch?.env },
+              timeoutMs: 15_000,
+            });
+            const parsed = readVersionOutput("codex --version", result);
+            if ("error" in parsed) {
+              observed = { state: "error", message: parsed.error, at: this.#now() };
+            } else {
+              version = parsed.version;
+            }
+          }
+          if (!version) {
+            // `observed` already populated with the version probe error.
+          } else if (compareVersions(version, MINIMUM_VERSIONS.codex) < 0) {
+            observed = { state: "version_too_old", version, minimum: MINIMUM_VERSIONS.codex, executable };
+          } else {
+            checkingAccount = true;
+            const reuseExisting = this.#server !== null && this.#matchesServerLaunch(executable, candidateLaunch);
+            let server: CodexAppServer;
+            if (reuseExisting) {
+              server = await this.#ensureServer();
+            } else {
+              if (this.#idleClosing) {
+                await this.#idleClosing;
+                lifetime.throwIfAborted();
+              }
+              if (options?.isCurrentInstallation?.() === false) {
+                return {
+                  state: "error",
+                  message: "CLI installation changed before starting candidate server",
+                  at: this.#now(),
+                };
+              }
+              candidateServer = await this.#startCandidateServer(executable, candidateLaunch, path, lifetime);
+              server = candidateServer;
+            }
+            const account = obj(obj(await server.request("account/read", { refreshToken: false })).account);
+            if (!account.type) {
+              observed = {
+                state: "not_logged_in",
+                version,
+                message: "codex has no signed-in account (run `codex login`)",
+              };
+            } else {
+              accountKey = codexAccountKey(account);
+              observed = {
+                state: "ready",
+                version,
+                executable,
+                account: {
+                  label: str(account.email),
+                  plan: str(account.planType),
+                  billing:
+                    account.type === "chatgpt" ? "subscription" : account.type === "apiKey" ? "api_key" : "unknown",
+                },
+              };
+            }
+          }
         }
-        this.#executable = executable;
-        const result = await this.#options.processes.run({
-          command: executable,
-          args: [...(this.#launch?.argsPrefix ?? []), "--version"],
-          label: "codex --version",
-          env: { ...process.env, PATH: path, ...this.#launch?.env },
-          timeoutMs: 15_000,
-        });
-        const parsed = readVersionOutput("codex --version", result);
-        if ("error" in parsed) {
-          return {
-            state: "error",
-            message: parsed.error,
-            at: this.#now(),
-          };
-        }
-        const { version } = parsed;
-        if (compareVersions(version, MINIMUM_VERSIONS.codex) < 0) {
-          return { state: "version_too_old", version, minimum: MINIMUM_VERSIONS.codex, executable };
-        }
-        checkingAccount = true;
-        const server = await this.#ensureServer();
-        const account = obj(obj(await server.request("account/read", { refreshToken: false })).account);
-        if (!account.type) {
-          return { state: "not_logged_in", version, message: "codex has no signed-in account (run `codex login`)" };
-        }
-        // Invalidate again after `account/read` so any discovery that raced during `detect()` cannot linger across workspaces.
-        this.#invalidateCatalog();
-        return {
-          state: "ready",
-          version,
-          executable,
-          account: {
-            label: str(account.email),
-            plan: str(account.planType),
-            billing: account.type === "chatgpt" ? "subscription" : account.type === "apiKey" ? "api_key" : "unknown",
-          },
-        };
       } catch (error) {
-        if (checkingAccount) return accountCheckError(message(error), this.#now());
-        return { state: "error", message: message(error), at: this.#now() };
+        observed = checkingAccount
+          ? accountCheckError(message(error), this.#now())
+          : { state: "error", message: message(error), at: this.#now() };
+        accountKey = null;
+      }
+
+      try {
+        if (observed!.state !== "ready" && candidateServer) {
+          const toClose = candidateServer;
+          candidateServer = null;
+          await this.#closeCandidateServer(toClose);
+        }
+        const closeGenBeforeCommit = this.#closeGeneration;
+        if (options?.beforeCommit) {
+          try {
+            const allowed = await options.beforeCommit(observed!, accountKey);
+            if (!allowed) return observed!;
+          } catch (error) {
+            return { state: "error", message: message(error), at: this.#now() };
+          }
+        }
+        if (options?.isCurrentInstallation?.() === false) {
+          return observed!;
+        }
+        this.#launch = candidateLaunch;
+        this.#executable = executable;
+        // Invalidate after `account/read` (and commit approval) so no prior-workspace catalog can linger.
+        this.#invalidateCatalog();
+        if (
+          candidateServer &&
+          observed!.state === "ready" &&
+          executable &&
+          this.#closeGeneration === closeGenBeforeCommit &&
+          !this.#server &&
+          candidateServer.alive &&
+          !this.#closingAdapter
+        ) {
+          const adopted = candidateServer;
+          candidateServer = null;
+          this.#candidateServers.delete(adopted);
+          const holder = Promise.resolve(adopted);
+          const serverLaunch = {
+            executable,
+            argsPrefix: [...(candidateLaunch?.argsPrefix ?? [])],
+            env: { ...candidateLaunch?.env },
+          };
+          this.#server = holder;
+          this.#serverLaunch = serverLaunch;
+          this.#attachServer(adopted, holder);
+        }
+        return observed!;
+      } finally {
+        if (candidateServer) {
+          await this.#closeCandidateServer(candidateServer);
+        }
       }
     })();
     const tracked = work.then(
@@ -879,19 +985,23 @@ export class CodexAdapter implements HarnessAdapter {
    * Runs inside an isolated empty temp directory with tools, user MCP servers, apps, plugins, web search, and hooks
    * disabled at the provider execution layer. Picks the lightest discovered model and lowest effort when omitted.
    */
-  async complete(prompt: string, options?: CompleteOptions): Promise<string> {
+  async complete(prompt: string, options?: CompleteOptions, authorizeNative?: () => void): Promise<string> {
     return this.#withServerOp(async () => {
       const { signal } = this.#lifetime;
       await this.#restarting?.catch(() => {});
       signal.throwIfAborted();
+      authorizeNative?.();
       const server = await this.#ensureServer();
       signal.throwIfAborted();
+      authorizeNative?.();
       const { model, effort, serviceTier } = await this.#resolveCompleteOptions(options);
       signal.throwIfAborted();
+      authorizeNative?.();
       const timeoutMs = this.#completeTimeoutMs;
       const cwd = this.#ensureCompleteCwd();
       const config = await this.#completeThreadConfig(server, cwd, effort, timeoutMs);
       signal.throwIfAborted();
+      authorizeNative?.();
       const started = obj(
         await server.request(
           "thread/start",
@@ -942,6 +1052,8 @@ export class CodexAdapter implements HarnessAdapter {
       let timedOut = false;
       let timer: NodeJS.Timeout | undefined;
       try {
+        signal.throwIfAborted();
+        authorizeNative?.();
         timer = setTimeout(() => {
           timedOut = true;
           entry.reject(new Error(`codex completion timed out after ${timeoutMs} ms`));
@@ -1089,6 +1201,7 @@ export class CodexAdapter implements HarnessAdapter {
     const pendingServer = this.#server;
     this.#server = null;
     this.#liveServer = null;
+    this.#serverLaunch = null;
     const server = await pendingServer?.catch(() => null);
     if (server) this.#dying.add(server);
     await this.#idleClosing;
@@ -1100,6 +1213,7 @@ export class CodexAdapter implements HarnessAdapter {
   }
 
   async close(): Promise<void> {
+    this.#closeGeneration++;
     this.#closingAdapter = true;
     this.#cancelIdleTimer();
     const reason = new Error("codex adapter closed");
@@ -1114,10 +1228,17 @@ export class CodexAdapter implements HarnessAdapter {
       const pendingServer = this.#server;
       this.#server = null;
       this.#liveServer = null;
+      this.#serverLaunch = null;
       const server = await pendingServer?.catch(() => null);
       if (server) {
         this.#intentionalExits.add(server);
         await server.close();
+      }
+      const candidates = [...this.#candidateServers];
+      this.#candidateServers.clear();
+      for (const candidate of candidates) {
+        this.#intentionalExits.add(candidate);
+        await candidate.close().catch(() => {});
       }
       await this.#idleClosing;
     } finally {
@@ -1154,6 +1275,82 @@ export class CodexAdapter implements HarnessAdapter {
     this.#closing.set(threadId, tracked);
   }
 
+  #matchesServerLaunch(executable: string, launch: RuntimeLaunchSpec | null | undefined): boolean {
+    const current = this.#serverLaunch;
+    if (!current || current.executable !== executable) return false;
+    return (
+      isDeepStrictEqual(current.argsPrefix, launch?.argsPrefix ?? []) &&
+      isDeepStrictEqual(current.env, launch?.env ?? {})
+    );
+  }
+
+  async #startCandidateServer(
+    executable: string,
+    launch: RuntimeLaunchSpec | null | undefined,
+    path: string,
+    lifetime: AbortSignal,
+  ): Promise<CodexAppServer> {
+    if (this.#idleClosing) {
+      await this.#idleClosing;
+      lifetime.throwIfAborted();
+    }
+    const server = await CodexAppServer.start({
+      executable,
+      argsPrefix: launch?.argsPrefix,
+      env: { ...process.env, PATH: path, ...launch?.env },
+      processes: this.#options.processes,
+      log: this.#options.log,
+      clientVersion: this.#options.clientVersion,
+      onRpcChange: (inFlight) => {
+        if (inFlight > 0) this.#cancelIdleTimer();
+        else this.#scheduleIdleCloseIfReady();
+      },
+    });
+    if (lifetime.aborted) {
+      this.#intentionalExits.add(server);
+      await server.close().catch(() => {});
+      lifetime.throwIfAborted();
+    }
+    this.#candidateServers.add(server);
+    return server;
+  }
+
+  async #closeCandidateServer(server: CodexAppServer): Promise<void> {
+    this.#candidateServers.delete(server);
+    this.#intentionalExits.add(server);
+    await server.close().catch(() => {});
+  }
+
+  #attachServer(server: CodexAppServer, holder: Promise<CodexAppServer>): void {
+    this.#liveServer = server;
+    // Everything is tied to this app-server: an old one still exiting must not touch a newer one's sessions.
+    server.onNotification((n) => this.#route(n, server));
+    server.setServerRequestHandler((request) => this.#routeRequest(request, server));
+    server.onExit((reason) => {
+      const intentional = this.#intentionalExits.has(server);
+      if (!intentional) this.#options.log(reason);
+      if (this.#server === holder) {
+        this.#server = null;
+        this.#serverLaunch = null;
+        if (this.#liveServer === server) this.#liveServer = null;
+        this.#cancelIdleTimer();
+        if (!intentional) this.#invalidateCatalog();
+      } else if (this.#liveServer === server) {
+        this.#liveServer = null;
+      }
+      if (intentional) return;
+      for (const session of this.#sessions.values()) {
+        if (session.server === server) session.fail(reason); // fail() deletes; Map iteration allows that
+      }
+      for (const [threadId, complete] of this.#completes.entries()) {
+        if (complete.server !== server) continue;
+        this.#completes.delete(threadId);
+        complete.reject(new Error(reason));
+      }
+    });
+    this.#scheduleIdleCloseIfReady();
+  }
+
   #ensureServer(): Promise<CodexAppServer> {
     this.#cancelIdleTimer();
     const lifetime = this.#lifetime.signal;
@@ -1163,6 +1360,8 @@ export class CodexAdapter implements HarnessAdapter {
     if (this.#server) return this.#server;
     const executable = this.#executable;
     if (!executable) return Promise.reject(new Error("codex is not available (run detect first)"));
+    const launchArgsPrefix = [...(this.#launch?.argsPrefix ?? [])];
+    const launchEnv = { ...this.#launch?.env };
     const waitIdleClose = this.#idleClosing;
     let starting!: Promise<CodexAppServer>;
     starting = (async () => {
@@ -1177,8 +1376,8 @@ export class CodexAdapter implements HarnessAdapter {
       lifetime.throwIfAborted();
       const server = await CodexAppServer.start({
         executable: currentExec,
-        argsPrefix: this.#launch?.argsPrefix,
-        env: { ...process.env, PATH: path, ...this.#launch?.env },
+        argsPrefix: launchArgsPrefix,
+        env: { ...process.env, PATH: path, ...launchEnv },
         processes: this.#options.processes,
         log: this.#options.log,
         clientVersion: this.#options.clientVersion,
@@ -1193,43 +1392,23 @@ export class CodexAdapter implements HarnessAdapter {
         lifetime.throwIfAborted();
         throw new Error("codex app-server startup superseded");
       }
-      this.#liveServer = server;
-      // Everything is tied to this app-server: an old one still exiting must not touch a newer one's sessions.
-      server.onNotification((n) => this.#route(n, server));
-      server.setServerRequestHandler((request) => this.#routeRequest(request, server));
-      server.onExit((reason) => {
-        const intentional = this.#intentionalExits.has(server);
-        if (!intentional) this.#options.log(reason);
-        if (this.#server === starting) {
-          this.#server = null;
-          if (this.#liveServer === server) this.#liveServer = null;
-          this.#cancelIdleTimer();
-          if (!intentional) this.#invalidateCatalog();
-        } else if (this.#liveServer === server) {
-          this.#liveServer = null;
-        }
-        if (intentional) return;
-        for (const session of this.#sessions.values()) {
-          if (session.server === server) session.fail(reason); // fail() deletes; Map iteration allows that
-        }
-        for (const [threadId, complete] of this.#completes.entries()) {
-          if (complete.server !== server) continue;
-          this.#completes.delete(threadId);
-          complete.reject(new Error(reason));
-        }
-      });
-      this.#scheduleIdleCloseIfReady();
+      this.#attachServer(server, starting);
       return server;
     })();
     this.#server = starting;
+    this.#serverLaunch = { executable, argsPrefix: launchArgsPrefix, env: launchEnv };
     starting.catch(() => {
-      if (this.#server === starting) this.#server = null;
+      if (this.#server === starting) {
+        this.#server = null;
+        this.#serverLaunch = null;
+      }
     });
     return starting;
   }
 
   #route(n: Notification, server: CodexAppServer): void {
     if (n.method === "account/rateLimits/updated") {
+      if (server !== this.#liveServer) return;
       const quota = codexQuota(n.params.rateLimits, this.#now());
       for (const listener of this.#quotaListeners) listener(quota);
       return;
@@ -2325,9 +2504,11 @@ export class CodexSession implements SessionRuntime {
   }
 
   async mcpLogin(server: string): Promise<McpLoginStart> {
+    if (this.#closed) throw new Error("codex session closed");
     const result = obj(
       await this.#server.request("mcpServer/oauth/login", { name: server, threadId: this.nativeThreadId }),
     );
+    if (this.#closed) throw new Error("codex session closed");
     const authorizationUrl = str(result.authorizationUrl);
     if (!authorizationUrl) throw new Error(`codex returned no authorization URL for ${server}`);
     this.#logins.set(server, str(result.loginId));
@@ -2340,6 +2521,7 @@ export class CodexSession implements SessionRuntime {
   }
 
   loginCompleted(params: Obj): void {
+    if (this.#closed) return;
     const server = str(params.name) ?? "";
     if (!this.#logins.has(server)) return;
     const loginId = this.#logins.get(server);
@@ -2363,6 +2545,7 @@ export class CodexSession implements SessionRuntime {
   abandon(): void {
     this.#turnEpoch++;
     this.#clearGoalTimers();
+    this.#logins.clear();
     this.#closed = true;
     this.#clearPendingTimers();
   }
@@ -2372,6 +2555,7 @@ export class CodexSession implements SessionRuntime {
     if (this.#closed) return;
     this.#turnEpoch++;
     this.#clearGoalTimers();
+    this.#logins.clear();
     this.#clearPendingTimers();
     this.#emit({ type: "session.failed", message: reason });
     this.#closed = true;
@@ -2386,6 +2570,7 @@ export class CodexSession implements SessionRuntime {
     if (this.#closed) return Promise.resolve();
     this.#turnEpoch++;
     this.#clearGoalTimers();
+    this.#logins.clear();
     this.#closed = true;
     this.#adapter.forget(this.nativeThreadId);
     const done = this.#stop();
@@ -2393,11 +2578,15 @@ export class CodexSession implements SessionRuntime {
     return done;
   }
 
+  get mcpLoginPending(): boolean {
+    return this.#logins.size > 0;
+  }
+
   get busy(): boolean {
     return !!(
       this.#mapper.turnId ||
       this.#pending.size ||
-      this.#logins.size ||
+      this.mcpLoginPending ||
       this.#goalStart ||
       this.#goalEnd ||
       this.#goalStopping

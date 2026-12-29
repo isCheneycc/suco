@@ -32,7 +32,11 @@ test("refresh: checking → ready with discovery and quota; listeners see each s
       plugins: null,
     },
   });
-  const registry = new ProviderRegistry([adapter], { log: quiet, quotaIntervalMs: 0 });
+  const registry = new ProviderRegistry([Object.assign(adapter, { complete: async () => "Title" })], {
+    log: quiet,
+    quotaIntervalMs: 0,
+  });
+  assert.equal(registry.snapshot("claude")?.capabilities.titleGeneration, true);
   const seen: ProviderSnapshot["status"]["state"][] = [];
   registry.onChange((s) => seen.push(s.status.state));
 
@@ -125,6 +129,7 @@ test("pluggable third-party adapter exposes displayName, setup, capabilities, re
   assert.equal(snap?.displayName, "Gemini CLI");
   assert.equal(snap?.setup?.login, "gemini auth");
   assert.equal(snap?.capabilities.directGoalClear, true);
+  assert.equal(snap?.capabilities.titleGeneration, false);
   assert.equal(snap?.capabilities.nativeModes?.full, "yolo");
 
   const rules = await registry.ruleFiles("/repo", "/home");
@@ -2059,4 +2064,348 @@ test("Codex sparse quota updates preserve cards, post-redemption read supersedes
   } finally {
     await registry.stop();
   }
+});
+
+class CliProbeAdapter extends FakeAdapter {
+  readonly staggerBackgroundProbes = true;
+}
+
+test("background quota polls stagger standalone CLIs, release after failure and let a manual read join immediately", async () => {
+  const first = new CliProbeAdapter({ provider: "grok" });
+  const second = new CliProbeAdapter({ provider: "antigravity" });
+  const registry = new ProviderRegistry([first, second], { log: quiet, quotaIntervalMs: 0 });
+  const slow = deferred();
+  const retry = deferred();
+  try {
+    await Promise.all([registry.refresh(first.provider), registry.refresh(second.provider)]);
+    let gate = slow;
+    first.readQuota = async () => {
+      await gate.promise;
+      throw new Error("quota failed");
+    };
+    let calls = 0;
+    second.readQuota = async () => ({ state: "ok", plan: null, windows: [], credits: null, updatedAt: ++calls });
+    const active = registry.refreshQuota(first.provider);
+    const queued = registry.refreshQuota(second.provider);
+    await setImmediate();
+    assert.equal(calls, 0);
+    slow.resolve();
+    assert.equal((await active)?.quota?.state, "unavailable");
+    assert.equal((await queued)?.quota?.updatedAt, 1);
+
+    gate = retry;
+    const again = registry.refreshQuota(first.provider);
+    const pending = registry.refreshQuota(second.provider);
+    await setImmediate();
+    assert.equal(calls, 1);
+    await registry.awaitAdmission(second.provider);
+    await registry.withOperation(second.provider, async () => {});
+    await setImmediate();
+    assert.equal(calls, 1, "ordinary session use must not expedite an unrelated quota poll");
+    const manual = registry.refreshQuota(second.provider, { reconnectIfNotReady: true });
+    assert.equal(manual, pending);
+    assert.equal((await manual)?.quota?.updatedAt, 2);
+
+    const stale = registry.refreshQuota(second.provider);
+    await registry.setDisabledProviders([second.provider]);
+    await stale;
+    retry.resolve();
+    await again;
+    await setImmediate();
+    assert.equal(calls, 2, "a queued read cancelled by disable must not run");
+  } finally {
+    slow.resolve();
+    retry.resolve();
+    await registry.stop();
+  }
+});
+
+test("startup detects concurrently but staggers standalone CLI probes until both discovery and quota settle", async () => {
+  const agy = new CliProbeAdapter({ provider: "antigravity" });
+  const grok = new CliProbeAdapter({ provider: "grok" });
+  const codex = new FakeAdapter({ provider: "codex" });
+  const detect = deferred();
+  const quota = deferred();
+  const calls: string[] = [];
+  agy.detectGate = detect.promise;
+  agy.discover = async () => {
+    calls.push("models");
+    return { models: [], commands: [], plugins: null };
+  };
+  agy.readQuota = async () => {
+    calls.push("quota");
+    throw new Error("quota unavailable");
+  };
+  grok.readQuota = async () => {
+    await quota.promise;
+    return { state: "ok", plan: null, windows: [], credits: null, updatedAt: 1 };
+  };
+  grok.discover = async () => {
+    throw new Error("discovery failed");
+  };
+  const registry = new ProviderRegistry([agy, grok, codex], { log: quiet, quotaIntervalMs: 0 });
+  try {
+    registry.start();
+    await setImmediate();
+    assert.equal(agy.detectCalls, 1);
+    assert.equal(registry.snapshot("grok")?.discoveryError, "discovery failed");
+    assert.equal(registry.snapshot("codex")?.quota?.state, "ok");
+    assert.deepEqual(registry.snapshot("codex")?.models, []);
+    detect.resolve();
+    await setImmediate();
+    assert.equal(registry.snapshot("antigravity")?.status.state, "ready");
+    assert.deepEqual(calls, [], "Grok usage is still running even though discovery failed");
+    const periodic = registry.refreshQuota("antigravity");
+    await setImmediate();
+    assert.deepEqual(calls, [], "passive quota polling does not skip the queue");
+    quota.resolve();
+    assert.equal((await periodic)?.quota?.state, "unavailable");
+    assert.deepEqual(calls, ["models", "quota"]);
+    assert.deepEqual(registry.snapshot("antigravity")?.models, []);
+  } finally {
+    detect.resolve();
+    quota.resolve();
+    await registry.stop();
+  }
+});
+
+test("manual quota request bypasses startup backlog without waiting for its own model list", async () => {
+  const slow = new CliProbeAdapter({ provider: "slow" });
+  const queued = new CliProbeAdapter({ provider: "queued" });
+  const discovery = deferred();
+  slow.discover = queued.discover = async () => {
+    await discovery.promise;
+    return { models: [], commands: [], plugins: [] };
+  };
+  const registry = new ProviderRegistry([slow, queued], { log: quiet, quotaIntervalMs: 0 });
+  try {
+    registry.start();
+    await setImmediate();
+    assert.equal(registry.snapshot("slow")?.quota?.state, "ok");
+    assert.equal(registry.snapshot("queued")?.quota, null);
+    const prior = registry.refreshQuota("queued");
+    const requested = registry.refreshQuota("queued", { reconnectIfNotReady: true });
+    assert.equal(prior, requested);
+    assert.equal((await requested)?.quota?.state, "ok");
+    assert.equal(registry.snapshot("queued")?.models, null);
+    assert.equal(queued.detectCalls, 1);
+  } finally {
+    discovery.resolve();
+    await registry.stop();
+  }
+});
+
+test("explicit refresh, recheck, and live admission expedite queued or detecting startup providers past a slow provider", async () => {
+  const slowDiscover = deferred();
+  const detectingGate = deferred();
+  const discoverCalls = { slow: 0, queued: 0, admitted: 0, detecting: 0, manual: 0 };
+
+  const makeAdapter = (id: keyof typeof discoverCalls) => {
+    const adapter = new CliProbeAdapter({ provider: id, displayName: id });
+    if (id === "detecting") adapter.detectGate = detectingGate.promise;
+    adapter.discover = async () => {
+      discoverCalls[id]++;
+      if (id === "slow") await slowDiscover.promise;
+      return {
+        models: [{ id: `${id}-model`, label: id, efforts: ["low"], defaultEffort: "low", speeds: [], isDefault: true }],
+        commands: [],
+        plugins: null,
+      };
+    };
+    return adapter;
+  };
+
+  let pathReloads = 0;
+  const slow = makeAdapter("slow");
+  const queued = makeAdapter("queued");
+  const admitted = makeAdapter("admitted");
+  const detecting = makeAdapter("detecting");
+  const manual = makeAdapter("manual");
+  const registry = new ProviderRegistry([slow, queued, admitted, detecting, manual], {
+    log: quiet,
+    quotaIntervalMs: 0,
+    invalidateShellPath: () => {
+      pathReloads++;
+    },
+  });
+
+  try {
+    registry.start();
+    await setImmediate();
+    assert.equal(discoverCalls.slow, 1);
+    assert.equal(discoverCalls.queued, 0);
+    assert.equal(discoverCalls.admitted, 0);
+    assert.equal(discoverCalls.detecting, 0);
+    assert.equal(discoverCalls.manual, 0);
+
+    // 1. Live use via withOperation() immediately expedites `queued` without waiting for `slow`.
+    const opResult = await registry.withOperation("queued", async () => "ran");
+    assert.equal(opResult, "ran");
+    await setImmediate();
+    assert.equal(discoverCalls.queued, 1);
+    assert.equal(registry.snapshot("queued")?.models?.[0]?.id, "queued-model");
+    assert.equal(discoverCalls.manual, 0, "unrelated queued provider stays staggered behind slow");
+
+    // 2. awaitAdmission() also expedites `admitted` without waiting for `slow`.
+    await registry.awaitAdmission("admitted");
+    await setImmediate();
+    assert.equal(discoverCalls.admitted, 1);
+    assert.equal(registry.snapshot("admitted")?.models?.[0]?.id, "admitted-model");
+    assert.equal(discoverCalls.manual, 0, "unrelated queued provider still stays staggered behind slow");
+
+    // 3. Explicit refresh() while `detecting` is still in detect() deduplicates detect and skips the discovery queue.
+    const expeditedDetect = registry.refresh("detecting");
+    detectingGate.resolve();
+    const detectedSnap = await expeditedDetect;
+    assert.equal(detecting.detectCalls, 1);
+    assert.equal(discoverCalls.detecting, 1);
+    assert.equal(detectedSnap.models?.[0]?.id, "detecting-model");
+    assert.equal(discoverCalls.manual, 0, "slow still holds the background startup slot");
+
+    // 4. Manual recheck() (reloadPath + invalidateShellPath) expedites `manual` and completes without waiting for `slow`.
+    const rechecked = await registry.recheck("manual");
+    assert.equal(pathReloads, 1);
+    assert.equal(rechecked.models?.[0]?.id, "manual-model");
+    assert.ok(discoverCalls.manual >= 1);
+
+    slowDiscover.resolve();
+    await setImmediate();
+    assert.equal(registry.snapshot("slow")?.models?.[0]?.id, "slow-model");
+  } finally {
+    detectingGate.resolve();
+    slowDiscover.resolve();
+    await registry.stop();
+  }
+});
+
+test("disabling, updating (drain), cancellation before slot handoff, and stop never hang on another provider's slow startup discovery or leak the slot", async () => {
+  const slowDiscover = deferred();
+  const discoverCalls = { slow: 0, disabled: 0, updating: 0, handoffDisabled: 0, survivor: 0 };
+  let disabledClosed = 0;
+
+  const makeAdapter = (id: keyof typeof discoverCalls) => {
+    const adapter = new CliProbeAdapter({ provider: id, displayName: id });
+    adapter.discover = async () => {
+      discoverCalls[id]++;
+      if (id === "slow") await slowDiscover.promise;
+      return {
+        models: [{ id: `${id}-model`, label: id, efforts: ["low"], defaultEffort: "low", speeds: [], isDefault: true }],
+        commands: [],
+        plugins: null,
+      };
+    };
+    if (id === "disabled") {
+      const origClose = adapter.close.bind(adapter);
+      adapter.close = async () => {
+        disabledClosed++;
+        await origClose();
+      };
+    }
+    return adapter;
+  };
+
+  const slow = makeAdapter("slow");
+  const disabled = makeAdapter("disabled");
+  const updating = makeAdapter("updating");
+  updating.options.status = {
+    state: "ready",
+    version: "1.0.0",
+    executable: "/usr/local/bin/upd",
+    account: { label: null, plan: null, billing: "subscription" },
+  };
+  const handoffDisabled = makeAdapter("handoffDisabled");
+  const survivor = makeAdapter("survivor");
+
+  const updater = {
+    check: async (_p: string, currentVersion: string | null) => ({
+      latestVersion: "2.0.0",
+      hasUpdate: currentVersion !== "2.0.0",
+      canUpdate: true,
+      checkedAt: 1,
+      error: null,
+    }),
+    runUpdate: async (_p: string, tx: import("../runtimes/contract.ts").RuntimeTransaction) => {
+      await tx.drain();
+      updating.options.status = {
+        state: "ready",
+        version: "2.0.0",
+        executable: "/usr/local/bin/upd",
+        account: { label: null, plan: null, billing: "subscription" },
+      };
+    },
+  };
+
+  const registry = new ProviderRegistry([slow, disabled, updating, handoffDisabled, survivor], {
+    log: quiet,
+    quotaIntervalMs: 0,
+    updater,
+  });
+
+  try {
+    registry.start();
+    await setImmediate();
+    assert.equal(discoverCalls.slow, 1);
+    assert.equal(discoverCalls.disabled, 0);
+    assert.equal(discoverCalls.updating, 0);
+    assert.equal(discoverCalls.handoffDisabled, 0);
+    assert.equal(discoverCalls.survivor, 0);
+
+    // 1. Disabling a queued provider exits immediately without waiting for `slow` and never invokes discover().
+    await registry.setDisabledProviders(["disabled"]);
+    assert.equal(disabledClosed, 1);
+    assert.equal(discoverCalls.disabled, 0);
+
+    // 2. updateProvider() drain on a queued provider exits immediately without waiting for `slow` and runs only post-update discover().
+    const updated = await registry.updateProvider("updating", {
+      activeTurns: () => 0,
+      closeIdleSessions: async () => {},
+    });
+    assert.equal(updated.outcome, "success");
+    assert.equal(updated.currentVersion, "2.0.0");
+    assert.equal(discoverCalls.updating, 1);
+
+    // 3. Disable during model publication, before the slot is handed off. The next queued provider still runs.
+    let disabledDuringHandoff = false;
+    const unsub = registry.onChange((snap) => {
+      if (snap.provider === "slow" && snap.models && !disabledDuringHandoff) {
+        disabledDuringHandoff = true;
+        void registry.setDisabledProviders(["disabled", "handoffDisabled"]);
+      }
+    });
+    slowDiscover.resolve();
+    await setImmediate();
+    await setImmediate();
+    unsub();
+    assert.equal(disabledDuringHandoff, true);
+    assert.equal(discoverCalls.handoffDisabled, 0);
+    assert.equal(discoverCalls.survivor, 1);
+    assert.equal(registry.snapshot("survivor")?.models?.[0]?.id, "survivor-model");
+  } finally {
+    slowDiscover.resolve();
+    await registry.stop();
+  }
+
+  // 4. stop() wakes queued startup discoveries without running them and completes cleanly once the active holder finishes.
+  const holdActive = deferred();
+  const stopCalls = { active: 0, waiting: 0 };
+  const active = new CliProbeAdapter({ provider: "active", displayName: "Active" });
+  active.discover = async () => {
+    stopCalls.active++;
+    await holdActive.promise;
+    return { models: [], commands: [], plugins: null };
+  };
+  const waiting = new CliProbeAdapter({ provider: "waiting", displayName: "Waiting" });
+  waiting.discover = async () => {
+    stopCalls.waiting++;
+    return { models: [], commands: [], plugins: null };
+  };
+  const reg2 = new ProviderRegistry([active, waiting], { log: quiet, quotaIntervalMs: 0 });
+  reg2.start();
+  await setImmediate();
+  assert.equal(stopCalls.active, 1);
+  assert.equal(stopCalls.waiting, 0);
+  const stopping = reg2.stop();
+  holdActive.resolve();
+  await stopping;
+  assert.equal(stopCalls.waiting, 0, "queued provider never ran discover() after stop()");
 });

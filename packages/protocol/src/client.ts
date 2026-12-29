@@ -11,6 +11,7 @@ export * from "./host.ts";
 export * from "./ids.ts";
 export * from "./live.ts";
 export * from "./orchestrationCore.ts";
+export * from "./permissions.ts";
 export * from "./providers.ts";
 export * from "./rpcClient.ts";
 export * from "./runtime.ts";
@@ -20,6 +21,7 @@ export * from "./speed.ts";
 export * from "./stash.ts";
 export * from "./tasks.ts";
 export * from "./text.ts";
+export * from "./titleModel.ts";
 
 // Pure TypeScript types from Host-only modules (zero runtime import under verbatimModuleSyntax).
 export type {

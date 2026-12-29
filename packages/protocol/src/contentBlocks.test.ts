@@ -247,7 +247,7 @@ describe("contentBlocks open envelope contract", () => {
   });
 
   test("Stage 5 (v53): removes precompiledUi & live.ui wire fields while preserving openUiSearch, legacy envelopes, and historical action refs", () => {
-    assert.equal(PROTOCOL_VERSION, 54);
+    assert.equal(PROTOCOL_VERSION, 56);
     assert.equal(UI_FENCE_MAX_PER_MESSAGE, 4);
     assert.equal(OPENUI_SEARCH_RAW_HASH_MAX_LENGTH, 64);
 

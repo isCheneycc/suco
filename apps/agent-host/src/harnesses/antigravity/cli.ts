@@ -1,10 +1,11 @@
 // Passive, read-only `agy` CLI subcommands (`--version`, `login --status`, `models`, `plugin list`, `usage`),
 // executed via `ProcessSupervisor` without starting MCP servers, hooks, or calling any model.
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { Plugin, Quota } from "@suco/protocol";
 import type { Log } from "../../log.ts";
 import type { ProcessSupervisor } from "../../processes/supervisor.ts";
+import { inspectFileIdentity } from "../../runtimes/cliUpdate.ts";
 import type { CliVersionProbe, ProviderDiscovery } from "../contract.ts";
 import { accountCheckError, type DetectionResult } from "../detection.ts";
 import { checkExecutable } from "../environment.ts";
@@ -14,6 +15,12 @@ import { parseLoginStatus, parseModelsOutput, parsePluginsJson, parseUsageJson }
 
 const CLI_TIMEOUT_MS = 20_000;
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const antigravityInstallChanged = () =>
+  ({
+    state: "error",
+    reason: "provider_install_changed",
+    message: "agy changed during version check",
+  }) as const;
 
 export interface AntigravityCliContext {
   processes: ProcessSupervisor;
@@ -27,9 +34,12 @@ export interface AntigravityCliContext {
 export async function probeAntigravityVersion(
   ctx: AntigravityCliContext,
   configuredPath?: string | null,
+  signal?: AbortSignal,
 ): Promise<CliVersionProbe> {
   try {
+    signal?.throwIfAborted();
     const path = await ctx.path();
+    signal?.throwIfAborted();
     const candidates = configuredPath
       ? [configuredPath]
       : path
@@ -40,32 +50,47 @@ export async function probeAntigravityVersion(
     const seen = new Set<string>();
     let outdated: CliVersionProbe | undefined;
     const failures: string[] = [];
+    const changedDuringProbe = (target: string, expected: string): boolean => {
+      if (signal?.aborted) return false;
+      try {
+        return inspectFileIdentity(target)?.fileIdentity !== expected;
+      } catch {
+        return true;
+      }
+    };
     for (const executable of candidates) {
+      signal?.throwIfAborted();
+      let initialIdentity: string | null = null;
       try {
         // Distinguish a missing install from a broken symlink or non-executable file.
         if (!configuredPath && !lstatSync(executable, { throwIfNoEntry: false })) continue;
         checkExecutable(executable);
-        const resolved = realpathSync(executable);
-        if (seen.has(resolved)) continue;
-        seen.add(resolved);
+        const file = inspectFileIdentity(executable);
+        if (!file) throw new Error("Expected an absolute CLI path");
+        if (seen.has(file.resolvedPath)) continue;
+        seen.add(file.resolvedPath);
+        initialIdentity = file.fileIdentity;
         const run = (args: string[]) =>
           ctx.processes.run({
             command: executable,
             args,
             label: `agy ${args.join(" ")}`,
             env,
+            signal,
             timeoutMs: 5_000,
             maxOutputBytes: 16_384,
           });
         const parsed = readVersionOutput("agy --version", await run(["--version"]));
+        if (changedDuringProbe(executable, initialIdentity)) return antigravityInstallChanged();
         if ("error" in parsed) throw new Error(parsed.error);
-        const probe = { state: "ok", version: parsed.version, executable } as const;
+        const probe = { state: "ok", version: parsed.version, executable, fileIdentity: initialIdentity } as const;
         if (compareVersions(parsed.version, MINIMUM_VERSIONS.antigravity) < 0) {
           outdated ??= probe;
           ctx.log(`${executable}: version ${parsed.version} < ${MINIMUM_VERSIONS.antigravity}`);
           continue;
         }
         const help = await run(["acp", "--help"]);
+        if (changedDuringProbe(executable, initialIdentity)) return antigravityInstallChanged();
         const output = `${help.stdout}\n${help.stderr}`.trim();
         if (help.timedOut || help.code !== 0 || !/\b(?:agy|antigravity)\s+acp\b|Agent Client Protocol/i.test(output)) {
           const detail = help.timedOut ? "timed out" : `exit ${help.code}: ${output || "(empty)"}`;
@@ -73,12 +98,25 @@ export async function probeAntigravityVersion(
         }
         return probe;
       } catch (error) {
+        if (signal?.aborted) throw error;
+        if (initialIdentity !== null && changedDuringProbe(executable, initialIdentity)) {
+          return antigravityInstallChanged();
+        }
         const message = `${executable}: ${errorMessage(error)}`;
         ctx.log("Antigravity CLI probe failed", message);
         failures.push(message);
       }
     }
-    if (outdated) return outdated;
+    if (outdated) {
+      if (
+        outdated.state === "ok" &&
+        outdated.fileIdentity &&
+        changedDuringProbe(outdated.executable, outdated.fileIdentity)
+      ) {
+        return antigravityInstallChanged();
+      }
+      return outdated;
+    }
     if (failures.length) return { state: "error", message: failures.join("\n") };
     return { state: "not_installed" };
   } catch (error) {
@@ -89,16 +127,22 @@ export async function probeAntigravityVersion(
 export async function detectAntigravity(
   ctx: AntigravityCliContext,
   configuredPath?: string | null,
-): Promise<{ status: DetectionResult; executable: string | null }> {
-  const probe = await probeAntigravityVersion(ctx, configuredPath);
+  probedVersion?: string,
+  extraEnv?: Readonly<Record<string, string>>,
+): Promise<{ status: DetectionResult; executable: string | null; accountKey: string | null }> {
+  const probe: CliVersionProbe =
+    configuredPath && probedVersion
+      ? { state: "ok", version: probedVersion, executable: configuredPath }
+      : await probeAntigravityVersion(ctx, configuredPath);
   if (probe.state === "not_installed") {
     return {
       status: { state: "not_installed", message: "agy was not found on the shell PATH" },
       executable: null,
+      accountKey: null,
     };
   }
   if (probe.state === "error") {
-    return { status: { ...probe, at: ctx.now() }, executable: null };
+    return { status: { ...probe, at: ctx.now() }, executable: null, accountKey: null };
   }
   const { version, executable } = probe;
   try {
@@ -106,13 +150,14 @@ export async function detectAntigravity(
       return {
         status: { state: "version_too_old", version, minimum: MINIMUM_VERSIONS.antigravity, executable },
         executable,
+        accountKey: null,
       };
     }
     const loginResult = await ctx.processes.run({
       command: executable,
       args: ["login", "--status"],
       label: "agy login --status",
-      env: cleanAntigravityEnv(await ctx.path()),
+      env: cleanAntigravityEnv(await ctx.path(), process.env, extraEnv),
       timeoutMs: CLI_TIMEOUT_MS,
     });
     // Login output may contain authorization links or credentials. Only expose parsed account fields and exit status.
@@ -126,6 +171,7 @@ export async function detectAntigravity(
           message: loginResult.code === 0 ? "agy has no signed-in account" : `agy has no signed-in account (${exit})`,
         },
         executable,
+        accountKey: null,
       };
     }
     if (loginResult.timedOut || loginResult.code !== 0) {
@@ -133,6 +179,7 @@ export async function detectAntigravity(
       return {
         status: accountCheckError(message, ctx.now(), login.rawMessage, loginResult.timedOut),
         executable,
+        accountKey: null,
       };
     }
     if (login.status !== "logged_in") {
@@ -143,32 +190,41 @@ export async function detectAntigravity(
           at: ctx.now(),
         },
         executable,
+        accountKey: null,
       };
     }
+    const label = login.label && !/[:/?#=]/.test(login.label) ? login.label : null;
+    const accountKey = label && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(label) ? `email:${label.toLowerCase()}` : null;
     return {
       status: {
         state: "ready",
         version,
         executable,
         account: {
-          label: login.label && !/[:/?#=]/.test(login.label) ? login.label : null,
+          label,
           plan: login.plan,
           billing: login.billing,
         },
       },
       executable,
+      accountKey,
     };
   } catch (error) {
     return {
       status: accountCheckError("agy login --status failed", ctx.now(), errorMessage(error)),
       executable,
+      accountKey: null,
     };
   }
 }
 
-export async function discoverAntigravity(ctx: AntigravityCliContext, executable: string): Promise<ProviderDiscovery> {
+export async function discoverAntigravity(
+  ctx: AntigravityCliContext,
+  executable: string,
+  extraEnv?: Readonly<Record<string, string>>,
+): Promise<ProviderDiscovery> {
   const path = await ctx.path();
-  const env = cleanAntigravityEnv(path);
+  const env = cleanAntigravityEnv(path, process.env, extraEnv);
 
   const [modelsRes, pluginsRes] = await Promise.all([
     ctx.processes.run({
@@ -219,11 +275,15 @@ export async function discoverAntigravity(ctx: AntigravityCliContext, executable
   return { models, commands: [], plugins };
 }
 
-export async function readAntigravityQuota(ctx: AntigravityCliContext, executable: string): Promise<Quota> {
+export async function readAntigravityQuota(
+  ctx: AntigravityCliContext,
+  executable: string,
+  extraEnv?: Readonly<Record<string, string>>,
+): Promise<Quota> {
   const now = ctx.now();
   try {
     const path = await ctx.path();
-    const env = cleanAntigravityEnv(path);
+    const env = cleanAntigravityEnv(path, process.env, extraEnv);
     const result = await ctx.processes.run({
       command: executable,
       args: ["usage", "--json"],

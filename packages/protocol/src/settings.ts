@@ -85,13 +85,15 @@ export const Settings = z.object({
 });
 export type Settings = z.infer<typeof Settings>;
 
+/** Historical settings and missing rows must never pick up a more permissive new-install default. */
 export const DEFAULT_SETTINGS: Settings = Settings.parse({});
+export const FRESH_ENVIRONMENT_SETTINGS: Settings = Settings.parse({ defaultPermissionMode: "full" });
 
 /** Schema version written to persisted Host settings rows (`settings.value`). Unversioned valid rows remain readable. */
 export const SETTINGS_SCHEMA_VERSION = 1;
 
 /** Built-in provider ids used as the conservative fallback set when `disabledProviders` or `providerPermissionModes` is malformed. */
-export const DEFAULT_KNOWN_PROVIDERS: readonly ProviderId[] = ["codex", "antigravity"];
+export const DEFAULT_KNOWN_PROVIDERS: readonly ProviderId[] = ["codex", "antigravity", "grok"];
 
 export type SettingsFieldName = keyof Settings;
 

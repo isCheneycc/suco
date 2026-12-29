@@ -1,3 +1,4 @@
+import type { RuntimeLaunchSpec } from "../../runtimes/contract.ts";
 import { antigravityRuntime } from "../runtimeSpecs.ts";
 // Antigravity harness adapter over one shared `agy acp` process.
 import type { DetectionResult } from "../detection.ts";
@@ -153,6 +154,8 @@ interface PendingAcpComplete {
 
 export class AntigravityAdapter implements HarnessAdapter {
   readonly runtime;
+  readonly independentAccountProbe = true;
+  readonly staggerBackgroundProbes = true;
   readonly login;
   readonly provider = "antigravity" as const;
   readonly displayName = "Antigravity";
@@ -163,7 +166,7 @@ export class AntigravityAdapter implements HarnessAdapter {
   };
   readonly capabilities: HarnessCapabilities = {
     steer: true,
-    planMode: true,
+    permissionModes: ["plan", "ask", "auto", "review", "full"],
     contextBreakdown: false,
     promptSuggestions: false,
     ultracode: false,
@@ -198,8 +201,8 @@ export class AntigravityAdapter implements HarnessAdapter {
   private readonly commandListeners = new Set<(commands: NativeCommand[]) => void>();
   readonly #dying = new Set<AntigravityAcpClient>();
   #executable: string | null;
+  #launch: RuntimeLaunchSpec | null | undefined;
   #configuredPath: string | null = null;
-  #version: string | null = null;
   #ready = false;
   #completeCwd: string | null = null;
   // Completions that are still opening have no session id in #completes yet.
@@ -260,34 +263,58 @@ export class AntigravityAdapter implements HarnessAdapter {
   }
 
   async detect(options?: CliDetectionOptions): Promise<DetectionResult> {
-    const { status, executable } = await detectAntigravity(
-      {
-        processes: this.#options.processes,
-        log: this.#options.log,
-        path: this.#options.path,
-        now: this.#now,
-      },
-      options?.launch?.command,
-    );
-    const resolved = executable ? await realpath(executable).catch(() => executable) : null;
-    const version = "version" in status ? status.version : null;
-    this.discoverEpoch++;
-    this.#models = null;
-    if (this.#client && (executable !== this.#executable || (version && version !== this.#version))) {
+    let status: DetectionResult;
+    let executable: string | null = null;
+    let accountKey: string | null = null;
+    let resolved: string | null = null;
+    try {
+      if (options?.launch === null) {
+        status = { state: "not_installed", message: "agy was not found on the shell PATH" };
+      } else {
+        const probedVersion =
+          options?.launch && typeof options.probedVersion === "string" && options.probedVersion.length > 0
+            ? options.probedVersion
+            : undefined;
+        const detected = await detectAntigravity(
+          {
+            processes: this.#options.processes,
+            log: this.#options.log,
+            path: this.#options.path,
+            now: this.#now,
+          },
+          options?.launch?.command,
+          probedVersion,
+          options?.launch?.env,
+        );
+        status = detected.status;
+        executable = detected.executable;
+        accountKey = detected.status.state === "ready" ? detected.accountKey : null;
+      }
+      resolved = executable ? await realpath(executable).catch(() => executable) : null;
+    } catch (error) {
+      status = { state: "error", message: errorMessage(error), at: this.#now() };
+      executable = null;
+      accountKey = null;
+      resolved = null;
+    }
+    if (options?.beforeCommit) {
       try {
-        await options?.beforeSwitch?.();
+        const allowed = await options.beforeCommit(status, accountKey);
+        if (!allowed) return status;
       } catch (error) {
-        this.#ready = false;
-        return { state: "error", message: String(error), at: this.#now() };
+        return { state: "error", message: errorMessage(error), at: this.#now() };
       }
     }
+    if (options?.isCurrentInstallation?.() === false) return status;
+    this.discoverEpoch++;
+    this.#models = null;
     this.setup = {
       install: this.setup.install,
       login: executable ? (antigravityCommand(executable, "login") ?? "") : "",
       upgrade: executable && resolved ? (antigravityCommand(executable, "update", resolved) ?? "") : "",
     };
-    this.#version = version;
     this.#ready = status.state === "ready";
+    this.#launch = options?.launch;
     this.#configuredPath = options?.launch?.source === "system" ? null : (options?.launch?.command ?? null);
     this.#executable = executable;
     return status;
@@ -320,6 +347,7 @@ export class AntigravityAdapter implements HarnessAdapter {
           now: this.#now,
         },
         executable,
+        this.#launch?.env,
       ),
       passivePromise,
     ]);
@@ -362,6 +390,7 @@ export class AntigravityAdapter implements HarnessAdapter {
         now: this.#now,
       },
       executable,
+      this.#launch?.env,
     );
   }
 
@@ -470,12 +499,14 @@ export class AntigravityAdapter implements HarnessAdapter {
    * One short plain-text answer over the shared `agy acp` process with no MCP servers, plan mode, and hard-denied
    * permission callbacks. Picks the lightest model (`gemini-4-hydrogen` fallback) and lowest effort when omitted.
    */
-  async complete(prompt: string, options?: CompleteOptions): Promise<string> {
+  async complete(prompt: string, options?: CompleteOptions, authorizeNative?: () => void): Promise<string> {
     const { signal } = this.#openingCompletions;
     await this.#restarting?.catch(() => {});
     signal.throwIfAborted();
+    authorizeNative?.();
     const client = await this.#ensureClient();
     signal.throwIfAborted();
+    authorizeNative?.();
     const timeoutMs = this.#completeTimeoutMs;
     const deadline = Date.now() + timeoutMs;
     const remainingMs = () => Math.max(1, deadline - Date.now());
@@ -585,6 +616,8 @@ export class AntigravityAdapter implements HarnessAdapter {
 
       await race(client.request("session/set_mode", { sessionId, modeId: "plan" }, remainingMs()));
 
+      signal.throwIfAborted();
+      authorizeNative?.();
       promptStarted = true;
       const result = await race(
         client.request<SessionPromptResult>(
@@ -736,7 +769,7 @@ export class AntigravityAdapter implements HarnessAdapter {
       const path = await this.#options.path();
       const client = await AntigravityAcpClient.start({
         executable: executable ?? "agy",
-        env: cleanAntigravityEnv(path),
+        env: cleanAntigravityEnv(path, process.env, this.#launch?.env),
         processes: this.#options.processes,
         log: this.#options.log,
         clientVersion: this.#options.clientVersion,

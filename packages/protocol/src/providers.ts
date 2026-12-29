@@ -96,6 +96,8 @@ export const ModelInfo = z.object({
   /** Tiers besides standard; empty when the model has none. */
   speeds: z.array(SpeedTier),
   isDefault: z.boolean(),
+  /** False keeps this model available for explicit choice only when generating titles. */
+  automaticTitle: z.boolean().optional(),
   /**
    * The full model id of an alias, when reported by the provider. Otherwise use the model's own id.
    */
@@ -208,7 +210,10 @@ export type NativeModeDescriptor = z.infer<typeof NativeModeDescriptor>;
 
 export const ProviderCapabilities = z.object({
   steer: z.boolean(),
-  planMode: z.boolean(),
+  /** Modes the adapter can actually enforce. An empty list authorizes no turn. */
+  permissionModes: z.array(PermissionMode),
+  /** Set by the registry only when the adapter can safely run a tool-free one-off completion. */
+  titleGeneration: z.boolean().optional(),
   contextBreakdown: z.boolean(),
   promptSuggestions: z.boolean(),
   /** Reserved for existing wire readers. All providers report false. */
@@ -279,6 +284,14 @@ export type ProviderUpdateInfo = z.infer<typeof ProviderUpdateInfo>;
 
 export const ProviderSnapshot = z.object({
   provider: ProviderId,
+  /** Version drift permits work on the existing binding. Account/source changes allow only its completion. */
+  pendingSwitch: z
+    .discriminatedUnion("reason", [
+      z.object({ reason: z.literal("version"), detectedVersion: z.string().min(1) }),
+      z.object({ reason: z.literal("account") }),
+      z.object({ reason: z.literal("source") }),
+    ])
+    .optional(),
   runtime: ProviderRuntimeSnapshot.optional(),
   /** Human-readable provider name shown across the UI (e.g. `"Codex"`, `"Antigravity"`). */
   displayName: z.string().default(""),

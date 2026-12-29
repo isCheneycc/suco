@@ -3,6 +3,7 @@ import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "node:test";
+import { StructuredHostError } from "../../errors.ts";
 import { makeTempDir } from "../../temp.ts";
 import { ProcessSupervisor } from "../../processes/supervisor.ts";
 import { openDatabase } from "../../storage/db.ts";
@@ -27,7 +28,8 @@ interface FakeCodexBehavior {
     | "late_skills"
     | "empty_reply"
     | "hang"
-    | "crash_mid_turn";
+    | "crash_mid_turn"
+    | "delay_config";
 }
 
 const tempDirs: string[] = [];
@@ -83,6 +85,10 @@ rl.on("line", (line) => {
     case "account/read":
       return reply({ account: { type: "chatgpt", email: "me@example.com", planType: "pro" } });
     case "config/read":
+      if (readMode() === "delay_config") {
+        setTimeout(() => reply({ config: { mcp_servers: { user_mcp_a: {}, user_mcp_b: {} } } }), 60);
+        return;
+      }
       return reply({ config: { mcp_servers: { user_mcp_a: {}, user_mcp_b: {} } } });
     case "model/list":
       return reply({
@@ -500,5 +506,53 @@ describe("CodexAdapter.complete", () => {
       h.adapter.complete("crash", { model: "gpt-6-luna", effort: "low" }),
       /codex app-server exited/,
     );
+  });
+
+  test("rechecks authorizeNative after async config/read and thread/start without sending turn/start", async () => {
+    const h = setupFakeCodex({ mode: "delay_config" });
+    assert.equal((await h.adapter.detect()).state, "ready");
+    let revoked = false;
+    let calls = 0;
+    const authorizeNative = () => {
+      calls++;
+      if (revoked) throw new StructuredHostError("provider_rebind_required", "Account changed");
+    };
+    const pending = h.adapter.complete("Sensitive prompt", { model: "gpt-6-luna", effort: "low" }, authorizeNative);
+    // Wait until config/read has been dispatched, then invalidate identity before it replies.
+    for (let i = 0; i < 100 && !h.readLog().some((e) => e.method === "config/read"); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    revoked = true;
+    await assert.rejects(
+      pending,
+      (error: unknown) => error instanceof StructuredHostError && error.reason === "provider_rebind_required",
+    );
+    assert.ok(calls >= 2);
+    assert.equal(
+      h.readLog().some((e) => e.method === "turn/start"),
+      false,
+      "revoked authorizeNative must prevent turn/start",
+    );
+
+    // Also revoke right after thread/start completes and verify turn/start is skipped and thread/unsubscribe cleans up.
+    h.setMode({ mode: "delta_only" });
+    revoked = false;
+    let checks = 0;
+    const pendingBeforeTurn = h.adapter.complete("Sensitive prompt 2", { model: "gpt-6-luna", effort: "low" }, () => {
+      checks++;
+      // 1: before ensureServer, 2: after ensureServer, 3: after resolveCompleteOptions, 4: after config/read, 5: before turn/start
+      if (checks === 5) throw new StructuredHostError("provider_rebind_required", "Account changed before turn/start");
+    });
+    await assert.rejects(
+      pendingBeforeTurn,
+      (error: unknown) => error instanceof StructuredHostError && error.reason === "provider_rebind_required",
+    );
+    const log = h.readLog();
+    assert.equal(
+      log.some((e) => e.method === "turn/start"),
+      false,
+      "revoking right before turn/start must not send turn/start",
+    );
+    assert.ok(log.some((e) => e.method === "thread/unsubscribe" && e.params.threadId === "ephem-1"));
   });
 });

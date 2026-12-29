@@ -4,7 +4,12 @@ import { checkExecutable } from "./environment.ts";
 
 export function createCliLogin(
   processes: ProcessSupervisor,
-  options: { shellPath: () => Promise<string>; home?: string; environment?: (path: string) => NodeJS.ProcessEnv },
+  options: {
+    args?: readonly string[];
+    shellPath: () => Promise<string>;
+    home?: string;
+    environment?: (path: string) => NodeJS.ProcessEnv;
+  },
 ) {
   return async ({
     executable,
@@ -22,7 +27,7 @@ export function createCliLogin(
     checkExecutable(executable);
     const child = processes.spawn({
       command: executable,
-      args: ["login"],
+      args: options.args ?? ["login"],
       label: "CLI login",
       cwd: options.home ?? homedir(),
       env,

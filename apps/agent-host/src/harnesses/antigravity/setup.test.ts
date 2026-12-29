@@ -41,7 +41,7 @@ test("login uses the shared shell PATH, retains inherited proxy configuration an
   const executable = join(home, "agy");
   writeFileSync(
     executable,
-    '#!/bin/sh\ntest "$1" = login && test "$HTTPS_PROXY" = "test-only" && test -z "$ANTIGRAVITY_CLI_PARENT" && cli-helper\n',
+    '#!/bin/sh\ntest "$1" = login && test "$HTTPS_PROXY" = "test-only" && test "$AGY_CLI_DISABLE_AUTO_UPDATE" = "true" && test -z "$ANTIGRAVITY_CLI_PARENT" && cli-helper\n',
     { mode: 0o755 },
   );
   writeFileSync(join(home, "cli-helper"), "#!/bin/sh\necho invoked > ./helper-called\n", { mode: 0o755 });

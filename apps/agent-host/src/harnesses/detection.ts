@@ -1,5 +1,19 @@
 import type { ProviderStatus } from "@suco/protocol";
 
+export function describeProviderStatus(status: ProviderStatus): string {
+  switch (status.state) {
+    case "not_installed":
+    case "not_logged_in":
+      return `${status.state}: ${status.message}`;
+    case "version_too_old":
+      return `version ${status.version} is older than ${status.minimum}`;
+    case "error":
+      return status.message;
+    default:
+      return status.state;
+  }
+}
+
 // Only account probes supply evidence. A timeout running --version, checking a path or
 // draining sessions must never opt a provider into automatic detection.
 export type DetectionResult =

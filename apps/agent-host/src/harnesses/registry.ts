@@ -25,10 +25,18 @@ import type {
   RuntimeUpdater,
   RuntimeResolver,
   RuntimeLaunchSpec,
+  RuntimeObservation,
   RuntimeAction,
 } from "../runtimes/contract.ts";
-import { compareSemver, isNewerVersion } from "../runtimes/semver.ts";
-import { publicStatus } from "./detection.ts";
+import { compareSemver, isNewerVersion } from "@suco/shared";
+import { compareVersions } from "./versions.ts";
+import {
+  describeProviderStatus,
+  isTransientDetectionFailure,
+  publicStatus,
+  type DetectionResult,
+} from "./detection.ts";
+import { ProviderLifecycle } from "./providerLifecycle.ts";
 import { DetectionRecovery, type DetectionRecoveryOptions } from "./detectionRecovery.ts";
 import type { HarnessAdapter } from "./contract.ts";
 import { KNOWN_MODEL_DEFAULT_EFFORTS, lookupKnownModelDefault } from "./knownModelDefaults.ts";
@@ -52,8 +60,12 @@ export interface ProviderRegistryOptions {
   setupTimeoutMs?: number;
   providerRuntimes?: Record<string, ProviderRuntimePreference>;
   invalidateShellPath?: () => void;
-  /** Drains idle sessions and rejects if a turn is active. */
+  /** Attempts to drain idle bindings without holding the provider gate. */
   beforeCliSwitch?: (provider: ProviderId) => Promise<void>;
+  /** Synchronous ownership checks, including a second check after idle bindings have drained. */
+  activeTurns?: (provider: ProviderId) => number;
+  hasBindings?: (provider: ProviderId) => boolean;
+  onIdentityChange?: (provider: ProviderId) => void;
   /** Checks upstream CLI versions and executes safe in-place CLI updates. */
   updater?: RuntimeUpdater;
   /** Static table of official default reasoning efforts injected for models whose provider API omits them. */
@@ -73,6 +85,8 @@ interface RefreshOptions {
   allowWhileUpdating?: boolean;
   skipAutoUpdateCheck?: boolean;
   reloadPath?: boolean;
+  observation?: RuntimeObservation;
+  startup?: boolean;
 }
 
 interface InFlightUpdateCheck {
@@ -119,6 +133,12 @@ function statusVersion(status: ProviderSnapshot["status"]): string | null {
   return "version" in status ? status.version : null;
 }
 
+function installedVersion(snapshot: ProviderSnapshot): string | null {
+  return snapshot.pendingSwitch?.reason === "version"
+    ? snapshot.pendingSwitch.detectedVersion
+    : statusVersion(snapshot.status);
+}
+
 function statusExecutable(status: ProviderSnapshot["status"], adapter?: HarnessAdapter): string | null {
   if ("executable" in status) return status.executable;
   try {
@@ -134,6 +154,11 @@ function statusExecutable(status: ProviderSnapshot["status"], adapter?: HarnessA
  * background and the snapshot says "checking" meanwhile.
  */
 export class ProviderRegistry {
+  readonly #probeFailures = new Map<ProviderId, string>();
+  readonly #lifecycles = new Map<ProviderId, ProviderLifecycle>();
+  readonly #activeTurns: (provider: ProviderId) => number;
+  readonly #hasBindings: (provider: ProviderId) => boolean;
+  readonly #onIdentityChange: ProviderRegistryOptions["onIdentityChange"];
   readonly #recovery: DetectionRecovery;
   readonly #adapters = new Map<ProviderId, HarnessAdapter>();
   readonly #snapshots = new Map<ProviderId, ProviderSnapshot>();
@@ -186,6 +211,46 @@ export class ProviderRegistry {
   #started = false;
   #stopped = false;
 
+  // Share one slot across startup and periodic CLI probes. Discovery and quota still
+  // publish independently within a startup refresh. A quota poll joins a pending refresh
+  // and a new refresh supersedes a poll, so each provider has at most one waiter.
+  readonly #startupDetecting = new Set<ProviderId>();
+  readonly #probeWaiting = new Map<ProviderId, (ownsSlot: boolean) => void>();
+  #probeSlotBusy = false;
+
+  // Both immediate demand and invalidation must unblock a pending refresh. The existing
+  // epoch check decides whether to run discovery immediately or abandon the stale result.
+  #leaveProbeQueue(provider: ProviderId): void {
+    this.#startupDetecting.delete(provider);
+    const resume = this.#probeWaiting.get(provider);
+    this.#probeWaiting.delete(provider);
+    resume?.(false);
+  }
+
+  #expediteStartupProbes(provider: ProviderId): void {
+    // A session may need the startup catalog. Standalone quota polls can keep waiting.
+    if (this.#refreshQuotaReady.has(provider)) this.#leaveProbeQueue(provider);
+  }
+
+  #acquireProbeSlot(provider: ProviderId): Promise<boolean> {
+    if (!this.#probeSlotBusy) {
+      this.#probeSlotBusy = true;
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => this.#probeWaiting.set(provider, resolve));
+  }
+
+  #releaseProbeSlot(): void {
+    const next = this.#probeWaiting.entries().next();
+    if (next.done) {
+      this.#probeSlotBusy = false;
+      return;
+    }
+    const [provider, resume] = next.value;
+    this.#probeWaiting.delete(provider);
+    resume(true);
+  }
+
   #epoch(provider: ProviderId): number {
     return this.#epochs.get(provider) ?? 0;
   }
@@ -224,6 +289,7 @@ export class ProviderRegistry {
   #bumpEpoch(provider: ProviderId): number {
     const next = this.#epoch(provider) + 1;
     this.#epochs.set(provider, next);
+    this.#leaveProbeQueue(provider);
     return next;
   }
 
@@ -249,6 +315,9 @@ export class ProviderRegistry {
     this.#updater = options.updater ?? null;
     this.#invalidateShellPath = options.invalidateShellPath;
     this.#beforeCliSwitch = options.beforeCliSwitch;
+    this.#activeTurns = options.activeTurns ?? (() => 0);
+    this.#hasBindings = options.hasBindings ?? (() => false);
+    this.#onIdentityChange = options.onIdentityChange;
     this.#preferences = options.providerRuntimes ?? {};
     this.#resolver = options.resolver;
     this.#activate = options.activate;
@@ -258,6 +327,7 @@ export class ProviderRegistry {
     this.skillResolver = new SkillResolver(this.skills);
     for (const id of options.disabledProviders ?? []) this.#disabled.add(id);
     for (const adapter of adapters) {
+      this.#lifecycles.set(adapter.provider, new ProviderLifecycle(() => this.#retryIdle(adapter.provider)));
       this.#adapters.set(adapter.provider, adapter);
       if (adapter.skillDiscovery) {
         this.skills.register(adapter.skillDiscovery);
@@ -288,7 +358,7 @@ export class ProviderRegistry {
         plugins: null,
         discoveryError: null,
         quota: null,
-        capabilities: adapter.capabilities,
+        capabilities: { ...adapter.capabilities, titleGeneration: typeof adapter.complete === "function" },
         updatedAt: this.#now(),
       });
       this.#unsubscribe.push(
@@ -318,7 +388,7 @@ export class ProviderRegistry {
     this.#started = true;
     this.#stopped = false;
     for (const provider of this.#adapters.keys()) {
-      if (!this.#disabled.has(provider)) void this.refresh(provider);
+      if (!this.#disabled.has(provider)) void this.#refresh(provider, { startup: true }, false);
     }
     if (this.#timer) {
       clearInterval(this.#timer);
@@ -376,6 +446,95 @@ export class ProviderRegistry {
 
   adapter(provider: ProviderId): HarnessAdapter | undefined {
     return this.#adapters.get(provider);
+  }
+
+  #lifecycle(provider: ProviderId): ProviderLifecycle {
+    const lifecycle = this.#lifecycles.get(provider);
+    if (!lifecycle) {
+      if (this.isDisabled(provider)) throw this.disabledHostError(provider);
+      throw new Error(`provider ${provider} is not configured on this Host`);
+    }
+    return lifecycle;
+  }
+
+  identityEpoch(provider: ProviderId): number {
+    return this.#lifecycles.get(provider)?.identityEpoch ?? 0;
+  }
+
+  identityChangedSince(provider: ProviderId, createdAt: number): boolean {
+    const life = this.#lifecycles.get(provider);
+    return !!life?.blocked || (life?.changedAt != null && createdAt <= life.changedAt);
+  }
+
+  /** Releasing a paused message is a consent boundary even if a different provider will run first. */
+  assertIdentity(provider: ProviderId, expectedIdentity?: number): void {
+    const lifecycle = this.#lifecycle(provider);
+    if (lifecycle.blocked || (expectedIdentity !== undefined && expectedIdentity !== lifecycle.identityEpoch)) {
+      throw new StructuredHostError("provider_rebind_required", "Provider account or installation changed", {
+        name: this.providerName(provider),
+      });
+    }
+  }
+
+  /** Controls on existing turns use their original binding, never this new-content check. */
+  assertAdmission(provider: ProviderId, expectedIdentity?: number): void {
+    if (this.#stopped) throw new Error("Host is shutting down");
+    if (this.isDisabled(provider)) throw this.disabledHostError(provider);
+    if (this.isUpdating(provider)) throw this.updatingHostError(provider);
+    this.assertIdentity(provider, expectedIdentity);
+    const status = this.snapshot(provider)?.status;
+    if (status && status.state !== "ready" && status.state !== "checking") {
+      throw new Error(`${provider} is not ready: ${describeProviderStatus(status)}`);
+    }
+  }
+
+  assertRuntimeIdle(provider: ProviderId, afterDrain = false) {
+    const life = this.#lifecycle(provider);
+    if (life.occupied || life.verification || (afterDrain && this.#hasBindings(provider))) {
+      throw new StructuredHostError("provider_runtime_busy", "The provider is still in use", {
+        name: this.providerName(provider),
+      });
+    }
+  }
+
+  async awaitAdmission(provider: ProviderId, expectedIdentity = this.identityEpoch(provider)): Promise<void> {
+    const lifecycle = this.#lifecycle(provider);
+    while (lifecycle.verification) await lifecycle.verification;
+    this.assertAdmission(provider, expectedIdentity);
+    this.#expediteStartupProbes(provider);
+  }
+
+  withOperation<T>(
+    provider: ProviderId,
+    run: () => Promise<T>,
+    expectedIdentity = this.identityEpoch(provider),
+    priority: "interactive" | "background" = "interactive",
+  ): Promise<T> {
+    return this.#lifecycle(provider).withOperation(() => {
+      this.assertAdmission(provider, expectedIdentity);
+      if (priority === "interactive") this.#expediteStartupProbes(provider);
+    }, run);
+  }
+
+  notifyIdle(provider: ProviderId): void {
+    this.#lifecycles.get(provider)?.notifyIdle();
+  }
+
+  #retryIdle(provider: ProviderId) {
+    const life = this.#lifecycle(provider);
+    if (
+      !life.pending ||
+      this.#stopped ||
+      this.isDisabled(provider) ||
+      this.isUpdating(provider) ||
+      this.#inFlight.has(provider) ||
+      this.#operations.has(provider) ||
+      this.#activeTurns(provider) ||
+      life.occupied
+    )
+      return;
+    life.clearPending();
+    void this.#refresh(provider, { reloadPath: true }, true);
   }
 
   snapshot(provider: ProviderId): ProviderSnapshot | undefined {
@@ -464,6 +623,7 @@ export class ProviderRegistry {
         const runtime = this.snapshot(provider)?.runtime;
         this.#update(provider, {
           status: { state: "checking" },
+          pendingSwitch: undefined,
           executable: null,
           update: null,
           setup: null,
@@ -487,6 +647,8 @@ export class ProviderRegistry {
     for (const id of next) this.#disabled.add(id);
     for (const provider of newlyDisabled) {
       this.#changing.delete(provider);
+      this.#lifecycle(provider).clearPending();
+      if (this.snapshot(provider)?.pendingSwitch) this.#update(provider, { pendingSwitch: undefined });
       this.#operations.get(provider)?.abort.abort("cancelled");
       this.#autoChecked.delete(provider);
     }
@@ -529,11 +691,19 @@ export class ProviderRegistry {
         }
         // Re-enabled while idle sessions were closing: do not close the adapter.
         if (!this.#disabled.has(provider)) return;
-        if (options.canCloseAdapter && !options.canCloseAdapter(provider)) return;
+        if (
+          this.#lifecycle(provider).occupied ||
+          this.#activeTurns(provider) ||
+          this.#hasBindings(provider) ||
+          (options.canCloseAdapter && !options.canCloseAdapter(provider))
+        )
+          return;
         const adapter = this.#adapters.get(provider);
         if (!adapter) return;
         try {
           await adapter.close();
+          this.#leases.get(provider)?.();
+          this.#leases.delete(provider);
         } catch (error) {
           this.#log(`closing disabled provider ${provider} failed`, error);
         }
@@ -570,6 +740,12 @@ export class ProviderRegistry {
     if (!spec || !version || !executable || (source !== "system" && source !== "custom")) return next;
     try {
       const entry = inspectExternal(spec, executable, source, version);
+      const accepted = this.#lifecycle(adapter.provider).accepted;
+      if (
+        accepted &&
+        (accepted.version !== version || (accepted.fileIdentity && entry?.fileIdentity !== accepted.fileIdentity))
+      )
+        return next;
       next.updateCommand = entry?.plan.manualCommand ?? null;
       if (entry?.plan.run) {
         next.externalUpdate = {
@@ -583,6 +759,254 @@ export class ProviderRegistry {
     return next;
   }
 
+  #markIdentity(provider: ProviderId, reason: "account" | "source") {
+    const life = this.#lifecycle(provider);
+    life.invalidateIdentity(reason, this.#now(), () => {
+      this.skills.invalidate(provider);
+      this.#bumpUpdateEpoch(provider);
+      this.#autoChecked.delete(provider);
+      const runtime = this.snapshot(provider)?.runtime;
+      this.#update(provider, {
+        ...EMPTY_CATALOG,
+        pendingSwitch: { reason },
+        runtime: runtime && { ...runtime, externalUpdate: undefined, updateCommand: null },
+        update: null,
+      });
+      this.#onIdentityChange?.(provider);
+    });
+  }
+
+  /** Drain before acquiring the gate: an idle close can itself be behind a queued turn. */
+  async #beginSwitch(provider: ProviderId, current: () => boolean): Promise<boolean> {
+    const life = this.#lifecycle(provider);
+    const busy = () => life.occupied || this.#activeTurns(provider) > 0;
+    // Register the retry before yielding, even on the fast busy path. A turn can finish in that gap.
+    life.defer();
+    if (busy() || !current()) return false;
+    await this.#beforeCliSwitch?.(provider);
+    if (!current() || busy() || this.#hasBindings(provider)) return false;
+    life.clearPending();
+    life.beginVerification();
+    return true;
+  }
+
+  #postpone(before: ProviderSnapshot, candidate: RuntimeObservation | undefined, result?: DetectionResult) {
+    const { provider } = before;
+    const life = this.#lifecycle(provider);
+    life.defer();
+    const unavailable =
+      result &&
+      (result.state === "not_logged_in" || result.state === "not_installed" || result.state === "version_too_old");
+    const version = candidate?.version ?? (result && statusVersion(result));
+    const pendingSwitch = unavailable
+      ? undefined
+      : life.blocked
+        ? { reason: life.blocked }
+        : version
+          ? { reason: "version" as const, detectedVersion: version }
+          : undefined;
+    const old = this.snapshot(provider)!;
+    const runtime = old.runtime && { ...old.runtime, externalUpdate: undefined, updateCommand: null };
+    const keepUpdate =
+      !life.blocked && !!version && before.update?.hasUpdate && isNewerVersion(version, before.update.latestVersion);
+    this.#bumpUpdateEpoch(provider);
+    this.#autoChecked.delete(provider);
+    this.#update(provider, {
+      runtime,
+      pendingSwitch,
+      update: keepUpdate ? before.update : null,
+      status: unavailable ? publicStatus(result) : before.status,
+      ...(unavailable || life.blocked ? EMPTY_CATALOG : {}),
+    });
+  }
+
+  /** The resolver observes an installation, the adapter verifies the account. Neither observation
+   * may replace a live binding until all previous users have left. Only this refresh owns the gate. */
+  async #detectBinding(
+    adapter: HarnessAdapter,
+    before: ProviderSnapshot,
+    options: RefreshOptions,
+    current: () => boolean,
+    detached = false,
+  ): Promise<
+    | {
+        result: DetectionResult;
+        runtime: ProviderSnapshot["runtime"];
+        rebound: boolean;
+        installChangedDuringProbe?: boolean;
+        replacement?: RuntimeObservation;
+      }
+    | undefined
+  > {
+    const provider = adapter.provider;
+    const life = this.#lifecycle(provider);
+    let runtime = before.runtime;
+    let observation: RuntimeObservation | undefined;
+    let launch: RuntimeLaunchSpec | null | undefined;
+    let releaseCandidate: (() => void) | undefined;
+    let rebound = detached;
+    let deferred = false;
+    let accountKey: string | null = null;
+    const wasReady = before.status.state === "ready";
+    let repeatAccountProbe = false;
+    let replaced = false;
+    let replacement: RuntimeObservation | undefined;
+    // Adapter callbacks may return a status even if they refused to commit.
+    // Latch a mismatch so even a rapid rollback cannot resurrect this probe.
+    const isCurrentInstallation = () => {
+      if (!current()) return false;
+      if (observation && !this.#resolver!.isCurrent(observation)) replaced = true;
+      return !replaced;
+    };
+    const checkInstallation = () => {
+      if (!isCurrentInstallation()) {
+        throw new StructuredHostError("provider_install_changed", "CLI changed during verification");
+      }
+    };
+    const postpone = (result?: DetectionResult) => {
+      deferred = true;
+      if (current()) this.#postpone(before, observation, result);
+    };
+    // Absence has no inode to validate. A package manager may restore the entry
+    // while we drain sessions or close the old process. Reuse the fresh probe
+    // on the single retry instead of running the CLI a second time.
+    const confirmMissing = async () => {
+      const pref = this.#preferences[provider] ?? DEFAULT_RUNTIME_PREFERENCE;
+      const latest = await this.#resolver!.observe(provider, pref);
+      if (latest.launch) {
+        replacement = latest;
+        throw new StructuredHostError("provider_install_changed", "CLI restored during verification");
+      }
+    };
+    const switchBinding = async (observed?: DetectionResult) => {
+      if (rebound) return true;
+      if (!options.allowWhileUpdating) {
+        const drained = await this.#beginSwitch(provider, current);
+        if (current() && wasReady && observation?.launch === null) await confirmMissing();
+        checkInstallation();
+        if (!drained) {
+          postpone(observed);
+          return false;
+        }
+        rebound = true;
+        await adapter.close();
+        this.#leases.get(provider)?.();
+        this.#leases.delete(provider);
+        if (current() && wasReady && observation?.launch === null) await confirmMissing();
+        checkInstallation();
+      }
+      rebound = true;
+      return current();
+    };
+    try {
+      if (adapter.runtime && this.#resolver && runtime) {
+        const pref = this.#preferences[provider] ?? DEFAULT_RUNTIME_PREFERENCE;
+        observation = options.observation ?? (await this.#resolver.observe(provider, pref));
+        launch = observation.launch;
+        if (!current()) return;
+        checkInstallation();
+        if (launch?.source === "managed") releaseCandidate = this.#resolver.lease(provider, launch);
+        runtime = {
+          ...runtime,
+          mode: pref.mode,
+          source: launch?.source ?? null,
+          executable: launch?.displayPath ?? null,
+          ...this.#resolver.installed(provider),
+        };
+        const prior = life.accepted?.launch;
+        if (
+          prior &&
+          launch &&
+          (prior.source !== launch.source || (prior.source === "custom" && prior.displayPath !== launch.displayPath))
+        ) {
+          this.#markIdentity(provider, "source");
+        }
+      }
+      const changed = this.#changing.has(provider) || !!(observation && life.changed(observation));
+      if (life.blocked) this.#markIdentity(provider, life.blocked);
+      if (changed && !life.blocked) {
+        // Retire the old target immediately. An upstream response cannot authorize a local replacement.
+        this.#bumpUpdateEpoch(provider);
+        if (before.runtime)
+          this.#update(provider, {
+            runtime: { ...before.runtime, externalUpdate: undefined, updateCommand: null },
+            update: null,
+          });
+      }
+      // A shared server (e.g. Codex) can only inspect the new account after the old server closes.
+      // Missing and obsolete CLIs are classified without opening a server.
+      const usable =
+        launch &&
+        observation?.version &&
+        adapter.runtime &&
+        compareVersions(observation.version, adapter.runtime.minimumVersion) >= 0;
+      if ((changed || life.blocked) && !adapter.independentAccountProbe && (usable || !observation)) {
+        if (!(await switchBinding())) return;
+      }
+      if (!current()) return;
+      const detect = async () => {
+        checkInstallation();
+        const result = await adapter.detect({
+          launch,
+          isCurrentInstallation,
+          probedVersion: observation?.version ?? undefined,
+          beforeCommit: async (observed, key) => {
+            if (!isCurrentInstallation()) return false;
+            accountKey = key;
+            if (
+              life.accountChanged(key, observed.state === "ready" ? observed.account?.label : null) ||
+              (wasReady && observed.state === "not_logged_in")
+            ) {
+              this.#markIdentity(provider, "account");
+            }
+            if (observed.state === "error" && !rebound) return false;
+            if (!rebound && (changed || life.blocked || (wasReady && observed.state !== "ready"))) {
+              if (!(await switchBinding(observed))) return false;
+              if (observed.state === "ready" && !adapter.independentAccountProbe) {
+                // A changed account was observed on the server we just closed. Verify its replacement too.
+                repeatAccountProbe = true;
+                return false;
+              }
+            }
+            return isCurrentInstallation();
+          },
+        });
+        checkInstallation();
+        return result;
+      };
+      let result = await detect();
+      if (repeatAccountProbe && current()) result = await detect();
+      if (deferred || !current()) return;
+      if (result.state !== "error") {
+        life.accept(
+          observation,
+          accountKey,
+          result.state === "ready",
+          result.state === "ready" ? result.account?.label : null,
+        );
+      }
+      if (result.state !== "error" || rebound || !life.accepted) {
+        this.#leases.get(provider)?.();
+        this.#leases.delete(provider);
+        if (releaseCandidate) this.#leases.set(provider, releaseCandidate);
+        releaseCandidate = undefined;
+      }
+      return { result, runtime, rebound };
+    } catch (error) {
+      if (!current()) return;
+      return {
+        result: { state: "error", at: this.#now(), message: message(error) },
+        runtime,
+        rebound,
+        replacement,
+        installChangedDuringProbe:
+          replaced || (error instanceof StructuredHostError && error.reason === "provider_install_changed"),
+      };
+    } finally {
+      releaseCandidate?.();
+    }
+  }
+
   /**
    * Re-detects, then rediscovers models/commands and re-reads quota concurrently.
    * Discovery and quota push independently as soon as each settles so a slow quota call never delays models.
@@ -592,10 +1016,19 @@ export class ProviderRegistry {
     return this.#refresh(provider, options, false);
   }
 
+  /** A failed manual observation must not be reported as a successful check of the retained version. */
+  async recheck(provider: ProviderId): Promise<ProviderSnapshot> {
+    const snapshot = await this.refresh(provider, { reloadPath: true });
+    const error = this.#probeFailures.get(provider);
+    if (error) throw new Error(error);
+    return snapshot;
+  }
+
   #refresh(provider: ProviderId, options: RefreshOptions, silent: boolean): Promise<ProviderSnapshot> {
     const running = this.#inFlight.get(provider);
     if (this.#stopped && this.#snapshots.has(provider)) return Promise.resolve(this.#snapshots.get(provider)!);
     if (running) {
+      if (!options.startup) this.#leaveProbeQueue(provider);
       if (options.reloadPath && this.#invalidateShellPath && !this.#reloadingPath.has(provider)) {
         // A background run may already have captured the old PATH. Queue one fresh run behind it.
         return running.then((snapshot) => (this.#stopped ? snapshot : this.refresh(provider, options)));
@@ -615,7 +1048,8 @@ export class ProviderRegistry {
       this.#invalidateShellPath?.();
     }
     const epoch = this.#bumpEpoch(provider);
-    this.skills.invalidate(provider);
+    if (options.startup && adapter.staggerBackgroundProbes) this.#startupDetecting.add(provider);
+    const life = this.#lifecycle(provider);
     const stillCurrent = () =>
       this.#epoch(provider) === epoch &&
       !this.#disabled.has(provider) &&
@@ -633,13 +1067,15 @@ export class ProviderRegistry {
     this.#supersedeQuotaInFlight(provider, quotaStage);
 
     const run = (async () => {
+      let ownsProbeSlot = false;
       try {
         const before = this.#snapshots.get(provider)!;
         const prevVersion = statusVersion(before.status);
         const prevExecutable = before.executable ?? statusExecutable(before.status, adapter);
-        // The last discovery's failure (or empty catalog) is not this run's: clear both so callers see discovery
-        // in flight (`models === null && discoveryError === null`) instead of a stale empty list.
-        if (!silent) {
+        // Keep usable bindings visible while a passive observation is in progress.
+        const keepReady =
+          before.status.state === "ready" && (!!adapter.runtime || !!life.blocked) && !options.allowWhileUpdating;
+        if (!silent && !keepReady) {
           this.#update(provider, {
             status: { state: "checking" },
             ...(before.runtime
@@ -649,58 +1085,53 @@ export class ProviderRegistry {
             ...(before.models?.length === 0 ? { models: null } : {}),
           });
         }
-        let launch: RuntimeLaunchSpec | null | undefined;
-        let runtime = this.snapshot(provider)?.runtime;
-        let result: import("./detection.ts").DetectionResult;
-        try {
-          if (adapter.runtime && this.#resolver && runtime) {
-            const pref = this.#preferences[provider] ?? DEFAULT_RUNTIME_PREFERENCE;
-            if (this.#changing.has(provider) && !options.allowWhileUpdating) {
-              await this.#beforeCliSwitch?.(provider);
-              await adapter.close();
-            }
-            if (!stillCurrent()) return this.#snapshots.get(provider)!;
-            launch = await this.#resolver.resolve(provider, pref);
-            if (!stillCurrent()) return this.#snapshots.get(provider)!;
-            const release = launch?.source === "managed" ? this.#resolver.lease(provider, launch) : null;
-            this.#leases.get(provider)?.();
-            this.#leases.delete(provider);
-            if (release) this.#leases.set(provider, release);
-            runtime = {
-              ...runtime,
-              mode: pref.mode,
-              source: launch?.source ?? null,
-              executable: launch?.displayPath ?? null,
-              ...this.#resolver.installed(provider),
-            };
-          }
-          result = await adapter.detect({
-            launch,
-            beforeSwitch: async () => {
-              if (!stillCurrent()) throw new Error("CLI detection superseded");
-              // Block new turns while detaching sessions from the old shared server.
-              const locked = this.#updating.has(provider);
-              this.#updating.add(provider);
-              try {
-                await this.#beforeCliSwitch?.(provider);
-                await adapter.close();
-              } finally {
-                if (!locked) this.#updating.delete(provider);
-              }
-            },
-          });
-        } catch (error) {
-          result = { state: "error", at: this.#now(), message: message(error) };
-          if (runtime) runtime = { ...runtime, source: null, executable: null };
+        let detected = await this.#detectBinding(adapter, before, options, stillCurrent);
+        if (detected?.installChangedDuringProbe && stillCurrent()) {
+          // Retry observation once, never the installation. If already detached,
+          // keep the admission gate held and do not drain the session chains again.
+          if (!detected.rebound) life.endVerification();
+          detected = await this.#detectBinding(
+            adapter,
+            before,
+            { ...options, observation: detected.replacement },
+            stillCurrent,
+            detected.rebound,
+          );
         }
+        if (!stillCurrent()) return this.#snapshots.get(provider)!;
+        this.#changing.delete(provider);
+        const lastFailure = this.#probeFailures.get(provider);
+        this.#probeFailures.delete(provider);
+        if (!detected) return this.#snapshots.get(provider)!;
+        const { result, rebound } = detected;
+        let { runtime } = detected;
         const status = publicStatus(result);
         const executable = runtime ? runtime.executable : statusExecutable(status, adapter);
-        if (!stillCurrent()) {
-          const current = this.#snapshots.get(provider)!;
-          finishQuotaStage(current);
-          return current;
+        if (
+          result.state === "error" &&
+          keepReady &&
+          !rebound &&
+          !life.blocked &&
+          (detected.installChangedDuringProbe ||
+            result.transient ||
+            isTransientDetectionFailure(result.message, /timed out|timeout/i.test(result.message)))
+        ) {
+          this.#probeFailures.set(provider, result.message);
+          this.#log(`provider ${provider} observation failed: ${result.message}`);
+          if (result.transient) this.#recovery.failed(provider);
+          this.#bumpUpdateEpoch(provider);
+          return this.#update(provider, {
+            runtime: before.runtime && { ...before.runtime, updateCommand: null, externalUpdate: undefined },
+            update: {
+              latestVersion: null,
+              hasUpdate: false,
+              canUpdate: false,
+              checkedAt: this.#now(),
+              error: result.message,
+            },
+          });
         }
-        this.#changing.delete(provider);
+        this.skills.invalidate(provider);
         // The visible symlink and CLI version can both stay the same across a Node switch.
         // Rebind locally on every detection, never as part of an async upstream response.
         if (runtime)
@@ -729,7 +1160,8 @@ export class ProviderRegistry {
         )
           return this.#snapshots.get(provider)!;
         const detectedVersion = statusVersion(status);
-        const installChanged = detectedVersion !== prevVersion || executable !== prevExecutable;
+        const installChanged =
+          rebound || !!before.pendingSwitch || detectedVersion !== prevVersion || executable !== prevExecutable;
         // Same executable path + partial upgrade that is still older than the last confirmed upstream release:
         // keep the pending update prompt so an offline follow-up check does not hide a still-valid upgrade (R2-4).
         const keepStillPendingUpdate =
@@ -749,13 +1181,14 @@ export class ProviderRegistry {
           }
           const next = this.#update(provider, {
             status,
+            pendingSwitch: undefined,
             runtime,
             executable,
-            ...(clearUpdate ? { update: null } : {}),
+            ...(clearUpdate ? { update: null } : keepStillPendingUpdate ? { update: before.update } : {}),
             setup: adapter.setup ?? null,
             ...EMPTY_CATALOG,
           });
-          if (detectedVersion !== null) this.#maybeAutoCheckUpdate(provider, installChanged, options);
+          if (detectedVersion !== null && !life.blocked) this.#maybeAutoCheckUpdate(provider, installChanged, options);
           finishQuotaStage(next);
           return next;
         }
@@ -768,13 +1201,24 @@ export class ProviderRegistry {
           before.status.state === "ready" && before.status.account?.label !== status.account?.label;
         this.#update(provider, {
           status,
+          pendingSwitch: undefined,
           runtime,
           executable,
           setup: adapter.setup ?? null,
           ...(installChanged || accountChanged ? EMPTY_CATALOG : {}),
-          ...(installChanged && !keepStillPendingUpdate ? { update: null } : {}),
+          ...(installChanged
+            ? { update: keepStillPendingUpdate ? before.update : null }
+            : lastFailure && before.update?.error === lastFailure
+              ? { update: null }
+              : {}),
         });
+        life.endVerification();
         this.#maybeAutoCheckUpdate(provider, installChanged, options);
+
+        if (this.#startupDetecting.delete(provider)) {
+          ownsProbeSlot = await this.#acquireProbeSlot(provider);
+        }
+        if (!stillCurrent()) return this.#snapshots.get(provider)!;
 
         const discoverTask = adapter.discover().then(
           (value) => {
@@ -818,11 +1262,15 @@ export class ProviderRegistry {
         await Promise.allSettled([discoverTask, quotaTask]);
         return this.#snapshots.get(provider)!;
       } finally {
+        this.#startupDetecting.delete(provider);
+        if (ownsProbeSlot) this.#releaseProbeSlot();
+        life.endVerification();
         finishQuotaStage(this.#snapshots.get(provider)!);
       }
     })().finally(() => {
       this.#reloadingPath.delete(provider);
       if (this.#inFlight.get(provider) === run) this.#inFlight.delete(provider);
+      this.#lifecycle(provider).flush();
     });
     this.#inFlight.set(provider, run);
     run.catch((error: unknown) => this.#log(`refreshing ${provider} failed`, error));
@@ -843,10 +1291,10 @@ export class ProviderRegistry {
     if (!adapter || !snapshot || !this.#updater || this.isUpdating(provider)) return snapshot;
     if (this.#stopped || this.#disabled.has(provider)) return snapshot;
     const probeLocal = options.probeLocal !== false;
-    const baselineVersion = statusVersion(snapshot.status);
+    const baselineVersion = installedVersion(snapshot);
     // Only classified transient failures may re-run detection. Periodic version
     // checks must not bypass recovery backoff or retry permanent account errors.
-    if (!baselineVersion) return snapshot;
+    if (!baselineVersion || (this.#lifecycle(provider).blocked && !probeLocal)) return snapshot;
     const baselineExec = snapshot.executable ?? statusExecutable(snapshot.status, adapter);
     try {
       return await this.#runUpdateCheck(provider, {
@@ -917,7 +1365,37 @@ export class ProviderRegistry {
       let checkedExec = params.baselineExec;
       let effectiveUpdateEpoch = params.updateEpoch;
 
-      if (params.probeLocal && adapter?.probeVersion) {
+      if (params.probeLocal && adapter?.runtime && this.#resolver) {
+        const life = this.#lifecycle(provider);
+        this.#invalidateShellPath?.();
+        const observation = await this.#resolver.observe(
+          provider,
+          this.#preferences[provider] ?? DEFAULT_RUNTIME_PREFERENCE,
+        );
+        if (
+          this.#stopped ||
+          this.isDisabled(provider) ||
+          this.isUpdating(provider) ||
+          params.updateEpoch !== this.#updateEpoch(provider)
+        )
+          return this.snapshot(provider);
+        if (life.changed(observation) || life.pending || life.blocked) {
+          // A concurrent full detection owns its result. Never apply an older observation on top.
+          const refreshed = await this.#refresh(provider, { observation, skipAutoUpdateCheck: true }, true);
+          if (this.#stopped || this.isDisabled(provider) || this.isUpdating(provider) || life.blocked)
+            return this.snapshot(provider);
+          checkedVersion = installedVersion(refreshed);
+          checkedExec = observation.launch?.displayPath ?? null;
+          if (!checkedVersion || checkedVersion !== observation.version) return refreshed;
+          effectiveUpdateEpoch = this.#updateEpoch(provider);
+        } else {
+          const local = this.snapshot(provider);
+          if (local?.runtime && local.status.state !== "checking") {
+            const runtime = this.#bindUpdate(adapter, local.runtime, observation.version);
+            if (!isDeepStrictEqual(runtime, local.runtime)) this.#update(provider, { runtime });
+          }
+        }
+      } else if (params.probeLocal && adapter?.probeVersion) {
         const probe = await adapter.probeVersion();
         if (
           this.#stopped ||
@@ -1008,7 +1486,7 @@ export class ProviderRegistry {
       }
 
       const current = this.#snapshots.get(provider);
-      const currentVersion = current ? statusVersion(current.status) : null;
+      const currentVersion = current ? installedVersion(current) : null;
       const currentExec = current ? (current.executable ?? statusExecutable(current.status, adapter)) : null;
       if (
         !this.#stopped &&
@@ -1046,7 +1524,7 @@ export class ProviderRegistry {
       snapshot.runtime?.externalUpdate &&
       confirmed?.hasUpdate &&
       !confirmed.error &&
-      isNewerVersion(statusVersion(snapshot.status), confirmed.latestVersion)
+      isNewerVersion(installedVersion(snapshot), confirmed.latestVersion)
     ) {
       return this.#update(snapshot.provider, { update: { ...confirmed, recheckError: update.error } });
     }
@@ -1067,8 +1545,9 @@ export class ProviderRegistry {
         if (this.#disabled.has(id) || this.isUpdating(id)) return;
         const refreshed = await this.refresh(id, { skipAutoUpdateCheck: true, reloadPath: true });
         if (this.#stopped || this.#disabled.has(id) || this.#updating.has(id) || !this.#updater) return;
+        if (this.#lifecycle(id).blocked || this.#probeFailures.has(id)) return;
         const updateEpoch = this.#updateEpoch(id);
-        const baselineVersion = statusVersion(refreshed.status);
+        const baselineVersion = installedVersion(refreshed);
         const baselineExec = refreshed.executable ?? statusExecutable(refreshed.status, this.#adapters.get(id));
         await this.#runUpdateCheck(id, {
           updateEpoch,
@@ -1146,6 +1625,7 @@ export class ProviderRegistry {
           "当前有 " + count + " 个使用 " + name + " 的会话正在运行，请先停止后再更新",
           { name, count },
         );
+      this.assertRuntimeIdle(provider);
     };
     authorize();
     const progress = (value: RuntimeProgress | null) => {
@@ -1166,6 +1646,7 @@ export class ProviderRegistry {
       authorize();
       await guard.closeIdleSessions();
       authorize();
+      this.assertRuntimeIdle(provider, true);
       await adapter.close();
       this.#leases.get(provider)?.();
       this.#leases.delete(provider);
@@ -1175,6 +1656,14 @@ export class ProviderRegistry {
     const timer = setTimeout(() => abort.abort("timeout"), this.#setupTimeoutMs);
     const pending = Promise.resolve().then(async () => {
       try {
+        // Refuse protected local services before staging a download. The transaction rechecks
+        // after staging because turns and native operations may start while it is in progress.
+        if (this.#hasBindings(provider)) {
+          authorize();
+          await guard.closeIdleSessions();
+          authorize();
+          this.assertRuntimeIdle(provider, true);
+        }
         if (action === "login") {
           await drain();
           const executable = before.executable;
@@ -1232,13 +1721,14 @@ export class ProviderRegistry {
         return result("success");
       } catch (error) {
         if (signal.aborted) return result(signal.reason === "timeout" ? "timeout" : "cancelled");
-        if (action === "login") return result("failed");
+        if (action === "login" && !(error instanceof StructuredHostError)) return result("failed");
         throw error;
       } finally {
         clearTimeout(timer);
         this.#operations.delete(provider);
         if (locked) this.#updating.delete(provider);
         this.#recovery.resume(provider);
+        this.#lifecycle(provider).flush();
         progress(null);
         if (
           locked &&
@@ -1282,10 +1772,13 @@ export class ProviderRegistry {
     if (!adapter) return Promise.resolve(undefined);
 
     const refreshQuotaPending = this.#refreshQuotaReady.get(provider);
-    if (refreshQuotaPending) return refreshQuotaPending;
+    if (refreshQuotaPending) {
+      if (options.reconnectIfNotReady) this.#leaveProbeQueue(provider);
+      return refreshQuotaPending;
+    }
 
     const current = this.#snapshots.get(provider);
-    if (current?.status.state !== "ready") {
+    if (current?.status.state !== "ready" || this.#lifecycle(provider).blocked) {
       if (!options.reconnectIfNotReady) return Promise.resolve(current);
       void this.refresh(provider, { reloadPath: true });
       return this.#refreshQuotaReady.get(provider) ?? Promise.resolve(this.#snapshots.get(provider));
@@ -1293,7 +1786,10 @@ export class ProviderRegistry {
 
     const epoch = this.#epoch(provider);
     const running = this.#quotaInFlight.get(provider);
-    if (running && running.epoch === epoch) return running.promise;
+    if (running && running.epoch === epoch) {
+      if (options.reconnectIfNotReady) this.#leaveProbeQueue(provider);
+      return running.promise;
+    }
 
     let resolveEntry!: (snapshot: ProviderSnapshot | undefined) => void;
     const promise = new Promise<ProviderSnapshot | undefined>((resolve) => {
@@ -1304,10 +1800,17 @@ export class ProviderRegistry {
 
     void (async () => {
       let quota: Quota;
+      const ownsProbeSlot =
+        adapter.staggerBackgroundProbes && !options.reconnectIfNotReady && (await this.#acquireProbeSlot(provider));
       try {
+        // A disable, stop or full refresh may have detached the poll while it was queued.
+        if (this.#quotaInFlight.get(provider) !== entry) return;
+        // Maintenance is superseded by a full refresh. A stalled quota read must not own the runtime.
         quota = await adapter.readQuota();
       } catch (error) {
         quota = { state: "unavailable", message: message(error), updatedAt: this.#now() };
+      } finally {
+        if (ownsProbeSlot) this.#releaseProbeSlot();
       }
       // If `#supersedeQuotaInFlight` already detached this entry, the superseder owns resolving `entry.promise`
       // (immediately on disable/update/stop, or once the replacing full refresh's quota stage settles).
@@ -1323,7 +1826,13 @@ export class ProviderRegistry {
   }
 
   #setQuota(provider: ProviderId, quota: Quota): ProviderSnapshot | undefined {
-    if (!this.#snapshots.has(provider) || this.#disabled.has(provider) || this.#updating.has(provider)) {
+    if (
+      this.snapshot(provider)?.status.state !== "ready" ||
+      this.#lifecycle(provider).blocked ||
+      this.#lifecycle(provider).verification ||
+      this.isDisabled(provider) ||
+      this.isUpdating(provider)
+    ) {
       return undefined;
     }
     return this.#update(provider, { quota });
@@ -1331,7 +1840,14 @@ export class ProviderRegistry {
 
   #setCommands(provider: ProviderId, commands: NativeCommand[]): ProviderSnapshot | undefined {
     const current = this.#snapshots.get(provider);
-    if (!current || current.status.state !== "ready" || this.#disabled.has(provider) || this.#updating.has(provider)) {
+    if (
+      !current ||
+      current.status.state !== "ready" ||
+      this.#lifecycle(provider).blocked ||
+      this.#lifecycle(provider).verification ||
+      this.isDisabled(provider) ||
+      this.isUpdating(provider)
+    ) {
       return undefined;
     }
     this.#commandEpochs.set(provider, (this.#commandEpochs.get(provider) ?? 0) + 1);

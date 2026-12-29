@@ -52,3 +52,4 @@ export {
 } from "./ui/types.ts";
 export * from "./uiFlowchartLayout.ts";
 export * from "./wrap.ts";
+export { compareSemver, isNewerVersion } from "./semver.ts";

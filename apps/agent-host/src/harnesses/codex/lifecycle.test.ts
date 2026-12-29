@@ -16,6 +16,9 @@ interface FakeCodexConfig {
   weeklyReset?: number;
   outcome?: string;
   exitDelayMs?: number;
+  account?: Record<string, unknown> | null;
+  oauthCompleteDelayMs?: number;
+  oauthSuccess?: boolean;
 }
 
 interface RecordedEvent {
@@ -50,6 +53,7 @@ const configFile = ${JSON.stringify(configFile)};
 const eventsFile = ${JSON.stringify(eventsFile)};
 
 if (process.argv[2] === "--version") {
+  fs.appendFileSync(eventsFile, JSON.stringify({ pid: process.pid, at: Date.now(), type: "rpc", method: "--version" }) + "\\n");
   console.log("codex-cli 0.177.1");
   process.exit(0);
 }
@@ -99,7 +103,9 @@ rl.on("line", (line) => {
     case "initialize":
       return reply({ userAgent: "fake-codex" });
     case "account/read":
-      return reply({ account: { type: "chatgpt", email: "dev@example.com", planType: "pro" } });
+      return reply({
+        account: cfg.account !== undefined ? cfg.account : { type: "chatgpt", email: "dev@example.com", planType: "pro" },
+      });
     case "skills/list":
       return reply({ data: [] });
     case "model/list":
@@ -203,6 +209,29 @@ rl.on("line", (line) => {
       return reply({ thread: { id: "thread-" + process.pid + "-" + (++threadSeq) } });
     case "thread/unsubscribe":
       return reply({});
+    case "mcpServer/oauth/login": {
+      const name = String(msg.params?.name ?? "");
+      const loginId = "login-" + name;
+      reply({ authorizationUrl: "https://auth.example/" + name, loginId });
+      const delay = cfg.oauthCompleteDelayMs ?? 0;
+      if (delay > 0) {
+        setTimeout(() => {
+          send({
+            method: "mcpServer/oauthLogin/completed",
+            params: {
+              name,
+              loginId,
+              threadId: msg.params?.threadId,
+              success: cfg.oauthSuccess !== false,
+              ...(cfg.oauthSuccess === false ? { error: "cancelled" } : {}),
+            },
+          });
+        }, delay);
+      }
+      return;
+    }
+    case "mcpServerStatus/list":
+      return reply({ data: [] });
     default:
       return reply({});
   }
@@ -245,7 +274,7 @@ rl.on("close", () => beginExit("eof"));
 
   const setConfig = (next: FakeCodexConfig) => writeFileSync(configFile, JSON.stringify(next));
 
-  return { adapter, processes, logs, readEvents, setConfig };
+  return { adapter, processes, logs, readEvents, setConfig, binPath };
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000, intervalMs = 15): Promise<void> {
@@ -507,4 +536,248 @@ test("manual reset rechecks card and eligibility, authorizes just before consume
   }
   setConfig({ ...cfg, outcome: "unexpected" });
   await assert.rejects(redeem(), /unexpected|Invalid option/);
+});
+
+describe("CodexAdapter detect() beforeCommit, probedVersion, and candidate server", () => {
+  test("reuses probedVersion, preserves live cache when beforeCommit returns false, and closes/adopts candidate server cleanly", async () => {
+    const { adapter, processes, readEvents, setConfig, binPath } = setupFakeCodex({}, { idleServerMs: 0 });
+    const launch = {
+      source: "custom" as const,
+      command: binPath,
+      argsPrefix: [] as const,
+      displayPath: binPath,
+      managedVersion: null,
+    };
+
+    // First detect with probedVersion opens candidate server, skips --version, and rejects commit -> closes candidate server cleanly.
+    const seen: Array<{ state: string; accountKey: string | null }> = [];
+    const rejectedFirst = await adapter.detect({
+      launch,
+      probedVersion: "0.177.1",
+      beforeCommit: async (observed, accountKey) => {
+        seen.push({ state: observed.state, accountKey });
+        return false;
+      },
+    });
+    assert.equal(rejectedFirst.state, "ready");
+    assert.deepEqual(seen.at(-1), { state: "ready", accountKey: "chatgpt:email:dev@example.com" });
+    assert.equal(adapter.executable(), null);
+    assert.equal(processes.runningCount, 0, "rejected candidate server must be closed");
+    assert.equal(
+      readEvents().some((e) => e.method === "--version"),
+      false,
+      "probedVersion must skip codex --version",
+    );
+
+    // Accepted detect adopts the candidate server (discover reuses it without spawning a second server).
+    const accepted = await adapter.detect({
+      launch,
+      probedVersion: "0.177.1",
+      beforeCommit: async (observed, accountKey) => {
+        seen.push({ state: observed.state, accountKey });
+        return true;
+      },
+    });
+    assert.equal(accepted.state, "ready");
+    assert.equal(adapter.executable(), binPath);
+    assert.equal(processes.runningCount, 1);
+    const startsBeforeDiscover = readEvents().filter((e) => e.type === "start").length;
+    await adapter.discover();
+    assert.equal(readEvents().filter((e) => e.type === "start").length, startsBeforeDiscover);
+    const selection = {
+      provider: "codex" as const,
+      model: "gpt-6.2-sol",
+      effort: null,
+      speed: "priority",
+      ultracode: false,
+    };
+    assert.equal(adapter.resolveSelection(selection).effort, "high");
+
+    // Same-install re-detect where account changed, signed out, or launch is null: returning false preserves cached catalog & live server.
+    setConfig({ account: { type: "chatgpt", email: "other@example.com", planType: "pro" } });
+    const deferredAccount = await adapter.detect({
+      launch,
+      probedVersion: "0.177.1",
+      beforeCommit: async (observed, accountKey) => {
+        seen.push({ state: observed.state, accountKey });
+        return false;
+      },
+    });
+    assert.equal(deferredAccount.state, "ready");
+    assert.deepEqual(seen.at(-1), { state: "ready", accountKey: "chatgpt:email:other@example.com" });
+    assert.equal(adapter.resolveSelection(selection).effort, "high", "rejected beforeCommit must keep cached catalog");
+    assert.equal(processes.runningCount, 1);
+
+    setConfig({ account: null });
+    const deferredSignedOut = await adapter.detect({
+      launch,
+      probedVersion: "0.177.1",
+      beforeCommit: async (observed, accountKey) => {
+        seen.push({ state: observed.state, accountKey });
+        return false;
+      },
+    });
+    assert.equal(deferredSignedOut.state, "not_logged_in");
+    assert.deepEqual(seen.at(-1), { state: "not_logged_in", accountKey: null });
+    assert.equal(adapter.resolveSelection(selection).effort, "high");
+
+    const deferredMissing = await adapter.detect({
+      launch: null,
+      beforeCommit: async (observed, accountKey) => {
+        seen.push({ state: observed.state, accountKey });
+        return false;
+      },
+    });
+    assert.equal(deferredMissing.state, "not_installed");
+    assert.equal(adapter.executable(), binPath);
+    assert.equal(adapter.resolveSelection(selection).effort, "high");
+
+    // API key without email/id yields null accountKey; closing adapter inside beforeCommit leaves no running server and commits new binding.
+    setConfig({ account: { type: "apiKey" } });
+    const committed = await adapter.detect({
+      launch,
+      probedVersion: "0.177.1",
+      beforeCommit: async (observed, accountKey) => {
+        seen.push({ state: observed.state, accountKey });
+        await adapter.close();
+        return true;
+      },
+    });
+    assert.equal(committed.state, "ready");
+    assert.deepEqual(seen.at(-1), { state: "ready", accountKey: null });
+    assert.equal(processes.runningCount, 0);
+    assert.equal(adapter.executable(), binPath);
+    assert.equal(adapter.resolveSelection(selection).effort, null, "committed detect invalidates stale catalog");
+  });
+
+  test("isCurrentInstallation prevents starting unverified candidate server and aborts adoption when file changes mid-detect", async () => {
+    const { adapter, processes, readEvents, binPath } = setupFakeCodex({}, { idleServerMs: 0 });
+    const launch = {
+      source: "custom" as const,
+      command: binPath,
+      argsPrefix: [] as const,
+      displayPath: binPath,
+      managedVersion: null,
+    };
+
+    // Case 1: installation changed before candidate server starts -> never spawns app-server.
+    const preStartRejected = await adapter.detect({
+      launch,
+      probedVersion: "0.177.1",
+      isCurrentInstallation: () => false,
+      beforeCommit: async () => true,
+    });
+    assert.equal(preStartRejected.state, "error");
+    assert.equal(readEvents().filter((e) => e.type === "start").length, 0, "must not spawn unverified candidate");
+    assert.equal(processes.runningCount, 0);
+    assert.equal(adapter.executable(), null);
+
+    // Case 2: current before candidate start, flips false during beforeCommit -> closes candidate and keeps old binding.
+    let current = true;
+    const midDetectRejected = await adapter.detect({
+      launch,
+      probedVersion: "0.177.1",
+      isCurrentInstallation: () => current,
+      beforeCommit: async () => {
+        current = false;
+        return true;
+      },
+    });
+    assert.equal(midDetectRejected.state, "ready");
+    assert.equal(readEvents().filter((e) => e.type === "start").length, 1);
+    assert.equal(processes.runningCount, 0, "rejected candidate server must be closed");
+    assert.equal(adapter.executable(), null);
+
+    // Case 3: live server + cached catalog; beforeCommit allows but isCurrentInstallation returns false -> preserves live catalog.
+    current = true;
+    assert.equal(
+      (await adapter.detect({ launch, probedVersion: "0.177.1", isCurrentInstallation: () => true })).state,
+      "ready",
+    );
+    await adapter.discover();
+    const selection = {
+      provider: "codex" as const,
+      model: "gpt-6.2-sol",
+      effort: null,
+      speed: "priority",
+      ultracode: false,
+    };
+    assert.equal(adapter.resolveSelection(selection).effort, "high");
+    const liveRejected = await adapter.detect({
+      launch,
+      probedVersion: "0.177.1",
+      beforeCommit: async () => {
+        current = false;
+        return true;
+      },
+      isCurrentInstallation: () => current,
+    });
+    assert.equal(liveRejected.state, "ready");
+    assert.equal(adapter.resolveSelection(selection).effort, "high", "stale installation must preserve live catalog");
+    assert.equal(processes.runningCount, 1);
+  });
+});
+
+describe("CodexSession.busy during MCP OAuth login lifecycle (M5)", () => {
+  test("stays busy while awaiting browser callback and releases on completion, cancellation/failure, or close", async () => {
+    const { adapter, setConfig } = setupFakeCodex(
+      { oauthCompleteDelayMs: 50, oauthSuccess: true },
+      { idleServerMs: 0 },
+    );
+    assert.equal((await adapter.detect()).state, "ready");
+    await adapter.discover();
+
+    const busyOnCompleted: Array<{ server: string; success: boolean; busy: boolean; mcpLoginPending: boolean }> = [];
+    let sessionRef: Awaited<ReturnType<typeof adapter.openSession>> | null = null;
+    const session = await adapter.openSession({
+      threadId: "suco-mcp-busy",
+      cwd: "/tmp",
+      resume: null,
+      selection: { provider: "codex", model: "gpt-6.2-sol", effort: "high", speed: null, ultracode: false },
+      permissionMode: "auto",
+      suco: null,
+      onEvent: (event) => {
+        if (event.type === "mcp.loginCompleted") {
+          busyOnCompleted.push({
+            server: event.server,
+            success: event.success,
+            busy: Boolean(sessionRef?.busy),
+            mcpLoginPending: Boolean(sessionRef?.mcpLoginPending),
+          });
+        }
+      },
+    });
+    sessionRef = session;
+    assert.equal(session.busy, false);
+    assert.equal(session.mcpLoginPending, false);
+
+    // 1. Successful browser OAuth keeps session.mcpLoginPending and session.busy true until mcpServer/oauthLogin/completed fires.
+    const start = await session.mcpLogin("linear");
+    assert.equal(start.authorizationUrl, "https://auth.example/linear");
+    assert.equal(session.mcpLoginPending, true);
+    assert.equal(session.busy, true);
+    await waitFor(() => busyOnCompleted.length === 1);
+    assert.deepEqual(busyOnCompleted[0], { server: "linear", success: true, busy: false, mcpLoginPending: false });
+    assert.equal(session.mcpLoginPending, false);
+    assert.equal(session.busy, false);
+
+    // 2. Cancelled / failed OAuth also releases session.mcpLoginPending and session.busy before emitting mcp.loginCompleted.
+    setConfig({ oauthCompleteDelayMs: 40, oauthSuccess: false });
+    await session.mcpLogin("github");
+    assert.equal(session.mcpLoginPending, true);
+    assert.equal(session.busy, true);
+    await waitFor(() => busyOnCompleted.length === 2);
+    assert.deepEqual(busyOnCompleted[1], { server: "github", success: false, busy: false, mcpLoginPending: false });
+    assert.equal(session.mcpLoginPending, false);
+    assert.equal(session.busy, false);
+
+    // 3. Closing a session while login is pending clears session.mcpLoginPending and session.busy immediately.
+    setConfig({ oauthCompleteDelayMs: 0 });
+    await session.mcpLogin("notion");
+    assert.equal(session.mcpLoginPending, true);
+    assert.equal(session.busy, true);
+    await session.close();
+    assert.equal(session.mcpLoginPending, false);
+    assert.equal(session.busy, false);
+  });
 });

@@ -527,7 +527,11 @@ test("images: an MCP tool's result images and the file view_image looked at go w
     category: "image",
   });
   assert.equal(made.status, "completed");
-  assert.deepEqual(made.images, [{ kind: "file", path: "/tmp/cat.png", base64: "iVBO" }], "where Codex saved it first");
+  assert.deepEqual(
+    made.images,
+    [{ kind: "file", path: "/tmp/cat.png", base64: "iVBO", role: "deliverable" }],
+    "where Codex saved it first",
+  );
   const inline = completed({
     type: "imageGeneration",
     id: "g2",
@@ -537,7 +541,20 @@ test("images: an MCP tool's result images and the file view_image looked at go w
     generationId: null,
     result: "iVBO",
   });
-  assert.deepEqual(inline?.type === "tool.completed" && inline.images, [{ kind: "bytes", base64: "iVBO" }]);
+  assert.deepEqual(inline?.type === "tool.completed" && inline.images, [
+    { kind: "bytes", base64: "iVBO", role: "deliverable" },
+  ]);
+  const partial = completed({
+    type: "imageGeneration",
+    id: "g2-partial",
+    status: "incomplete",
+    revisedPrompt: null,
+    failure: null,
+    generationId: null,
+    result: "iVBO",
+  });
+  assert.ok(partial?.type === "tool.completed" && partial.status === "interrupted");
+  assert.deepEqual(partial.images, [{ kind: "bytes", base64: "iVBO", role: "capture" }]);
   const failed = completed({
     type: "imageGeneration",
     id: "g3",
@@ -1279,7 +1296,7 @@ test("CODEX_TOOL_CODECS contract: every registered Codex tool variant covers ite
       },
       expectedToolKind: "other",
       assertCompleted(event) {
-        assert.deepEqual(event.images, [{ kind: "bytes", base64: "iVBO" }]);
+        assert.deepEqual(event.images, [{ kind: "bytes", base64: "iVBO", role: "deliverable" }]);
       },
       abnormal: [
         {

@@ -1,11 +1,13 @@
+import { StructuredHostError } from "../errors.ts";
 import { selfUpdate } from "../runtimes/cliUpdate.ts";
 import { codexUpdate } from "./codex/update.ts";
-import { cleanAntigravityEnv } from "./antigravity/acpClient.ts";
+import { cleanAntigravityUpdateEnv } from "./antigravity/acpClient.ts";
 import { antigravityCommand } from "./antigravity/commands.ts";
 import type { ProcessSupervisor } from "../processes/supervisor.ts";
 import type { ProviderRuntimeSpec } from "../runtimes/contract.ts";
 import { ArchiveManifestDriver, NpmPackageDriver } from "../runtimes/drivers.ts";
 import { probeAntigravityVersion, type AntigravityCliContext } from "./antigravity/cli.ts";
+import { grokEnv, probeGrokVersion } from "./grok/cli.ts";
 import { MINIMUM_VERSIONS, readVersionOutput } from "./versions.ts";
 
 const { platform, arch } = process;
@@ -13,13 +15,15 @@ const supported = (platform === "darwin" || platform === "linux") && (arch === "
 const target =
   (arch === "arm64" ? "aarch64" : "x86_64") + (platform === "darwin" ? "-apple-darwin" : "-unknown-linux-musl");
 
-function versionProbe(processes: ProcessSupervisor): ProviderRuntimeSpec["probeVersion"] {
+function versionProbe(processes: ProcessSupervisor, path?: () => Promise<string>): ProviderRuntimeSpec["probeVersion"] {
   return async (launch, signal) => {
+    signal.throwIfAborted();
+    const shellPath = path ? await path() : undefined;
     signal.throwIfAborted();
     const result = await processes.run({
       command: launch.command,
       args: [...launch.argsPrefix, "--version"],
-      env: { ...process.env, ...launch.env },
+      env: { ...process.env, ...(shellPath !== undefined ? { PATH: shellPath } : {}), ...launch.env },
       label: "CLI --version",
       signal,
       timeoutMs: 15000,
@@ -31,13 +35,13 @@ function versionProbe(processes: ProcessSupervisor): ProviderRuntimeSpec["probeV
   };
 }
 
-export function codexRuntime(processes: ProcessSupervisor): ProviderRuntimeSpec {
+export function codexRuntime(processes: ProcessSupervisor, path?: () => Promise<string>): ProviderRuntimeSpec {
   return {
     provider: "codex",
     minimumVersion: MINIMUM_VERSIONS.codex,
     systemBinaryNames: ["codex"],
     resolveExternalUpdate: (file, resolved) => codexUpdate(processes, file, resolved),
-    probeVersion: versionProbe(processes),
+    probeVersion: versionProbe(processes, path),
     distribution: supported
       ? new NpmPackageDriver(
           "@openai/codex",
@@ -63,9 +67,14 @@ export function antigravityRuntime(ctx: AntigravityCliContext): ProviderRuntimeS
       archiveName +
       "\\.tar\\.gz$",
   );
-  const probe = async (path?: string) => {
-    const result = await probeAntigravityVersion(ctx, path);
-    if (result.state === "error") throw new Error(result.message);
+  const probe = async (path?: string, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    const result = await probeAntigravityVersion(ctx, path, signal);
+    signal?.throwIfAborted();
+    if (result.state === "error") {
+      if (result.reason) throw new StructuredHostError(result.reason, result.message);
+      throw new Error(result.message);
+    }
     return result.state === "ok" ? result : null;
   };
   return {
@@ -75,7 +84,7 @@ export function antigravityRuntime(ctx: AntigravityCliContext): ProviderRuntimeS
     customNames: ["agy", "antigravity"],
     resolveExternalUpdate(file, resolved) {
       const manualCommand = antigravityCommand(file, "update", resolved);
-      return manualCommand ? { manualCommand, ...selfUpdate(ctx.processes, file, cleanAntigravityEnv) } : {};
+      return manualCommand ? { manualCommand, ...selfUpdate(ctx.processes, file, cleanAntigravityUpdateEnv) } : {};
     },
     distribution: supported
       ? new ArchiveManifestDriver(
@@ -85,10 +94,35 @@ export function antigravityRuntime(ctx: AntigravityCliContext): ProviderRuntimeS
         )
       : null,
     resolveSystem: async () => (await probe())?.executable ?? null,
-    probeVersion: async (launch) => {
-      const result = await probe(launch.command);
+    probeSystem: (signal) => probe(undefined, signal),
+    probeVersion: async (launch, signal) => {
+      const result = await probe(launch.command, signal);
       if (!result) throw new Error("Missing staged CLI");
       return result.version;
+    },
+  };
+}
+
+export function grokRuntime(processes: ProcessSupervisor, path?: () => Promise<string>): ProviderRuntimeSpec {
+  return {
+    provider: "grok",
+    minimumVersion: MINIMUM_VERSIONS.grok,
+    systemBinaryNames: ["grok"],
+    distribution: null,
+    probeVersion: async (launch, signal) => {
+      signal.throwIfAborted();
+      const shellPath = path ? await path() : (process.env.PATH ?? "");
+      signal.throwIfAborted();
+      const probe = await probeGrokVersion(
+        processes,
+        { ...grokEnv(shellPath), ...launch.env },
+        launch.command,
+        signal,
+        launch.argsPrefix,
+      );
+      signal.throwIfAborted();
+      if (probe.state !== "ok") throw new Error(probe.state === "error" ? probe.message : "Missing Grok CLI");
+      return probe.version;
     },
   };
 }

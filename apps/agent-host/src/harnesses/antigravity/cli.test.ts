@@ -5,7 +5,7 @@ import { test, type TestContext } from "node:test";
 import { ProcessSupervisor } from "../../processes/supervisor.ts";
 import { openDatabase } from "../../storage/db.ts";
 import { makeTempDir } from "../../temp.ts";
-import { detectAntigravity, probeAntigravityVersion } from "./cli.ts";
+import { detectAntigravity, discoverAntigravity, probeAntigravityVersion, readAntigravityQuota } from "./cli.ts";
 
 const calls = (file: string) =>
   readFileSync(file + ".calls", "utf8")
@@ -65,7 +65,11 @@ test("detect and version probe agree on the first compatible agy, regardless of 
   const signedOut = install("signed out", "1.5.30", "Not signed in.");
   const signedIn = install("signed in", "1.5.32");
 
-  assert.deepEqual(await probeAntigravityVersion(ctx), { state: "ok", version: "1.5.30", executable: signedOut });
+  const probe = await probeAntigravityVersion(ctx);
+  assert.equal(probe.state, "ok");
+  assert.equal(probe.executable, signedOut);
+  assert.equal(probe.version, "1.5.30");
+  assert.ok(probe.fileIdentity);
   const result = await detectAntigravity(ctx);
   assert.equal(result.status.state, "not_logged_in");
   assert.equal(result.executable, signedOut);
@@ -163,4 +167,145 @@ test("only transport failures in agy login --status are transient, with private 
   await check(false, nonExecutable);
   await check(false, candidate("missing"));
   for (failAt of ["acp --help", "--version"]) await check(false);
+});
+
+test("regular agy CLI calls inject AGY_CLI_DISABLE_AUTO_UPDATE=true, reuse probedVersion, and compute reliable accountKey", async (t) => {
+  const { ctx, candidate } = fixture(t);
+  const bin = candidate("env-check");
+  const envLog = bin + ".env";
+  writeFileSync(
+    bin,
+    `#!/bin/sh
+echo "$*|DISABLE=\${AGY_CLI_DISABLE_AUTO_UPDATE-__UNSET__}" >> "${envLog}"
+case "$*" in
+  --version) echo "1.6.5";;
+  "acp --help") echo "Usage: agy acp [flags]";;
+  "login --status") echo "Signed in as Alice@Example.Test (Google OAuth).";;
+  models) printf "gemini-4-hydrogen  Gemini Hydrogen\\n";;
+  "plugin list --json") echo "[]";;
+  "usage --json") echo '{"status":"SUCCESS","command":{"data":{"groups":[]}}}';;
+  *) exit 2;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  const detected = await detectAntigravity(ctx, bin, "1.6.5");
+  assert.equal(detected.status.state, "ready");
+  assert.equal(detected.accountKey, "email:alice@example.test");
+  await discoverAntigravity(ctx, bin);
+  await readAntigravityQuota(ctx, bin);
+  const logged = readFileSync(envLog, "utf8").trim().split("\n");
+  assert.ok(!logged.some((line) => line.startsWith("--version|") || line.startsWith("acp --help|")));
+  for (const cmd of ["login --status", "models", "plugin list --json", "usage --json"]) {
+    assert.ok(logged.includes(`${cmd}|DISABLE=true`), `missing ${cmd} with AGY_CLI_DISABLE_AUTO_UPDATE=true`);
+  }
+
+  // Non-email principal produces null accountKey while keeping ready status.
+  writeFileSync(
+    bin,
+    `#!/bin/sh
+case "$*" in
+  "login --status") echo "Signed in as local-user (Gemini API key).";;
+  *) exit 2;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  const noEmail = await detectAntigravity(ctx, bin, "1.6.5");
+  assert.equal(noEmail.status.state, "ready");
+  assert.equal(noEmail.accountKey, null);
+});
+
+test("a replacement during ACP verification cannot inherit the earlier --version", async (t) => {
+  const { ctx, candidate } = fixture(t);
+  const file = candidate("replaced");
+  writeFileSync(
+    file,
+    `#!/bin/sh
+case "$*" in
+  --version) echo "1.6.4";;
+  "acp --help") /bin/mv "$0.next" "$0"; echo "Usage: agy acp";;
+esac
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(file + ".next", "#!/bin/sh\necho 1.6.5\n", { mode: 0o755 });
+  const probe = await probeAntigravityVersion(ctx);
+  assert.equal(probe.state, "error");
+  assert.equal(probe.reason, "provider_install_changed");
+  assert.match(probe.message, /changed during version check/);
+});
+
+test("deleting or replacing agy during version or ACP verification reports provider_install_changed without falling back on PATH", async (t) => {
+  // 1. Deleted right after `acp --help` (with another valid agy later on PATH): must report provider_install_changed and never touch fallback.
+  {
+    const { ctx, candidate, install } = fixture(t);
+    const first = candidate("deleted-after-acp");
+    writeFileSync(
+      first,
+      `#!/bin/sh
+case "$*" in
+  --version) echo "1.6.5";;
+  "acp --help") /bin/rm -f "$0"; echo "Usage: agy acp";;
+esac
+`,
+      { mode: 0o755 },
+    );
+    const fallback = install("fallback", "1.6.4");
+    const probe = await probeAntigravityVersion(ctx);
+    assert.equal(probe.state, "error");
+    assert.equal(probe.reason, "provider_install_changed");
+    assert.throws(() => calls(fallback), { code: "ENOENT" }, "must not fall back to a later PATH candidate");
+  }
+
+  // 2. Deleted during `--version` (causing non-zero exit): must report provider_install_changed without falling back.
+  {
+    const { ctx, candidate, install } = fixture(t);
+    const first = candidate("deleted-during-version-fail");
+    writeFileSync(
+      first,
+      `#!/bin/sh
+/bin/rm -f "$0"
+exit 1
+`,
+      { mode: 0o755 },
+    );
+    const fallback = install("fallback", "1.6.4");
+    const probe = await probeAntigravityVersion(ctx);
+    assert.equal(probe.state, "error");
+    assert.equal(probe.reason, "provider_install_changed");
+    assert.throws(() => calls(fallback), { code: "ENOENT" });
+  }
+
+  // 3. Outdated binary replaced during `--version`: must report provider_install_changed instead of returning stale outdated or falling back.
+  {
+    const { ctx, candidate, install } = fixture(t);
+    const first = candidate("outdated-replaced");
+    writeFileSync(
+      first,
+      `#!/bin/sh
+/bin/mv "$0.next" "$0"
+echo "1.5.25"
+`,
+      { mode: 0o755 },
+    );
+    writeFileSync(first + ".next", "#!/bin/sh\necho 1.6.5\n", { mode: 0o755 });
+    const fallback = install("fallback", "1.6.4");
+    const probe = await probeAntigravityVersion(ctx);
+    assert.equal(probe.state, "error");
+    assert.equal(probe.reason, "provider_install_changed");
+    assert.throws(() => calls(fallback), { code: "ENOENT" });
+  }
+
+  // 4. Signal abort while file is unchanged or deleted never reports provider_install_changed.
+  {
+    const { ctx, candidate } = fixture(t);
+    const first = candidate("aborted");
+    writeFileSync(first, "#!/bin/sh\necho 1.6.5\n", { mode: 0o755 });
+    const controller = new AbortController();
+    controller.abort("cancelled");
+    const probe = await probeAntigravityVersion(ctx, first, controller.signal);
+    assert.equal(probe.state, "error");
+    assert.notEqual(probe.reason, "provider_install_changed");
+  }
 });

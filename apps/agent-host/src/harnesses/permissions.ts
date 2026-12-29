@@ -1,22 +1,7 @@
-import type { PermissionMode, Settings } from "@suco/protocol";
+import { atLeastAsStrict, type PermissionMode, type Settings } from "@suco/protocol";
 import type { PermissionOverrides } from "./codex/protocol.ts";
 
-// Native mappings also cover the internal and persisted read-only plan mode.
-
-/** When a mode cannot be applied, the closest stricter one (never emulate, fall back stricter). */
-export const STRICTER: Record<PermissionMode, PermissionMode | null> = {
-  full: "review",
-  review: "auto",
-  auto: "ask",
-  ask: "plan",
-  plan: null,
-};
-
-/** Is `applied` the requested mode or one of its stricter fallbacks? */
-export function atLeastAsStrict(applied: PermissionMode | null, requested: PermissionMode): boolean {
-  for (let mode: PermissionMode | null = requested; mode; mode = STRICTER[mode]) if (mode === applied) return true;
-  return false;
-}
+export { atLeastAsStrict } from "@suco/protocol";
 
 /**
  * The mode a delegated child gets: the one the agent asked for, else the requester's.

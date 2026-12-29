@@ -1,6 +1,6 @@
 import { requestTarget } from "@suco/protocol";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -1533,6 +1533,144 @@ exit 0
     assert.match(status.message, /exit 1/);
   });
 
+  test("detect() reuses probedVersion, gates mutations behind beforeCommit (including non-ready), and injects AGY_CLI_DISABLE_AUTO_UPDATE for ACP", async () => {
+    const dir = makeTempDir("suco-agy-before-commit-");
+    dirs.push(dir);
+    const callsLog = join(dir, "calls.log");
+    const loginFile = join(dir, "login.txt");
+    writeFileSync(loginFile, "Signed in as alice@example.com (Google OAuth).");
+    const fakeBin = join(dir, "agy");
+    writeFileSync(
+      fakeBin,
+      `#!/bin/sh
+echo "$*|DISABLE=\${AGY_CLI_DISABLE_AUTO_UPDATE-__UNSET__}" >> "${callsLog}"
+case "$*" in
+  --version) echo "1.6.5";;
+  "acp --help") echo "Usage: agy acp [flags]";;
+  "login --status") /bin/cat "${loginFile}";;
+  models) printf "gemini-4-hydrogen-low  Gemini Hydrogen Low\\n";;
+  "plugin list --json") echo "[]";;
+  *) exit 2;;
+esac
+`,
+    );
+    chmodSync(fakeBin, 0o755);
+    const db = openDatabase(join(dir, "state.sqlite"));
+    const processes = new ProcessSupervisor(db, () => {});
+    const acpEnvs: NodeJS.ProcessEnv[] = [];
+    const fakeAcp = createFakeAcp();
+    const adapter = new AntigravityAdapter({
+      processes,
+      log: () => {},
+      path: async () => dir,
+      clientVersion: "0.2.0-test",
+      transportFactory: (opts) => {
+        acpEnvs.push(opts.env);
+        return fakeAcp.factory(opts);
+      },
+    });
+    cleanups.push(async () => {
+      await adapter.close();
+      db.close();
+    });
+
+    const launch = {
+      source: "custom" as const,
+      command: fakeBin,
+      argsPrefix: [] as const,
+      displayPath: fakeBin,
+      managedVersion: null,
+    };
+    const seen: Array<{ state: string; accountKey: string | null }> = [];
+    const first = await adapter.detect({
+      launch,
+      probedVersion: "1.6.5",
+      beforeCommit: async (observed, accountKey) => {
+        seen.push({ state: observed.state, accountKey });
+        return true;
+      },
+    });
+    assert.equal(first.state, "ready");
+    assert.deepEqual(seen.at(-1), { state: "ready", accountKey: "email:alice@example.com" });
+    await adapter.discover();
+    assert.ok(adapter.modelInfo("gemini-4-hydrogen"));
+
+    // Verify ACP process env receives AGY_CLI_DISABLE_AUTO_UPDATE=true.
+    const session = await adapter.openSession({
+      threadId: "t-env",
+      cwd: dir,
+      resume: null,
+      selection: HYDROGEN_LOW,
+      permissionMode: "auto",
+      suco: null,
+      onEvent: () => {},
+    });
+    assert.equal(acpEnvs[0]?.AGY_CLI_DISABLE_AUTO_UPDATE, "true");
+    await session.close();
+
+    // Returning false on non-ready or account change leaves previous binding, setup, and models intact.
+    writeFileSync(loginFile, "Not signed in.");
+    const signedOut = await adapter.detect({
+      launch,
+      probedVersion: "1.6.5",
+      beforeCommit: async (observed, accountKey) => {
+        seen.push({ state: observed.state, accountKey });
+        return false;
+      },
+    });
+    assert.equal(signedOut.state, "not_logged_in");
+    assert.deepEqual(seen.at(-1), { state: "not_logged_in", accountKey: null });
+    assert.equal(adapter.executable(), fakeBin);
+    assert.ok(adapter.modelInfo("gemini-4-hydrogen"));
+
+    const missing = await adapter.detect({
+      launch: null,
+      beforeCommit: async (observed, accountKey) => {
+        seen.push({ state: observed.state, accountKey });
+        return false;
+      },
+    });
+    assert.equal(missing.state, "not_installed");
+    assert.equal(adapter.executable(), fakeBin);
+    assert.ok(adapter.modelInfo("gemini-4-hydrogen"));
+
+    // Account switch where beforeCommit allows commit, then isCurrentInstallation flips false -> refuses adoption.
+    writeFileSync(loginFile, "Signed in as carol@example.com (Google OAuth).");
+    const staleInstall = await adapter.detect({
+      launch,
+      probedVersion: "1.6.5",
+      beforeCommit: async (observed, accountKey) => {
+        seen.push({ state: observed.state, accountKey });
+        return true;
+      },
+      isCurrentInstallation: () => false,
+    });
+    assert.equal(staleInstall.state, "ready");
+    assert.deepEqual(seen.at(-1), { state: "ready", accountKey: "email:carol@example.com" });
+    assert.equal(adapter.executable(), fakeBin);
+    assert.ok(adapter.modelInfo("gemini-4-hydrogen"), "stale installation must keep previous binding and catalog");
+
+    // Account switch where beforeCommit closes the adapter and allows commit.
+    writeFileSync(loginFile, "Signed in as bob@example.com (Google OAuth).");
+    const switched = await adapter.detect({
+      launch,
+      probedVersion: "1.6.5",
+      beforeCommit: async (observed, accountKey) => {
+        seen.push({ state: observed.state, accountKey });
+        await adapter.close();
+        return true;
+      },
+    });
+    assert.equal(switched.state, "ready");
+    assert.deepEqual(seen.at(-1), { state: "ready", accountKey: "email:bob@example.com" });
+    assert.equal(adapter.executable(), fakeBin);
+    assert.equal(adapter.modelInfo("gemini-4-hydrogen"), undefined);
+
+    const logged = readFileSync(callsLog, "utf8").trim().split("\n");
+    assert.ok(!logged.some((line) => line.startsWith("--version|") || line.startsWith("acp --help|")));
+    assert.ok(logged.every((line) => line.endsWith("|DISABLE=true")));
+  });
+
   test("forceStop returns restart when session/close fails and restart() recovers cleanly", async () => {
     const { adapter, fake } = createAdapter({
       onPrompt() {
@@ -2044,6 +2182,39 @@ describe("AntigravityAdapter.complete", () => {
     assert.deepEqual(fake.instances[0]!.permissionResults[0]?.result, {
       outcome: { outcome: "selected", optionId: "deny-id" },
     });
+  });
+
+  test("complete() rechecks authorizeNative after async setup and skips session/prompt while closing ephemeral session", async () => {
+    let releaseMode!: () => void;
+    let modeReached!: () => void;
+    const modeReady = new Promise<void>((resolve) => {
+      modeReached = resolve;
+    });
+    const { adapter, fake } = createAdapter({
+      onSetMode: (_params, ctx) => {
+        modeReached();
+        releaseMode = () => ctx.reply({});
+      },
+    });
+    let revoked = false;
+    const authorizeNative = () => {
+      if (revoked) throw new StructuredHostError("provider_rebind_required", "Account changed");
+    };
+    const pending = adapter.complete("Sensitive conversation excerpt", undefined, authorizeNative);
+    await modeReady;
+    revoked = true;
+    releaseMode();
+    await assert.rejects(
+      pending,
+      (error: unknown) => error instanceof StructuredHostError && error.reason === "provider_rebind_required",
+    );
+    const calls = fake.instances[0]!.calls;
+    assert.equal(
+      calls.some((c) => c.method === "session/prompt"),
+      false,
+      "revoked authorizeNative must prevent session/prompt",
+    );
+    assert.ok(calls.some((c) => c.method === "session/close" && c.params.sessionId === "sess-1"));
   });
 });
 

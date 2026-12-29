@@ -45,7 +45,7 @@ test("ProviderSnapshot and ModelSelection fill safe defaults for backward compat
     quota: null,
     capabilities: {
       steer: false,
-      planMode: true,
+      permissionModes: ["plan", "ask", "auto", "review", "full"],
       contextBreakdown: false,
       promptSuggestions: false,
       ultracode: false,
@@ -54,6 +54,12 @@ test("ProviderSnapshot and ModelSelection fill safe defaults for backward compat
   });
   assert.equal(snapshot.displayName, "");
   assert.equal(snapshot.setup, undefined);
+  assert.equal(snapshot.pendingSwitch, undefined);
+  const pending = { reason: "version", detectedVersion: "1.6.5" };
+  assert.deepEqual(ProviderSnapshot.parse({ ...snapshot, pendingSwitch: pending }).pendingSwitch, pending);
+  assert.equal(ProviderSnapshot.safeParse({ ...snapshot, pendingSwitch: { reason: "version" } }).success, false);
+  const rebind = ProviderSnapshot.parse({ ...snapshot, pendingSwitch: { reason: "account", accountKey: "private" } });
+  assert.deepEqual(rebind.pendingSwitch, { reason: "account" });
   assert.equal(snapshot.capabilities.directGoalClear, false);
   assert.equal(snapshot.capabilities.accent, "foreground");
   assert.equal(snapshot.capabilities.mcpStatus, true);
@@ -71,7 +77,7 @@ test("ProviderSnapshot and ModelSelection fill safe defaults for backward compat
     quota: null,
     capabilities: {
       steer: true,
-      planMode: true,
+      permissionModes: ["plan", "ask", "auto", "review", "full"],
       contextBreakdown: false,
       promptSuggestions: false,
       ultracode: false,
@@ -220,7 +226,7 @@ test("model mentions and settings accept open provider ids", () => {
     quota: null,
     capabilities: {
       steer: true,
-      planMode: true,
+      permissionModes: ["plan", "ask", "auto", "review", "full"],
       contextBreakdown: false,
       promptSuggestions: false,
       ultracode: false,
@@ -385,7 +391,7 @@ test("Host i18n structured protocol extensions are optional and backward compati
     quota: null,
     capabilities: {
       steer: true,
-      planMode: true,
+      permissionModes: ["plan", "ask", "auto", "review", "full"],
       contextBreakdown: false,
       promptSuggestions: false,
       ultracode: false,

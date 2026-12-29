@@ -37,7 +37,7 @@ test("local launch is independent of network versions and requires both UUIDs", 
   const bootstrap = { launchProtocolVersion: 1, secret: "a".repeat(64), dataDir: "/tmp/host" };
   assert.ok(HostBootstrap.safeParse(bootstrap).success);
   assert.ok(!HostBootstrap.safeParse({ ...bootstrap, launchProtocolVersion: 2 }).success);
-  assert.ok(parseHostReadyLine(JSON.stringify({ ...ready, minProtocolVersion: 51, maxProtocolVersion: 55 })));
+  assert.ok(parseHostReadyLine(JSON.stringify({ ...ready, minProtocolVersion: 51, maxProtocolVersion: 56 })));
   for (const bad of [
     { launchProtocolVersion: 2 },
     { hostInstanceId: "x" },
@@ -55,14 +55,16 @@ const range = (minProtocolVersion: number, maxProtocolVersion: number) => ({
 
 test("hello requires a valid range and selects the highest common version", () => {
   assert.equal(LAUNCH_PROTOCOL_VERSION, 1);
-  assert.deepEqual(SUPPORTED_PROTOCOLS, { minProtocolVersion: 54, maxProtocolVersion: 54 });
+  assert.deepEqual(SUPPORTED_PROTOCOLS, { minProtocolVersion: 56, maxProtocolVersion: 56 });
   assert.equal(negotiateProtocol(range(21, 24), range(22, 26)), 24);
   assert.equal(negotiateProtocol(range(22, 26), range(21, 24)), 24);
   assert.equal(negotiateProtocol(range(19, 52)), "client_too_old");
   assert.equal(negotiateProtocol(range(52, 52)), "client_too_old");
-  assert.equal(negotiateProtocol(range(50, 54)), 54);
-  assert.equal(negotiateProtocol(range(53, 53)), "client_too_old");
-  assert.equal(negotiateProtocol(range(55, 56)), "host_too_old");
+  assert.equal(negotiateProtocol(range(50, 55)), "client_too_old");
+  assert.equal(negotiateProtocol(range(55, 55)), "client_too_old");
+  assert.equal(negotiateProtocol(range(50, 56)), 56);
+  assert.equal(negotiateProtocol(range(56, 56)), 56);
+  assert.equal(negotiateProtocol(range(57, 58)), "host_too_old");
   assert.ok(!ClientMessage.safeParse({ type: "hello", protocolVersion: 22 }).success);
   assert.ok(!ClientMessage.safeParse({ type: "hello", ...range(24, 22) }).success);
 });
