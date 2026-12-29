@@ -10,7 +10,7 @@
   <a href="#development">Development</a>
 </p>
 
-**Suco** is an open-source, native macOS workspace for AI coding agents. Switch between Codex and Antigravity, ask for a second opinion, or delegate work in parallel, all in the same conversation.
+**Suco** is an open-source, native macOS workspace for AI coding agents. Switch among Codex, Antigravity, and Grok Build, ask for a second opinion, or delegate work in parallel, all in the same conversation.
 
 ![Suco workbench demo with a session list, a conversation about a search shortcut, and the resulting code changes](./assets/readme/workbench-en.png)
 
@@ -29,6 +29,24 @@ A reply can mix Markdown, Mermaid flowcharts and interactive OpenUI views. Ask f
 ## Native app, local storage
 
 Suco uses NSH and AppKit for its native interface. A local Node.js agent host runs the coding CLIs you’ve signed in to and stores session history in SQLite on your Mac. When you use an online model, its CLI sends requests to that provider.
+
+### Provider CLI updates
+
+Suco checks upstream releases for the provider update indicator in the sidebar. It disables self-updates for routine Antigravity and Grok commands it starts, leaving your terminal configuration alone. You can update supported installations in Settings. If the provider is busy, let its sessions and local services finish, then retry the update.
+
+When another tool replaces a CLI from the same source, Suco lets work continue where possible and checks the installation again once that provider is idle. If Suco detects a change of account or installation source, it pauses affected queued messages. Check the account and messages before resuming them. Suco can only act on changes it observes during a check.
+
+### Using Grok Build
+
+Install [Grok CLI](https://docs.grok.com/build/cli/headless-scripting) 2.0.25 or later and sign in with `grok login --oauth`. In Suco’s provider settings, use the system installation or select the local `grok` executable. Suco discovers the models available to your account over ACP and runs a separate CLI process for each active session.
+
+Grok Build supports Ask, Auto, Review, and Full Access. Ask, Auto, and Review use Grok's `default`, `acceptEdits`, and `auto` [permission policies](https://docs.grok.com/build/features/permissions), respectively. In Review, Grok assesses risk and may ask for your approval.
+
+Suco reads your plan usage and reset time through `grok usage --json`. You can also choose a Grok Build model for session titles. For automatic selection within Grok Build, Suco prefers Grok models. Other models may require additional credits and can be selected manually. Title generation sends a first-turn excerpt to a separate [headless run](https://docs.grok.com/build/cli/headless-scripting), which uses your plan and can appear in local CLI history. If the CLI reports hooks, MCP servers, plugins, or a project in the temporary directory, Suco skips that request and keeps the original title.
+
+Read-only Side Chats use Grok's Ask mode and read-only sandbox with MCP tools disabled. Suco never reuses a Side Chat's native session ID. Grok CLI still [saves session history locally](https://docs.grok.com/build/features/sessions), including any context sent from the main session.
+
+**Full Access lets the agent read and write files outside the project, run commands, and access the network.** Delegated tasks inherit the session's permissions by default. New environments and explicit environment resets default to Full Access. Upgrades preserve existing permissions.
 
 ## Development
 
