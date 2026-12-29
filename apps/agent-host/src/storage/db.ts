@@ -119,6 +119,11 @@ function firstNonEmptyTable(db: Database): string | null {
  * WAL + synchronous=NORMAL: every write is a transaction that survives the Host being SIGKILLed.
  */
 export function openDatabase(path: string, scratchRoot?: string): Database {
+  return openDatabaseWithInfo(path, scratchRoot).db;
+}
+
+/** Only the checked, pre-migration version distinguishes a new environment from an upgrade. */
+export function openDatabaseWithInfo(path: string, scratchRoot?: string): { db: Database; created: boolean } {
   let existedBefore = false;
   if (path !== ":memory:") {
     const info = lstatSync(path, { throwIfNoEntry: false });
@@ -176,7 +181,7 @@ export function openDatabase(path: string, scratchRoot?: string): Database {
     if (current === 0) {
       environmentId(db);
     }
-    return db;
+    return { db, created: current === 0 };
   } catch (error) {
     db.close();
     throw error;

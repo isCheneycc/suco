@@ -4,15 +4,15 @@ import type { ReadModel } from "../orchestration/readModel.ts";
 import type { ResourceCatalog } from "./model.ts";
 
 export type ArtifactAccessGrant =
-  | { mode: "owner"; canRevise: true; visibleHeadRevisionId: string }
+  | { mode: "owner"; canRevise: boolean; visibleHeadRevisionId: string }
   | { mode: "tree"; canRevise: false; visibleHeadRevisionId: string }
   | { mode: "pinned"; canRevise: false; visibleHeadRevisionId: string; allowedRevisionIds: ReadonlySet<string> };
 
 /**
  * Single source of truth for thread-level artifact read/revise authorization:
- * - `owner`: the thread created the artifact (all revisions accessible, may revise)
- * - `tree`: same conversation root tree or explicit `[suco-thread:<id>]` reference to the owner thread (all revisions readable)
- * - `pinned`: independent fork / promoted side chat holding explicit non-`turn_origin` pins (only pinned revisions readable)
+ * - `owner`: the thread created the artifact (all revisions accessible; may revise when `role === "deliverable"`)
+ * - `tree`: same conversation root tree or legacy full reference to the owner thread (all revisions readable)
+ * - `pinned`: readable pins such as delivered artifacts, independent forks and promoted side chats (only pinned revisions readable)
  * - `null`: unrelated thread — access denied
  */
 export function authorizeArtifactAccess(
@@ -22,7 +22,11 @@ export function authorizeArtifactAccess(
   artifact: Artifact,
 ): ArtifactAccessGrant | null {
   if (artifact.threadId === thread.id) {
-    return { mode: "owner", canRevise: true, visibleHeadRevisionId: artifact.headRevisionId };
+    return {
+      mode: "owner",
+      canRevise: artifact.role === "deliverable",
+      visibleHeadRevisionId: artifact.headRevisionId,
+    };
   }
   const owner = readModel.thread(artifact.threadId);
   if (owner && hasFullSessionAccess(readModel, thread, owner)) {

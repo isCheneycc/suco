@@ -221,7 +221,8 @@ export function project(db: Database, event: OrchestrationEvent): void {
         p.threadId,
         db
           .prepare(`SELECT r.value ref FROM turns t JOIN items i ON i.turn_id=t.id,
-        json_each(i.content,'$.resources') r WHERE t.thread_id=? AND t.ordinal=? AND i.kind='user_message'`)
+        json_each(i.content,'$.resources') r WHERE t.thread_id=? AND t.ordinal=? AND i.kind='user_message'
+          AND json_extract(i.content,'$.session.kind') IS NOT 'incoming'`)
           .all(p.threadId, p.fromTurnOrdinal),
         event.occurredAt,
       );
@@ -576,7 +577,7 @@ export function project(db: Database, event: OrchestrationEvent): void {
       return;
     case "queue.added": {
       const e = event.payload.entry;
-      releaseEditPins(db, e.threadId, e.resources);
+      if (e.session?.kind !== "incoming") releaseEditPins(db, e.threadId, e.resources);
       db.prepare(
         `INSERT INTO queue_entries
            (id, thread_id, text, resources, position, steering, preparing, prepare_id, paused_at, pause_reason, created_at, origin,
@@ -635,7 +636,8 @@ export function project(db: Database, event: OrchestrationEvent): void {
         db,
         event.payload.threadId,
         db
-          .prepare(`SELECT r.value ref FROM queue_entries q,json_each(q.resources) r WHERE q.id=? AND q.thread_id=?`)
+          .prepare(`SELECT r.value ref FROM queue_entries q,json_each(q.resources) r WHERE q.id=? AND q.thread_id=?
+            AND json_extract(q.session_context,'$.kind') IS NOT 'incoming'`)
           .all(event.payload.entryId, event.payload.threadId),
         event.occurredAt,
       );
@@ -1006,7 +1008,7 @@ function upsertItem(db: Database, item: Item): void {
     rawContent.kind === "assistant_message" && "openUiSearch" in rawContent
       ? (({ openUiSearch: _transient, ...persisted }) => persisted)(rawContent)
       : rawContent;
-  if (item.kind === "user_message") releaseEditPins(db, threadId, item.resources);
+  if (item.kind === "user_message" && item.session?.kind !== "incoming") releaseEditPins(db, threadId, item.resources);
   db.prepare(
     `INSERT INTO items (id, thread_id, turn_id, ordinal, kind, content, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)

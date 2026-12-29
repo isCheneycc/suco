@@ -44,6 +44,8 @@ export function queuePrepareHandler(
 
     if (!isStillCurrent()) return [];
     const thread = read.thread(payload.threadId)!;
+    const entry = read.queueEntry(payload.entryId);
+    if (!entry) return [];
 
     const resolveCmd = (outcome: "ready" | "check_failed"): Command[] => [
       {
@@ -64,7 +66,16 @@ export function queuePrepareHandler(
       return resolveCmd("check_failed");
     }
 
-    if (providers.isDisabled(payload.targetProvider) || providers.isUpdating(payload.targetProvider)) {
+    if (
+      providers.isDisabled(payload.targetProvider) ||
+      providers.isUpdating(payload.targetProvider) ||
+      providers.identityChangedSince(payload.targetProvider, entry.createdAt)
+    ) {
+      return resolveCmd("check_failed");
+    }
+    try {
+      providers.assertAdmission(payload.targetProvider);
+    } catch {
       return resolveCmd("check_failed");
     }
     const snapshot = providers.snapshot(payload.targetProvider);
@@ -89,6 +100,13 @@ export function queuePrepareHandler(
       if (workspace.kind === "scratch") await sessions.workingDirectory(thread);
       else sessions.workingPath(thread);
       if (!isStillCurrent()) return [];
+      if (providers.identityChangedSince(payload.targetProvider, entry.createdAt)) {
+        return resolveCmd("check_failed");
+      }
+      providers.assertAdmission(payload.targetProvider);
+      if (providers.snapshot(payload.targetProvider)?.status.state !== "ready") {
+        return resolveCmd("check_failed");
+      }
       sessions.verifyQueueGrant(payload.threadId, payload.entryId);
       return resolveCmd("ready");
     } catch {

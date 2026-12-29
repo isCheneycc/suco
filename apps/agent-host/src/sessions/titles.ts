@@ -1,21 +1,23 @@
-import { displayReferences, resourceName } from "@suco/protocol";
 // Conversation titles from a small model. Once a conversation's first turn completes, an outbox
 // effect asks a provider for a short title from the first message and reply; it replaces the default title (the
 // start of the first message) unless the user renamed the conversation meanwhile.
 import {
+  automaticTitleModel,
+  displayReferences,
+  lowestEffort,
+  resourceName,
   type Command,
-  type ModelInfo,
   type OrchestrationEvent,
-  type ProviderId,
-  type ProviderSnapshot,
   shownText,
 } from "@suco/protocol";
 import { cleanGeneratedTitle, defaultThreadTitle } from "@suco/shared";
-import { type CompleteOptions, type HarnessAdapter, isLightweightModel, lowestEffort } from "../harnesses/contract.ts";
+import { StructuredHostError } from "../errors.ts";
+import { type CompleteOptions, type HarnessAdapter, NonRetryableCompletionError } from "../harnesses/contract.ts";
 import type { ProviderRegistry } from "../harnesses/registry.ts";
-import { EffectDeferred, type EffectHandler } from "../orchestration/effects.ts";
+import { EffectDeferred, type EffectHandler, EffectPermanentError } from "../orchestration/effects.ts";
 import type { Orchestrator } from "../orchestration/orchestrator.ts";
 import type { EffectDraft } from "../orchestration/types.ts";
+import { isRebindRequiredError } from "./providerAdmission.ts";
 
 export const TITLE_EFFECT = "thread.generateTitle";
 /** How much of the first message and reply the model gets. */
@@ -28,6 +30,13 @@ export function titleReactor(event: OrchestrationEvent): EffectDraft[] {
 }
 
 const excerpt = (text: string) => (text.length > EXCERPT_CHARS ? `${text.slice(0, EXCERPT_CHARS)}…` : text);
+
+class TitleAbandoned extends Error {
+  constructor() {
+    super("title generation skipped");
+    this.name = "TitleAbandoned";
+  }
+}
 
 /**
  * Idempotent: a title already given (or a turn that is not the first) leaves it as it is. A Host that dies after
@@ -48,46 +57,29 @@ export function titleHandler(orchestrator: Orchestrator, providers: ProviderRegi
     if (thread.title !== replaces) return [];
 
     const titleSetting = read.settings().titleModel;
-    if (titleSetting === "off") return [];
+    const staleTurn = () => providers.identityChangedSince(turn.model.provider, turn.createdAt);
+    if (titleSetting === "off" || staleTurn()) return [];
 
+    let chosenProvider: string | undefined;
     let adapter: HarnessAdapter | undefined;
     let completeOptions: CompleteOptions | undefined;
 
     if (titleSetting === null) {
-      // Fixed default rule matching client's pickInitialTitleModel (never follows thread.model.provider):
-      // among enabled providers that implement complete(), prefer the first lightweight model in catalog order,
-      // otherwise the first ready provider with models' default model (isDefault ?? models[0]), all at lowest effort.
+      // Settings uses the same catalog policy, independently of the conversation's active model.
       const able = providers
         .snapshots()
-        .filter((s) => !providers.isDisabled?.(s.provider) && providers.adapter(s.provider)?.complete);
+        .filter(
+          (s) =>
+            !providers.isDisabled(s.provider) &&
+            !providers.identityChangedSince(s.provider, turn.createdAt) &&
+            providers.adapter(s.provider)?.complete,
+        );
       const ready = able.filter((s) => s.status.state === "ready");
-      const readyWithModels = ready.filter((s): s is ProviderSnapshot & { models: ModelInfo[] } =>
-        Boolean(s.models?.length),
-      );
-
-      let chosen: { provider: ProviderId; model: ModelInfo } | undefined;
-      for (const snapshot of readyWithModels) {
-        const light = snapshot.models.find(isLightweightModel);
-        if (light) {
-          chosen = { provider: snapshot.provider, model: light };
-          break;
-        }
-      }
-      if (!chosen && readyWithModels.length > 0) {
-        const first = readyWithModels[0]!;
-        chosen = {
-          provider: first.provider,
-          model: first.models.find((m) => m.isDefault) ?? first.models[0]!,
-        };
-      }
-
+      const chosen = automaticTitleModel(ready);
       if (chosen) {
+        chosenProvider = chosen.provider;
         adapter = providers.adapter(chosen.provider);
-        completeOptions = {
-          model: chosen.model.id,
-          effort: lowestEffort(chosen.model),
-          speed: null,
-        };
+        completeOptions = { model: chosen.model, effort: chosen.effort, speed: null };
       } else {
         const loading = able.some(
           (s) =>
@@ -99,13 +91,14 @@ export function titleHandler(orchestrator: Orchestrator, providers: ProviderRegi
         if (loading) {
           throw new EffectDeferred("no provider that can write a title is ready yet");
         }
-        // No enabled ready provider reported any models (empty catalog or failed discovery): match Settings UI
+        // No eligible automatic title model in any ready catalog. Match Settings UI
         // ("没有可用模型" / "读取模型失败：…") and skip instead of silently invoking a hidden fallback model.
         return [];
       }
     } else {
       // Explicit user choice: never silently invoke a disabled provider or fall back to another provider.
-      if (providers.isDisabled?.(titleSetting.provider)) return [];
+      if (providers.isDisabled(titleSetting.provider)) return [];
+      if (providers.identityChangedSince(titleSetting.provider, turn.createdAt)) return [];
       const candidate = providers.adapter(titleSetting.provider);
       if (!candidate?.complete) return [];
       const snapshot = providers.snapshots().find((s) => s.provider === titleSetting.provider);
@@ -114,15 +107,23 @@ export function titleHandler(orchestrator: Orchestrator, providers: ProviderRegi
         throw new EffectDeferred(`title model provider "${titleSetting.provider}" is not ready yet`);
       }
       if (snapshot.status.state !== "ready") return [];
+      // A null title effort means the lowest supported level, which depends on discovery.
+      if (titleSetting.effort === null && snapshot.models === null && snapshot.discoveryError === null) {
+        throw new EffectDeferred("waiting for title model effort levels");
+      }
+      const selected = snapshot.models?.find((model) => model.id === titleSetting.model);
+      if (titleSetting.effort === null && !selected) return [];
+      chosenProvider = titleSetting.provider;
       adapter = candidate;
       completeOptions = {
         model: titleSetting.model,
-        effort: titleSetting.effort,
+        effort: titleSetting.effort ?? lowestEffort(selected),
         speed: titleSetting.speed,
       };
     }
 
-    if (!adapter?.complete || !completeOptions) return [];
+    if (!chosenProvider || !adapter?.complete || !completeOptions) return [];
+    const expectedIdentity = providers.identityEpoch(chosenProvider);
     const reply = read
       .history(threadId, null, 50)
       .items.find((i) => i.turnId === turnId && i.kind === "assistant_message" && i.text !== "");
@@ -134,7 +135,53 @@ export function titleHandler(orchestrator: Orchestrator, providers: ProviderRegi
       `User: ${excerpt(userText || message.resources.map(resourceName).join(", "))}`,
       ...(reply && reply.kind === "assistant_message" ? [`Assistant: ${excerpt(reply.text)}`] : []),
     ].join("\n");
-    const raw = await adapter.complete(prompt, completeOptions);
+    const authorizeNative = () => {
+      if (staleTurn() || providers.identityChangedSince(chosenProvider, turn.createdAt)) {
+        throw new StructuredHostError("provider_rebind_required", "Provider account or installation changed", {
+          name: providers.providerName(chosenProvider),
+        });
+      }
+      try {
+        providers.assertAdmission(chosenProvider, expectedIdentity);
+      } catch (error) {
+        if (error instanceof StructuredHostError) throw error;
+        const current = providers.snapshot(chosenProvider);
+        if (current && current.status.state !== "ready" && current.status.state !== "checking") {
+          throw new TitleAbandoned();
+        }
+        throw error;
+      }
+      const latest = providers.snapshot(chosenProvider);
+      if (latest && latest.status.state !== "ready") {
+        if (latest.status.state === "checking") {
+          throw new EffectDeferred(`title model provider "${chosenProvider}" is not ready yet`);
+        }
+        throw new TitleAbandoned();
+      }
+    };
+    let raw: string;
+    try {
+      raw = await providers.withOperation(
+        chosenProvider,
+        async () => {
+          authorizeNative();
+          return await adapter.complete!(prompt, completeOptions, authorizeNative);
+        },
+        expectedIdentity,
+      );
+    } catch (error) {
+      if (error instanceof EffectDeferred) throw error;
+      if (error instanceof TitleAbandoned) return [];
+      if (error instanceof NonRetryableCompletionError) {
+        throw new EffectPermanentError(error.message, { cause: error });
+      }
+      if (isRebindRequiredError(error)) return [];
+      if (error instanceof StructuredHostError && error.reason === "provider_disabled") return [];
+      if (error instanceof StructuredHostError && error.reason === "provider_updating") {
+        throw new EffectDeferred(error.message);
+      }
+      throw error;
+    }
     const title = cleanGeneratedTitle(raw);
     if (title === "") return [];
     return [{ type: "thread.setGeneratedTitle", threadId, turnId, title, replaces }];

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { Id, type Thread, text } from "@suco/protocol";
+import { Id, type Thread, type PermissionMode, type ProviderId, text } from "@suco/protocol";
+import { checkProviderPermission, describeUnsupportedPermission } from "../harnesses/permissionSupport.ts";
 import type { ProviderRegistry } from "../harnesses/registry.ts";
 import { deliveryParties } from "../orchestration/communicationDecider.ts";
 import type { Orchestrator } from "../orchestration/orchestrator.ts";
@@ -46,6 +47,27 @@ export function sessionInfo(read: ReadModel, thread: Thread, id: string) {
   };
 }
 
+export function assertToolAdmission(providers: ProviderRegistry, provider: ProviderId, identity?: number) {
+  if (!providers.adapter(provider)) throw new ToolError(`${provider} is not configured`);
+  try {
+    providers.assertAdmission(provider, identity);
+  } catch (error) {
+    throw new ToolError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+export function assertToolPermissionSupported(
+  providers: ProviderRegistry,
+  provider: ProviderId,
+  requested: PermissionMode,
+): void {
+  const check = checkProviderPermission(providers, provider, requested);
+  if (check.kind === "unknown_provider") throw new ToolError(`${provider} is not configured`);
+  if (check.kind === "unsupported") {
+    throw new ToolError(describeUnsupportedPermission(provider, requested, check));
+  }
+}
+
 export function sendToSession(
   host: Orchestrator,
   providers: ProviderRegistry,
@@ -72,9 +94,8 @@ export function sendToSession(
     const route = { threadId: thread.id, turnId: turn.id, targetId, replyTo: args.replyTo };
     const { target } = deliveryParties(read, route);
     const { provider, speed } = target.model;
-    if (providers.isDisabled(provider)) throw new ToolError(providers.disabledError(provider));
-    if (providers.isUpdating(provider)) throw new ToolError(providers.updatingError(provider));
-    if (!providers.adapter(provider)) throw new ToolError(`${provider} is not configured`);
+    assertToolAdmission(providers, provider);
+    assertToolPermissionSupported(providers, provider, target.permissionMode);
     const tier = speed
       ? providers
           .snapshot(provider)

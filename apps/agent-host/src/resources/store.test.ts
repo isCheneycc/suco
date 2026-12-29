@@ -1854,7 +1854,7 @@ test("artifact URI resolution returns resource_missing for nonexistent targets a
   assert.ok(loggedError !== null);
 });
 
-test("outputs require a delivered message or successful native generation, regardless of image author", async (t) => {
+test("outputs keep deliverable artifacts and exclude tool captures regardless of provider tool name or message reference", async (t) => {
   const { s, o, rpc, run, send } = setup(t);
   send([await s.save("input.png", "image/png", PNG)]);
   const threadId = "t";
@@ -1872,8 +1872,27 @@ test("outputs require a delivered message or successful native generation, regar
       entries: [{ path: "preview.png", upload: s.stageArtifact(PNG, "host"), mime: "image/png" }],
     },
   });
-  const tool = (itemId: string, name: string, status: "completed" | "failed") => {
-    const ref = s.saveImageSync({ threadId, turnId }, itemId, PNG)!;
+  const publishedImageParams = {
+    commandId: randomUUID(),
+    threadId,
+    turnId,
+    title: "diagram.png",
+    kind: "image" as const,
+    draft: {
+      entryPath: "diagram.png",
+      entries: [{ path: "diagram.png", upload: s.stageArtifact(PNG, "agent"), mime: "image/png" }],
+    },
+  };
+  const publishedImage = s.publish(publishedImageParams, o.identity("agent", publishedImageParams), "agent");
+  const tool = (
+    itemId: string,
+    call:
+      | { kind: "other"; name: string; category?: "image"; input: Record<string, unknown> }
+      | { kind: "mcp"; server: string; tool: string; input: Record<string, unknown> },
+    status: "completed" | "failed" | "interrupted",
+    role: "deliverable" | "capture" = "capture",
+  ) => {
+    const ref = s.saveImageSync({ threadId, turnId }, itemId, PNG, role)!;
     run({
       type: "item.record",
       threadId,
@@ -1881,7 +1900,7 @@ test("outputs require a delivered message or successful native generation, regar
       itemId,
       content: {
         kind: "tool_call",
-        tool: { kind: "other", name, category: "image", input: {} },
+        tool: call,
         status,
         output: null,
         resources: [ref],
@@ -1889,20 +1908,56 @@ test("outputs require a delivered message or successful native generation, regar
     });
     return ref;
   };
-  const capture = tool("screen", "view_image", "completed");
-  tool("failed", "image_generation", "failed");
+  const viewCapture = tool("screen", { kind: "other", name: "view_image", category: "image", input: {} }, "completed");
+  const mcpCapture = tool("cua", { kind: "mcp", server: "cua_mcp", tool: "screenshot", input: {} }, "completed");
+  const failedDrawing = tool(
+    "failed",
+    { kind: "other", name: "image_generation", category: "image", input: {} },
+    "failed",
+    "capture",
+  );
+  const interruptedDrawing = tool(
+    "interrupted",
+    { kind: "other", name: "image_generation", category: "image", input: {} },
+    "interrupted",
+    "capture",
+  );
   assert.deepEqual(await outputs(), []);
   assert.deepEqual(s.read(preview), PNG);
-  const drawing = tool("drawing", "image_generation", "completed");
-  assert.deepEqual(await outputs(), [drawing]);
+  assert.deepEqual(s.read(mcpCapture), PNG);
+  assert.equal(s.artifact(mcpCapture.artifactId).role, "capture");
+  assert.equal(s.revision(mcpCapture.artifactId, mcpCapture.revisionId).authorKind, "system");
+  // Any completed tool whose adapter marks its output as `deliverable` enters outputs without tool-name hardcoding
+  const drawing = tool(
+    "drawing",
+    { kind: "other", name: "image_generation", category: "image", input: {} },
+    "completed",
+    "deliverable",
+  );
+  const futureProviderMedia = tool(
+    "future-gen",
+    { kind: "other", name: "render_diagram", input: {} },
+    "completed",
+    "deliverable",
+  );
+  assert.equal(s.artifact(drawing.artifactId).role, "deliverable");
+  assert.equal(s.revision(drawing.artifactId, drawing.revisionId).authorKind, "system");
+  assert.deepEqual(await outputs(), [futureProviderMedia, drawing]);
   run({
     type: "item.record",
     threadId,
     turnId,
     itemId: "answer",
-    content: { kind: "assistant_message", phase: "commentary", text: "look", resources: [capture, drawing] },
+    content: {
+      kind: "assistant_message",
+      phase: "commentary",
+      text: "look",
+      resources: [viewCapture, mcpCapture, failedDrawing, interruptedDrawing, drawing, publishedImage, preview],
+    },
   });
-  assert.deepEqual(await outputs(), [drawing, capture]);
+  assert.deepEqual(await outputs(), [drawing, publishedImage, preview, futureProviderMedia]);
+  assert.deepEqual(s.read(viewCapture), PNG);
+  assert.deepEqual(s.read(mcpCapture), PNG);
   run({
     type: "item.record",
     threadId,
@@ -1910,7 +1965,176 @@ test("outputs require a delivered message or successful native generation, regar
     itemId: "answer",
     content: { kind: "assistant_message", text: "replaced" },
   });
-  assert.deepEqual(await outputs(), [drawing]);
+  assert.deepEqual(await outputs(), [futureProviderMedia, drawing]);
+});
+
+test("capture artifacts refuse revision and cross-thread outputs stay stable across source deletion, rollback, sweep, and retraction", async (t) => {
+  const { s, o, rpc, run, send, drop } = setup(t);
+  send([await s.save("input.png", "image/png", PNG)]);
+  const threadId = "t";
+  const turnId = o.readModel.activeTurn(threadId)!.id;
+  run({ type: "turn.markStarted", threadId, turnId, nativeTurnId: "n", conversation: "c" });
+
+  // Captures are immutable single-revision observations and cannot be revised into deliverables
+  const rawShot = s.saveImageSync({ threadId, turnId }, "image-1", PNG, "capture")!;
+  run({
+    type: "item.record",
+    threadId,
+    turnId,
+    itemId: "shot-tool",
+    content: {
+      kind: "tool_call",
+      tool: { kind: "mcp", server: "cua_mcp", tool: "screenshot", input: {} },
+      status: "completed",
+      output: null,
+      resources: [rawShot],
+    },
+  });
+  const reviseParams = {
+    commandId: randomUUID(),
+    artifactId: rawShot.artifactId,
+    expectedHeadRevisionId: rawShot.revisionId,
+    sourceTurnId: turnId,
+    draft: {
+      entryPath: "annotated.png",
+      entries: [{ path: "annotated.png", upload: s.stageArtifact(PNG, "agent"), mime: "image/png" }],
+    },
+  };
+  assert.throws(
+    () => s.publish(reviseParams, o.identity("agent", reviseParams), "agent"),
+    /cannot revise a tool capture artifact/,
+  );
+
+  const generated = s.saveImageSync({ threadId, turnId }, "gen", PNG, "deliverable")!;
+  run({
+    type: "item.record",
+    threadId,
+    turnId,
+    itemId: "gen-tool",
+    content: {
+      kind: "tool_call",
+      tool: { kind: "other", name: "image_generation", category: "image", input: {} },
+      status: "completed",
+      output: null,
+      resources: [generated],
+    },
+  });
+  run({
+    type: "item.record",
+    threadId,
+    turnId,
+    itemId: "reply",
+    content: { kind: "assistant_message", text: "shared", resources: [rawShot] },
+  });
+  assert.deepEqual(
+    (await rpc["artifacts.outputs"]({ threadId })).map((row) => ({ ref: row.ref, revisionIds: row.revisionIds })),
+    [{ ref: generated, revisionIds: [generated.revisionId] }],
+  );
+  run({ type: "turn.markCompleted", threadId, turnId, status: "completed", error: null, usage: null });
+
+  // A second source thread whose turn will be rolled back after sharing
+  const rollbackSource = "src-rollback";
+  run({ type: "thread.create", threadId: rollbackSource, projectId: null, title: "", ...THREAD_DEFAULTS });
+  run({ type: "thread.sendMessage", threadId: rollbackSource, messageId: "rb-m1", text: "draw" });
+  const rbTurn = o.readModel.activeTurn(rollbackSource)!.id;
+  run({
+    type: "turn.markStarted",
+    threadId: rollbackSource,
+    turnId: rbTurn,
+    nativeTurnId: "rb-n",
+    conversation: "rb-c",
+  });
+  const rbShot = s.saveImageSync({ threadId: rollbackSource, turnId: rbTurn }, "rb-shot", PNG, "capture")!;
+  const rbGenerated = s.saveImageSync({ threadId: rollbackSource, turnId: rbTurn }, "rb-gen", PNG, "deliverable")!;
+  run({
+    type: "item.record",
+    threadId: rollbackSource,
+    turnId: rbTurn,
+    itemId: "rb-shot-tool",
+    content: {
+      kind: "tool_call",
+      tool: { kind: "mcp", server: "cua_mcp", tool: "screenshot", input: {} },
+      status: "completed",
+      output: null,
+      resources: [rbShot],
+    },
+  });
+  run({
+    type: "item.record",
+    threadId: rollbackSource,
+    turnId: rbTurn,
+    itemId: "rb-gen-tool",
+    content: {
+      kind: "tool_call",
+      tool: { kind: "other", name: "image_generation", category: "image", input: {} },
+      status: "completed",
+      output: null,
+      resources: [rbGenerated],
+    },
+  });
+  run({
+    type: "turn.markCompleted",
+    threadId: rollbackSource,
+    turnId: rbTurn,
+    status: "completed",
+    error: null,
+    usage: null,
+  });
+
+  // Receiving thread references deliverables and captures from both source threads
+  const otherThread = "other";
+  run({ type: "thread.create", threadId: otherThread, projectId: null, title: "", ...THREAD_DEFAULTS });
+  run({ type: "thread.sendMessage", threadId: otherThread, messageId: "m2", text: "hi" });
+  const otherTurn = o.readModel.activeTurn(otherThread)!.id;
+  run({ type: "turn.markStarted", threadId: otherThread, turnId: otherTurn, nativeTurnId: "n2", conversation: "c2" });
+  run({
+    type: "item.record",
+    threadId: otherThread,
+    turnId: otherTurn,
+    itemId: "other-reply",
+    content: { kind: "assistant_message", text: "forwarded", resources: [rawShot, generated, rbShot, rbGenerated] },
+  });
+  assert.deepEqual(
+    (await rpc["artifacts.outputs"]({ threadId: otherThread })).map((row) => row.ref),
+    [rbGenerated, generated],
+  );
+
+  // Delete source thread `t`, roll back `src-rollback`, and sweep unreferenced resources
+  drop();
+  run({ type: "thread.rollBack", threadId: rollbackSource, fromTurnId: rbTurn, scope: null, conversations: [] });
+  s.sweep(Date.now() + STAGE_TTL + 1);
+
+  assert.deepEqual(
+    (await rpc["artifacts.outputs"]({ threadId: otherThread })).map((row) => row.ref),
+    [rbGenerated, generated],
+  );
+  for (const ref of [rawShot, rbShot, generated, rbGenerated]) {
+    const resolved = s.assets.resolve(`suco://artifact/${ref.artifactId}/${ref.revisionId}`, {
+      threadId: otherThread,
+    });
+    assert.equal(resolved.kind, "resolved");
+    assert.deepEqual(s.read(ref), PNG);
+  }
+
+  // Retracting references in the receiving thread removes them from outputs, revokes access, and allows GC sweep
+  run({
+    type: "item.record",
+    threadId: otherThread,
+    turnId: otherTurn,
+    itemId: "other-reply",
+    content: { kind: "assistant_message", text: "cleared" },
+  });
+  assert.deepEqual(await rpc["artifacts.outputs"]({ threadId: otherThread }), []);
+  for (const ref of [rawShot, rbShot, generated, rbGenerated]) {
+    assert.deepEqual(
+      s.assets.resolve(`suco://artifact/${ref.artifactId}/${ref.revisionId}`, { threadId: otherThread }),
+      { kind: "error", reason: "outside_scope" },
+    );
+  }
+  s.sweep(Date.now() + STAGE_TTL + 2);
+  for (const ref of [rawShot, rbShot, generated, rbGenerated]) {
+    assert.equal(s.findRevision(ref.artifactId, ref.revisionId), null);
+  }
 });
 
 test("outputs order by delivery, keep the newest delivered revision and follow rollback", async (t) => {

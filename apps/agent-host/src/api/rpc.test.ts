@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import {
   ATTACHMENT_FOLDER_REASON,
   type Command,
@@ -36,7 +37,7 @@ import { project as projectHostEvent } from "../orchestration/projector.ts";
 import { CommandRejected } from "../orchestration/types.ts";
 import { SessionManager } from "../sessions/manager.ts";
 import { openDatabase } from "../storage/db.ts";
-import { THREAD_DEFAULTS } from "../testing/fixtures.ts";
+import { deferred, THREAD_DEFAULTS } from "../testing/fixtures.ts";
 import { createRpcHandlers, finishClear, InvalidRequest } from "./rpc.ts";
 import { Forbidden } from "./view.ts";
 
@@ -54,6 +55,38 @@ function setup(adapters: FakeAdapter[] = []) {
   const run = (command: Command) => orchestrator.dispatch({ commandId: `c${++n}`, command });
   return { db, orchestrator, providers, sessions, handlers, run };
 }
+
+test("reading historical skills preserves the startup queue but opening the command menu expedites probes", async (t) => {
+  const active = Object.assign(new FakeAdapter({ provider: "antigravity" }), { staggerBackgroundProbes: true });
+  const queued = Object.assign(new FakeAdapter({ provider: "grok" }), { staggerBackgroundProbes: true });
+  const quota = deferred();
+  active.readQuota = async () => {
+    await quota.promise;
+    return { state: "ok", plan: null, windows: [], credits: null, updatedAt: 1 };
+  };
+  const h = setup([active, queued]);
+  t.after(async () => {
+    quota.resolve();
+    await h.providers.stop();
+    h.db.close();
+  });
+  h.providers.start();
+  await setImmediate();
+  const target = { provider: queued.provider, projectId: null };
+  const lookup = h.handlers["providers.workspaceCommands"];
+  assert.equal(h.providers.snapshot(queued.provider)?.status.state, "ready");
+  assert.equal(h.providers.snapshot(queued.provider)?.quota, null);
+  await lookup({ ...target, fresh: false });
+  await setImmediate();
+  assert.equal(h.providers.snapshot(queued.provider)?.quota, null);
+  assert.equal(h.providers.snapshot(queued.provider)?.models, null);
+
+  await lookup({ ...target, fresh: true });
+  await setImmediate();
+  assert.equal(h.providers.snapshot(queued.provider)?.quota?.state, "ok");
+  assert.deepEqual(h.providers.snapshot(queued.provider)?.models, []);
+  assert.equal(queued.detectCalls, 1);
+});
 
 test("Codex skills resolve a home project or bound thread and never publish a shared catalog", async (t) => {
   const target = RpcMethods["providers.workspaceCommands"].params;
@@ -381,13 +414,16 @@ test("git changes: no project, a folder in no repository, and paths leading out 
 
 test("Git reads and watches refuse a project root redirected into another checkout", async (t) => {
   const db = openDatabase(":memory:");
-  t.after(() => db.close());
+  const supervisor = new ProcessSupervisor(db, () => {});
+  const git = new GitStatusReader({ supervisor, log: () => {} });
+  t.after(async () => {
+    git.close();
+    await supervisor.stopAll();
+    db.close();
+  });
   const orchestrator = new Orchestrator(db, { scratchRoot: scratch });
   const providers = new ProviderRegistry([], { log: () => {}, quotaIntervalMs: 0 });
   const sessions = new SessionManager({ orchestrator, providers, log: () => {} });
-  const supervisor = new ProcessSupervisor(db, () => {});
-  const git = new GitStatusReader({ supervisor, log: () => {} });
-  t.after(() => git.close());
   const handlers = createRpcHandlers(orchestrator, providers, sessions, {
     changes: new GitChangesReader({ supervisor }),
     files: new FileIndex({ supervisor }),
@@ -450,6 +486,7 @@ test("Git reads and watches refuse a project root redirected into another checko
   renameSync(root, root + "-moved");
   symlinkSync(other, root);
   await assert.rejects(pending, InvalidRequest);
+  assert.equal(supervisor.runningCount, 0);
   await assert.rejects(handlers["git.changes"]({ threadId }), InvalidRequest);
   await assert.rejects(handlers["git.fileChange"](query), InvalidRequest);
   await assert.rejects(handlers["git.fileDiff"](query), InvalidRequest);
@@ -470,6 +507,7 @@ test("Git reads and watches refuse a project root redirected into another checko
     () => handlers["files.search"]({ threadId: null, projectId: "p", query: "x", limit: 10 }),
   ])
     await assert.rejects(read());
+  assert.equal(supervisor.runningCount, 0);
 });
 
 test("queue.restore rejects when the first non-taken entry targets a disabled provider (R1-2)", async () => {

@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { antigravityRuntime, grokRuntime } from "../harnesses/runtimeSpecs.ts";
 import { codexUpdate } from "../harnesses/codex/update.ts";
 import { FakeAdapter } from "../harnesses/fake/adapter.ts";
 import { ProviderRegistry } from "../harnesses/registry.ts";
 import { ProcessSupervisor } from "../processes/supervisor.ts";
 import { openDatabase } from "../storage/db.ts";
 import { makeTempDir } from "../temp.ts";
-import { selfUpdate } from "./cliUpdate.ts";
+import { inspectExternal, inspectFileIdentity, selfUpdate } from "./cliUpdate.ts";
 import type { ProviderRuntimeSpec } from "./contract.ts";
 import { ProviderRuntimeManager } from "./manager.ts";
 
@@ -213,4 +214,104 @@ test("cancelling an external updater reaps its process before returning", async 
   abort.abort();
   await assert.rejects(pending, { name: "AbortError" });
   assert.equal(processes.runningCount, 0);
+});
+
+test("explicit agy update preserves user AGY_CLI_DISABLE_AUTO_UPDATE while normal observation injects true", async (t) => {
+  const { root, processes } = fixture(t);
+  const envLog = join(root, "env.log");
+  const agy = join(root, "agy");
+  writeFileSync(
+    agy,
+    `#!/bin/sh
+printf "%s|DISABLE=%s|PARENT=%s\\n" "$*" "\${AGY_CLI_DISABLE_AUTO_UPDATE-__UNSET__}" "\${ANTIGRAVITY_CLI_PARENT-__UNSET__}" >> "${envLog}"
+case "$*" in
+  --version) echo "1.6.5";;
+  "acp --help") echo "Usage: agy acp [flags]";;
+  update) exit 0;;
+  *) exit 2;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  const savedDisable = process.env.AGY_CLI_DISABLE_AUTO_UPDATE;
+  const savedParent = process.env.ANTIGRAVITY_CLI_PARENT;
+  delete process.env.AGY_CLI_DISABLE_AUTO_UPDATE;
+  process.env.ANTIGRAVITY_CLI_PARENT = "nested-test";
+  t.after(() => {
+    if (savedDisable === undefined) delete process.env.AGY_CLI_DISABLE_AUTO_UPDATE;
+    else process.env.AGY_CLI_DISABLE_AUTO_UPDATE = savedDisable;
+    if (savedParent === undefined) delete process.env.ANTIGRAVITY_CLI_PARENT;
+    else process.env.ANTIGRAVITY_CLI_PARENT = savedParent;
+  });
+
+  const spec = antigravityRuntime({ processes, log: quiet, path: async () => root, now: () => 1 });
+  const manager = new ProviderRuntimeManager([spec], root, async () => root, quiet);
+  const obs = await manager.observe("antigravity", { mode: "system" });
+  assert.equal(obs.launch?.command, agy);
+  assert.equal(obs.version, "1.6.5");
+  assert.equal(obs.resolvedPath, agy);
+  assert.ok(obs.fileIdentity);
+  const inspected = inspectExternal(spec, agy, "system", "1.6.5");
+  assert.equal(inspected?.fileIdentity, obs.fileIdentity);
+  assert.equal(inspected?.fileIdentity, inspectFileIdentity(agy)?.fileIdentity);
+
+  const plan = spec.resolveExternalUpdate!(agy, agy);
+  assert.ok(plan.run);
+  await plan.run(new AbortController().signal, root);
+
+  process.env.AGY_CLI_DISABLE_AUTO_UPDATE = "false";
+  await plan.run(new AbortController().signal, root);
+
+  const lines = readFileSync(envLog, "utf8").trim().split("\n");
+  assert.deepEqual(lines, [
+    "--version|DISABLE=true|PARENT=__UNSET__",
+    "acp --help|DISABLE=true|PARENT=__UNSET__",
+    "update|DISABLE=__UNSET__|PARENT=__UNSET__",
+    "update|DISABLE=false|PARENT=__UNSET__",
+  ]);
+});
+
+test("grokRuntime observation passes --no-auto-update and validates the Grok banner", async (t) => {
+  const { root, processes } = fixture(t);
+  const argsLog = join(root, "grok-args.log");
+  const grok = join(root, "grok");
+  writeFileSync(
+    grok,
+    `#!/bin/sh
+echo "$*" >> "${argsLog}"
+echo "grok 2.0.25"
+`,
+    { mode: 0o755 },
+  );
+  const spec = grokRuntime(processes, async () => root);
+  const manager = new ProviderRuntimeManager([spec], root, async () => root, quiet);
+  const obs = await manager.observe("grok", { mode: "system" });
+  assert.equal(obs.version, "2.0.25");
+  assert.equal(obs.launch?.command, grok);
+  assert.deepEqual(readFileSync(argsLog, "utf8").trim().split("\n"), ["--no-auto-update --version"]);
+
+  writeFileSync(grok, "#!/bin/sh\necho 'other-tool 2.0.25'\n", { mode: 0o755 });
+  await assert.rejects(manager.observe("grok", { mode: "system" }), /Unrecognized Grok CLI/);
+});
+
+test("ProviderRuntimeManager.observe with antigravityRuntime surfaces provider_install_changed when agy disappears after acp --help", async (t) => {
+  const { root, processes } = fixture(t);
+  const agy = join(root, "agy");
+  const script = `#!/bin/sh
+case "$*" in
+  --version) echo "1.6.5";;
+  "acp --help") /bin/rm -f "$0"; echo "Usage: agy acp [flags]";;
+  *) exit 2;;
+esac
+`;
+  const spec = antigravityRuntime({ processes, log: quiet, path: async () => root, now: () => 1 });
+  const manager = new ProviderRuntimeManager([spec], root, async () => root, quiet);
+
+  writeFileSync(agy, script, { mode: 0o755 });
+  await assert.rejects(manager.observe("antigravity", { mode: "system" }), { reason: "provider_install_changed" });
+
+  writeFileSync(agy, script, { mode: 0o755 });
+  await assert.rejects(manager.observe("antigravity", { mode: "custom", path: agy }), {
+    reason: "provider_install_changed",
+  });
 });

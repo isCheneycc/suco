@@ -55,11 +55,22 @@ import {
 import type { Worktrees } from "../workspaces/worktree.ts";
 import { z } from "zod";
 import type { ProviderRegistry } from "../harnesses/registry.ts";
+import { delegatedMode } from "../harnesses/permissions.ts";
 import type { Log } from "../log.ts";
 import type { Envelope, Orchestrator } from "../orchestration/orchestrator.ts";
 import { reportMessageId } from "../orchestration/taskDecider.ts";
+import { delegationSource, turnPermission } from "../orchestration/turnPermissions.ts";
 import { CommandRejected } from "../orchestration/types.ts";
-import { ReadArgs, SendArgs, readConversation, sessionInfo, sendToSession, ToolError } from "./sessionTools.ts";
+import {
+  assertToolAdmission,
+  assertToolPermissionSupported,
+  ReadArgs,
+  SendArgs,
+  readConversation,
+  sessionInfo,
+  sendToSession,
+  ToolError,
+} from "./sessionTools.ts";
 export { ToolError } from "./sessionTools.ts";
 import { CHUNK_UNITS } from "../sessions/handoff.ts";
 import { checkTurn, gatherChecks, normalizeWriteScope, type TurnChanges } from "./writeScope.ts";
@@ -405,7 +416,7 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
     {
       name: "revise_artifact",
       description:
-        "Publish a new revision of an artifact owned by this conversation. Provide exactly one of content, files, path, or dir. Returns the new revisionId and suco://artifact/... URI. " +
+        "Publish a new revision of a deliverable artifact owned by this conversation (tool captures cannot be revised; use publish_artifact to publish a new deliverable). Provide exactly one of content, files, path, or dir. Returns the new revisionId and suco://artifact/... URI. " +
         `Example: ${STATIC_EXAMPLES.revise_artifact}`,
       inputSchema: {
         type: "object",
@@ -446,7 +457,7 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
     {
       name: "read_artifact",
       description:
-        "List artifacts owned by or pinned to this conversation (omit artifactId, paginated with limit/offset), or inspect one artifact's manifest and text content. Pass extractToDraft: true to copy all files of an artifact into a new unique subfolder of this conversation's draft folder for editing before calling revise_artifact. Returns headRevisionId as the latest revision visible to this conversation. " +
+        "List deliverable artifacts owned by or pinned to this conversation (omit artifactId, paginated with limit/offset; tool captures are omitted from the list), or inspect one authorized artifact's manifest and text content by artifactId (including tool captures). Pass extractToDraft: true to copy all files of an artifact into a new unique subfolder of this conversation's draft folder for editing before calling revise_artifact. Returns headRevisionId as the latest revision visible to this conversation. " +
         `Example: ${STATIC_EXAMPLES.read_artifact}`,
       inputSchema: {
         type: "object",
@@ -454,7 +465,7 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
         properties: {
           artifactId: {
             type: "string",
-            description: "Omit to list artifacts owned by or pinned to this conversation.",
+            description: "Omit to list deliverable artifacts owned by or pinned to this conversation.",
           },
           revisionId: {
             type: "string",
@@ -570,7 +581,8 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
     {
       name: "thread_send",
       description:
-        "Send a message to an existing session selected in the current user request (threadId), or answer the incoming message once (replyTo = its message id). Give exactly one. Auto runs when free; hold only when the user asks to wait. One send per target per turn.",
+        "Send a message to an existing session selected in the current user request (threadId), or answer the incoming message once (replyTo = its message id). Give exactly one. Auto runs when free; hold only when the user asks to wait. One send per target per turn. " +
+        `Share up to ${MESSAGE_MAX_ATTACHMENTS} of this session’s artifact revisions read-only via [file](suco://artifact/<id>/<revision>) or ![image](...) in the message. Use exact deliverable URIs and separate links for different targets. Share a multi-file artifact as a whole or publish the file separately.`,
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -627,7 +639,7 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
     {
       name: "capabilities",
       description:
-        "The models, efforts and speed tiers you can delegate to, and whether this conversation may delegate (nesting depth).",
+        "The models, efforts, speed tiers and supported permission modes you can delegate to, and whether this conversation may delegate (nesting depth).",
       inputSchema: { type: "object", additionalProperties: false, properties: {} },
     },
   ];
@@ -738,7 +750,7 @@ export class SucoTools {
       "Use turn_assets to get URIs for screenshots and other tool images. Show images with ![description](suco://...) and files with [name](suco://...) on their own lines, using the exact URIs in deliverables. Use view_resource only to inspect pixels.",
       `- For conversation deliverables that do not belong in the project repository (HTML previews/prototypes, generated images/charts, design demos, standalone reports or multi-file bundles): publish them with publish_artifact (or revise_artifact to update an existing one) and link the returned suco://... URI in your reply. Do not write them to the project repo, /tmp, or provider-private scratch directories unless the user explicitly asks for a specific path.`,
       `- For small text/HTML/multi-file deliverables, pass content or files directly to publish_artifact / revise_artifact. When generating binary files, charts, screenshots, or large multi-file outputs on disk, stage temporary drafts under this conversation's draft folder (${draftDir}) and publish with publish_artifact (path or dir); Suco deletes this draft folder automatically when the conversation is deleted.`,
-      "- Use read_artifact to list or inspect this conversation's artifacts, or pass extractToDraft: true to copy one into the draft folder for editing before revise_artifact.",
+      "- Use read_artifact to list this conversation's deliverable artifacts or inspect any authorized artifact by ID (including tool captures), or pass extractToDraft: true to copy one into the draft folder for editing before revise_artifact (tool captures cannot be revised directly; use publish_artifact instead).",
       buildGenUiInstructions(),
     ];
     if ((guest ?? thread.model).provider === "codex") {
@@ -857,8 +869,10 @@ export class SucoTools {
             thread,
             parse(z.strictObject({ threadId: z.string().min(1) }), args, name, snapshots).threadId,
           );
-        case "thread_send":
-          return sendToSession(this.#orchestrator, this.#providers, thread, parse(SendArgs, args, name, snapshots));
+        case "thread_send": {
+          const parsed = parse(SendArgs, args, name, snapshots);
+          return sendToSession(this.#orchestrator, this.#providers, thread, parsed);
+        }
         case "thread_read":
           return readConversation(this.#orchestrator, thread, parse(ReadArgs, args, name, snapshots), (target) =>
             this.#cwd(target),
@@ -934,6 +948,11 @@ export class SucoTools {
     if (current.threadId !== thread.id) {
       throw new ToolError(
         `artifact ${args.artifactId} is owned by another conversation; use publish_artifact to create a new artifact in this conversation`,
+      );
+    }
+    if (current.role === "capture") {
+      throw new ToolError(
+        `artifact ${args.artifactId} is a tool capture and cannot be revised; use publish_artifact to publish a new deliverable`,
       );
     }
     const actorId = `agent:${thread.id}`;
@@ -1023,7 +1042,7 @@ export class SucoTools {
       }
       const limit = args.limit ?? DEFAULT_READ_ARTIFACT_LIST_LIMIT;
       const offset = args.offset ?? 0;
-      const page = resources.listAccessiblePage(thread.id, limit, offset);
+      const page = resources.listAccessiblePage(thread.id, limit, offset, { role: "deliverable" });
       return {
         draftDir: drafts.dirFor(thread.id),
         limit,
@@ -1037,8 +1056,9 @@ export class SucoTools {
             artifactId: artifact.id,
             title: artifact.title,
             kind: artifact.kind,
+            role: artifact.role,
             ownerThreadId: artifact.threadId,
-            canRevise: owned,
+            canRevise: owned && artifact.role === "deliverable",
             headRevisionId: visibleRevisionId,
             entryPath: manifest.entryPath,
             mime: ref.mime,
@@ -1130,6 +1150,7 @@ export class SucoTools {
       headRevisionId: access.visibleHeadRevisionId,
       title: artifact.title,
       kind: artifact.kind,
+      role: artifact.role,
       canRevise: access.canRevise,
       entryPath: manifest.entryPath,
       filePath: targetPath,
@@ -1235,6 +1256,10 @@ export class SucoTools {
       return this.#created(existing);
     }
     const { selection: target, tier } = this.#target(thread, args.target, true);
+    const targetIdentity = this.#providers.identityEpoch(target.provider);
+    const initialSource = delegationSource(read, thread);
+    const initialMode = delegatedMode(initialSource.authority, read.settings(), args.permissionMode ?? null);
+    assertToolPermissionSupported(this.#providers, target.provider, initialMode);
     let writeScope: string[] | null = null;
     if (args.writeScope) {
       if (projectId === null) throw new ToolError("writeScope needs a project: this conversation has none");
@@ -1249,6 +1274,10 @@ export class SucoTools {
       const current = read.thread(thread.id);
       if (!current || current.archivedAt !== null)
         throw new ToolError("requesting conversation is no longer available");
+      const currentSource = delegationSource(read, current);
+      const currentMode = delegatedMode(currentSource.authority, read.settings(), args.permissionMode ?? null);
+      assertToolAdmission(this.#providers, target.provider, targetIdentity);
+      assertToolPermissionSupported(this.#providers, target.provider, currentMode);
       const title = args.title ?? firstLine(args.task);
       return {
         commandId: `suco:mcp:${this.#newId()}`,
@@ -1334,6 +1363,11 @@ export class SucoTools {
       if (!turn) throw new ToolError("invite_reply works only while your turn runs");
       // Left out: the provider's default, not the model of this conversation (that would be inviting yourself).
       const { selection: target } = this.#target(thread, args.target, false);
+      assertToolPermissionSupported(
+        this.#providers,
+        target.provider,
+        turnPermission(read, thread.permissionMode, turn),
+      );
       this.#dispatch(
         { type: "thread.invite", threadId: thread.id, messageId, fromTurnId: turn.id, text: args.message, target },
         commandId,
@@ -1350,14 +1384,18 @@ export class SucoTools {
     if (!guest) throw new ToolError(`the reply ${messageId} was withdrawn`);
     const turn = item ? read.turn(item.turnId) : undefined;
     const { effort, effortSource } = entry ? this.#expectedEffort(guest.model) : this.#effortForTurn(turn, guest.model);
+    const held = entry?.pausedAt != null;
     return {
       messageId,
       model: `${guest.model.provider}/${guest.model.model}`,
       effort,
       effortSource,
-      status: entry ? "queued" : "started",
+      status: held ? "held" : entry ? "queued" : "started",
+      reason: entry?.pauseReason ?? null,
       inARow: guest.chain,
-      next: "End your turn now. It replies here in this conversation once your turn ends and anything queued before it has run; do not repeat or summarize its reply.",
+      next: held
+        ? "The invitation is paused until the user resumes it. Explain the reason and end your turn without inviting again."
+        : "End your turn now. It replies here in this conversation once your turn ends and anything queued before it has run; do not repeat or summarize its reply.",
     };
   }
 
@@ -1373,6 +1411,11 @@ export class SucoTools {
     const commandId = args.clientRequestId
       ? `suco:mcp:report:${createHash("sha256").update(`${thread.id}\n${turn.id}\n${args.clientRequestId}`).digest("hex").slice(0, 32)}`
       : undefined;
+    const parent = read.taskOfChild(thread.id)?.requesterThreadId ?? thread.parentThreadId;
+    const target = parent && read.thread(parent);
+    if (target && !(commandId && this.#orchestrator.receipt(commandId))) {
+      assertToolAdmission(this.#providers, target.model.provider);
+    }
     this.#dispatch(
       {
         type: "thread.reportToParent",
@@ -1388,10 +1431,11 @@ export class SucoTools {
     return {
       parentThreadId: read.taskOfChild(thread.id)?.requesterThreadId ?? thread.parentThreadId,
       status: entry ? (entry.pausedAt === null ? "queued" : "held") : "started",
+      reason: entry?.pauseReason ?? null,
       next:
         entry?.pausedAt == null
           ? "Sent: the parent's agent reads it next. Tell the user it was sent; do not call report_to_parent again in this turn."
-          : "Sent, held in the parent's queue until the user resumes it there (they stopped it). Tell the user; do not call report_to_parent again in this turn.",
+          : "The report is paused in the parent's queue until the user resumes it there. Explain the reason and do not call report_to_parent again in this turn.",
     };
   }
 
@@ -1404,12 +1448,7 @@ export class SucoTools {
     target: z.infer<typeof DelegateArgs>["target"],
     sameAsThread: boolean,
   ): { selection: ModelSelection; tier: SpeedTier | undefined } {
-    if (this.#providers.isDisabled(target.provider)) {
-      throw new ToolError(this.#providers.disabledError(target.provider));
-    }
-    if (this.#providers.isUpdating(target.provider)) {
-      throw new ToolError(this.#providers.updatingError(target.provider));
-    }
+    assertToolAdmission(this.#providers, target.provider);
     const snapshot = this.#providers.snapshot(target.provider);
     if (!snapshot || snapshot.status.state !== "ready") {
       throw new ToolError(`${target.provider} is not available (${snapshot?.status.state ?? "not configured"})`);
@@ -1474,18 +1513,27 @@ export class SucoTools {
   }
 
   async #followup(thread: Thread, args: z.infer<typeof FollowupArgs>) {
-    if (args.attachments) this.#owned(thread, args.taskId);
+    const owned = this.#owned(thread, args.taskId);
+    const recipient = this.#orchestrator.readModel.thread(owned.childThreadId)?.model.provider ?? owned.target.provider;
+    const targetIdentity = this.#providers.identityEpoch(recipient);
+    if (args.attachments) {
+      const ownedChild = this.#orchestrator.readModel.thread(owned.childThreadId);
+      if (ownedChild && ownedChild.archivedAt === null) {
+        const ownedProvider = ownedChild.model.provider;
+        assertToolAdmission(this.#providers, ownedProvider);
+        assertToolPermissionSupported(this.#providers, ownedProvider, ownedChild.permissionMode);
+      }
+    }
     const checkRequester = this.#bindRequester(thread.id);
     const inputResources = args.attachments ? await this.#attachments(thread, args.attachments) : undefined;
     checkRequester();
     const task = this.#owned(thread, args.taskId);
     const child = this.#orchestrator.readModel.thread(task.childThreadId);
     const provider = child?.model.provider ?? task.target.provider;
-    if (this.#providers.isDisabled(provider)) {
-      throw new ToolError(this.#providers.disabledError(provider));
-    }
-    if (this.#providers.isUpdating(provider)) {
-      throw new ToolError(this.#providers.updatingError(provider));
+    if (provider !== recipient) throw new ToolError("The task provider changed");
+    assertToolAdmission(this.#providers, provider, targetIdentity);
+    if (child && child.archivedAt === null) {
+      assertToolPermissionSupported(this.#providers, provider, child.permissionMode);
     }
     const model = child?.model ?? task.target;
     const tiers = this.#providers.snapshot(provider)?.models?.find((m) => m.id === model.model)?.speeds ?? [];
@@ -1678,18 +1726,22 @@ export class SucoTools {
   }
 
   #capabilities(thread: Thread) {
-    const overrides = this.#orchestrator.readModel.settings().effortOverrides;
+    const read = this.#orchestrator.readModel;
+    const overrides = read.settings().effortOverrides;
     return {
       depth: thread.depth,
       maxDepth: MAX_DELEGATION_DEPTH,
       canDelegate: this.canDelegate(thread),
-      permissionMode: thread.permissionMode,
+      permissionMode: delegationSource(read, thread).authority,
       providers: this.#providers
         .snapshots()
         .filter((p) => !this.#providers.isDisabled(p.provider))
         .map((p) => ({
           provider: p.provider,
           state: p.status.state,
+          permissionModes: [
+            ...(this.#providers.adapter(p.provider)?.capabilities.permissionModes ?? p.capabilities.permissionModes),
+          ],
           models: (p.models ?? []).map((m) => {
             const effective = resolveEffectiveDefaultEffort({
               provider: p.provider,

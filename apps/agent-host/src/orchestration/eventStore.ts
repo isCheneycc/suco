@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  type ArtifactRole,
   cutText,
   normalizePersistedSkillMentions,
   OrchestrationEvent,
@@ -53,11 +54,25 @@ function upcast(
   type: string,
   payload: unknown,
   sequence: number,
+  commandId: string | null,
   numbering: TaskNumbering,
   workMsAt: (taskId: string, sequence: number) => number,
+  artifactRole: (
+    artifact: Record<string, unknown>,
+    revision: Record<string, unknown> | undefined,
+    commandId: string | null,
+  ) => ArtifactRole,
 ): unknown {
   if (payload && typeof payload === "object") {
     const obj = payload as Record<string, unknown>;
+    if (type === "artifact.published" && obj.artifact && typeof obj.artifact === "object") {
+      const artifact = obj.artifact as Record<string, unknown>;
+      if (!("role" in artifact) || artifact.role === undefined) {
+        const revision =
+          obj.revision && typeof obj.revision === "object" ? (obj.revision as Record<string, unknown>) : undefined;
+        return { ...obj, artifact: { ...artifact, role: artifactRole(artifact, revision, commandId) } };
+      }
+    }
     if (type === "queue.paused" && obj.reason === "skill_provider_changed") {
       return { ...obj, reason: upcastPauseReason(obj.reason) };
     }
@@ -160,8 +175,289 @@ export class EventStore {
 
   #workMsAt = (taskId: string, sequence: number): number => legacyTaskWorkMsAt(this.#db, taskId, sequence);
 
-  #toEvent(r: EventRow): OrchestrationEvent {
-    const payload = JSON.parse(r.payload);
+  /**
+   * Precomputes `artifact.role` for any pre-v54 `artifact.published` rows in a batch (`readAfter`),
+   * reading migrated `artifacts.role` first and resolving any missing image artifacts in a single
+   * event-log pass rather than scanning `events` once per image.
+   */
+  #prepareLegacyRoles(rows: readonly EventRow[], payloads: readonly unknown[]): Map<string, ArtifactRole> | undefined {
+    let roles: Map<string, ArtifactRole> | undefined;
+    let missingIds: Set<string> | undefined;
+    let fallbackRoots:
+      | Map<string, { revId: string | null; authorKind: string | null; commandId: string | null }>
+      | undefined;
+    let readArtifactRole: ReturnType<Database["prepare"]> | undefined;
+
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]!;
+      if (row.type !== "artifact.published") continue;
+      const payload = payloads[i];
+      if (!payload || typeof payload !== "object") continue;
+      const obj = payload as { artifact?: unknown; revision?: unknown };
+      if (!obj.artifact || typeof obj.artifact !== "object") continue;
+      const artifact = obj.artifact as Record<string, unknown>;
+      if ("role" in artifact && artifact.role !== undefined) continue;
+      const artifactId = typeof artifact.id === "string" ? artifact.id : null;
+      if (!artifactId) continue;
+      if (roles?.has(artifactId) || missingIds?.has(artifactId)) continue;
+
+      roles ??= new Map();
+      readArtifactRole ??= this.#db.prepare("SELECT role FROM artifacts WHERE id = ?");
+      const existing = readArtifactRole.get(artifactId) as { role: ArtifactRole } | undefined;
+      if (existing) {
+        roles.set(artifactId, existing.role);
+        continue;
+      }
+      if (artifact.kind !== "image") {
+        roles.set(artifactId, "deliverable");
+        continue;
+      }
+
+      missingIds ??= new Set();
+      fallbackRoots ??= new Map();
+      missingIds.add(artifactId);
+      const revision =
+        obj.revision && typeof obj.revision === "object" ? (obj.revision as Record<string, unknown>) : undefined;
+      fallbackRoots.set(artifactId, {
+        revId: typeof revision?.id === "string" ? revision.id : null,
+        authorKind: typeof revision?.authorKind === "string" ? revision.authorKind : null,
+        commandId: row.command_id,
+      });
+    }
+
+    if (missingIds && missingIds.size > 0 && roles && fallbackRoots) {
+      for (const [id, role] of this.#resolveLegacyImageRoles(missingIds, fallbackRoots)) {
+        roles.set(id, role);
+      }
+    }
+    return roles;
+  }
+
+  /**
+   * Batch-recovers `artifact.role` for pre-v54 `artifact.published` image events absent from `artifacts`.
+   * Prefers the final `item.recorded` event in the append-only log over any mid-replay `items` row,
+   * falling back to `items` only for rows without `item.recorded` history (e.g. forked copies or pruned logs),
+   * matching migration 54's exact classification rules.
+   */
+  #resolveLegacyImageRoles(
+    missingIds: ReadonlySet<string>,
+    fallbackRoots: ReadonlyMap<string, { revId: string | null; authorKind: string | null; commandId: string | null }>,
+  ): Map<string, ArtifactRole> {
+    const resolved = new Map<string, ArtifactRole>();
+    if (missingIds.size === 0) return resolved;
+
+    const explicitChildIds = new Set<string>();
+    const roots = new Map<string, { revId: string | null; authorKind: string | null; commandId: string | null }>();
+
+    // 1. Single scan of `artifact.published` events for explicit non-system child revisions and root metadata.
+    const publishRows = this.#db
+      .prepare(
+        `SELECT
+           json_extract(payload, '$.artifact.id') AS artifactId,
+           json_extract(payload, '$.revision.id') AS revisionId,
+           json_extract(payload, '$.revision.parentRevisionId') AS parentRevisionId,
+           json_extract(payload, '$.revision.authorKind') AS authorKind,
+           command_id AS commandId
+         FROM events
+         WHERE type = 'artifact.published'
+         ORDER BY sequence ASC`,
+      )
+      .all() as {
+      artifactId: string | null;
+      revisionId: string | null;
+      parentRevisionId: string | null;
+      authorKind: string | null;
+      commandId: string | null;
+    }[];
+
+    for (const row of publishRows) {
+      if (!row.artifactId || !missingIds.has(row.artifactId)) continue;
+      if (row.parentRevisionId !== null && row.authorKind !== "system") {
+        explicitChildIds.add(row.artifactId);
+      }
+      if (row.parentRevisionId === null && !roots.has(row.artifactId)) {
+        roots.set(row.artifactId, {
+          revId: row.revisionId,
+          authorKind: row.authorKind,
+          commandId: row.commandId,
+        });
+      }
+    }
+
+    const pending: {
+      artifactId: string;
+      rootRevId: string;
+      rootAuthorKind: string | null;
+      rootCommandId: string | null;
+    }[] = [];
+
+    for (const artifactId of missingIds) {
+      if (explicitChildIds.has(artifactId)) {
+        resolved.set(artifactId, "deliverable");
+        continue;
+      }
+      const root = roots.get(artifactId) ?? fallbackRoots.get(artifactId);
+      if (!root?.revId) {
+        resolved.set(artifactId, "deliverable");
+        continue;
+      }
+      pending.push({
+        artifactId,
+        rootRevId: root.revId,
+        rootAuthorKind: root.authorKind,
+        rootCommandId: root.commandId,
+      });
+    }
+
+    if (pending.length === 0) return resolved;
+
+    const neededRevs = new Set(pending.map((p) => p.rootRevId));
+    const completedImageGenRevs = new Set<string>();
+    const nonGenToolCaptureRevs = new Set<string>();
+
+    // 2. Collect candidate tool items referencing any needed revision from `items` and `events`,
+    //    then resolve each candidate's authoritative final `item.recorded` in `events` (avoiding both
+    //    per-image full-table scans and quadratic CTE joins, and ignoring mid-replay `items` state).
+    const liveCandidates = (
+      this.#db
+        .prepare(
+          `SELECT i.id AS itemId, json_extract(j.value, '$.revisionId') AS revisionId,
+             CASE WHEN json_extract(i.content, '$.status') = 'completed'
+               AND json_extract(i.content, '$.tool.kind') = 'other'
+               AND json_extract(i.content, '$.tool.name') = 'image_generation'
+               AND json_extract(i.content, '$.tool.category') = 'image' THEN 1 ELSE 0 END AS isGen
+           FROM items i,
+             json_each(CASE WHEN json_type(i.content, '$.resources') = 'array' THEN json_extract(i.content, '$.resources') ELSE '[]' END) j
+           WHERE i.kind = 'tool_call'
+             AND instr(i.content, 'artifact_revision') > 0
+             AND json_extract(j.value, '$.kind') = 'artifact_revision'`,
+        )
+        .all() as { itemId: string; revisionId: string | null; isGen: number }[]
+    ).filter((row): row is { itemId: string; revisionId: string; isGen: number } =>
+      Boolean(row.revisionId && neededRevs.has(row.revisionId)),
+    );
+
+    const eventCandidateRows = this.#db
+      .prepare(
+        `SELECT DISTINCT json_extract(e.payload, '$.item.id') AS itemId,
+           json_extract(j.value, '$.revisionId') AS revisionId
+         FROM events e,
+           json_each(CASE WHEN json_type(e.payload, '$.item.resources') = 'array' THEN json_extract(e.payload, '$.item.resources') ELSE '[]' END) j
+         WHERE e.type = 'item.recorded'
+           AND instr(e.payload, 'artifact_revision') > 0
+           AND json_extract(e.payload, '$.item.kind') = 'tool_call'
+           AND json_extract(j.value, '$.kind') = 'artifact_revision'`,
+      )
+      .all() as { itemId: string | null; revisionId: string | null }[];
+
+    const candidateItemIds = new Set<string>();
+    for (const row of liveCandidates) candidateItemIds.add(row.itemId);
+    for (const row of eventCandidateRows) {
+      if (row.itemId && row.revisionId && neededRevs.has(row.revisionId)) {
+        candidateItemIds.add(row.itemId);
+      }
+    }
+
+    const recordedItemIds = new Set<string>();
+    const idsList = [...candidateItemIds];
+    const CHUNK = 400;
+    for (let offset = 0; offset < idsList.length; offset += CHUNK) {
+      const chunk = idsList.slice(offset, offset + CHUNK);
+      const placeholders = chunk.map(() => "?").join(",");
+      const latestRows = this.#db
+        .prepare(
+          `WITH latest AS (
+             SELECT json_extract(payload, '$.item.id') AS itemId, max(sequence) AS seq
+             FROM events
+             WHERE type = 'item.recorded'
+               AND json_extract(payload, '$.item.id') IN (${placeholders})
+             GROUP BY json_extract(payload, '$.item.id')
+           )
+           SELECT l.itemId AS itemId, e.payload AS payload
+           FROM latest l
+           JOIN events e ON e.sequence = l.seq`,
+        )
+        .all(...chunk) as { itemId: string; payload: string }[];
+
+      for (const row of latestRows) {
+        recordedItemIds.add(row.itemId);
+        const parsed = JSON.parse(row.payload) as { item?: Record<string, unknown> };
+        const item = parsed.item;
+        if (!item || item.kind !== "tool_call") continue;
+        const refs = Array.isArray(item.resources) ? item.resources : [];
+        const tool = item.tool as { kind?: unknown; name?: unknown; category?: unknown } | undefined;
+        const isCompletedImageGen =
+          item.status === "completed" &&
+          tool?.kind === "other" &&
+          tool?.name === "image_generation" &&
+          tool?.category === "image";
+        for (const ref of refs) {
+          if (!ref || typeof ref !== "object") continue;
+          const r = ref as { kind?: unknown; revisionId?: unknown };
+          if (r.kind !== "artifact_revision" || typeof r.revisionId !== "string" || !neededRevs.has(r.revisionId)) {
+            continue;
+          }
+          if (isCompletedImageGen) completedImageGenRevs.add(r.revisionId);
+          else nonGenToolCaptureRevs.add(r.revisionId);
+        }
+      }
+    }
+
+    // Fall back to `items` only for rows with no `item.recorded` history (e.g. forked copies or pruned logs).
+    for (const row of liveCandidates) {
+      if (recordedItemIds.has(row.itemId)) continue;
+      if (row.isGen === 1) completedImageGenRevs.add(row.revisionId);
+      else nonGenToolCaptureRevs.add(row.revisionId);
+    }
+
+    for (const { artifactId, rootRevId, rootAuthorKind, rootCommandId } of pending) {
+      if (completedImageGenRevs.has(rootRevId)) {
+        resolved.set(artifactId, "deliverable");
+      } else if (
+        rootAuthorKind === "system" ||
+        rootCommandId?.startsWith("suco:image:") ||
+        nonGenToolCaptureRevs.has(rootRevId)
+      ) {
+        resolved.set(artifactId, "capture");
+      } else {
+        resolved.set(artifactId, "deliverable");
+      }
+    }
+
+    return resolved;
+  }
+
+  #artifactRoleSingle = (
+    artifact: Record<string, unknown>,
+    revision: Record<string, unknown> | undefined,
+    commandId: string | null,
+  ): ArtifactRole => {
+    const artifactId = typeof artifact.id === "string" ? artifact.id : null;
+    if (!artifactId) return "deliverable";
+    const existing = this.#db.prepare("SELECT role FROM artifacts WHERE id = ?").get(artifactId) as
+      | { role: ArtifactRole }
+      | undefined;
+    if (existing) return existing.role;
+    if (artifact.kind !== "image") return "deliverable";
+    return (
+      this.#resolveLegacyImageRoles(
+        new Set([artifactId]),
+        new Map([
+          [
+            artifactId,
+            {
+              revId: typeof revision?.id === "string" ? revision.id : null,
+              authorKind: typeof revision?.authorKind === "string" ? revision.authorKind : null,
+              commandId,
+            },
+          ],
+        ]),
+      ).get(artifactId) ?? "deliverable"
+    );
+  };
+
+  #toEvent(r: EventRow, parsedPayload?: unknown, legacyRoles?: ReadonlyMap<string, ArtifactRole>): OrchestrationEvent {
+    const payload = parsedPayload ?? JSON.parse(r.payload);
     if (r.type === "turn.requested" && payload.turn && !("workspaceId" in payload.turn)) {
       const row = this.#db
         .prepare(`SELECT json_extract(payload,'$.thread.projectId') AS projectId,
@@ -172,13 +468,24 @@ export class EventStore {
       payload.turn.workspaceId = legacyWorkspaceId(row?.projectId, row?.root ?? payload.turn.threadId);
       payload.turn.workspaceVersion = 1;
     }
+    const resolveArtifactRole = legacyRoles
+      ? (
+          artifact: Record<string, unknown>,
+          revision: Record<string, unknown> | undefined,
+          commandId: string | null,
+        ): ArtifactRole => {
+          const artifactId = typeof artifact.id === "string" ? artifact.id : null;
+          if (artifactId && legacyRoles.has(artifactId)) return legacyRoles.get(artifactId)!;
+          return this.#artifactRoleSingle(artifact, revision, commandId);
+        }
+      : this.#artifactRoleSingle;
     return OrchestrationEvent.parse({
       sequence: r.sequence,
       eventId: r.event_id,
       occurredAt: r.occurred_at,
       commandId: r.command_id,
       type: r.type,
-      payload: upcast(r.type, payload, r.sequence, this.#numbering, this.#workMsAt),
+      payload: upcast(r.type, payload, r.sequence, r.command_id, this.#numbering, this.#workMsAt, resolveArtifactRole),
     });
   }
 
@@ -196,7 +503,10 @@ export class EventStore {
     const rows = this.#db
       .prepare("SELECT * FROM events WHERE sequence > ? AND type IS NOT ? ORDER BY sequence LIMIT ?")
       .all(position, excluded, limit) as unknown as EventRow[];
-    return rows.map((row) => this.#toEvent(row));
+    if (rows.length === 0) return [];
+    const payloads = rows.map((row) => JSON.parse(row.payload));
+    const legacyRoles = this.#prepareLegacyRoles(rows, payloads);
+    return rows.map((row, index) => this.#toEvent(row, payloads[index], legacyRoles));
   }
 
   exceedsReplayLimit(position: number, limit: number, excluded: OrchestrationEvent["type"] | null): boolean {

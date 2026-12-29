@@ -147,7 +147,23 @@ test("the first rollback preview sees file touches even while the earlier title 
   execFileSync("git", ["init", "-q"], { cwd: root });
   writeFileSync(join(root, "a"), "before");
   execFileSync("git", ["add", "a"], { cwd: root });
-  const adapter = new FakeAdapter({ fork: {} });
+  const adapter = new FakeAdapter({
+    fork: {},
+    discovery: {
+      models: [
+        {
+          id: THREAD_DEFAULTS.model.model,
+          label: "Test title model",
+          efforts: [],
+          defaultEffort: null,
+          speeds: [],
+          isDefault: true,
+        },
+      ],
+      commands: [],
+      plugins: [],
+    },
+  });
   const title = deferred();
   const started = deferred();
   Object.assign(adapter, {
@@ -633,5 +649,37 @@ test("R1-3 (A-02): startHost boots with fail-safe defaults on corrupt or future-
       socket?.close();
       await host.close();
     }
+  }
+});
+
+test("only new environments seed full access, preserving legacy absence and user choices across restarts", async (t) => {
+  const dir = makeTempDir("suco-permission-default-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const databasePath = join(dir, "state.sqlite");
+  const first = await startHost({ ...memory, databasePath });
+  try {
+    assert.equal(first.orchestrator.readModel.settings().defaultPermissionMode, "full");
+    first.orchestrator.dispatch({
+      commandId: "user-choice",
+      command: { type: "settings.update", patch: { defaultPermissionMode: "auto" } },
+    });
+  } finally {
+    await first.close();
+  }
+  const reopened = await startHost({ ...memory, databasePath });
+  try {
+    assert.equal(reopened.orchestrator.readModel.settings().defaultPermissionMode, "auto");
+  } finally {
+    await reopened.close();
+  }
+  const legacyPath = join(dir, "legacy", "state.sqlite");
+  mkdirSync(dirname(legacyPath));
+  openDatabase(legacyPath).close();
+  const legacy = await startHost({ ...memory, databasePath: legacyPath });
+  try {
+    assert.equal(legacy.orchestrator.readModel.inspectSettings().status, "missing");
+    assert.equal(legacy.orchestrator.readModel.settings().defaultPermissionMode, "ask");
+  } finally {
+    await legacy.close();
   }
 });

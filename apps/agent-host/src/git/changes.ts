@@ -97,13 +97,28 @@ export class GitChangesReader {
     const { top, prefix, identity } = scope;
     const limit = prefix === "" ? [] : ["--", prefix];
     // Run `git status` and `git diff HEAD --numstat` concurrently; unborn repos (no HEAD) fall back to the empty tree.
-    const [status, headNumstat] = await Promise.all([
-      this.#inventory(scope),
-      this.#git(scope, [...DIFF, "HEAD", "--numstat", "-z", "-M", ...limit]).then(
-        (stdout) => ({ ok: true as const, stdout }),
-        (error: unknown) => ({ ok: false as const, error }),
-      ),
-    ]);
+    // Abort and settle the speculative diff if status fails or finds an unborn repo so no child outlives this call.
+    const diffAbort = new AbortController();
+    const inventory = this.#inventory(scope);
+    const headNumstatPromise = this.#git(
+      scope,
+      [...DIFF, "HEAD", "--numstat", "-z", "-M", ...limit],
+      undefined,
+      diffAbort.signal,
+    ).then(
+      (stdout) => ({ ok: true as const, stdout }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+    let status: Awaited<typeof inventory>;
+    try {
+      status = await inventory;
+    } catch (error) {
+      diffAbort.abort();
+      await headNumstatPromise;
+      throw error;
+    }
+    if (status.oid === null) diffAbort.abort();
+    const headNumstat = await headNumstatPromise;
     let numstatOut: string;
     if (status.oid === null) {
       const base = (await this.#git(scope, ["hash-object", "-t", "tree", "/dev/null"])).trim();
@@ -303,7 +318,7 @@ export class GitChangesReader {
     return { ...status, entries: [...paths.values()] };
   }
 
-  async #git(scope: Scope, args: string[], maxOutputChars = MAX_OUTPUT_CHARS): Promise<string> {
+  async #git(scope: Scope, args: string[], maxOutputChars = MAX_OUTPUT_CHARS, signal?: AbortSignal): Promise<string> {
     const result = await this.#supervisor.run({
       // Pathspecs as literal paths: a name with `*` or `:` means only itself.
       ...gitCommand(scope.identity, [
@@ -316,6 +331,7 @@ export class GitChangesReader {
       env: gitEnvironment(),
       timeoutMs: GIT_TIMEOUT_MS,
       maxOutputBytes: maxOutputChars,
+      signal,
     });
     if (result.code !== 0 || result.timedOut) {
       const why = result.timedOut ? "timed out" : `exited with ${result.code}`;

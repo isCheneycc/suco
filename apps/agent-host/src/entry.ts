@@ -10,6 +10,7 @@ import {
 } from "@suco/protocol";
 import { AntigravityAdapter } from "./harnesses/antigravity/adapter.ts";
 import { CodexAdapter } from "./harnesses/codex/adapter.ts";
+import { GrokAdapter } from "./harnesses/grok/adapter.ts";
 import { completeUserEnvironment } from "./harnesses/environment.ts";
 import { startHost } from "./host.ts";
 import { createLog } from "./log.ts";
@@ -45,6 +46,7 @@ export async function runHost(mode: HostMode, bootstrap: Omit<HostBootstrap, "la
       return [
         new CodexAdapter({ processes, log, path: shellPath, clientVersion: PRODUCT_VERSION }),
         new AntigravityAdapter({ processes, log, path: shellPath, clientVersion: PRODUCT_VERSION }),
+        new GrokAdapter({ processes, log, path: shellPath, clientVersion: PRODUCT_VERSION }),
       ];
     },
   });

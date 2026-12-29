@@ -1311,6 +1311,112 @@ export const MIGRATIONS: readonly Migration[] = [
        ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
     ).run(JSON.stringify({ cursor: 0, target: maxRow.m, scope: "ui" }));
   },
+  // 54: Add first-class `artifacts.role` (`deliverable` vs `capture`) so observational tool captures are
+  // separated from conversation deliverables without overloading `author_kind` or hardcoding provider tool
+  // names at query time. Backfills historical tool captures (`kind = 'image'`) to `capture` while keeping
+  // completed native `image_generation` outputs and explicitly revised artifacts as `deliverable`.
+  function migrateArtifactRole(db: DatabaseSync) {
+    db.exec(
+      "ALTER TABLE artifacts ADD COLUMN role TEXT NOT NULL DEFAULT 'deliverable' CHECK(role IN ('deliverable','capture'));",
+    );
+    if (!db.prepare("SELECT 1 FROM artifacts WHERE kind = 'image' LIMIT 1").get()) return;
+
+    const completedImageGenRevs = new Set<string>();
+    const nonGenToolCaptureRevs = new Set<string>();
+
+    // 1. Authoritative state for currently live `tool_call` items.
+    const liveToolRows = db
+      .prepare(
+        `SELECT json_extract(j.value, '$.revisionId') AS revisionId,
+           CASE WHEN json_extract(i.content, '$.status') = 'completed'
+             AND json_extract(i.content, '$.tool.kind') = 'other'
+             AND json_extract(i.content, '$.tool.name') = 'image_generation'
+             AND json_extract(i.content, '$.tool.category') = 'image' THEN 1 ELSE 0 END AS isGen
+         FROM items i,
+           json_each(CASE WHEN json_type(i.content, '$.resources') = 'array' THEN json_extract(i.content, '$.resources') ELSE '[]' END) j
+         WHERE i.kind = 'tool_call'
+           AND json_extract(j.value, '$.kind') = 'artifact_revision'`,
+      )
+      .all() as { revisionId: string | null; isGen: number }[];
+    for (const row of liveToolRows) {
+      if (!row.revisionId) continue;
+      if (row.isGen === 1) completedImageGenRevs.add(row.revisionId);
+      else nonGenToolCaptureRevs.add(row.revisionId);
+    }
+
+    // 2. Final recorded state for deleted/rolled-back `tool_call` items preserved in append-only `events`.
+    // Group only `(item.id, max(sequence))` first so full event payloads are never buffered into a temp sort tree.
+    const historicalToolRows = db
+      .prepare(
+        `WITH latest_deleted AS (
+           SELECT max(e.sequence) AS seq
+           FROM events e
+           WHERE e.type = 'item.recorded'
+             AND json_extract(e.payload, '$.item.id') IS NOT NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM items i WHERE i.id = json_extract(e.payload, '$.item.id')
+             )
+           GROUP BY json_extract(e.payload, '$.item.id')
+         )
+         SELECT json_extract(j.value, '$.revisionId') AS revisionId,
+           CASE WHEN json_extract(e.payload, '$.item.status') = 'completed'
+             AND json_extract(e.payload, '$.item.tool.kind') = 'other'
+             AND json_extract(e.payload, '$.item.tool.name') = 'image_generation'
+             AND json_extract(e.payload, '$.item.tool.category') = 'image' THEN 1 ELSE 0 END AS isGen
+         FROM latest_deleted l
+         JOIN events e ON e.sequence = l.seq,
+           json_each(CASE WHEN json_type(e.payload, '$.item.resources') = 'array' THEN json_extract(e.payload, '$.item.resources') ELSE '[]' END) j
+         WHERE json_extract(e.payload, '$.item.kind') = 'tool_call'
+           AND json_extract(j.value, '$.kind') = 'artifact_revision'`,
+      )
+      .all() as { revisionId: string | null; isGen: number }[];
+    for (const row of historicalToolRows) {
+      if (!row.revisionId) continue;
+      if (row.isGen === 1) completedImageGenRevs.add(row.revisionId);
+      else nonGenToolCaptureRevs.add(row.revisionId);
+    }
+
+    // 3. Any `artifact.published` event from `saveImageSync` (`command_id GLOB 'suco:image:*'`, case-sensitive)
+    // that did not belong to a completed native `image_generation` tool call is a historical tool capture.
+    const imagePublishRows = db
+      .prepare(
+        `SELECT json_extract(e.payload, '$.revision.id') AS revisionId
+         FROM events e
+         WHERE e.type = 'artifact.published'
+           AND e.command_id GLOB 'suco:image:*'`,
+      )
+      .all() as { revisionId: string | null }[];
+    for (const row of imagePublishRows) {
+      if (row.revisionId && !completedImageGenRevs.has(row.revisionId)) {
+        nonGenToolCaptureRevs.add(row.revisionId);
+      }
+    }
+
+    // 4. Mark image artifacts without explicit non-system child revisions as `capture` when their root
+    // revision is a `system` capture or a legacy pre-`system` tool capture (excluding completed native image_generation).
+    const rootImages = db
+      .prepare(
+        `SELECT a.id AS artifactId, r.id AS rootRevisionId, r.author_kind AS authorKind
+         FROM artifacts a
+         JOIN artifact_revisions r
+           ON r.artifact_id = a.id AND r.environment_id = a.environment_id AND r.parent_revision_id IS NULL
+         WHERE a.kind = 'image'
+           AND NOT EXISTS (
+             SELECT 1 FROM artifact_revisions c
+             WHERE c.artifact_id = a.id AND c.environment_id = a.environment_id
+               AND c.parent_revision_id IS NOT NULL AND c.author_kind != 'system'
+           )`,
+      )
+      .all() as { artifactId: string; rootRevisionId: string; authorKind: string }[];
+
+    const markCapture = db.prepare("UPDATE artifacts SET role = 'capture' WHERE id = ?");
+    for (const row of rootImages) {
+      if (completedImageGenRevs.has(row.rootRevisionId)) continue;
+      if (row.authorKind === "system" || nonGenToolCaptureRevs.has(row.rootRevisionId)) {
+        markCapture.run(row.artifactId);
+      }
+    }
+  },
 ];
 
 import { migrateWorkspaces } from "./workspaces.ts";

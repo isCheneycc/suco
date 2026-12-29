@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { Command, ModelInfo, ProviderId, ProviderSnapshot, ProviderStatus } from "@suco/protocol";
-import type { CompleteOptions, HarnessAdapter } from "../harnesses/contract.ts";
+import { type CompleteOptions, type HarnessAdapter, NonRetryableCompletionError } from "../harnesses/contract.ts";
 import { ProviderRegistry } from "../harnesses/registry.ts";
 import { EffectDeferred, EffectWorker } from "../orchestration/effects.ts";
 import { Orchestrator } from "../orchestration/orchestrator.ts";
@@ -44,7 +44,7 @@ function makeSnapshot(spec: FakeProviderSpec): ProviderSnapshot {
     quota: null,
     capabilities: {
       steer: true,
-      planMode: true,
+      permissionModes: ["plan", "ask", "auto", "review", "full"],
       contextBreakdown: false,
       promptSuggestions: false,
       ultracode: false,
@@ -63,9 +63,19 @@ const READY: ProviderStatus = {
   account: { label: null, plan: null, billing: "subscription" },
 };
 
+const titleOperations = {
+  identityEpoch: () => 0,
+  identityChangedSince: () => false,
+  assertAdmission: () => {},
+  providerName: (id: ProviderId) => id,
+  withOperation: <T>(_provider: ProviderId, run: () => Promise<T>) => run(),
+};
+
 function makeRegistry(specs: FakeProviderSpec[]): ProviderRegistry {
   const map = new Map(specs.map((s) => [s.provider, s]));
   return {
+    ...titleOperations,
+    snapshot: (id: ProviderId) => (map.has(id) ? makeSnapshot(map.get(id)!) : undefined),
     snapshots: () => specs.map((s) => makeSnapshot(s)),
     isDisabled: (provider: ProviderId) => Boolean(map.get(provider)?.disabled),
     adapter: (provider: ProviderId) => {
@@ -79,10 +89,17 @@ function makeRegistry(specs: FakeProviderSpec[]): ProviderRegistry {
   } as unknown as ProviderRegistry;
 }
 
-function createThreadWithFirstTurn(userText = "请帮我排查 Host 重启后队列暂停的问题，顺便补测试", linked = false) {
+function createThreadWithFirstTurn(
+  userText = "请帮我排查 Host 重启后队列暂停的问题，顺便补测试",
+  linked = false,
+  enableReactor = false,
+) {
   let clock = 1_000;
   const db = openDatabase(":memory:");
-  const orchestrator = new Orchestrator(db, { now: () => (clock += 10) });
+  const orchestrator = new Orchestrator(db, {
+    now: () => (clock += 10),
+    ...(enableReactor ? { reactor: titleReactor } : {}),
+  });
   let seq = 0;
   const run = (command: Command) => orchestrator.dispatch({ commandId: `c-${++seq}`, command });
 
@@ -122,10 +139,29 @@ function createThreadWithFirstTurn(userText = "请帮我排查 Host 重启后队
     usage: null,
   });
 
-  return { orchestrator, run, turnId: turn.id };
+  return { db, orchestrator, run, turnId: turn.id };
 }
 
 describe("titleHandler", () => {
+  test("a changed source account skips automatic titles even with another ready provider", async () => {
+    const { orchestrator, turnId } = createThreadWithFirstTurn();
+    let calls = 0;
+    const registry = makeRegistry([
+      {
+        provider: "antigravity",
+        status: READY,
+        models: [model("gemini-4-hydrogen", "Hydrogen", ["low"])],
+        complete: async () => {
+          calls++;
+          return "unexpected";
+        },
+      },
+    ]);
+    registry.identityChangedSince = (provider) => provider === "codex";
+    assert.deepEqual(await titleHandler(orchestrator, registry)({ threadId: "t1", turnId }, {} as never), []);
+    assert.equal(calls, 0);
+  });
+
   test("a linked first request keeps automatic naming and sends only the visible title", async () => {
     const { orchestrator, turnId } = createThreadWithFirstTurn("读「设计」[suco-thread:b]", true);
     const registry = makeRegistry([
@@ -162,6 +198,98 @@ describe("titleHandler", () => {
     const commands = await titleHandler(orchestrator, registry)({ threadId: "t1", turnId }, {} as never);
     assert.deepEqual(commands, []);
     assert.equal(calls, 0);
+  });
+
+  test("policy refusals and uncertain title delivery are terminal on the first outbox attempt", async () => {
+    for (const reason of ["isolation refused", "response missing after submission"]) {
+      const { db, orchestrator } = createThreadWithFirstTurn("original", false, true);
+      let calls = 0;
+      const registry = makeRegistry([
+        {
+          provider: "grok",
+          status: READY,
+          models: [model("grok-4", "Grok 4")],
+          complete: async () => {
+            calls++;
+            throw new NonRetryableCompletionError(reason);
+          },
+        },
+      ]);
+      const worker = new EffectWorker(db, orchestrator, {
+        handlers: { [TITLE_EFFECT]: titleHandler(orchestrator, registry) },
+        retryDelayMs: () => 0,
+      });
+      try {
+        worker.start();
+        await worker.idle();
+        assert.equal(calls, 1);
+        assert.equal(orchestrator.readModel.thread("t1")?.title, "original");
+        const row = db.prepare("SELECT status,attempts,last_error FROM outbox WHERE kind=?").get(TITLE_EFFECT);
+        assert.equal(row?.status, "failed");
+        assert.equal(row?.attempts, 1);
+        assert.match(String(row?.last_error), new RegExp(reason));
+      } finally {
+        await worker.stop();
+        db.close();
+      }
+    }
+  });
+
+  test("explicit titles with a null effort wait for discovery then use the lowest supported effort", async () => {
+    const { orchestrator, run, turnId } = createThreadWithFirstTurn();
+    run({
+      type: "settings.update",
+      patch: { titleModel: { provider: "grok", model: "grok-4", effort: null, speed: null, ultracode: false } },
+    });
+    const calls: (CompleteOptions | undefined)[] = [];
+    const spec: FakeProviderSpec = {
+      provider: "grok",
+      status: READY,
+      models: null,
+      complete: async (_, options) => {
+        calls.push(options);
+        return "title";
+      },
+    };
+    const generate = () => titleHandler(orchestrator, makeRegistry([spec]))({ threadId: "t1", turnId }, {} as never);
+    await assert.rejects(generate(), EffectDeferred);
+    spec.models = [model("grok-4", "Grok 4", ["high", "low"])];
+    await generate();
+    spec.models = [];
+    await generate();
+    assert.deepEqual(calls, [{ model: "grok-4", effort: "low", speed: null }]);
+  });
+
+  test("automatic titles skip manual-only models but an explicit selection is never substituted", async () => {
+    const { orchestrator, run, turnId } = createThreadWithFirstTurn();
+    const calls: (CompleteOptions | undefined)[] = [];
+    const registry = makeRegistry([
+      {
+        provider: "grok",
+        status: READY,
+        models: [
+          { ...model("gemini-4-hydrogen", "Hydrogen", ["high"], true), automaticTitle: false },
+          model("grok-4.6", "Grok 4.6"),
+        ],
+        complete: async (_, options) => {
+          calls.push(options);
+          return "自动标题";
+        },
+      },
+    ]);
+    const generate = () => titleHandler(orchestrator, registry)({ threadId: "t1", turnId }, {} as never);
+    await generate();
+    run({
+      type: "settings.update",
+      patch: {
+        titleModel: { provider: "grok", model: "gemini-4-hydrogen", effort: "high", speed: null, ultracode: false },
+      },
+    });
+    await generate();
+    assert.deepEqual(calls, [
+      { model: "grok-4.6", effort: "low", speed: null },
+      { model: "gemini-4-hydrogen", effort: "high", speed: null },
+    ]);
   });
 
   test("titleModel = null picks the first lightweight model in catalog order instead of following the thread provider", async () => {
@@ -346,6 +474,8 @@ describe("titleHandler", () => {
     let discoveredModels: ModelInfo[] | null = null;
     const received: Array<{ provider: ProviderId; options: CompleteOptions | undefined }> = [];
     const registry = {
+      ...titleOperations,
+      snapshot: () => makeSnapshot({ provider: "codex", status: READY, models: discoveredModels }),
       snapshots: () => [
         makeSnapshot({
           provider: "codex",
@@ -457,7 +587,7 @@ describe("titleHandler", () => {
       displayName: "Codex",
       capabilities: {
         steer: true,
-        planMode: true,
+        permissionModes: ["plan", "ask", "auto", "review", "full"],
         contextBreakdown: false,
         promptSuggestions: false,
         ultracode: false,

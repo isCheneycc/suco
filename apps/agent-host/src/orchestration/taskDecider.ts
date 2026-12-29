@@ -11,6 +11,7 @@ import {
   MESSAGE_REFERENCES_MAX,
   modelMentionsIn,
   PARENT_REPORT_PREFIX,
+  type ProviderId,
   SCOPE_PATHS_MAX,
   type QueueEntry,
   type RuntimeRequest,
@@ -182,6 +183,13 @@ function createTask(ctx: DecideContext, requester: Thread, input: NewTask): Even
   });
   const needsApproval =
     input.extraBillingSpeed !== undefined || !atLeastAsStrict(input.permissionMode, input.authority);
+  const pauseTargetForProvider =
+    !needsApproval &&
+    shouldPauseForProviderChange(
+      ctx,
+      input.target.provider,
+      freshOriginSince(ctx, requester.id, input.outerTaskId, input.outerGeneration),
+    );
   const task: Task = {
     id: input.taskId,
     ...(input.workspaceId ? { workspaceMode: "worktree", workspaceId: input.workspaceId } : {}),
@@ -203,7 +211,7 @@ function createTask(ctx: DecideContext, requester: Thread, input: NewTask): Even
     error: null,
     outerTaskId: input.outerTaskId,
     outerGeneration: input.outerGeneration,
-    startedAt: needsApproval ? null : now,
+    startedAt: needsApproval || pauseTargetForProvider ? null : now,
     workMs: 0,
     resultTurnId: null,
     ordinal: takeOrdinal(ctx, requester.id),
@@ -229,7 +237,7 @@ function createTask(ctx: DecideContext, requester: Thread, input: NewTask): Even
     );
     return events;
   }
-  events.push(...spawnChild(ctx, task, requester, input.inputResources));
+  events.push(...spawnChild(ctx, task, requester, input.inputResources, undefined, pauseTargetForProvider));
   return events;
 }
 
@@ -289,6 +297,7 @@ function spawnChild(
   requester: Thread,
   inputResources: DelegationInputs,
   references?: readonly string[],
+  pauseForProvider = false,
 ): EventDraft[] {
   const { now } = ctx;
   if (task.workspaceMode === "worktree" && !task.workspaceId)
@@ -333,6 +342,26 @@ function spawnChild(
       ? references.slice(0, MESSAGE_REFERENCES_MAX)
       : passedReferences(ctx, requester, task.task, task.createdAt),
   };
+  if (pauseForProvider) {
+    const entry: QueueEntry = {
+      id: message.id,
+      threadId: child.id,
+      text: message.text,
+      resources: message.resources,
+      position: 1,
+      steering: false,
+      preparing: false,
+      pausedAt: now,
+      pauseReason: "provider_changed",
+      origin: "agent",
+      taskId: task.id,
+      generation: task.generation,
+      references: [...(message.references ?? [])],
+      guest: null,
+      createdAt: now,
+    };
+    return [...binding.events, { type: "thread.created", payload: { thread: child } }, queueAdded(ctx, entry)];
+  }
   return [
     ...binding.events,
     { type: "thread.created", payload: { thread: child } },
@@ -413,7 +442,7 @@ export function followup(command: Of<"task.followup">, ctx: DecideContext): Even
     ];
   }
   const references = inheritedReferences(ctx, requester, command.message);
-  return queueFollowup(ctx, next, child, command.messageId, command.message, references, inputResources);
+  return queueFollowup(ctx, next, child, command.messageId, command.message, references, inputResources, true);
 }
 
 /**
@@ -428,10 +457,19 @@ function queueFollowup(
   message: string,
   references: readonly string[],
   inputResources: DelegationInputs,
+  fresh = false,
 ) {
   const { now } = ctx;
   // `startedAt` stays null while queued behind another turn in the child; `markTaskStarted` sets it when the turn starts.
   const running: Task = { ...next, status: "running", startedAt: null, updatedAt: now };
+  const targetProvider = (next.followupModel ?? child.model).provider;
+  const pauseForProvider = shouldPauseForProviderChange(
+    ctx,
+    targetProvider,
+    fresh
+      ? freshOriginSince(ctx, next.requesterThreadId, next.outerTaskId, next.outerGeneration)
+      : generationOriginSince(ctx, next, next.generation),
+  );
   const entry: QueueEntry = {
     id: messageId,
     threadId: child.id,
@@ -441,8 +479,8 @@ function queueFollowup(
     position: (queueNow(ctx, child.id).at(-1)?.position ?? 0) + 1,
     steering: false,
     preparing: false,
-    pausedAt: null,
-    pauseReason: null,
+    pausedAt: pauseForProvider ? now : null,
+    pauseReason: pauseForProvider ? "provider_changed" : null,
     origin: "agent",
     taskId: running.id,
     generation: running.generation,
@@ -450,7 +488,9 @@ function queueFollowup(
     guest: null,
     createdAt: now,
   };
-  return [taskEvent(ctx, running), queueAdded(ctx, entry), ...startNext(ctx, child, queueNow(ctx, child.id))];
+  const added = queueAdded(ctx, entry);
+  if (pauseForProvider) return [taskEvent(ctx, running), added];
+  return [taskEvent(ctx, running), added, ...startNext(ctx, child, queueNow(ctx, child.id))];
 }
 
 /** Honor a changed selection at dequeue within the originating work's authority.
@@ -559,7 +599,7 @@ export function cancelTask(
       if (!scope || scope.has(below.childThreadId)) events.push(...cancelTask(ctx, below, false, seen, scope));
     }
   }
-  if (notify && waitsIdly(ctx, cancelled)) events.push(...wake(ctx, cancelled, "cancelled"));
+  if (notify && waitsIdly(ctx, cancelled)) events.push(...wake(ctx, cancelled, "cancelled", false, current.generation));
   return events;
 }
 
@@ -672,6 +712,9 @@ export function reportToParent(command: Of<"thread.reportToParent">, ctx: Decide
   const held = queue.find(
     (e) => e.pausedAt !== null && e.pauseReason !== "steer_uncertain" && e.pauseReason !== "awaiting_release",
   );
+  const pauseReason =
+    held?.pauseReason ??
+    (shouldPauseForProviderChange(ctx, parent.model.provider, turn.createdAt) ? "provider_changed" : null);
   const entry: QueueEntry = {
     id: messageId,
     threadId: parent.id,
@@ -680,8 +723,8 @@ export function reportToParent(command: Of<"thread.reportToParent">, ctx: Decide
     position: (queue[0]?.position ?? 1) - 1,
     steering: false,
     preparing: false,
-    pausedAt: held ? now : null,
-    pauseReason: held?.pauseReason ?? null,
+    pausedAt: pauseReason ? now : null,
+    pauseReason,
     origin: "system",
     taskId: null,
     generation: null,
@@ -691,7 +734,7 @@ export function reportToParent(command: Of<"thread.reportToParent">, ctx: Decide
     createdAt: now,
   };
   events.push(queueAdded(ctx, entry));
-  events.push(...startNext(ctx, parent, queueNow(ctx, parent.id)));
+  if (!pauseReason) events.push(...startNext(ctx, parent, queueNow(ctx, parent.id)));
   return events;
 }
 
@@ -899,21 +942,82 @@ export function answerDelegation(ctx: DecideContext, request: DelegationRequest,
   }
   // The settings may have tightened while the user decided: the child gets what they allow now.
   const permissionMode = delegatedMode(task.permissionMode, readModel.settings());
-  const running: Task = { ...task, permissionMode, status: "running", startedAt: now, updatedAt: now };
+  const pauseTargetForProvider = shouldPauseForProviderChange(
+    ctx,
+    task.target.provider,
+    generationOriginSince(ctx, task, task.generation),
+  );
+  const running: Task = {
+    ...task,
+    permissionMode,
+    status: "running",
+    startedAt: pauseTargetForProvider ? null : now,
+    updatedAt: now,
+  };
   return [
     taskEvent(ctx, running),
-    ...spawnChild(ctx, running, requester, request.inputResources ?? [], request.references),
+    ...spawnChild(ctx, running, requester, request.inputResources ?? [], request.references, pauseTargetForProvider),
   ];
+}
+
+function freshOriginSince(
+  ctx: DecideContext,
+  requesterThreadId: string,
+  outerTaskId: string | null,
+  outerGeneration: number | null,
+): number {
+  let since = ctx.now;
+  const turn = ctx.readModel.activeTurn(requesterThreadId);
+  if (turn) since = Math.min(since, turn.createdAt);
+  if (outerTaskId && outerGeneration !== null) {
+    const outer = taskNow(ctx, outerTaskId);
+    if (outer) since = Math.min(since, generationOriginSince(ctx, outer, outerGeneration));
+  }
+  return since;
+}
+
+function generationOriginSince(ctx: DecideContext, task: Task, generation: number, seen = new Set<string>()): number {
+  const tracked = ctx.taskGenerationStart?.(task.id, generation);
+  if (tracked) return tracked.originSince;
+  let since = task.createdAt;
+  if (task.outerTaskId && task.outerGeneration !== null && !seen.has(task.id)) {
+    seen.add(task.id);
+    const outer = taskNow(ctx, task.outerTaskId);
+    if (outer) since = Math.min(since, generationOriginSince(ctx, outer, task.outerGeneration, seen));
+  }
+  return since;
+}
+
+function shouldPauseForProviderChange(ctx: DecideContext, provider: ProviderId, since: number): boolean {
+  return ctx.providerIdentityChangedSince?.(provider, since) === true;
 }
 
 /**
  * Queues the wake-up on the requester, ahead of its other queued messages, and starts it when idle. `hold`
  * (recovery): it waits, paused, like the rest of the queues after a restart.
  */
-function wake(ctx: DecideContext, task: Task, why: WakeReason, hold = false): EventDraft[] {
+function wake(
+  ctx: DecideContext,
+  task: Task,
+  why: WakeReason,
+  hold = false,
+  sinceGeneration = task.generation,
+): EventDraft[] {
   const { readModel, now } = ctx;
   const requester = readModel.thread(task.requesterThreadId);
   if (!requester || requester.archivedAt !== null) return [];
+  let pauseReason: QueueEntry["pauseReason"] = hold ? "host_restarted" : null;
+  if (!hold && ctx.providerIdentityChangedSince) {
+    const outer = runningOuter(ctx, task);
+    const targetProvider = (outer?.followupModel ?? requester.model).provider;
+    let since = generationOriginSince(ctx, task, sinceGeneration);
+    if (outer) {
+      since = Math.min(since, generationOriginSince(ctx, outer, outer.generation));
+    }
+    if (shouldPauseForProviderChange(ctx, targetProvider, since)) {
+      pauseReason = "provider_changed";
+    }
+  }
   const entry: QueueEntry = {
     id: ctx.newId(),
     threadId: requester.id,
@@ -922,8 +1026,8 @@ function wake(ctx: DecideContext, task: Task, why: WakeReason, hold = false): Ev
     position: (queueNow(ctx, requester.id)[0]?.position ?? 1) - 1,
     steering: false,
     preparing: false,
-    pausedAt: hold ? now : null,
-    pauseReason: hold ? "host_restarted" : null,
+    pausedAt: pauseReason ? now : null,
+    pauseReason,
     origin: "system",
     taskId: task.id,
     generation: task.generation,
@@ -932,7 +1036,7 @@ function wake(ctx: DecideContext, task: Task, why: WakeReason, hold = false): Ev
     createdAt: now,
   };
   const added = queueAdded(ctx, entry);
-  if (hold) return [added];
+  if (pauseReason) return [added];
   return [added, ...startNext(ctx, requester, queueNow(ctx, requester.id))];
 }
 

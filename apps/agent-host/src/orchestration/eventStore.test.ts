@@ -156,3 +156,73 @@ test("events logged before sidebar children replay with none brought in and no p
   assert.equal(delivered.payload.handoff?.fromParent, false);
   db.close();
 });
+
+test("historical queue.paused reasons and provider_changed replay cleanly", (t) => {
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+  const insert = db.prepare(
+    "INSERT INTO events (event_id, type, payload, occurred_at, command_id) VALUES (?, ?, ?, ?, ?)",
+  );
+  const historicalReasons = [
+    "stopped",
+    "host_restarted",
+    "steer_uncertain",
+    "archived",
+    "permission_changed",
+    "skill_unavailable",
+    "skill_check_failed",
+    "awaiting_release",
+    "skill_provider_changed",
+    "provider_changed",
+  ];
+  for (let i = 0; i < historicalReasons.length; i++) {
+    const reason = historicalReasons[i]!;
+    insert.run(
+      `e-pause-${i}`,
+      "queue.paused",
+      JSON.stringify({ threadId: "t1", entryIds: [`q-${i}`], pausedAt: 100 + i, reason }),
+      100 + i,
+      `c-pause-${i}`,
+    );
+  }
+  insert.run(
+    "e-added-pc",
+    "queue.added",
+    JSON.stringify({
+      entry: {
+        id: "q-restored",
+        threadId: "t1",
+        text: "restored after account switch",
+        resources: [],
+        position: 1,
+        steering: false,
+        pausedAt: 500,
+        pauseReason: "provider_changed",
+        createdAt: 400,
+      },
+    }),
+    500,
+    "c-added-pc",
+  );
+
+  const replayed = new EventStore(db).readAfter(0, 50);
+  const reasons = replayed
+    .filter((e): e is Extract<typeof e, { type: "queue.paused" }> => e.type === "queue.paused")
+    .map((e) => e.payload.reason);
+  assert.deepEqual(reasons, [
+    "stopped",
+    "host_restarted",
+    "steer_uncertain",
+    "archived",
+    "permission_changed",
+    "skill_unavailable",
+    "skill_check_failed",
+    "awaiting_release",
+    "skill_unavailable",
+    "provider_changed",
+  ]);
+  const added = replayed.at(-1);
+  assert.ok(added?.type === "queue.added");
+  assert.equal(added.payload.entry.pauseReason, "provider_changed");
+  assert.equal(added.payload.entry.preparing, false);
+});

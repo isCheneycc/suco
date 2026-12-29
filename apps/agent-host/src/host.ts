@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import {
   ATTACHMENT_MAX_BYTES,
   DEFAULT_KNOWN_PROVIDERS,
+  FRESH_ENVIRONMENT_SETTINGS,
   type HostIdentity,
   type HostMode,
   INTERNAL_COMMAND_ID_PREFIX,
@@ -51,7 +52,7 @@ import { ProcessSupervisor } from "./processes/supervisor.ts";
 import { threadCwd } from "./sessions/cwd.ts";
 import { SessionManager } from "./sessions/manager.ts";
 import { startItemsFtsBackfill } from "./search/ftsBackfill.ts";
-import { type Database, environmentId, openDatabase } from "./storage/db.ts";
+import { type Database, environmentId, openDatabaseWithInfo } from "./storage/db.ts";
 import { acquireDataDirLock, canonicalFilePath } from "./storage/lock.ts";
 import { makeTempDir } from "./temp.ts";
 
@@ -203,11 +204,12 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
         draftsRoot,
       );
     }
-    db = openDatabase(databasePath ?? ":memory:", scratchRoot);
+    const opened = openDatabaseWithInfo(databasePath ?? ":memory:", scratchRoot);
+    db = opened.db;
     return await wire(
       options,
       db,
-      { scratchRoot, resourcesRoot, draftsRoot, dataDir, isFileDb: databasePath !== null },
+      { scratchRoot, resourcesRoot, draftsRoot, dataDir, isFileDb: databasePath !== null, created: opened.created },
       release,
     );
   } catch (error) {
@@ -229,7 +231,15 @@ async function wire(
     draftsRoot,
     dataDir,
     isFileDb,
-  }: { scratchRoot: string; resourcesRoot: string; draftsRoot: string; dataDir: string; isFileDb: boolean },
+    created,
+  }: {
+    created: boolean;
+    scratchRoot: string;
+    resourcesRoot: string;
+    draftsRoot: string;
+    dataDir: string;
+    isFileDb: boolean;
+  },
   release: () => void,
 ): Promise<RunningHost> {
   const { log } = options;
@@ -251,11 +261,13 @@ async function wire(
   const adapters = options.adapters?.(processes, shellPath.get) ?? [];
   const knownProviders = [...new Set([...DEFAULT_KNOWN_PROVIDERS, ...adapters.map((a) => a.provider)])];
   const reactor = options.reactor;
-  const orchestrator = new Orchestrator(db, {
+  const orchestrator: Orchestrator = new Orchestrator(db, {
     scratchRoot,
     resourcesRoot,
     draftsRoot,
     knownProviders,
+    // Only automatic deliveries consult this in-memory guard, after providers have been assembled.
+    providerIdentityChangedSince: (provider, since) => providers.identityChangedSince(provider, since),
     reactor: (event) => [
       ...(reactor?.(event) ?? []),
       ...(options.titles ? titleReactor(event) : []),
@@ -264,6 +276,16 @@ async function wire(
     ],
     onListenerError: (error) => log("commit listener failed", error),
   });
+  // A missing settings row in an existing environment is a legacy default, never a new grant.
+  if (created) {
+    orchestrator.dispatch({
+      commandId: INTERNAL_COMMAND_ID_PREFIX + "fresh:" + identity.environmentId,
+      command: {
+        type: "settings.update",
+        patch: { defaultPermissionMode: FRESH_ENVIRONMENT_SETTINGS.defaultPermissionMode },
+      },
+    });
+  }
   // Turns a dead Host left running cannot be resumed safely (the provider may have acted already): they end as
   // interrupted and the queues pause until the user continues.
   orchestrator.dispatch({
@@ -299,12 +321,14 @@ async function wire(
       });
     },
     invalidateShellPath: shellPath.invalidate,
-    beforeCliSwitch: async (provider) => {
-      if (sessions.activeTurnsForProvider(provider) > 0)
-        throw new Error(`${provider}: cannot switch CLI during a turn`);
-      await sessions.closeIdleProviderSessions(provider);
-      if (sessions.activeTurnsForProvider(provider) > 0)
-        throw new Error(`${provider}: cannot switch CLI during a turn`);
+    activeTurns: (provider) => sessions.activeTurnsForProvider(provider),
+    hasBindings: (provider) => sessions.hasProviderBindings(provider),
+    beforeCliSwitch: (provider) => sessions.closeIdleProviderSessions(provider),
+    onIdentityChange: (provider) => {
+      orchestrator.dispatch({
+        commandId: INTERNAL_COMMAND_ID_PREFIX + "provider-change:" + randomUUID(),
+        command: { type: "queue.pauseForProviderChange", provider },
+      });
     },
     updater,
     knownModelDefaults: KNOWN_MODEL_DEFAULT_EFFORTS,
@@ -375,11 +399,12 @@ async function wire(
     log,
     keepToolImage: (image, index, owner) => {
       try {
-        const kept = image.kind === "file" ? resources.importImageSync(owner, image.path) : null;
+        const role = image.role ?? "capture";
+        const kept = image.kind === "file" ? resources.importImageSync(owner, image.path, role) : null;
         if (kept || image.base64 === undefined) return kept;
         // Larger than an attachment may be, as base64: not decoded at all.
         if (image.base64.length > Math.ceil(ATTACHMENT_MAX_BYTES / 3) * 4 + 4) return null;
-        return resources.saveImageSync(owner, `image-${index + 1}`, Buffer.from(image.base64, "base64"));
+        return resources.saveImageSync(owner, `image-${index + 1}`, Buffer.from(image.base64, "base64"), role);
       } catch (error) {
         log("keeping a tool's image failed", error);
         return null;

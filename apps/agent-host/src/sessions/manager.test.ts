@@ -55,7 +55,12 @@ async function setup(options: SetupOptions = {}) {
     log: (...parts) => logs.push(parts.map(String).join(" ")),
     keepToolImage: (image, index, owner) =>
       image.kind === "bytes"
-        ? orchestrator.resources.saveImageSync(owner, "image-" + index, Buffer.from(image.base64, "base64"))
+        ? orchestrator.resources.saveImageSync(
+            owner,
+            "image-" + index,
+            Buffer.from(image.base64, "base64"),
+            image.role ?? "capture",
+          )
         : null,
     idleCloseMs: options.idleCloseMs,
     interruptTimeoutMs: options.interruptTimeoutMs,
@@ -487,6 +492,8 @@ describe("session manager", () => {
     const [own] = h.providers.snapshots();
     const other = { ...own!, provider: own!.provider === "claude" ? ("codex" as const) : ("claude" as const) };
     const registry = {
+      identityChangedSince: () => false,
+      isDisabled: () => false,
       snapshots: () => [{ ...own!, status: { state: "checking" as const } }, other],
       adapter: (id: string) => (id === own!.provider ? h.adapter : {}),
     } as unknown as typeof h.providers;
@@ -3833,6 +3840,81 @@ describe("next prompt suggestions", () => {
     assert.deepEqual(
       replies.map((r) => r.text),
       ["part 1", "part 2"],
+    );
+  });
+
+  test("tool.completed persists adapter-declared deliverable images only when completed and keeps captures out of outputs", async () => {
+    const h = await setup({ codex: {} });
+    switchTo(h, CODEX);
+    await h.send("m1", "capture and generate");
+    const s = h.codex!.sessions[0]!;
+    const nativeTurnId = s.turnId!;
+    const pngBase64 = Buffer.from("89504e470d0a1a0a", "hex").toString("base64");
+    const captureImg = [{ kind: "bytes" as const, base64: pngBase64 }];
+    const deliverableImg = [{ kind: "bytes" as const, base64: pngBase64, role: "deliverable" as const }];
+
+    s.emit({
+      type: "tool.completed",
+      turnId: nativeTurnId,
+      itemId: "cua-shot",
+      tool: { kind: "mcp", server: "cua_mcp", tool: "screenshot", input: {} },
+      status: "completed",
+      output: null,
+      images: captureImg,
+    });
+    s.emit({
+      type: "tool.completed",
+      turnId: nativeTurnId,
+      itemId: "failed-deliverable",
+      tool: { kind: "other", name: "image_generation", category: "image", input: {} },
+      status: "failed",
+      output: null,
+      images: deliverableImg,
+    });
+    s.emit({
+      type: "tool.completed",
+      turnId: nativeTurnId,
+      itemId: "native-gen",
+      tool: { kind: "other", name: "render_art", input: {} },
+      status: "completed",
+      output: null,
+      images: deliverableImg,
+    });
+
+    const toolItems = h.items().filter((i) => i.kind === "tool_call");
+    const refOf = (nativeId: string) => {
+      const item = toolItems.find((i) => i.id.endsWith(`:${nativeId}`));
+      const ref = item?.resources?.[0];
+      assert.ok(ref && ref.kind === "artifact_revision", `expected artifact_revision for ${nativeId}`);
+      return ref;
+    };
+    const shotRef = refOf("cua-shot");
+    const failedRef = refOf("failed-deliverable");
+    const nativeGenRef = refOf("native-gen");
+
+    assert.equal(h.orchestrator.resources.artifact(shotRef.artifactId).role, "capture");
+    assert.equal(h.orchestrator.resources.artifact(failedRef.artifactId).role, "capture");
+    assert.equal(h.orchestrator.resources.artifact(nativeGenRef.artifactId).role, "deliverable");
+    // Authorship remains `system` across all Host-captured tool images (not overloaded for role)
+    assert.equal(h.orchestrator.resources.revision(shotRef.artifactId, shotRef.revisionId).authorKind, "system");
+    assert.equal(
+      h.orchestrator.resources.revision(nativeGenRef.artifactId, nativeGenRef.revisionId).authorKind,
+      "system",
+    );
+
+    const uri = (r: typeof shotRef) => `suco://artifact/${r.artifactId}/${r.revisionId}`;
+    s.emit({
+      type: "message.completed",
+      turnId: nativeTurnId,
+      itemId: "reply-1",
+      text: `![shot](${uri(shotRef)})\n![failed](${uri(failedRef)})\n![gen](${uri(nativeGenRef)})`,
+    });
+    s.emit({ type: "turn.completed", turnId: nativeTurnId, status: "completed", error: null, usage: null });
+    await h.sessions.idle();
+
+    assert.deepEqual(
+      h.orchestrator.resources.outputs("t1").map((row) => row.ref.revisionId),
+      [nativeGenRef.revisionId],
     );
   });
 });

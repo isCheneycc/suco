@@ -6,14 +6,27 @@ import type { Log } from "../log.ts";
 import type {
   ProviderRuntimeSpec,
   RuntimeLaunchSpec,
+  RuntimeObservation,
   RuntimeResolver,
   RuntimeTransaction,
   RuntimeUpdater,
 } from "./contract.ts";
 import { StructuredHostError } from "../errors.ts";
-import { inspectExternal } from "./cliUpdate.ts";
-import { compareSemver, isNewerVersion } from "./semver.ts";
+import { inspectExternal, inspectFileIdentity } from "./cliUpdate.ts";
+import { compareSemver, isNewerVersion } from "@suco/shared";
 import { launchAt, RuntimeStore, type Release } from "./store.ts";
+
+function externalLaunch(path: string, source: "custom" | "system"): RuntimeLaunchSpec {
+  return { command: path, displayPath: path, source, argsPrefix: [], managedVersion: null };
+}
+
+function tryInspectFileIdentity(filePath: string) {
+  try {
+    return inspectFileIdentity(filePath);
+  } catch {
+    return null;
+  }
+}
 
 export function systemPath(names: readonly string[], path: string) {
   for (const name of names) {
@@ -70,14 +83,67 @@ export class ProviderRuntimeManager implements RuntimeResolver, RuntimeUpdater {
           ? await spec.resolveSystem()
           : systemPath(spec.systemBinaryNames, await this.#path());
     if (!path) return null;
-    return {
-      command: path,
-      displayPath: path,
-      source: pref.mode,
-      argsPrefix: [],
-      managedVersion: null,
-    } satisfies RuntimeLaunchSpec;
+    return externalLaunch(path, pref.mode);
   }
+
+  async observe(provider: string, pref: ProviderRuntimePreference): Promise<RuntimeObservation> {
+    const { spec } = this.#slot(provider);
+    const signal = AbortSignal.timeout(20_000);
+    let launch: RuntimeLaunchSpec | null;
+    let version: string;
+    let initialIdentity: string | undefined;
+    const missing = { launch: null, version: null, resolvedPath: null, fileIdentity: null };
+    if (pref.mode === "system" && spec.probeSystem) {
+      // Some CLIs require a compatibility check while walking PATH. Reuse that version.
+      const probe = await spec.probeSystem(signal);
+      if (!probe) return missing;
+      launch = externalLaunch(probe.executable, "system");
+      version = probe.version;
+      initialIdentity = probe.fileIdentity;
+    } else {
+      launch = await this.resolve(provider, pref);
+      if (!launch) return missing;
+      initialIdentity = inspectFileIdentity(launch.displayPath)?.fileIdentity;
+      try {
+        version = await spec.probeVersion(launch, signal);
+      } catch (error) {
+        if (
+          !signal.aborted &&
+          initialIdentity &&
+          !(error instanceof StructuredHostError && error.reason === "provider_install_changed") &&
+          tryInspectFileIdentity(launch.displayPath)?.fileIdentity !== initialIdentity
+        ) {
+          throw new StructuredHostError("provider_install_changed", "CLI changed during version check");
+        }
+        throw error;
+      }
+    }
+    signal.throwIfAborted();
+    const file = initialIdentity ? tryInspectFileIdentity(launch.displayPath) : inspectFileIdentity(launch.displayPath);
+    if (initialIdentity && initialIdentity !== file?.fileIdentity) {
+      throw new StructuredHostError("provider_install_changed", "CLI changed during version check");
+    }
+    if (!version.trim()) throw new Error("CLI version probe returned empty version: " + launch.displayPath);
+    return {
+      launch,
+      version: version.trim(),
+      fileIdentity: file?.fileIdentity ?? null,
+      resolvedPath: file?.resolvedPath ?? null,
+    };
+  }
+
+  isCurrent(observation: RuntimeObservation): boolean {
+    if (!observation.launch || !observation.fileIdentity) return true;
+    try {
+      const file = inspectFileIdentity(observation.launch.displayPath);
+      if (!file) return false;
+      if (observation.resolvedPath !== null && file.resolvedPath !== observation.resolvedPath) return false;
+      return file.fileIdentity === observation.fileIdentity;
+    } catch {
+      return false;
+    }
+  }
+
   lease(provider: string, launch: RuntimeLaunchSpec) {
     return this.#slot(provider).store.lease(launch);
   }

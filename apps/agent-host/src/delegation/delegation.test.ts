@@ -10,6 +10,8 @@ import {
   type OrchestrationEvent,
   type PermissionMode,
   MESSAGE_REFERENCES_MAX,
+  MESSAGE_MAX_ATTACHMENTS,
+  formatAssetUri,
   PARENT_REPORT_PREFIX,
   threadReference,
 } from "@suco/protocol";
@@ -22,11 +24,13 @@ import { ProviderRegistry } from "../harnesses/registry.ts";
 import { deletionDigest, deletionTargets } from "../orchestration/decider.ts";
 import { reportMessageId } from "../orchestration/taskDecider.ts";
 import { Orchestrator } from "../orchestration/orchestrator.ts";
+import { project } from "../orchestration/projector.ts";
+import { ResourceCatalog } from "../resources/model.ts";
 import { threadCwd } from "../sessions/cwd.ts";
 import { SessionManager } from "../sessions/manager.ts";
 import { PRODUCT_VERSION } from "../version.ts";
-import { openDatabase } from "../storage/db.ts";
-import { TEST_MODEL } from "../testing/fixtures.ts";
+import { openDatabase, transaction } from "../storage/db.ts";
+import { deferred, TEST_MODEL } from "../testing/fixtures.ts";
 import { SucoTools, ToolError } from "./tools.ts";
 import { buildGenUiInstructions } from "./uiPrompt.ts";
 import { renderHandoff } from "../harnesses/contract.ts";
@@ -48,10 +52,13 @@ async function setup(
 ) {
   const db = openDatabase(":memory:");
   const scratchRoot = makeTempDir("suco-delegation-");
-  const orchestrator = new Orchestrator(db, { scratchRoot });
   const claude = new FakeAdapter();
   const codex = new FakeAdapter({ provider: "codex" });
   const providers = new ProviderRegistry([claude, codex], { log: () => {}, quotaIntervalMs: 0 });
+  const orchestrator = new Orchestrator(db, {
+    scratchRoot,
+    providerIdentityChangedSince: (id, since) => providers.identityChangedSince(id, since),
+  });
   await providers.refresh("claude");
   await providers.refresh("codex");
   let n = 0;
@@ -70,7 +77,12 @@ async function setup(
     checkpoints,
     keepToolImage: (image, index, owner) =>
       image.kind === "bytes"
-        ? orchestrator.resources.saveImageSync(owner, "shot-" + index, Buffer.from(image.base64, "base64"))
+        ? orchestrator.resources.saveImageSync(
+            owner,
+            "shot-" + index,
+            Buffer.from(image.base64, "base64"),
+            image.role ?? "capture",
+          )
         : null,
     sucoServer: (thread, guest) => ({
       url: "http://suco",
@@ -2346,6 +2358,18 @@ const invite = (h: Awaited<ReturnType<typeof setup>>, threadId: string, args: ob
   h.tools.call(threadId, "invite_reply", args) as Promise<Invited>;
 
 describe("invite_reply (DESIGN §5.1)", () => {
+  test("a held invitation reports the provider change and requires user release", async (t) => {
+    const h = await setup();
+    await h.send("invite someone");
+    t.mock.method(h.providers, "identityChangedSince", (id: string) => id === "codex");
+    const result = await h.tools.call("p", "invite_reply", { target: ASTRA, message: "your view?" });
+    assert.ok(result && typeof result === "object" && "status" in result && "reason" in result && "next" in result);
+    assert.equal(result.status, "held");
+    assert.equal(result.reason, "provider_changed");
+    assert.match(String(result.next), /user resumes/i);
+    assert.doesNotMatch(String(result.next), /once your turn ends/i);
+  });
+
   test("queues a turn for the invited model in this conversation, locked; the thread's model stays", async () => {
     const h = await setup();
     await h.send("what does everyone think?");
@@ -2750,15 +2774,15 @@ describe("invite_reply per request (R2)", () => {
 
   test("a turn its provider has not started made no call: an invitation then is refused", async () => {
     const h = await setup();
-    let release = () => {};
+    const start = deferred();
     await h.send("first");
     h.sessionOf("p").reply("ok");
     await h.sessions.idle();
-    h.claude.options.startTurnGate = () => new Promise<void>((resolve) => (release = resolve));
+    h.claude.options.startTurnGate = () => start.promise;
     h.run({ type: "thread.sendMessage", threadId: "p", messageId: "next", text: "next" });
     assert.equal(h.read.activeTurn("p")?.status, "pending");
     await assert.rejects(invite(h, "p", { target: ASTRA, message: "late call" }), /only from a turn that is running/);
-    release();
+    start.resolve();
     await h.sessions.idle();
   });
 });
@@ -3161,6 +3185,19 @@ describe("report_to_parent (DESIGN §3)", () => {
     await h.sessions.idle();
     assert.equal(h.read.activeTurn("p"), undefined);
     assert.equal(h.read.queue("p").length, 0);
+  });
+
+  test("a held report names the identity change without attributing it to a user stop", async (t) => {
+    const h = await withChild();
+    await h.send("report progress", "s");
+    t.mock.method(h.providers, "identityChangedSince", () => true);
+    const result = await h.tools.call("s", "report_to_parent", { message: "done" });
+    assert.ok(result && typeof result === "object" && "status" in result && "reason" in result && "next" in result);
+    assert.equal(result.status, "held");
+    assert.equal(result.reason, "provider_changed");
+    assert.match(String(result.next), /user resumes/i);
+    assert.doesNotMatch(String(result.next), /they stopped/i);
+    assert.equal(h.read.activeTurn("p"), undefined);
   });
 
   test("a report from the user's child starts the idle parent, naming the child for thread_read", async () => {
@@ -3835,6 +3872,311 @@ async function pair(mode: PermissionMode = "auto") {
 }
 
 describe("communication between independent sessions", () => {
+  test("thread_send delivers one exact revision on release; reply images are readable on demand only", async () => {
+    const h = await pair();
+    await h.select();
+    const resources = h.orchestrator.resources;
+    const first = (await h.tools.call("p", "publish_artifact", { title: "Plan", content: "version one" })) as {
+      artifactId: string;
+      revisionId: string;
+      uri: string;
+    };
+    const original = {
+      threadId: "b",
+      message: `[plan](${first.uri}) and [same][ref]\n\n[ref]: ${first.uri}`,
+      mode: "hold",
+    };
+    const { messageId } = (await h.tools.call("p", "thread_send", original)) as { messageId: string };
+    const next = (await h.tools.call("p", "revise_artifact", {
+      artifactId: first.artifactId,
+      content: "not shared",
+    })) as {
+      revisionId: string;
+      uri: string;
+    };
+    await h.tools.call("p", "thread_send", original);
+    assert.equal(h.read.queueEntry(messageId)?.resources.length, 1);
+    assert.deepEqual(resources.pinnedRevisionIds("b", first.artifactId), []);
+    assert.deepEqual(resources.listAccessiblePage("b", 10, 0).items, []);
+    assert.deepEqual(resources.assets.resolve(first.uri, { threadId: "b" }), {
+      kind: "error",
+      reason: "outside_scope",
+    });
+    h.run({
+      type: "queue.resume",
+      threadId: "b",
+      entryIds: [messageId],
+      releaseMessageId: messageId,
+      expectedPermissionMode: "auto",
+    });
+    await h.sessions.idle();
+    assert.deepEqual(h.sessionOf("b").turns[0]!.attachments, []);
+    const listed = (await h.tools.call("b", "read_artifact", {})) as { artifacts: { uri: string }[] };
+    assert.deepEqual(
+      listed.artifacts.map((a) => a.uri),
+      [first.uri],
+    );
+    const plan = (await h.tools.call("b", "read_artifact", { artifactId: first.artifactId })) as {
+      content: string;
+      canRevise: boolean;
+      headRevisionId: string;
+    };
+    assert.equal(plan.content, "version one");
+    assert.equal(plan.canRevise, false);
+    assert.equal(plan.headRevisionId, first.revisionId);
+    await assert.rejects(
+      h.tools.call("b", "revise_artifact", { artifactId: first.artifactId, content: "changed" }),
+      ToolError,
+    );
+    await assert.rejects(
+      h.tools.call("b", "read_artifact", { artifactId: first.artifactId, revisionId: next.revisionId }),
+      /not accessible/,
+    );
+    assert.deepEqual(resources.assets.resolve(next.uri, { threadId: "b" }), { kind: "error", reason: "outside_scope" });
+
+    const owner = { threadId: "b", turnId: h.read.activeTurn("b")!.id };
+    const png = Buffer.from(
+      "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
+      "hex",
+    );
+    const image = resources.saveImageSync(owner, "proof", png);
+    const other = resources.saveImageSync(owner, "unshared", png);
+    assert.ok(image && other);
+    const uri = formatAssetUri(image);
+    const message = `![proof](${uri})\n\n> ![private](${formatAssetUri(other)})\n\n[original](${first.uri})`;
+    const reply = (await h.tools.call("b", "thread_send", { replyTo: messageId, message })) as { messageId: string };
+    assert.deepEqual(h.read.queueEntry(reply.messageId)?.resources, [image]);
+    await assert.rejects(h.tools.call("p", "view_resource", { uri }), /Image unavailable/);
+    h.sessionOf("p").reply("waiting");
+    await h.sessions.idle();
+    assert.deepEqual(h.sessionOf("p").turns.at(-1)!.attachments, []);
+    const inputs = (await h.tools.call("p", "turn_assets", {})) as { inputs: { uri: string }[] };
+    assert.deepEqual(
+      inputs.inputs.map((a) => a.uri),
+      [uri],
+    );
+    const viewed = (await h.tools.call("p", "view_resource", { uri })) as { content: { type: string }[] };
+    assert.equal(viewed.content[0]?.type, "image");
+    await assert.rejects(h.tools.call("p", "view_resource", { uri: formatAssetUri(other) }), /Image unavailable/);
+    const answerTurn = h.read.activeTurn("p")!.id;
+    h.sessionOf("p").reply(`![proof](${uri})`);
+    await h.sessions.idle();
+    const answer = h.read
+      .history("p", null, 10)
+      .items.find((i) => i.kind === "assistant_message" && i.turnId === answerTurn);
+    assert.ok(answer?.kind === "assistant_message");
+    assert.deepEqual(answer.resources, [image]);
+    assert.deepEqual(
+      resources
+        .listAccessiblePage("p", 10, 0)
+        .items.map((x) => x.artifact.id)
+        .toSorted(),
+      [first.artifactId, image.artifactId].toSorted(),
+    );
+    // Default `read_artifact` list omits tool captures while explicit read inspects them as non-revisable,
+    // and referencing a delivered capture in the receiving assistant message never promotes it to `outputs`.
+    const recvList = (await h.tools.call("p", "read_artifact", {})) as { artifacts: { artifactId: string }[] };
+    assert.deepEqual(
+      recvList.artifacts.map((a) => a.artifactId),
+      [first.artifactId],
+    );
+    const recvCaptureDetail = (await h.tools.call("p", "read_artifact", { artifactId: image.artifactId })) as {
+      role: string;
+      canRevise: boolean;
+    };
+    assert.equal(recvCaptureDetail.role, "capture");
+    assert.equal(recvCaptureDetail.canRevise, false);
+    assert.equal(
+      resources.outputs("p").some((row) => row.ref.artifactId === image.artifactId),
+      false,
+    );
+    const replay = openDatabase(":memory:");
+    try {
+      const catalog = new ResourceCatalog(replay, resources.environmentId);
+      transaction(replay, () => {
+        for (const event of h.orchestrator.events.readAfter(0, 1000)) {
+          project(replay, event);
+          if (event.type === "queue.added" && event.payload.entry.id === messageId)
+            assert.deepEqual(catalog.pinnedRevisionIds("b", first.artifactId), []);
+        }
+      });
+      assert.deepEqual(catalog.pinnedRevisionIds("b", first.artifactId), [first.revisionId]);
+      assert.deepEqual(catalog.pinnedRevisionIds("p", image.artifactId), [image.revisionId]);
+    } finally {
+      replay.close();
+    }
+    h.run({ type: "thread.rollBack", threadId: "p", fromTurnId: answerTurn, scope: null, conversations: [] });
+    assert.deepEqual(resources.pinnedRevisionIds("p", image.artifactId), []);
+  });
+
+  test("withdrawing incoming links drops retention without creating draft access or exposing unrelated files", async () => {
+    const h = await pair();
+    await h.select();
+    const resources = h.orchestrator.resources;
+    const published = (await h.tools.call("p", "publish_artifact", { content: "private" })) as {
+      uri: string;
+      artifactId: string;
+    };
+    const args = { threadId: "b", message: `[file](${published.uri})`, mode: "hold" };
+    const { messageId } = (await h.tools.call("p", "thread_send", args)) as { messageId: string };
+    const pins = () =>
+      h.db
+        .prepare("SELECT owner_kind FROM resource_pins WHERE thread_id='b' AND artifact_id=?")
+        .all(published.artifactId)
+        .map((row) => row.owner_kind);
+    assert.deepEqual(pins(), ["queue"]);
+    await h.send("another task", "b");
+    await assert.rejects(h.tools.call("b", "read_artifact", { artifactId: published.artifactId }), ToolError);
+    h.run({ type: "queue.remove", threadId: "b", messageId });
+    assert.deepEqual(pins(), []);
+    await assert.rejects(h.tools.call("p", "thread_send", args), /withdrawn/);
+    assert.deepEqual(resources.pinnedRevisionIds("b", published.artifactId), []);
+    assert.deepEqual(resources.assets.resolve(published.uri, { threadId: "b" }), {
+      kind: "error",
+      reason: "outside_scope",
+    });
+  });
+
+  test("a held artifact survives sender deletion and collection without granting early access", async () => {
+    const h = await pair();
+    await h.select();
+    const resources = h.orchestrator.resources;
+    const file = (await h.tools.call("p", "publish_artifact", { content: "retained" })) as {
+      artifactId: string;
+      uri: string;
+    };
+    const { messageId } = (await h.tools.call("p", "thread_send", {
+      threadId: "b",
+      message: `[file](${file.uri})`,
+      mode: "hold",
+    })) as { messageId: string };
+    h.sessionOf("p").reply("done");
+    await h.sessions.idle();
+    const scope = { type: "thread.delete", threadId: "p" } as const;
+    h.run({
+      ...scope,
+      confirmed: { digest: deletionDigest(deletionTargets(h.read, scope)), restartInterrupting: null },
+    });
+    await h.sessions.idle();
+    assert.equal(h.read.thread("p"), undefined);
+    resources.sweep(Date.now() + 86_400_000);
+    assert.equal(resources.findArtifact(file.artifactId)?.threadId, "p");
+    assert.deepEqual(resources.pinnedRevisionIds("b", file.artifactId), []);
+    h.run({
+      type: "queue.resume",
+      threadId: "b",
+      entryIds: [messageId],
+      releaseMessageId: messageId,
+      expectedPermissionMode: "auto",
+    });
+    await h.sessions.idle();
+    const result = (await h.tools.call("b", "read_artifact", { artifactId: file.artifactId })) as {
+      content: string;
+      canRevise: boolean;
+    };
+    assert.equal(result.content, "retained");
+    assert.equal(result.canRevise, false);
+  });
+
+  test("a recipient cannot reshare another session's output by forwarding its URI", async () => {
+    const h = await pair();
+    await h.select();
+    const published = (await h.tools.call("p", "publish_artifact", { content: "private" })) as {
+      uri: string;
+      artifactId: string;
+    };
+    const message = `[file](${published.uri})`;
+    await h.tools.call("p", "thread_send", { threadId: "b", message });
+    await h.sessions.idle();
+    h.sessionOf("b").reply("ok");
+    await h.sessions.idle();
+    h.run({
+      type: "thread.create",
+      threadId: "c",
+      projectId: null,
+      title: "Third",
+      model: TEST_MODEL,
+      permissionMode: "auto",
+    });
+    h.run({
+      type: "thread.sendMessage",
+      threadId: "b",
+      messageId: "third",
+      text: threadReference("c"),
+      sessionIds: ["c"],
+    });
+    await h.sessions.idle();
+    await h.tools.call("b", "thread_send", { threadId: "c", message });
+    await h.sessions.idle();
+    assert.deepEqual(h.read.inputResources(h.read.activeTurn("c")!.id), []);
+    await assert.rejects(h.tools.call("c", "read_artifact", { artifactId: published.artifactId }), ToolError);
+  });
+
+  test("linked images cannot silently share targets hidden by the outer link", async () => {
+    const h = await pair();
+    await h.select();
+    const first = (await h.tools.call("p", "publish_artifact", { content: "one" })) as {
+      artifactId: string;
+      uri: string;
+    };
+    const next = (await h.tools.call("p", "revise_artifact", { artifactId: first.artifactId, content: "two" })) as {
+      uri: string;
+    };
+    const report = (await h.tools.call("p", "publish_artifact", { content: "report" })) as { uri: string };
+    const send = (message: string) => h.tools.call("p", "thread_send", { threadId: "b", message });
+    for (const target of [report.uri, next.uri, "https://example.org/"]) {
+      await assert.rejects(send(`[![shot](${first.uri})](${target})`), /separate Markdown links/);
+    }
+    await assert.rejects(
+      send(`[report **![shot][pic]**][doc]\n\n[pic]: ${first.uri}\n[doc]: ${report.uri}`),
+      /separate Markdown links/,
+    );
+    assert.deepEqual(h.read.queue("b"), []);
+    assert.equal(h.read.activeTurn("b"), undefined);
+    assert.deepEqual(h.orchestrator.resources.listAccessiblePage("b", 10, 0).items, []);
+    await send(`[![shot](${first.uri})](${first.uri})`);
+    await h.sessions.idle();
+    assert.deepEqual(h.read.inputResources(h.read.activeTurn("b")!.id).map(formatAssetUri), [first.uri]);
+  });
+
+  test("a bad version, invalid member or excess revisions reject the whole delivery without consuming the send", async () => {
+    const h = await pair();
+    await h.select();
+    const bundle = (await h.tools.call("p", "publish_artifact", {
+      files: [
+        { path: "index.html", content: "<h1>Plan</h1>" },
+        { path: "notes.txt", content: "notes" },
+      ],
+    })) as { uri: string; artifactId: string; revisionId: string };
+    const send = (message: string) => h.tools.call("p", "thread_send", { threadId: "b", message });
+    const root = `[plan](${bundle.uri})`;
+    const encoded = "%" + bundle.artifactId.charCodeAt(0).toString(16) + bundle.artifactId.slice(1);
+    await assert.rejects(send(root + ` [bad](suco://artifact/${encoded}/invalid)`), /exact artifact URI/);
+    await assert.rejects(send(root + ` [one](${bundle.uri}/notes.txt)`), /separately/);
+    await assert.rejects(
+      send(root + ` [bad](${bundle.uri.replace(bundle.revisionId, bundle.artifactId)})`),
+      /revision/,
+    );
+    const links = [];
+    for (let i = 0; i < MESSAGE_MAX_ATTACHMENTS; i++) {
+      const f = (await h.tools.call("p", "publish_artifact", { title: "file" + i, content: "text" + i })) as {
+        uri: string;
+        entryPath: string;
+      };
+      if (!i) await assert.rejects(send(`[missing](${f.uri}/missing.txt)`), /member path/);
+      links.push(`[one](${f.uri}/${f.entryPath})`);
+    }
+    await assert.rejects(send(root + " " + links.join(" ")), /at most/);
+    assert.equal(h.read.activeTurn("b"), undefined);
+    assert.deepEqual(h.read.queue("b"), []);
+    await send(root + " [unknown](suco://artifact/%ZZ/invalid) " + links.slice(1).join(" "));
+    await h.sessions.idle();
+    const received = h.read.inputResources(h.read.activeTurn("b")!.id);
+    assert.equal(received.length, MESSAGE_MAX_ATTACHMENTS);
+    assert.equal(received.map(formatAssetUri)[0], bundle.uri);
+    assert.ok(received.every((ref) => ref.kind === "artifact_revision" && !ref.memberPath));
+  });
+
   test("self and linked history return disjoint pages through the first record", async () => {
     const h = await pair();
     for (const n of [1, 2, 3]) {

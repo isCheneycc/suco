@@ -592,6 +592,9 @@ describe("Suco MCP artifact tools & session drafts", () => {
       if (!closed) await host.close();
     });
 
+    // This fixture drives the turn lifecycle itself. A real session worker would race those commands
+    // and fail the turn for the unregistered test provider before the artifact could be recorded.
+    await host.sessions.stop();
     const dispatch = (command: Command) => host.orchestrator.dispatch({ commandId: `cmd-${randomUUID()}`, command });
     dispatch({
       type: "thread.create",
@@ -720,6 +723,14 @@ describe("Suco MCP artifact tools & session drafts", () => {
       usage: null,
     });
 
+    const completedTask = host.orchestrator.readModel.task("task-del-1");
+    assert.equal(completedTask?.status, "completed");
+    assert.ok(
+      completedTask.resources?.some(
+        (ref) => ref.kind === "artifact_revision" && ref.artifactId === childArt.artifactId,
+      ),
+    );
+
     // Delete owner thread AND child-del-1 thread.
     const deleteThread = (threadId: string) => {
       const targets = deletionTargets(host.orchestrator.readModel, { type: "thread.delete", threadId });
@@ -762,6 +773,18 @@ describe("Suco MCP artifact tools & session drafts", () => {
       content: string;
     };
     assert.equal(parentRead.content, "<h1>from child</h1>");
+
+    // Finish the automatic notification turn on the parent before deleting that thread.
+    const wake = host.orchestrator.readModel.activeTurn("parent");
+    assert.ok(wake);
+    dispatch({
+      type: "turn.markCompleted",
+      threadId: "parent",
+      turnId: wake.id,
+      status: "completed",
+      error: null,
+      usage: null,
+    });
 
     // Deleting parent releases the last pin on childArt -> coalesced sweep removes childArt from DB & disk!
     deleteThread("parent");
@@ -883,5 +906,50 @@ describe("Suco MCP artifact tools & session drafts", () => {
     );
     assert.equal(existsSync(customDb), false, "missing DB guard aborts before creating DB");
     assert.equal(readFileSync(existingDraftFile, "utf8"), "keep-me");
+  });
+
+  test("read_artifact list omits tool captures while explicit read returns role=capture and revise_artifact rejects captures", async (t) => {
+    const f = createFixture(t);
+    f.dispatch({ type: "thread.sendMessage", threadId: "t1", messageId: "m-cap", text: "capture check" });
+    const turn = f.orchestrator.readModel.activeTurn("t1")!;
+    const published = (await f.tools.call("t1", "publish_artifact", {
+      title: "Report",
+      entryPath: "report.md",
+      content: "# Report",
+    })) as { artifactId: string; uri: string };
+    const capture = f.orchestrator.resources.saveImageSync({ threadId: "t1", turnId: turn.id }, "image-1", PNG)!;
+    const deliverableToolImage = f.orchestrator.resources.saveImageSync(
+      { threadId: "t1", turnId: turn.id },
+      "art-1",
+      PNG,
+      "deliverable",
+    )!;
+
+    const listed = (await f.tools.call("t1", "read_artifact", {})) as {
+      artifacts: { artifactId: string; role: string; canRevise: boolean }[];
+    };
+    assert.deepEqual(
+      listed.artifacts
+        .map((a) => ({ id: a.artifactId, role: a.role, canRevise: a.canRevise }))
+        .toSorted((a, b) => a.id.localeCompare(b.id)),
+      [
+        { id: published.artifactId, role: "deliverable", canRevise: true },
+        { id: deliverableToolImage.artifactId, role: "deliverable", canRevise: true },
+      ].toSorted((a, b) => a.id.localeCompare(b.id)),
+    );
+
+    const detail = (await f.tools.call("t1", "read_artifact", { artifactId: capture.artifactId })) as {
+      role: string;
+      canRevise: boolean;
+      isImage: boolean;
+    };
+    assert.equal(detail.role, "capture");
+    assert.equal(detail.canRevise, false);
+    assert.equal(detail.isImage, true);
+
+    await assert.rejects(
+      f.tools.call("t1", "revise_artifact", { artifactId: capture.artifactId, content: "nope" }),
+      /tool capture and cannot be revised/,
+    );
   });
 });

@@ -5,6 +5,7 @@ import {
   Manifest,
   type ArtifactPublication,
   ArtifactRef,
+  type ArtifactRole,
   type ManifestEntry,
   type RpcParams,
   type RpcResult,
@@ -64,21 +65,25 @@ export function projectPublication(db: Database, { artifact: a, manifest: m, rev
   )
     invalid("inconsistent artifact publication");
   if (r.parentRevisionId === null) {
-    db.prepare("INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?)").run(
+    db.prepare(
+      "INSERT INTO artifacts(id,environment_id,thread_id,turn_id,title,kind,role,head_revision_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+    ).run(
       a.id,
       a.environmentId,
       a.threadId,
       a.turnId,
       a.title,
       a.kind,
+      a.role ?? "deliverable",
       r.id,
       a.createdAt,
       a.updatedAt,
     );
   } else {
+    if (a.role === "capture") invalid("cannot revise a tool capture artifact");
     const result = db
       .prepare(
-        "UPDATE artifacts SET head_revision_id=?,updated_at=? WHERE id=? AND environment_id=? AND head_revision_id=? AND thread_id=? AND turn_id IS ?",
+        "UPDATE artifacts SET head_revision_id=?,updated_at=? WHERE id=? AND environment_id=? AND head_revision_id=? AND thread_id=? AND turn_id IS ? AND role='deliverable'",
       )
       .run(r.id, a.updatedAt, a.id, a.environmentId, r.parentRevisionId, a.threadId, a.turnId);
     if (!result.changes) throw new CommandRejected("revision_conflict", "artifact head changed");
@@ -136,9 +141,18 @@ export function projectAnnotation(db: Database, a: Annotation) {
   if (!result.changes) invalid("invalid annotation target");
 }
 const fields =
-  "id,environment_id environmentId,thread_id threadId,turn_id turnId,title,kind,head_revision_id headRevisionId,created_at createdAt,updated_at updatedAt";
+  "id,environment_id environmentId,thread_id threadId,turn_id turnId,title,kind,role,head_revision_id headRevisionId,created_at createdAt,updated_at updatedAt";
 const revisions =
   "id,artifact_id artifactId,environment_id environmentId,manifest_id manifestId,parent_revision_id parentRevisionId,author_kind authorKind,author_id authorId,source_turn_id sourceTurnId,created_at createdAt";
+
+// A queued incoming message keeps its bytes alive for delivery, but only the
+// resulting item grants read access. Ordinary queued attachments stay readable.
+const readableArtifactPin = `p.owner_kind != 'turn_origin' AND (
+  p.owner_kind != 'queue' OR EXISTS (
+    SELECT 1 FROM queue_entries q WHERE q.id=p.owner_id AND q.thread_id=p.thread_id
+      AND json_extract(q.session_context,'$.kind') IS NOT 'incoming'
+  )
+)`;
 
 export class ResourceCatalog {
   protected readonly db: Database;
@@ -155,8 +169,11 @@ export class ResourceCatalog {
       .all(thread, this.environmentId)
       .map((r) => Artifact.parse(r));
   }
-  /** Only deliveries in this conversation count. Ownership, tool captures and task results
-   * keep resources alive independently. A member link delivers the same revision as its entry. */
+  /** Only deliverable artifacts (`role = 'deliverable'`) delivered via an assistant message or a
+   * completed tool call count. Tool captures (`role = 'capture'`) stay visible inline and in tool
+   * cards without entering session outputs, and cross-thread outputs remain independent of whether
+   * the originating thread survives. Ownership, tool captures and task results keep resources alive
+   * independently. A member link delivers the same revision as its entry. */
   outputs(threadId: string): RpcResult<"artifacts.outputs"> {
     // Revision insertion order follows the single revision chain. Re-sharing an older
     // revision moves the artifact up the list without changing which version opens.
@@ -169,11 +186,13 @@ export class ResourceCatalog {
         JOIN items i ON i.id=p.owner_id AND i.thread_id=p.thread_id
         JOIN artifact_revisions r ON r.id=json_extract(p.ref_json,'$.revisionId')
           AND r.environment_id=p.environment_id AND r.artifact_id=p.artifact_id
+        JOIN artifacts a ON a.id=r.artifact_id AND a.environment_id=r.environment_id
         WHERE p.environment_id=? AND p.thread_id=? AND p.owner_kind='item'
-          AND (i.kind='assistant_message' OR (i.kind='tool_call'
-            AND json_extract(i.content,'$.status')='completed'
-            AND json_extract(i.content,'$.tool.kind')='other'
-            AND json_extract(i.content,'$.tool.name')='image_generation'))
+          AND a.role='deliverable'
+          AND (
+            i.kind='assistant_message'
+            OR (i.kind='tool_call' AND json_extract(i.content,'$.status')='completed')
+          )
         GROUP BY r.rowid
       ), outputs AS (
         SELECT artifact_id, max(revision_order) AS latest,
@@ -212,7 +231,7 @@ export class ResourceCatalog {
           AND r.artifact_id = p.artifact_id
           AND r.environment_id = p.environment_id
          WHERE p.environment_id = ?1 AND p.thread_id = ?2 AND p.artifact_id = ?3
-           AND p.owner_kind != 'turn_origin'
+           AND ${readableArtifactPin}
          ORDER BY r.created_at DESC, r.rowid DESC`,
       )
       .all(this.environmentId, threadId, artifactId) as { revisionId: string }[];
@@ -222,6 +241,7 @@ export class ResourceCatalog {
     threadId: string,
     limit: number,
     offset: number,
+    options?: { role?: ArtifactRole },
   ): {
     items: Array<{
       artifact: Artifact;
@@ -231,6 +251,7 @@ export class ResourceCatalog {
     }>;
     hasMore: boolean;
   } {
+    const roleFilter = options?.role ?? null;
     const rows = this.db
       .prepare(
         `SELECT ${fields},
@@ -243,7 +264,7 @@ export class ResourceCatalog {
                    AND r.artifact_id = a.id
                    AND r.environment_id = a.environment_id
                   WHERE p.environment_id = ?1 AND p.thread_id = ?2 AND p.artifact_id = a.id
-                    AND p.owner_kind != 'turn_origin'
+                    AND ${readableArtifactPin}
                   ORDER BY r.created_at DESC, r.rowid DESC
                   LIMIT 1
                 ) END AS visibleRevisionId,
@@ -255,12 +276,13 @@ export class ResourceCatalog {
                    AND r.artifact_id = a.id
                    AND r.environment_id = a.environment_id
                   WHERE p.environment_id = ?1 AND p.thread_id = ?2 AND p.artifact_id = a.id
-                    AND p.owner_kind != 'turn_origin'
+                    AND ${readableArtifactPin}
                   ORDER BY r.created_at DESC, r.rowid DESC
                   LIMIT 1
                 ) END AS visibleUpdatedAt
          FROM artifacts a
          WHERE a.environment_id = ?1
+           AND (?5 IS NULL OR a.role = ?5)
            AND (
              a.thread_id = ?2
              OR EXISTS(
@@ -270,13 +292,13 @@ export class ResourceCatalog {
                 AND r.artifact_id = a.id
                 AND r.environment_id = a.environment_id
                WHERE p.environment_id = ?1 AND p.thread_id = ?2 AND p.artifact_id = a.id
-                 AND p.owner_kind != 'turn_origin'
+                 AND ${readableArtifactPin}
              )
            )
          ORDER BY visibleUpdatedAt DESC, a.id ASC
          LIMIT ?3 OFFSET ?4`,
       )
-      .all(this.environmentId, threadId, limit + 1, offset) as Array<
+      .all(this.environmentId, threadId, limit + 1, offset, roleFilter) as Array<
       Record<string, unknown> & { owned: number; visibleRevisionId: string; visibleUpdatedAt: number }
     >;
     const hasMore = rows.length > limit;
@@ -339,7 +361,7 @@ export class ResourceCatalog {
     return row ? ArtifactRevision.parse(row) : null;
   }
   /**
-   * Whether `threadId` owns `artifactId` or holds a non-`turn_origin` pin to `revisionId` of `artifactId`.
+   * Whether `threadId` owns `artifactId` or holds a readable pin to `revisionId` of `artifactId`.
    * Mirrors `listAccessiblePage`'s ownership/pin authorization boundary.
    */
   isRevisionAccessible(threadId: string, artifactId: string, revisionId: string): boolean {
@@ -383,6 +405,15 @@ export class ResourceCatalog {
   }
   manifest(id: string) {
     return verifyManifest(this.db, this.environmentId, id);
+  }
+  /** Validate metadata in the delivery transaction. Content checks remain on the normal read path. */
+  deliveryManifest(id: string) {
+    const manifest = this.manifest(id);
+    const blob = this.db.prepare("SELECT 1 FROM blobs WHERE environment_id=? AND digest=? AND size=?");
+    for (const entry of manifest.entries) {
+      if (!blob.get(this.environmentId, entry.blobDigest, entry.size)) invalid("Missing or mismatched artifact data");
+    }
+    return manifest;
   }
   annotation(id: string) {
     const row = this.db.prepare(annotationSelect + " WHERE environment_id=? AND id=?").get(this.environmentId, id);

@@ -16,6 +16,7 @@ import {
   resourceKey,
   type Artifact,
   type ArtifactRevision,
+  type ArtifactRole,
   type ArtifactRef,
   type WorkspaceFileRef,
   type Item,
@@ -659,12 +660,14 @@ export class ResourceStore extends ResourceCatalog {
     identity: CommandIdentity,
     kind: ArtifactRevision["authorKind"] = "user",
     authorize?: () => void,
+    role: ArtifactRole = "deliverable",
   ): ArtifactRef {
     this.#open();
     const now = Date.now(),
       environmentId = this.environmentId;
     const revisionId = randomUUID();
     const current = "artifactId" in params ? this.artifact(params.artifactId) : null;
+    if (current && current.role === "capture") invalid("cannot revise a tool capture artifact");
     // Avoid creating a visible directory for an already stale edit. The authoritative CAS remains in the transaction.
     if (current && "expectedHeadRevisionId" in params && current.headRevisionId !== params.expectedHeadRevisionId)
       throw new CommandRejected("revision_conflict", "artifact head changed");
@@ -677,6 +680,7 @@ export class ResourceStore extends ResourceCatalog {
             title: params.title,
             environmentId,
             kind: params.kind,
+            role,
             headRevisionId: revisionId,
             createdAt: now,
             updatedAt: now,
@@ -764,7 +768,7 @@ export class ResourceStore extends ResourceCatalog {
     }
     return ref;
   }
-  saveImageSync(owner: Owner, name: string, bytes: Uint8Array) {
+  saveImageSync(owner: Owner, name: string, bytes: Uint8Array, role: ArtifactRole = "capture") {
     const mime = imageMime(bytes);
     if (!mime || bytes.byteLength > ATTACHMENT_MAX_BYTES) return null;
     const path = safeName(name) + "." + mime.slice(6).replace("jpeg", "jpg");
@@ -775,14 +779,15 @@ export class ResourceStore extends ResourceCatalog {
       kind: "image" as const,
       draft: { entryPath: path, entries: [{ path, mime, upload: this.stageArtifact(bytes, "agent") }] },
     };
-    return this.publish(params, this.#host.identity("agent", params), "system");
+    return this.publish(params, this.#host.identity("agent", params), "system", undefined, role);
   }
-  importImageSync(owner: Owner, path: string) {
+  importImageSync(owner: Owner, path: string, role: ArtifactRole = "capture") {
     try {
       return this.saveImageSync(
         owner,
         safeName(path).replace(/\.[^.]*$/, ""),
         readRegular(path, undefined, (real) => this.#external(real)),
+        role,
       );
     } catch {
       return null;

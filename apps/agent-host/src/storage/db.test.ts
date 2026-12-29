@@ -2058,8 +2058,7 @@ test("migration 53: re-projects legacy suco-ui/blocks to read-only summaries & s
   {
     const db = new DatabaseSync(":memory:");
     try {
-      migrate(db, MIGRATIONS);
-      assert.equal(MIGRATIONS.length, 53);
+      migrate(db, MIGRATIONS.slice(0, 53));
       assert.equal((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 53);
       assert.equal(isItemsFtsReady(db), true);
       assert.throws(() => migrate(db, MIGRATIONS.slice(0, 52)), /newer/i);
@@ -2407,7 +2406,10 @@ test("migration 53: re-projects legacy suco-ui/blocks to read-only summaries & s
       // Reopen database (simulated restart): migration is a no-op; BEFORE resuming, row 205 still hits new summary and rejects stale body.
       const db2 = openDatabase(dbPath);
       try {
-        assert.equal((db2.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 53);
+        assert.equal(
+          (db2.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
+          MIGRATIONS.length,
+        );
         assert.equal(isItemsFtsReady(db2), false);
 
         // M2-c: Restarted with unfinished backfill (not yet resumed): row 205 remains accurate for long & <3-char short queries.
@@ -2448,5 +2450,583 @@ test("migration 53: re-projects legacy suco-ui/blocks to read-only summaries & s
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+test("migration 54: adds artifacts.role and backfills historical image captures across live and deleted threads without mutating author_kind", async () => {
+  const { ResourceCatalog, manifestDigest } = await import("../resources/model.ts");
+  const { EventStore } = await import("../orchestration/eventStore.ts");
+  const { project } = await import("../orchestration/projector.ts");
+  const { ReadModel } = await import("../orchestration/readModel.ts");
+  const { authorizeArtifactAccess } = await import("../resources/artifactAccess.ts");
+  const model = JSON.stringify({ provider: "codex", model: "gpt-6.3-astra" });
+  const envId = "11111111-1111-4111-8111-111111111111";
+  const digest = "a".repeat(64);
+
+  // 1. Fresh DB reaches user_version 54 with `artifacts.role` column and rejects older 53-migration Hosts.
+  {
+    const db = new DatabaseSync(":memory:");
+    try {
+      migrate(db, MIGRATIONS);
+      assert.equal(MIGRATIONS.length, 54);
+      assert.equal((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 54);
+      const cols = db.prepare("PRAGMA table_info(artifacts)").all() as { name: string }[];
+      assert.ok(cols.some((c) => c.name === "role"));
+      assert.throws(() => migrate(db, MIGRATIONS.slice(0, 53)), /newer/i);
+    } finally {
+      db.close();
+    }
+  }
+
+  // 2. Upgrade v53 -> v54 classifies historical tool captures as `capture` while keeping completed native
+  // image_generation, explicitly revised artifacts, and explicit published/user images as `deliverable`,
+  // without mutating `artifact_revisions.author_kind`.
+  const db = new DatabaseSync(":memory:");
+  try {
+    migrate(db, MIGRATIONS.slice(0, 53));
+    db.prepare("INSERT INTO host_meta(key, value) VALUES ('environment_id', ?)").run(envId);
+    db.prepare(
+      "INSERT INTO workspaces(id, environment_id, project_id, kind, path, version, created_at, updated_at) VALUES ('w1', ?, NULL, 'scratch', '/tmp/suco-m54', 1, 1000, 1000)",
+    ).run(envId);
+    db.prepare("INSERT INTO blobs(environment_id, digest, size, created_at) VALUES (?, ?, 8, 1000)").run(envId, digest);
+
+    const addThread = (id: string) => {
+      db.prepare(
+        `INSERT INTO threads(id, workspace_id, project_id, title, parent_thread_id, root_thread_id, depth, origin, model, permission_mode, created_at, updated_at)
+         VALUES (?, 'w1', NULL, ?, NULL, ?, 0, 'user', ?, 'ask', 1000, 1000)`,
+      ).run(id, id, id, model);
+      db.prepare(
+        "INSERT INTO turns(id, thread_id, workspace_id, ordinal, status, requested_by, model, created_at, started_at, completed_at) VALUES (?, ?, 'w1', 1, 'completed', 'user', ?, 1000, 1000, 1000)",
+      ).run(`u-${id}`, id, model);
+    };
+    addThread("t-live");
+    addThread("t-recv");
+
+    let seq = 0;
+    const addEvent = (type: string, payload: unknown, commandId: string | null = null) => {
+      seq++;
+      db.prepare("INSERT INTO events(event_id, type, payload, occurred_at, command_id) VALUES (?, ?, ?, ?, ?)").run(
+        `ev-${seq}`,
+        type,
+        JSON.stringify(payload),
+        1000 + seq,
+        commandId,
+      );
+    };
+
+    let uuidSeq = 0;
+    const nextUuid = () => `22222222-2222-4222-8222-${String(++uuidSeq).padStart(12, "0")}`;
+
+    const seedImage = (
+      label: string,
+      ownerThread: string,
+      authorKind: "user" | "agent" | "system",
+      commandId: string | null,
+      parent: { artifactId: string; revisionId: string } | null = null,
+    ) => {
+      const artId = parent ? parent.artifactId : nextUuid();
+      const revId = nextUuid();
+      const manId = nextUuid();
+      const path = `${label}.png`;
+      const entry = { path, blobDigest: digest, size: 8, mime: "image/png" };
+      const manDigest = manifestDigest(path, [entry]);
+      db.exec("BEGIN;");
+      try {
+        db.prepare(
+          "INSERT INTO manifests(id, environment_id, entry_path, digest, total_size, created_at) VALUES (?, ?, ?, ?, 8, 1000)",
+        ).run(manId, envId, path, manDigest);
+        db.prepare(
+          "INSERT INTO manifest_entries(manifest_id, environment_id, path, blob_digest, size, mime) VALUES (?, ?, ?, ?, 8, 'image/png')",
+        ).run(manId, envId, path, digest);
+        if (parent === null) {
+          db.prepare(
+            "INSERT INTO artifacts(id, environment_id, thread_id, turn_id, title, kind, head_revision_id, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, 'image', ?, 1000, 1000)",
+          ).run(artId, envId, ownerThread, path, revId);
+        } else {
+          db.prepare("UPDATE artifacts SET head_revision_id = ?, updated_at = 2000 WHERE id = ?").run(revId, artId);
+        }
+        db.prepare(
+          "INSERT INTO artifact_revisions(id, artifact_id, environment_id, manifest_id, parent_revision_id, author_kind, author_id, source_turn_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 1000)",
+        ).run(revId, artId, envId, manId, parent?.revisionId ?? null, authorKind, authorKind);
+        db.exec("COMMIT;");
+      } catch (error) {
+        db.exec("ROLLBACK;");
+        throw error;
+      }
+      const ref = {
+        kind: "artifact_revision" as const,
+        environmentId: envId,
+        artifactId: artId,
+        revisionId: revId,
+        manifestId: manId,
+        entryPath: path,
+        title: path,
+        artifactKind: "image" as const,
+        blobDigest: digest,
+        mime: "image/png",
+        size: 8,
+      };
+      if (commandId) {
+        // Log pre-v54 `artifact.published` payload (intentionally omits `artifact.role`).
+        addEvent(
+          "artifact.published",
+          {
+            artifact: {
+              id: artId,
+              environmentId: envId,
+              threadId: ownerThread,
+              turnId: null,
+              title: parent ? `${parent.artifactId}.png` : path,
+              kind: "image",
+              headRevisionId: revId,
+              createdAt: 1000,
+              updatedAt: parent ? 2000 : 1000,
+            },
+            manifest: {
+              id: manId,
+              environmentId: envId,
+              entryPath: path,
+              digest: manDigest,
+              totalSize: 8,
+              createdAt: 1000,
+              entries: [entry],
+            },
+            revision: {
+              id: revId,
+              artifactId: artId,
+              environmentId: envId,
+              manifestId: manId,
+              parentRevisionId: parent?.revisionId ?? null,
+              authorKind,
+              authorId: authorKind,
+              sourceTurnId: null,
+              createdAt: 1000,
+            },
+          },
+          commandId,
+        );
+      }
+      return ref;
+    };
+
+    let ord = 0;
+    const addLiveItem = (
+      threadId: string,
+      itemId: string,
+      kind: "tool_call" | "assistant_message",
+      content: unknown,
+    ) => {
+      ord++;
+      const now = 1000 + ord;
+      db.prepare(
+        "INSERT INTO items(id, thread_id, turn_id, ordinal, kind, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(itemId, threadId, `u-${threadId}`, ord, kind, JSON.stringify(content), now, now);
+      addEvent("item.recorded", {
+        item: {
+          id: itemId,
+          threadId,
+          turnId: `u-${threadId}`,
+          ordinal: ord,
+          createdAt: now,
+          updatedAt: now,
+          ...(content as object),
+        },
+      });
+    };
+
+    // Live cases on `t-live`: emit the realistic `tool.started (running)` before `artifact.published`
+    // so paginated in-DB replay encounters a partially projected `items` row before `tool.completed`.
+    addEvent("item.recorded", {
+      item: {
+        id: "it-live-gen",
+        threadId: "t-live",
+        turnId: "u-t-live",
+        ordinal: 1,
+        createdAt: 1000,
+        updatedAt: 1000,
+        kind: "tool_call",
+        tool: { kind: "other", name: "image_generation", category: "image", input: {} },
+        status: "running",
+        output: null,
+      },
+    });
+    const liveGen = seedImage("live-gen", "t-live", "system", "suco:image:1");
+    const liveFailedGen = seedImage("live-fail", "t-live", "agent", "suco:image:2");
+    const liveLegacyShot = seedImage("live-shot", "t-live", "agent", "suco:image:3");
+    const liveRevisedShotRoot = seedImage("live-rev-root", "t-live", "system", "suco:image:3b");
+    const liveAnnotated = seedImage(
+      "live-annotated",
+      "t-live",
+      "agent",
+      "suco:mcp:artifact:revise:1",
+      liveRevisedShotRoot,
+    );
+    const liveThirdPartyGen = seedImage("live-3p", "t-live", "system", "suco:image:4");
+    const livePublished = seedImage("live-pub", "t-live", "agent", "suco:mcp:artifact:publish:1");
+    const liveUserImg = seedImage("live-user", "t-live", "user", "client-cmd-1");
+    // Legal mixed-case client command ID (`SUCO:image:*`) must NOT match reserved lowercase `suco:image:*`.
+    const liveMixedCaseUserImg = seedImage("live-mixed-case", "t-live", "user", "SUCO:image:user-1");
+    const overwrittenGen = seedImage("overwritten", "t-live", "system", "suco:image:5");
+
+    addLiveItem("t-live", "it-live-gen", "tool_call", {
+      kind: "tool_call",
+      tool: { kind: "other", name: "image_generation", category: "image", input: {} },
+      status: "completed",
+      output: null,
+      resources: [liveGen],
+    });
+    addLiveItem("t-live", "it-live-fail", "tool_call", {
+      kind: "tool_call",
+      tool: { kind: "other", name: "image_generation", category: "image", input: {} },
+      status: "failed",
+      output: null,
+      resources: [liveFailedGen],
+    });
+    addLiveItem("t-live", "it-live-shot", "tool_call", {
+      kind: "tool_call",
+      tool: { kind: "mcp", server: "cua_mcp", tool: "screenshot", input: {} },
+      status: "completed",
+      output: null,
+      resources: [liveLegacyShot],
+    });
+    addLiveItem("t-live", "it-live-rev-shot", "tool_call", {
+      kind: "tool_call",
+      tool: { kind: "mcp", server: "cua_mcp", tool: "screenshot", input: {} },
+      status: "completed",
+      output: null,
+      resources: [liveRevisedShotRoot],
+    });
+    addLiveItem("t-live", "it-live-3p", "tool_call", {
+      kind: "tool_call",
+      tool: { kind: "other", name: "image_generation", input: {} },
+      status: "completed",
+      output: null,
+      resources: [liveThirdPartyGen],
+    });
+    // Recorded as completed first, then overwritten in live items to failed
+    addEvent("item.recorded", {
+      item: {
+        id: "it-overwritten",
+        threadId: "t-live",
+        turnId: "u-t-live",
+        ordinal: 99,
+        createdAt: 1099,
+        updatedAt: 1099,
+        kind: "tool_call",
+        tool: { kind: "other", name: "image_generation", category: "image", input: {} },
+        status: "completed",
+        output: null,
+        resources: [overwrittenGen],
+      },
+    });
+    addLiveItem("t-live", "it-overwritten", "tool_call", {
+      kind: "tool_call",
+      tool: { kind: "other", name: "image_generation", category: "image", input: {} },
+      status: "failed",
+      output: null,
+      resources: [overwrittenGen],
+    });
+
+    // Source thread ALREADY deleted/rolled back before upgrade (no live item in `items`, only `events` + pin on `t-recv`)
+    const delGen = seedImage("del-gen", "t-gone", "system", "suco:image:6");
+    const delLegacyShot = seedImage("del-shot", "t-gone", "agent", "suco:image:7");
+    // Legacy `agent`-authored revision whose final failed event cleared `resources`, plus a publish-only
+    // `suco:image:*` capture with no `item.recorded` event: both independently verify the command-prefix fallback.
+    const delOverwritten = seedImage("del-over", "t-gone", "agent", "suco:image:8");
+    const delPublishOnlyShot = seedImage("del-pub-only", "t-gone", "agent", "suco:image:9");
+    // Deleted item whose ID changed kind from `tool_call` (`image_generation` completed) to `assistant_message`
+    const delKindChanged = seedImage("del-kind-changed", "t-gone", "system", "suco:image:10");
+
+    addEvent("item.recorded", {
+      item: {
+        id: "it-del-gen",
+        threadId: "t-gone",
+        turnId: "u-t-gone",
+        ordinal: 1,
+        createdAt: 1001,
+        updatedAt: 1001,
+        kind: "tool_call",
+        tool: { kind: "other", name: "image_generation", category: "image", input: {} },
+        status: "completed",
+        output: null,
+        resources: [delGen],
+      },
+    });
+    addEvent("item.recorded", {
+      item: {
+        id: "it-del-shot",
+        threadId: "t-gone",
+        turnId: "u-t-gone",
+        ordinal: 2,
+        createdAt: 1002,
+        updatedAt: 1002,
+        kind: "tool_call",
+        tool: { kind: "mcp", server: "cua_mcp", tool: "screenshot", input: {} },
+        status: "completed",
+        output: null,
+        resources: [delLegacyShot],
+      },
+    });
+    addEvent("item.recorded", {
+      item: {
+        id: "it-del-over",
+        threadId: "t-gone",
+        turnId: "u-t-gone",
+        ordinal: 3,
+        createdAt: 1003,
+        updatedAt: 1003,
+        kind: "tool_call",
+        tool: { kind: "other", name: "image_generation", category: "image", input: {} },
+        status: "completed",
+        output: null,
+        resources: [delOverwritten],
+      },
+    });
+    addEvent("item.recorded", {
+      item: {
+        id: "it-del-over",
+        threadId: "t-gone",
+        turnId: "u-t-gone",
+        ordinal: 3,
+        createdAt: 1003,
+        updatedAt: 1004,
+        kind: "tool_call",
+        tool: { kind: "other", name: "image_generation", category: "image", input: {} },
+        status: "failed",
+        output: null,
+        resources: [],
+      },
+    });
+    addEvent("item.recorded", {
+      item: {
+        id: "it-del-kind",
+        threadId: "t-gone",
+        turnId: "u-t-gone",
+        ordinal: 4,
+        createdAt: 1005,
+        updatedAt: 1005,
+        kind: "tool_call",
+        tool: { kind: "other", name: "image_generation", category: "image", input: {} },
+        status: "completed",
+        output: null,
+        resources: [delKindChanged],
+      },
+    });
+    addEvent("item.recorded", {
+      item: {
+        id: "it-del-kind",
+        threadId: "t-gone",
+        turnId: "u-t-gone",
+        ordinal: 4,
+        createdAt: 1005,
+        updatedAt: 1006,
+        kind: "assistant_message",
+        text: "replaced item kind",
+        resources: [],
+      },
+    });
+
+    // Receiving thread holds references to all revisions in its assistant message
+    addLiveItem("t-recv", "it-recv-msg", "assistant_message", {
+      kind: "assistant_message",
+      text: "summary",
+      resources: [
+        liveGen,
+        liveFailedGen,
+        liveLegacyShot,
+        liveAnnotated,
+        liveThirdPartyGen,
+        livePublished,
+        liveUserImg,
+        liveMixedCaseUserImg,
+        overwrittenGen,
+        delGen,
+        delLegacyShot,
+        delOverwritten,
+        delPublishOnlyShot,
+        delKindChanged,
+      ],
+    });
+
+    migrate(db, MIGRATIONS);
+
+    const checkDatabase = (targetDb: DatabaseSync, label: string) => {
+      const roleOf = (artId: string) =>
+        (targetDb.prepare("SELECT role FROM artifacts WHERE id = ?").get(artId) as { role: string }).role;
+      const authorOf = (revId: string) =>
+        (
+          targetDb.prepare("SELECT author_kind FROM artifact_revisions WHERE id = ?").get(revId) as {
+            author_kind: string;
+          }
+        ).author_kind;
+
+      assert.equal(roleOf(liveGen.artifactId), "deliverable", `${label}: liveGen`);
+      assert.equal(roleOf(liveFailedGen.artifactId), "capture", `${label}: liveFailedGen`);
+      assert.equal(roleOf(liveLegacyShot.artifactId), "capture", `${label}: liveLegacyShot`);
+      assert.equal(roleOf(liveAnnotated.artifactId), "deliverable", `${label}: liveAnnotated`);
+      assert.equal(roleOf(liveThirdPartyGen.artifactId), "capture", `${label}: liveThirdPartyGen`);
+      assert.equal(roleOf(livePublished.artifactId), "deliverable", `${label}: livePublished`);
+      assert.equal(roleOf(liveUserImg.artifactId), "deliverable", `${label}: liveUserImg`);
+      assert.equal(roleOf(liveMixedCaseUserImg.artifactId), "deliverable", `${label}: liveMixedCaseUserImg`);
+      assert.equal(roleOf(overwrittenGen.artifactId), "capture", `${label}: overwrittenGen`);
+      assert.equal(roleOf(delGen.artifactId), "deliverable", `${label}: delGen`);
+      assert.equal(roleOf(delLegacyShot.artifactId), "capture", `${label}: delLegacyShot`);
+      assert.equal(roleOf(delOverwritten.artifactId), "capture", `${label}: delOverwritten`);
+      assert.equal(roleOf(delPublishOnlyShot.artifactId), "capture", `${label}: delPublishOnlyShot`);
+      assert.equal(roleOf(delKindChanged.artifactId), "capture", `${label}: delKindChanged`);
+
+      // Original revision authorship is preserved without mutation
+      assert.equal(authorOf(liveGen.revisionId), "system", `${label}: author liveGen`);
+      assert.equal(authorOf(delGen.revisionId), "system", `${label}: author delGen`);
+      assert.equal(authorOf(liveLegacyShot.revisionId), "agent", `${label}: author liveLegacyShot`);
+      assert.equal(authorOf(delPublishOnlyShot.revisionId), "agent", `${label}: author delPublishOnlyShot`);
+
+      const catalog = new ResourceCatalog(targetDb, envId);
+      const recvOutputRevs = catalog
+        .outputs("t-recv")
+        .map((row) => row.ref.revisionId)
+        .toSorted();
+      assert.deepEqual(
+        recvOutputRevs,
+        [
+          delGen.revisionId,
+          liveAnnotated.revisionId,
+          liveGen.revisionId,
+          liveMixedCaseUserImg.revisionId,
+          livePublished.revisionId,
+          liveUserImg.revisionId,
+        ].toSorted(),
+        `${label}: recv outputs`,
+      );
+      // On source thread `t-live`, completed tool outputs include `liveGen` and the legacy explicitly-revised
+      // artifact (kept `deliverable` by migration 54 so its explicit child revision stays accessible).
+      assert.deepEqual(
+        catalog
+          .outputs("t-live")
+          .map((row) => row.ref.artifactId)
+          .toSorted(),
+        [liveGen.artifactId, liveAnnotated.artifactId].toSorted(),
+        `${label}: source outputs`,
+      );
+      const deliverableIds = catalog
+        .listAccessiblePage("t-live", 50, 0, { role: "deliverable" })
+        .items.map((row) => row.artifact.id)
+        .toSorted();
+      assert.deepEqual(
+        deliverableIds,
+        [
+          liveAnnotated.artifactId,
+          liveGen.artifactId,
+          liveMixedCaseUserImg.artifactId,
+          livePublished.artifactId,
+          liveUserImg.artifactId,
+        ].toSorted(),
+        `${label}: deliverable list`,
+      );
+      const rm = new ReadModel(targetDb);
+      const liveThread = rm.thread("t-live")!;
+      assert.equal(
+        authorizeArtifactAccess(rm, catalog, liveThread, catalog.artifact(liveLegacyShot.artifactId))?.canRevise,
+        false,
+        `${label}: capture canRevise`,
+      );
+      assert.equal(
+        authorizeArtifactAccess(rm, catalog, liveThread, catalog.artifact(liveGen.artifactId))?.canRevise,
+        true,
+        `${label}: liveGen canRevise`,
+      );
+      assert.equal(
+        authorizeArtifactAccess(rm, catalog, liveThread, catalog.artifact(liveMixedCaseUserImg.artifactId))?.canRevise,
+        true,
+        `${label}: mixed-case user canRevise`,
+      );
+    };
+
+    checkDatabase(db, "direct upgrade");
+
+    // 3. Replaying pre-v54 `artifact.published` events via EventStore into a fresh v54 DB reproduces identical roles
+    // and outputs (both when migrated `artifacts` exist on source DB and when replaying from raw events alone).
+    const replayFrom = (sourceDb: DatabaseSync, label: string) => {
+      const rebuilt = new DatabaseSync(":memory:");
+      try {
+        migrate(rebuilt, MIGRATIONS);
+        rebuilt.prepare("INSERT INTO host_meta(key, value) VALUES ('environment_id', ?)").run(envId);
+        rebuilt
+          .prepare(
+            "INSERT INTO workspaces(id, environment_id, project_id, kind, path, version, created_at, updated_at) VALUES ('w1', ?, NULL, 'scratch', '/tmp/suco-m54', 1, 1000, 1000)",
+          )
+          .run(envId);
+        for (const id of ["t-live", "t-recv"]) {
+          rebuilt
+            .prepare(
+              `INSERT INTO threads(id, workspace_id, project_id, title, parent_thread_id, root_thread_id, depth, origin, model, permission_mode, created_at, updated_at)
+               VALUES (?, 'w1', NULL, ?, NULL, ?, 0, 'user', ?, 'ask', 1000, 1000)`,
+            )
+            .run(id, id, id, model);
+          rebuilt
+            .prepare(
+              "INSERT INTO turns(id, thread_id, workspace_id, ordinal, status, requested_by, model, created_at, started_at, completed_at) VALUES (?, ?, 'w1', 1, 'completed', 'user', ?, 1000, 1000, 1000)",
+            )
+            .run(`u-${id}`, id, model);
+        }
+        const events = new EventStore(sourceDb).readAfter(0, 1000);
+        rebuilt.exec("BEGIN;");
+        try {
+          for (const event of events) {
+            if (event.type === "item.recorded" && event.payload.item.threadId === "t-gone") continue;
+            project(rebuilt, event);
+          }
+          rebuilt.exec("COMMIT;");
+        } catch (error) {
+          rebuilt.exec("ROLLBACK;");
+          throw error;
+        }
+        checkDatabase(rebuilt, label);
+      } finally {
+        rebuilt.close();
+      }
+    };
+
+    replayFrom(db, "event replay (with migrated projection)");
+    // Clear `artifacts` on source DB to exercise EventStore's raw-events-only fallback (swept/deleted artifacts).
+    db.exec("DELETE FROM artifacts;");
+    replayFrom(db, "event replay (raw events fallback)");
+
+    // Same-DB sequential paginated replay from empty resource & item projections across multiple page sizes
+    // must match direct upgrade (no poisoning from partially-replayed `running` `items` rows).
+    for (const pageSize of [1, 2, 3]) {
+      db.exec(`
+        BEGIN;
+        PRAGMA defer_foreign_keys = ON;
+        DELETE FROM resource_pins;
+        DELETE FROM artifacts;
+        DELETE FROM artifact_revisions;
+        DELETE FROM manifest_entries;
+        DELETE FROM manifests;
+        DELETE FROM items;
+        COMMIT;
+      `);
+      const store = new EventStore(db);
+      let cursor = 0;
+      for (;;) {
+        const batch = store.readAfter(cursor, pageSize);
+        if (batch.length === 0) break;
+        db.exec("BEGIN;");
+        try {
+          for (const event of batch) {
+            cursor = event.sequence;
+            if (event.type === "item.recorded" && event.payload.item.threadId === "t-gone") continue;
+            project(db, event);
+          }
+          db.exec("COMMIT;");
+        } catch (error) {
+          db.exec("ROLLBACK;");
+          throw error;
+        }
+      }
+      checkDatabase(db, `in-db sequential replay (pageSize=${pageSize})`);
+    }
+  } finally {
+    db.close();
   }
 });

@@ -55,13 +55,18 @@ export function deliver(command: Delivery, ctx: DecideContext): EventDraft[] {
   const stopped = read.activeTurn(target.id)?.interruptRequestedAt != null;
   const paused = queue.find((e) => e.pauseReason === "stopped" || e.pauseReason === "host_restarted");
   const needsApproval = !atLeastAsStrict(target.permissionMode, turnPermission(read, sender.permissionMode, turn));
+  const providerChanged = ctx.providerIdentityChangedSince?.(target.model.provider, turn.createdAt) === true;
   const pauseReason =
-    command.hold || needsApproval ? "awaiting_release" : stopped ? "stopped" : (paused?.pauseReason ?? null);
+    command.hold || needsApproval
+      ? "awaiting_release"
+      : stopped
+        ? "stopped"
+        : (paused?.pauseReason ?? (providerChanged ? "provider_changed" : null));
   const entry: QueueEntry = {
     id: command.messageId,
     threadId: target.id,
     text: command.text,
-    resources: [],
+    resources: ctx.deliveryArtifacts ?? [],
     position: (queue.at(-1)?.position ?? 0) + 1,
     steering: false,
     preparing: false,

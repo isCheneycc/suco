@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { randomUUID, createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { makeTempDir } from "../temp.ts";
@@ -239,4 +248,301 @@ test("restart after interrupted publication never pairs a version with itself as
   await run("", { action: "rollback" });
   assert.equal(restarted.read("active")?.version, "1.0.0");
   assert.equal(restarted.read("previous")?.version, "1.1.0");
+});
+
+test("observe returns empty when missing, reuses single-pass probeSystem, throws on errors, and tracks fileIdentity across replacements", async (t) => {
+  const root = realpathSync(makeTempDir("suco-observe-runtime-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  let probeVersionCalls = 0;
+  let probeSystemCalls = 0;
+  let systemResult: { executable: string; version: string } | null = null;
+  let forcedVersion: string | undefined;
+  const spec: ProviderRuntimeSpec = {
+    provider: "sample",
+    systemBinaryNames: ["sample"],
+    minimumVersion: "1.0.0",
+    distribution: null,
+    async probeSystem() {
+      probeSystemCalls++;
+      return systemResult;
+    },
+    async probeVersion(launch) {
+      probeVersionCalls++;
+      if (forcedVersion !== undefined) return forcedVersion;
+      return readFileSync(launch.command, "utf8").trim();
+    },
+  };
+  const manager = new ProviderRuntimeManager(
+    [spec],
+    root,
+    async () => root,
+    () => {},
+  );
+
+  // Missing system binary returns all-null observation without throwing.
+  assert.deepEqual(await manager.observe("sample", { mode: "system" }), {
+    launch: null,
+    version: null,
+    fileIdentity: null,
+    resolvedPath: null,
+  });
+  assert.equal(probeSystemCalls, 1);
+  assert.equal(probeVersionCalls, 0);
+
+  // System mode with probeSystem reuses the single probe pass (never calls probeVersion).
+  const binA = join(root, "real-a");
+  const binB = join(root, "real-b");
+  const link = join(root, "sample");
+  writeFileSync(binA, "1.2.0\n", { mode: 0o755 });
+  writeFileSync(binB, "1.2.0\n", { mode: 0o755 });
+  symlinkSync(binA, link);
+  systemResult = { executable: link, version: "1.2.0" };
+
+  const obs1 = await manager.observe("sample", { mode: "system" });
+  assert.equal(probeSystemCalls, 2);
+  assert.equal(probeVersionCalls, 0);
+  assert.equal(obs1.launch?.command, link);
+  assert.equal(obs1.launch?.source, "system");
+  assert.equal(obs1.version, "1.2.0");
+  assert.equal(obs1.resolvedPath, binA);
+  assert.ok(obs1.fileIdentity);
+
+  // Stable file produces identical fileIdentity.
+  const obs1Repeat = await manager.observe("sample", { mode: "system" });
+  assert.equal(obs1Repeat.fileIdentity, obs1.fileIdentity);
+  assert.equal(obs1Repeat.resolvedPath, obs1.resolvedPath);
+
+  // Symlink retargeted to another binary of the same version changes resolvedPath and fileIdentity.
+  rmSync(link);
+  symlinkSync(binB, link);
+  const obs2 = await manager.observe("sample", { mode: "system" });
+  assert.equal(obs2.version, "1.2.0");
+  assert.equal(obs2.resolvedPath, binB);
+  assert.notEqual(obs2.fileIdentity, obs1.fileIdentity);
+
+  // Same-path atomic rename with same version changes fileIdentity.
+  const custom = join(root, "custom", "sample");
+  mkdirSync(join(root, "custom"));
+  writeFileSync(custom, "1.2.0\n", { mode: 0o755 });
+  const customObs1 = await manager.observe("sample", { mode: "custom", path: custom });
+  assert.equal(probeVersionCalls, 1);
+  assert.equal(customObs1.version, "1.2.0");
+  assert.equal(customObs1.resolvedPath, custom);
+  assert.ok(customObs1.fileIdentity);
+
+  const replacement = join(root, "custom", "sample.tmp");
+  writeFileSync(replacement, "1.2.0\n", { mode: 0o755 });
+  renameSync(replacement, custom);
+  const customObs2 = await manager.observe("sample", { mode: "custom", path: custom });
+  assert.equal(customObs2.version, "1.2.0");
+  assert.notEqual(customObs2.fileIdentity, customObs1.fileIdentity);
+
+  // Same-path in-place overwrite with same version (different content/mtime/size) changes fileIdentity.
+  writeFileSync(custom, "1.2.0  \n", { mode: 0o755 });
+  const customObs3 = await manager.observe("sample", { mode: "custom", path: custom });
+  assert.equal(customObs3.version, "1.2.0");
+  assert.notEqual(customObs3.fileIdentity, customObs2.fileIdentity);
+
+  // Empty version or invalid custom path throws.
+  forcedVersion = "   ";
+  await assert.rejects(manager.observe("sample", { mode: "custom", path: custom }), /empty version/i);
+  forcedVersion = undefined;
+  await assert.rejects(manager.observe("sample", { mode: "custom", path: join(root, "missing", "sample") }));
+  await assert.rejects(manager.observe("sample", { mode: "managed" }), /Managed runtime unavailable/);
+});
+
+test("isCurrent verifies file identity synchronously, returns false on missing/replaced files without throwing, and allows virtual launches", async (t) => {
+  const root = realpathSync(makeTempDir("suco-is-current-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const binA = join(root, "real-a");
+  const binB = join(root, "real-b");
+  const link = join(root, "sample");
+  writeFileSync(binA, "1.2.0\n", { mode: 0o755 });
+  writeFileSync(binB, "1.2.0\n", { mode: 0o755 });
+  symlinkSync(binA, link);
+  const spec: ProviderRuntimeSpec = {
+    provider: "sample",
+    systemBinaryNames: ["sample"],
+    minimumVersion: "1.0.0",
+    distribution: null,
+    probeVersion: async (launch) => readFileSync(launch.command, "utf8").trim(),
+  };
+  const manager = new ProviderRuntimeManager(
+    [spec],
+    root,
+    async () => root,
+    () => {},
+  );
+
+  // Unchanged file is current.
+  const obs = await manager.observe("sample", { mode: "system" });
+  assert.equal(manager.isCurrent(obs), true);
+
+  // Symlink retargeted to a same-version file invalidates observation.
+  rmSync(link);
+  symlinkSync(binB, link);
+  assert.equal(manager.isCurrent(obs), false);
+
+  // Atomic rename replacement with same version invalidates observation.
+  const custom = join(root, "custom", "sample");
+  mkdirSync(join(root, "custom"));
+  writeFileSync(custom, "1.2.0\n", { mode: 0o755 });
+  const customObs = await manager.observe("sample", { mode: "custom", path: custom });
+  assert.equal(manager.isCurrent(customObs), true);
+  const tmp = join(root, "custom", "sample.tmp");
+  writeFileSync(tmp, "1.2.0\n", { mode: 0o755 });
+  renameSync(tmp, custom);
+  assert.equal(manager.isCurrent(customObs), false);
+
+  // In-place overwrite invalidates observation.
+  const customObs2 = await manager.observe("sample", { mode: "custom", path: custom });
+  assert.equal(manager.isCurrent(customObs2), true);
+  writeFileSync(custom, "1.2.0  \n", { mode: 0o755 });
+  assert.equal(manager.isCurrent(customObs2), false);
+
+  // Deleting a previously valid file returns false without throwing.
+  const customObs3 = await manager.observe("sample", { mode: "custom", path: custom });
+  rmSync(custom);
+  assert.equal(manager.isCurrent(customObs3), false);
+
+  // Missing observation and virtual launch without file basis are not falsely rejected.
+  assert.equal(manager.isCurrent({ launch: null, version: null, fileIdentity: null, resolvedPath: null }), true);
+  assert.equal(
+    manager.isCurrent({
+      launch: {
+        source: "system",
+        command: "virtual-sample",
+        argsPrefix: [],
+        displayPath: "virtual-sample",
+        managedVersion: null,
+      },
+      version: "1.2.0",
+      fileIdentity: null,
+      resolvedPath: null,
+    }),
+    true,
+  );
+  // Non-absolute path that claims a fileIdentity cannot be confirmed.
+  assert.equal(
+    manager.isCurrent({
+      launch: {
+        source: "system",
+        command: "relative-sample",
+        argsPrefix: [],
+        displayPath: "relative-sample",
+        managedVersion: null,
+      },
+      version: "1.2.0",
+      fileIdentity: "claimed-hash",
+      resolvedPath: null,
+    }),
+    false,
+  );
+});
+
+test("an installation replaced during a version probe cannot inherit the old version", async (t) => {
+  const root = makeTempDir("suco-probe-replaced-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "sample");
+  writeFileSync(path, "1.0.0", { mode: 0o755 });
+  const manager = new ProviderRuntimeManager(
+    [
+      {
+        provider: "sample",
+        systemBinaryNames: ["sample"],
+        minimumVersion: "1.0.0",
+        distribution: null,
+        async probeVersion() {
+          writeFileSync(path + ".next", "1.0.1", { mode: 0o755 });
+          renameSync(path + ".next", path);
+          return "1.0.0";
+        },
+      },
+    ],
+    root,
+    async () => root,
+    () => {},
+  );
+  await assert.rejects(manager.observe("sample", { mode: "custom", path }), { reason: "provider_install_changed" });
+});
+
+test("observe reports provider_install_changed when a probed file is deleted or replaced mid-probe, while preserving genuine errors", async (t) => {
+  const root = makeTempDir("suco-probe-deleted-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "sample");
+  let mode: "delete-then-ok" | "delete-then-throw" | "replace-then-throw" | "plain-error" = "delete-then-ok";
+  const manager = new ProviderRuntimeManager(
+    [
+      {
+        provider: "sample",
+        systemBinaryNames: ["sample"],
+        minimumVersion: "1.0.0",
+        distribution: null,
+        async probeVersion() {
+          if (mode === "delete-then-ok") {
+            rmSync(path);
+            return "1.0.0";
+          }
+          if (mode === "delete-then-throw") {
+            rmSync(path);
+            throw new Error("spawn ENOENT");
+          }
+          if (mode === "replace-then-throw") {
+            writeFileSync(path + ".next", "1.0.1", { mode: 0o755 });
+            renameSync(path + ".next", path);
+            throw new Error("exit 1");
+          }
+          throw new Error("broken binary exit 2");
+        },
+      },
+    ],
+    root,
+    async () => root,
+    () => {},
+  );
+
+  // 1. Deleted during probe after probe returns version -> provider_install_changed (not raw ENOENT).
+  writeFileSync(path, "1.0.0", { mode: 0o755 });
+  mode = "delete-then-ok";
+  await assert.rejects(manager.observe("sample", { mode: "custom", path }), { reason: "provider_install_changed" });
+
+  // 2. Deleted during probe and probe throws -> provider_install_changed.
+  writeFileSync(path, "1.0.0", { mode: 0o755 });
+  mode = "delete-then-throw";
+  await assert.rejects(manager.observe("sample", { mode: "custom", path }), { reason: "provider_install_changed" });
+
+  // 3. Replaced during probe and probe throws -> provider_install_changed.
+  writeFileSync(path, "1.0.0", { mode: 0o755 });
+  mode = "replace-then-throw";
+  await assert.rejects(manager.observe("sample", { mode: "custom", path }), { reason: "provider_install_changed" });
+
+  // 4. Genuine probe error while file is untouched preserves original error without provider_install_changed.
+  mode = "plain-error";
+  await assert.rejects(
+    manager.observe("sample", { mode: "custom", path }),
+    (err: unknown) =>
+      err instanceof Error &&
+      /broken binary exit 2/.test(err.message) &&
+      (err as { reason?: string }).reason !== "provider_install_changed",
+  );
+
+  // 5. Truly missing custom file before probe preserves ENOENT without provider_install_changed.
+  rmSync(path);
+  await assert.rejects(
+    manager.observe("sample", { mode: "custom", path }),
+    (err: unknown) =>
+      err instanceof Error &&
+      (err as NodeJS.ErrnoException).code === "ENOENT" &&
+      (err as { reason?: string }).reason !== "provider_install_changed",
+  );
+
+  // 6. Non-executable custom file preserves permission error without provider_install_changed.
+  writeFileSync(path, "1.0.0", { mode: 0o600 });
+  await assert.rejects(
+    manager.observe("sample", { mode: "custom", path }),
+    (err: unknown) =>
+      err instanceof Error &&
+      (err as NodeJS.ErrnoException).code === "EACCES" &&
+      (err as { reason?: string }).reason !== "provider_install_changed",
+  );
 });

@@ -4,6 +4,17 @@ import { isAbsolute } from "node:path";
 import type { ProcessSupervisor } from "../processes/supervisor.ts";
 import type { ExternalUpdate, ProviderRuntimeSpec } from "./contract.ts";
 
+/** Opaque file identity derived from the resolved real path and stat metadata (dev/ino/size/mtime). */
+export function inspectFileIdentity(filePath: string): { resolvedPath: string; fileIdentity: string } | null {
+  if (!isAbsolute(filePath)) return null;
+  const resolvedPath = realpathSync(filePath);
+  const { dev, ino, size, mtimeNs } = statSync(resolvedPath, { bigint: true });
+  const fileIdentity = createHash("sha256")
+    .update(JSON.stringify([resolvedPath, dev.toString(), ino.toString(), size.toString(), mtimeNs.toString()]))
+    .digest("hex");
+  return { resolvedPath, fileIdentity };
+}
+
 /** Resolve locally again immediately before execution. A symlink can change without a version change. */
 export function inspectExternal(
   spec: ProviderRuntimeSpec,
@@ -12,13 +23,14 @@ export function inspectExternal(
   version: string,
 ) {
   if (!spec.resolveExternalUpdate || !isAbsolute(executable)) return null;
-  const resolved = realpathSync(executable);
-  const { dev, ino, mtimeMs } = statSync(resolved);
+  const file = inspectFileIdentity(executable);
+  if (!file) return null;
   return {
     identity: createHash("sha256")
-      .update(JSON.stringify([spec.provider, source, executable, resolved, version, dev, ino, mtimeMs]))
+      .update(JSON.stringify([spec.provider, source, executable, file.resolvedPath, version, file.fileIdentity]))
       .digest("hex"),
-    plan: spec.resolveExternalUpdate(executable, resolved),
+    fileIdentity: file.fileIdentity,
+    plan: spec.resolveExternalUpdate(executable, file.resolvedPath),
   };
 }
 

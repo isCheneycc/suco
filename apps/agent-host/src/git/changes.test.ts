@@ -316,6 +316,75 @@ describe("git changes (改动 Tab)", () => {
     const listed = await r.changes(checkout(dir), nobody);
     assert.equal(listed.state === "ready" && listed.files.find((f) => f.path === "peek.txt")?.added, 1);
   });
+
+  test("cancels and settles the concurrent diff process before rejecting when status fails", async (t) => {
+    const dir = repo();
+    const db = openDatabase(":memory:");
+    const supervisor = new ProcessSupervisor(db, () => {});
+    t.after(async () => {
+      await supervisor.stopAll();
+      db.close();
+    });
+    const origRun = supervisor.run.bind(supervisor);
+    let diffSignal: AbortSignal | undefined;
+    let diffStarted!: () => void;
+    const waitDiffStarted = new Promise<void>((resolve) => {
+      diffStarted = resolve;
+    });
+    t.mock.method(supervisor, "run", async (request: Parameters<typeof origRun>[0]) => {
+      if (request.label === "git diff") {
+        diffSignal = request.signal;
+        diffStarted();
+        return origRun({ ...request, command: "/bin/sleep", args: ["60"] });
+      }
+      await waitDiffStarted;
+      return { code: 1, signal: null, stdout: "", stderr: "status failed", timedOut: false };
+    });
+    const r = new GitChangesReader({ supervisor });
+    await assert.rejects(r.changes(checkout(dir), nobody), /git status exited with 1: status failed/);
+    assert.equal(diffSignal?.aborted, true, "speculative git diff should be aborted when status fails");
+    assert.equal(supervisor.runningCount, 0, "no child process may outlive a rejected changes() call");
+    assert.equal(db.prepare("SELECT pgid FROM processes").all().length, 0);
+  });
+
+  test("cancels and settles the speculative HEAD diff when status finds an unborn repository", async (t) => {
+    const fresh = temp();
+    git(fresh, "init", "-q", "-b", "main");
+    write(fresh, { "a.txt": "a\n" });
+    const db = openDatabase(":memory:");
+    const supervisor = new ProcessSupervisor(db, () => {});
+    t.after(async () => {
+      await supervisor.stopAll();
+      db.close();
+    });
+    const origRun = supervisor.run.bind(supervisor);
+    let headDiffSignal: AbortSignal | undefined;
+    let headDiffStarted!: () => void;
+    const waitHeadDiffStarted = new Promise<void>((resolve) => {
+      headDiffStarted = resolve;
+    });
+    t.mock.method(supervisor, "run", async (request: Parameters<typeof origRun>[0]) => {
+      if (request.label === "git diff" && request.args?.includes("HEAD")) {
+        headDiffSignal = request.signal;
+        headDiffStarted();
+        return origRun({ ...request, command: "/bin/sleep", args: ["60"] });
+      }
+      if (request.label === "git status") await waitHeadDiffStarted;
+      return origRun(request);
+    });
+    const r = new GitChangesReader({ supervisor });
+    const result = await r.changes(checkout(fresh), nobody);
+    assert.equal(result.state, "ready");
+    if (result.state !== "ready") return;
+    assert.equal(result.head, null);
+    assert.deepEqual(
+      result.files.map((f) => f.path),
+      ["a.txt"],
+    );
+    assert.equal(headDiffSignal?.aborted, true, "speculative HEAD diff should be aborted on an unborn repo");
+    assert.equal(supervisor.runningCount, 0);
+    assert.equal(db.prepare("SELECT pgid FROM processes").all().length, 0);
+  });
 });
 
 const hunk = (n: number) => `@@ -${n},1 +${n},1 @@\n-${"o".repeat(40)}\n+${"n".repeat(40)}\n`;

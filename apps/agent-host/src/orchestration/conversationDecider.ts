@@ -41,6 +41,7 @@ import {
   resolveMessageQuestionAnswers,
 } from "./messageQuestions.ts";
 import type { ReadModel } from "./readModel.ts";
+import { capPermission } from "./turnPermissions.ts";
 import {
   queueAdded,
   queueNow,
@@ -500,7 +501,7 @@ interface ResumeQueuePlan {
 
 /**
  * Validates `queue.resume` permission/scope constraints and builds the post-resume queue.
- * Shared by `resumeQueue` and `nextResumedTurnProvider` so RPC commit-boundary checks stay single-source.
+ * Shared by `resumeQueue` and `nextQueuedTurnTarget` so RPC commit-boundary checks stay single-source.
  */
 function planResumeQueue(command: Of<"queue.resume">, readModel: ReadModel): ResumeQueuePlan {
   const thread = requireLiveThread(readModel, command.threadId);
@@ -577,6 +578,53 @@ function planResumeQueue(command: Of<"queue.resume">, readModel: ReadModel): Res
   return { thread, pausedIds, confirmedPermissionMode, nextQueue };
 }
 
+/**
+ * Providers of every valid queued entry that `queue.resume` unpauses or `queue.restore` inserts as runnable
+ * (regardless of prior pause reason, excluding stale task entries and entries that remain paused).
+ * Leaves canonical command rejections to the decider so RPC availability checks never mask them.
+ */
+export function resumedIdentityProviders(
+  command: Of<"queue.resume" | "queue.restore">,
+  readModel: ReadModel,
+  now = Date.now(),
+): Set<ProviderId> {
+  const providers = new Set<ProviderId>();
+  const ctx: DecideContext = { environmentId: "", scratchRoot: "", readModel, now, newId: () => "" };
+  if (command.type === "queue.resume") {
+    let plan: ResumeQueuePlan;
+    try {
+      plan = planResumeQueue(command, readModel);
+    } catch (error) {
+      // Leave canonical rejections to the decider.
+      if (error instanceof CommandRejected) return providers;
+      throw error;
+    }
+    for (const id of plan.pausedIds) {
+      const entry = readModel.queueEntry(id);
+      if (!entry) continue;
+      const provider = queuedEntryProvider(ctx, plan.thread, entry);
+      if (provider) providers.add(provider);
+    }
+    return providers;
+  }
+  const thread = readModel.thread(command.threadId);
+  if (!thread || thread.archivedAt !== null) return providers;
+  let entries: QueueEntry[];
+  try {
+    entries = buildRestoredQueue(command, readModel, thread, now).entries;
+  } catch (error) {
+    // Leave canonical rejections to the decider.
+    if (error instanceof CommandRejected) return providers;
+    throw error;
+  }
+  for (const entry of entries) {
+    if (entry.pausedAt !== null) continue;
+    const provider = queuedEntryProvider(ctx, thread, entry);
+    if (provider) providers.add(provider);
+  }
+  return providers;
+}
+
 export function resumeQueue(command: Of<"queue.resume">, ctx: DecideContext): EventDraft[] {
   const { thread, pausedIds, confirmedPermissionMode, nextQueue } = planResumeQueue(command, ctx.readModel);
   const events: EventDraft[] = [];
@@ -594,33 +642,36 @@ export function resumeQueue(command: Of<"queue.resume">, ctx: DecideContext): Ev
   return events;
 }
 
-/**
- * Pure query for RPC commit-boundary provider checks: returns the provider of the exact queued entry that
- * `resumeQueue` would pass to `requestTurn`, or `undefined` when decider validation would reject the command
- * (allowing `orchestrator.dispatch` to surface the canonical `CommandRejected`), when the thread is busy,
- * or when no entry is startable.
- */
-export function nextResumedTurnProvider(
-  command: Of<"queue.resume">,
+/** Use exactly the same queue, owner generation and follow-up authorization as startNext.
+ * The capability check and the turn must always target the same provider and grant. */
+export function nextQueuedTurnTarget(
+  command: Of<"queue.resume" | "queue.restore">,
   readModel: ReadModel,
   now = Date.now(),
-): ProviderId | undefined {
-  let planned: ResumeQueuePlan;
-  try {
-    planned = planResumeQueue(command, readModel);
-  } catch (error) {
-    if (error instanceof CommandRejected) return undefined;
-    throw error;
+): { provider: ProviderId; mode: PermissionMode } | undefined {
+  const thread = readModel.thread(command.threadId);
+  if (!thread || readModel.activeTurn(thread.id)) return undefined;
+  let queue: readonly QueueEntry[];
+  if (command.type === "queue.resume") {
+    try {
+      queue = planResumeQueue(command, readModel).nextQueue;
+    } catch (error) {
+      // Leave canonical rejections to the decider.
+      if (error instanceof CommandRejected) return undefined;
+      throw error;
+    }
+  } else {
+    const { entries, ordered } = buildRestoredQueue(command, readModel, thread, now);
+    if (!entries.length) return undefined;
+    queue = ordered;
   }
-  const ctx: DecideContext = {
-    environmentId: "",
-    scratchRoot: "",
-    readModel,
-    now,
-    newId: () => "",
+  const ctx: DecideContext = { environmentId: "", scratchRoot: "", readModel, now, newId: () => "" };
+  const { next, delegated } = selectNextTurn(ctx, thread, queue);
+  if (!next) return undefined;
+  return {
+    provider: (delegated?.followupModel ?? next.guest?.model ?? thread.model).provider,
+    mode: delegated ? capPermission(thread.permissionMode, delegated.permissionMode) : thread.permissionMode,
   };
-  const { next } = selectNextTurn(ctx, planned.thread, planned.nextQueue);
-  return next ? (next.guest?.model.provider ?? planned.thread.model.provider) : undefined;
 }
 
 /**
@@ -969,6 +1020,7 @@ export function invite(command: Of<"thread.invite">, ctx: DecideContext): EventD
     );
   }
   const queue = queueNow(ctx, thread.id);
+  const pauseForProvider = ctx.providerIdentityChangedSince?.(command.target.provider, from.createdAt) === true;
   const entry: QueueEntry = {
     id: command.messageId,
     threadId: thread.id,
@@ -978,15 +1030,16 @@ export function invite(command: Of<"thread.invite">, ctx: DecideContext): EventD
     position: (queue.at(-1)?.position ?? 0) + 1,
     steering: false,
     preparing: false,
-    pausedAt: null,
-    pauseReason: null,
+    pausedAt: pauseForProvider ? now : null,
+    pauseReason: pauseForProvider ? "provider_changed" : null,
     origin: "agent",
     taskId: null,
     generation: null,
     guest: { model: command.target, invitedBy: "agent", inviter: from.model, fromTurnId: from.id, chain, ...answered },
     createdAt: now,
   };
-  return [queueAdded(ctx, entry), ...startNext(ctx, thread, queueNow(ctx, thread.id))];
+  const added = queueAdded(ctx, entry);
+  return pauseForProvider ? [added] : [added, ...startNext(ctx, thread, queueNow(ctx, thread.id))];
 }
 
 export function markStarted(command: Of<"turn.markStarted">, { readModel, now }: DecideContext): EventDraft[] {
@@ -1172,7 +1225,14 @@ export function markSteerFailed(command: Of<"queue.markSteerFailed">, ctx: Decid
   if (thread && thread.archivedAt === null) {
     const permissionMismatch =
       entry.expectedPermissionMode != null && entry.expectedPermissionMode !== thread.permissionMode;
-    const pauseReason = permissionMismatch ? ("permission_changed" as const) : (command.pauseReason ?? null);
+    const fallbackProvider = queuedEntryProvider(ctx, thread, entry);
+    const providerChanged =
+      entry.pausedAt === null &&
+      fallbackProvider !== null &&
+      ctx.providerIdentityChangedSince?.(fallbackProvider, entry.createdAt) === true;
+    const pauseReason = permissionMismatch
+      ? ("permission_changed" as const)
+      : (command.pauseReason ?? (providerChanged ? ("provider_changed" as const) : null));
     if (pauseReason) {
       events.push({
         type: "queue.paused",
@@ -1264,6 +1324,99 @@ export function pauseQueueForPermissionChange(ctx: DecideContext, nextThread: Th
         : e,
     );
     events.push(...startNext(ctx, nextThread, nextQueue));
+  }
+  return events;
+}
+
+/**
+ * Resolves the provider a queued entry will actually execute on (matching `selectNextTurn` / `requestTurn`),
+ * or `null` for stale task entries that will be dropped without running a turn.
+ */
+function queuedEntryProvider(ctx: DecideContext, thread: Thread, entry: QueueEntry): ProviderId | null {
+  const delegated = queuedTask(ctx, entry);
+  if (delegated === "stale") return null;
+  return (delegated?.followupModel ?? entry.guest?.model ?? thread.model).provider;
+}
+
+/**
+ * Pauses unpaused, non-steering queued messages whose actual target provider matches `command.provider`
+ * (including guest overrides and delegated follow-ups) when that provider's account or runtime source changes,
+ * so old content is never automatically delivered to a new identity. Preserves stricter existing pause reasons,
+ * in-flight steers, message-question replies, and permission-change guards.
+ */
+export function pauseQueueForProviderChange(
+  command: Of<"queue.pauseForProviderChange">,
+  ctx: DecideContext,
+): EventDraft[] {
+  const { readModel, now } = ctx;
+  const events: EventDraft[] = [];
+  for (const threadId of readModel.threadsWithQueue()) {
+    const thread = readModel.thread(threadId);
+    if (!thread) continue;
+    const queue = readModel.queue(threadId);
+    const matched = queue.filter(
+      (e) =>
+        e.pausedAt === null &&
+        !e.steering &&
+        !isQuestionReplyEntry(e) &&
+        queuedEntryProvider(ctx, thread, e) === command.provider,
+    );
+    if (matched.length === 0) continue;
+
+    const cancelledPreparing = matched.filter((e) => e.preparing);
+    for (const entry of cancelledPreparing) {
+      events.push({
+        type: "queue.prepareCancelled",
+        payload: { threadId: thread.id, entryId: entry.id },
+      });
+    }
+
+    const permissionChangedIds: string[] = [];
+    const providerChangedIds: string[] = [];
+    for (const entry of matched) {
+      if (entry.expectedPermissionMode != null && entry.expectedPermissionMode !== thread.permissionMode) {
+        permissionChangedIds.push(entry.id);
+      } else {
+        providerChangedIds.push(entry.id);
+      }
+    }
+    if (permissionChangedIds.length > 0) {
+      events.push({
+        type: "queue.paused",
+        payload: {
+          threadId: thread.id,
+          entryIds: permissionChangedIds,
+          pausedAt: now,
+          reason: "permission_changed",
+        },
+      });
+    }
+    if (providerChangedIds.length > 0) {
+      events.push({
+        type: "queue.paused",
+        payload: {
+          threadId: thread.id,
+          entryIds: providerChangedIds,
+          pausedAt: now,
+          reason: "provider_changed",
+        },
+      });
+    }
+
+    if (cancelledPreparing.length > 0 && thread.archivedAt === null) {
+      const permissionSet = new Set(permissionChangedIds);
+      const providerSet = new Set(providerChangedIds);
+      const nextQueue = queue.map((e) => {
+        if (permissionSet.has(e.id)) {
+          return { ...e, preparing: false, pausedAt: now, pauseReason: "permission_changed" as const };
+        }
+        if (providerSet.has(e.id)) {
+          return { ...e, preparing: false, pausedAt: now, pauseReason: "provider_changed" as const };
+        }
+        return e;
+      });
+      events.push(...startNext(ctx, thread, nextQueue));
+    }
   }
   return events;
 }
@@ -1566,7 +1719,7 @@ function sameSpeaker(a: Pick<ModelSelection, "provider" | "model">, b: Pick<Mode
 }
 
 /** Keep a deliberate one-turn pick even if the main picker still matches it at enqueue time. */
-function userGuest(override: ModelSelection | null): GuestTurn | null {
+export function userGuest(override: ModelSelection | null): GuestTurn | null {
   if (override === null) return null;
   return { model: override, invitedBy: "user", inviter: null, fromTurnId: null, chain: 0, requestId: null, asOf: 0 };
 }

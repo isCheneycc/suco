@@ -3,6 +3,7 @@ import { ResumeUnavailable } from "../harnesses/contract.ts";
 import type { ProviderRegistry } from "../harnesses/registry.ts";
 import type { Log } from "../log.ts";
 import type { ConversationPlan } from "../orchestration/rewindDecider.ts";
+import { describeProviderStatus } from "../harnesses/detection.ts";
 
 // What becomes of a thread's provider conversations when its history is cut: each is copied by
 // its provider, cut after the last turn kept, and the thread takes the copy; the original stays as it was, so a
@@ -51,16 +52,24 @@ export async function cutConversations(
     }
     authorize?.();
     try {
-      const copy = await adapter.forkConversation({
-        nativeThreadId: plan.conversation,
-        authorizeNative: () => {
-          authorize?.();
-          if (providers.isDisabled(plan.provider)) throw providers.disabledHostError(plan.provider);
-          if (providers.isUpdating(plan.provider)) throw providers.updatingHostError(plan.provider);
-        },
-        cwd,
-        // Cut there even when nothing later went to it: the conversation may go on while it is copied.
-        upTo: { nativeTurnId: last.turn.nativeTurnId, anchor: last.anchor },
+      const copy = await providers.withOperation(plan.provider, async () => {
+        const expectedIdentity = providers.identityEpoch(plan.provider);
+        authorize?.();
+        providers.assertAdmission(plan.provider, expectedIdentity);
+        const snapshot = providers.snapshot(plan.provider);
+        if (snapshot && snapshot.status.state !== "ready") {
+          throw new Error(`${plan.provider} is not ready: ${describeProviderStatus(snapshot.status)}`);
+        }
+        return await adapter.forkConversation!({
+          nativeThreadId: plan.conversation,
+          authorizeNative: () => {
+            authorize?.();
+            providers.assertAdmission(plan.provider, expectedIdentity);
+          },
+          cwd,
+          // Cut there even when nothing later went to it: the conversation may go on while it is copied.
+          upTo: { nativeTurnId: last.turn.nativeTurnId, anchor: last.anchor },
+        });
       });
       const { anchors } = copy;
       cuts.push({

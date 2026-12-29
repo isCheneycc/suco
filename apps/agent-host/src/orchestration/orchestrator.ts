@@ -1,10 +1,12 @@
 import { contains, assertManagedCheckout } from "../workspaces/checkoutIdentity.ts";
 import { join } from "node:path";
 import { assertDisjointManagedRoots, SessionDrafts } from "../resources/sessionDrafts.ts";
+import { deliveryArtifacts } from "../resources/delivery.ts";
 import { ResourceStore } from "../resources/store.ts";
 import { RestorePlans } from "../checkpoints/restorePlans.ts";
 import { randomUUID } from "node:crypto";
 import {
+  ACTIVE_TASK_STATUSES,
   Command,
   type CommandAck,
   formatAssetUri,
@@ -17,7 +19,8 @@ import {
 import { type Database, environmentId, transaction } from "../storage/db.ts";
 import { defaultScratchRoot } from "../storage/workspaces.ts";
 import { archiveSnapshot, archiveReactor, CODEX_ARCHIVE, CodexArchives } from "./codexArchives.ts";
-import { decide } from "./decider.ts";
+import { deliveryParties } from "./communicationDecider.ts";
+import { type ActiveTaskGeneration, decide } from "./decider.ts";
 import { EventStore } from "./eventStore.ts";
 import { intentDigest } from "./intentDigest.ts";
 import {
@@ -42,6 +45,11 @@ export interface OrchestratorOptions {
   newId?: () => string;
   /** Bounds for in-memory undo evidence of actively withdrawn legacy UI queue entries. */
   legacyUiUndo?: LegacyUiUndoOptions;
+  /**
+   * Synchronous in-memory Host check: true if `provider` is blocked on an identity/source change or had a
+   * confirmed identity change since `since`. Passed through to `DecideContext` for automatic delivery guards.
+   */
+  providerIdentityChangedSince?: (provider: string, since: number) => boolean;
   /** A listener threw after a commit; the commit itself stands. */
   onListenerError?: (error: unknown) => void;
 }
@@ -99,6 +107,8 @@ export class Orchestrator {
   readonly #listeners = new Set<CommittedListener>();
   readonly #onListenerError: (error: unknown) => void;
   readonly #legacyUiUndo: LegacyUiUndoStore;
+  readonly #providerIdentityChangedSince?: (provider: ProviderId, since: number) => boolean;
+  readonly #activeTaskGenerations = new Map<string, ActiveTaskGeneration>();
 
   constructor(db: Database, options: OrchestratorOptions = {}) {
     this.#db = db;
@@ -108,6 +118,7 @@ export class Orchestrator {
     this.#newId = options.newId ?? randomUUID;
     this.#onListenerError = options.onListenerError ?? ((error) => console.error(error));
     this.#legacyUiUndo = new LegacyUiUndoStore(options.legacyUiUndo);
+    this.#providerIdentityChangedSince = options.providerIdentityChangedSince;
     this.readModel = new ReadModel(db, { knownProviders: options.knownProviders });
     this.codexArchives = new CodexArchives(db, this.readModel, this.#now);
     const resourcesRoot = options.resourcesRoot ?? join(this.#scratchRoot, "resources");
@@ -142,12 +153,16 @@ export class Orchestrator {
     const committed: OrchestrationEvent[] = [];
     const questionAnswers = new Map<string, readonly ResolvedMessageQuestionAnswer[]>();
     const legacyUiUndoTx = this.#legacyUiUndo.beginTransaction();
+    const taskGenTx = new ActiveTaskGenerationTx(this.#activeTaskGenerations);
     const acks = transaction(this.#db, () => {
-      const results = envelopes.map((envelope) => this.#apply(envelope, committed, questionAnswers, legacyUiUndoTx));
+      const results = envelopes.map((envelope) =>
+        this.#apply(envelope, committed, questionAnswers, legacyUiUndoTx, taskGenTx),
+      );
       alsoInTransaction?.();
       return results;
     });
     legacyUiUndoTx.commit();
+    taskGenTx.commit();
     afterCommit?.(acks);
     if (committed.length > 0) {
       const local: CommittedLocalData | undefined = questionAnswers.size > 0 ? { questionAnswers } : undefined;
@@ -251,6 +266,7 @@ export class Orchestrator {
     committed: OrchestrationEvent[],
     questionAnswers: Map<string, readonly ResolvedMessageQuestionAnswer[]>,
     legacyUiUndoTx: LegacyUiUndoTransaction,
+    taskGenTx: ActiveTaskGenerationTx,
   ): CommandAck {
     // Validated here, the one entry every writer goes through (RPC, effects, later harness events), so no
     // source can store what the protocol forbids (lone surrogates, untrimmed titles, …). Throws, writing nothing.
@@ -313,6 +329,10 @@ export class Orchestrator {
     }
     const removingQueueEntry =
       command.type === "queue.remove" ? this.readModel.queueEntry(command.messageId) : undefined;
+    const deliveryRefs =
+      command.type === "thread.deliver"
+        ? deliveryArtifacts(this.resources, deliveryParties(this.readModel, command).sender.id, command.text)
+        : undefined;
     const drafts = decide(command, {
       environmentId: this.environmentId,
       scratchRoot: this.#scratchRoot,
@@ -320,6 +340,9 @@ export class Orchestrator {
       now,
       newId: this.#newId,
       legacyUiUndo: legacyUiUndoTx,
+      deliveryArtifacts: deliveryRefs,
+      providerIdentityChangedSince: this.#providerIdentityChangedSince,
+      taskGenerationStart: (taskId, generation) => taskGenTx.generationStart(taskId, generation),
     });
     let sequence: number | null = null;
     for (const draft of drafts) {
@@ -357,7 +380,9 @@ export class Orchestrator {
         // completion. SessionManager refuses execution separately on a branch switch.
         const automatic =
           draft.type === "turn.requested" &&
-          (draft.payload.turn.requestedBy === "system" || drafts.some((d) => d.type === "turn.completed"));
+          (draft.payload.turn.requestedBy === "system" ||
+            drafts.some((d) => d.type === "turn.completed") ||
+            command.type === "queue.pauseForProviderChange");
         if (!automatic) this.#verifyExecution(w);
         // A turn requested by completing its predecessor must commit with it. The
         // existing binding prevents removal and SessionManager waits on RestoreGate.
@@ -393,6 +418,7 @@ export class Orchestrator {
       const event = this.events.append(draft, now, commandId);
       const snapshot = command.type === "data.clear" ? undefined : archiveSnapshot(this.readModel, event);
       project(this.#db, event);
+      taskGenTx.observe(event, this.readModel);
       if (event.type === "thread.deleted") {
         legacyUiUndoTx.stageDeleteThread(event.payload.threadId);
       } else if (event.type === "thread.rolledBack") {
@@ -423,6 +449,7 @@ export class Orchestrator {
     }
     if (command.type === "data.clear") {
       legacyUiUndoTx.stageClear();
+      taskGenTx.stageClear();
     } else if (
       command.type === "queue.remove" &&
       removingQueueEntry !== undefined &&
@@ -478,5 +505,90 @@ export class Orchestrator {
   onCommitted(listener: CommittedListener): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
+  }
+}
+
+/**
+ * Transactional overlay for active task generation start timestamps so rolled-back commands never mutate
+ * in-memory tracking, same-generation updates (`startedAt`/`updatedAt`/`scopeCheck`/approval) never reset
+ * the generation's origin time, and terminal or deleted tasks are pruned on commit.
+ */
+class ActiveTaskGenerationTx {
+  readonly #base: Map<string, ActiveTaskGeneration>;
+  readonly #staged = new Map<string, ActiveTaskGeneration | null>();
+  #cleared = false;
+
+  constructor(base: Map<string, ActiveTaskGeneration>) {
+    this.#base = base;
+  }
+
+  #get(taskId: string): ActiveTaskGeneration | undefined {
+    if (this.#staged.has(taskId)) return this.#staged.get(taskId) ?? undefined;
+    if (this.#cleared) return undefined;
+    return this.#base.get(taskId);
+  }
+
+  generationStart(taskId: string, generation: number): ActiveTaskGeneration | undefined {
+    const entry = this.#get(taskId);
+    return entry && entry.generation === generation ? entry : undefined;
+  }
+
+  observe(event: OrchestrationEvent, readModel: ReadModel): void {
+    if (event.type === "task.created" || event.type === "task.changed") {
+      const task = event.payload.task;
+      if (!ACTIVE_TASK_STATUSES.includes(task.status)) {
+        this.#staged.set(task.id, null);
+        return;
+      }
+      const prev = this.#get(task.id);
+      if (prev && prev.generation === task.generation) return;
+      let originSince = event.occurredAt;
+      const requesterTurn = readModel.activeTurn(task.requesterThreadId);
+      if (requesterTurn) {
+        originSince = Math.min(originSince, requesterTurn.createdAt);
+      }
+      if (task.outerTaskId && task.outerGeneration !== null) {
+        const outerTracked = this.generationStart(task.outerTaskId, task.outerGeneration);
+        const outerOrigin = outerTracked?.originSince ?? readModel.task(task.outerTaskId)?.createdAt;
+        if (outerOrigin !== undefined) {
+          originSince = Math.min(originSince, outerOrigin);
+        }
+      }
+      this.#staged.set(task.id, { generation: task.generation, originSince });
+      return;
+    }
+    if (event.type === "thread.deleted" || event.type === "thread.rolledBack") {
+      for (const taskId of this.#trackedIds()) {
+        const task = readModel.task(taskId);
+        if (!task || !ACTIVE_TASK_STATUSES.includes(task.status)) {
+          this.#staged.set(taskId, null);
+        }
+      }
+    }
+  }
+
+  stageClear(): void {
+    this.#cleared = true;
+    this.#staged.clear();
+  }
+
+  commit(): void {
+    if (this.#cleared) this.#base.clear();
+    for (const [taskId, entry] of this.#staged) {
+      if (entry === null) this.#base.delete(taskId);
+      else this.#base.set(taskId, entry);
+    }
+  }
+
+  #trackedIds(): string[] {
+    const ids = new Set<string>();
+    if (!this.#cleared) {
+      for (const id of this.#base.keys()) ids.add(id);
+    }
+    for (const [id, entry] of this.#staged) {
+      if (entry === null) ids.delete(id);
+      else ids.add(id);
+    }
+    return [...ids];
   }
 }

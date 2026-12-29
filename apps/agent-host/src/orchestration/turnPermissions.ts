@@ -16,7 +16,7 @@ export function delegationSource(read: ReadModel, thread: Thread) {
   const own = read.taskOfChild(thread.id);
   return own?.status === "running"
     ? {
-        authority: capped(thread.permissionMode, own.permissionMode),
+        authority: capPermission(thread.permissionMode, own.permissionMode),
         outerTaskId: own.id,
         outerGeneration: own.generation,
       }
@@ -28,9 +28,9 @@ export function turnPermission(read: ReadModel, selected: PermissionMode, turn: 
   if (!turn?.taskId) return selected;
   const input = read.turnInput(turn.id);
   const grant = input?.kind === "user_message" ? input.delegationGrant : undefined;
-  return capped(selected, grant ?? "plan");
+  return capPermission(selected, grant ?? "plan");
 }
 
-function capped(selected: PermissionMode, grant: PermissionMode): PermissionMode {
+export function capPermission(selected: PermissionMode, grant: PermissionMode): PermissionMode {
   return atLeastAsStrict(selected, grant) ? selected : grant;
 }

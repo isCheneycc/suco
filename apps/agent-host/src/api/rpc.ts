@@ -20,9 +20,12 @@ import { isAbsolute, join } from "node:path";
 import {
   ACTIVE_TURN_STATUSES,
   ATTACHMENT_FOLDER_REASON,
+  canSteerInto,
   type CommandAck,
   INTERNAL_COMMAND_ID_PREFIX,
   CommandEnvelope,
+  type PermissionMode,
+  type ProviderId,
   RpcMethods,
   type RpcMethod,
   type Scope,
@@ -36,6 +39,8 @@ import { StructuredHostError } from "../errors.ts";
 import type { LocalAuth } from "./auth.ts";
 import { Forbidden, viewTurn, type ViewAuthorizer } from "./view.ts";
 import { RequestDeliveryError } from "../harnesses/contract.ts";
+import { atLeastAsStrict, delegatedMode } from "../harnesses/permissions.ts";
+import { checkProviderPermission, describeUnsupportedPermission } from "../harnesses/permissionSupport.ts";
 import type { ProviderRegistry } from "../harnesses/registry.ts";
 import type { SkillDiscoveryContext } from "../skills/index.ts";
 import {
@@ -45,11 +50,12 @@ import {
   type Orchestrator,
 } from "../orchestration/orchestrator.ts";
 import {
-  buildRestoredQueue,
-  firstRunnable,
-  nextResumedTurnProvider,
+  nextQueuedTurnTarget,
+  resumedIdentityProviders,
+  userGuest,
   validateMessageQuestionSource,
 } from "../orchestration/conversationDecider.ts";
+import { turnPermission } from "../orchestration/turnPermissions.ts";
 import {
   checkConfirmed,
   type DeleteCommand,
@@ -847,6 +853,7 @@ export function createRpcHandlers(
       const existing = read.sideChatOf(owner.id);
       const sideThreadId = existing?.id ?? randomUUID();
       if (!existing) {
+        assertRpcPermissionSupported(providers, owner.model.provider, "plan", { allowUnknown: false });
         orchestrator.dispatch({
           commandId,
           identity,
@@ -867,6 +874,7 @@ export function createRpcHandlers(
       const side = requireSide(read, sideThreadId);
       const owner = side.parentThreadId === null ? undefined : read.thread(side.parentThreadId);
       if (!owner) throw new CommandRejected("parent_not_found", `the side chat ${side.id} has no conversation`);
+      assertRpcPermissionSupported(providers, side.model.provider, owner.permissionMode, { allowUnknown: true });
       if (read.activeTurn(side.id)) {
         throw new CommandRejected(
           "thread_busy",
@@ -1230,25 +1238,32 @@ export function createRpcHandlers(
       );
       return { ...result, paths: result.paths.filter((path) => after.allowed(path)) };
     },
-    "providers.workspaceCommands": (target, ctx) =>
-      withSkillTarget(target, ctx, async (context) => {
-        const { provider } = target;
-        if (!providers.skills.has(provider)) {
-          const snap = providers.snapshot(provider);
-          return { commands: snap?.commands ?? [], error: snap?.discoveryError ?? null };
-        }
-        const { commands, error, pendingSession } = await providers.skills.list(provider, context);
-        return { commands, error, ...(pendingSession ? { pendingSession } : {}) };
-      }),
+    "providers.workspaceCommands": async (target, ctx) => {
+      if (!providers.adapter(target.provider)) throw new InvalidRequest(`${target.provider} skills are unavailable`);
+      assertProviderAvailable(providers, target.provider);
+      const list = () =>
+        withSkillTarget(target, ctx, async (context) => {
+          const { provider } = target;
+          if (!providers.skills.has(provider)) {
+            const snap = providers.snapshot(provider);
+            return { commands: snap?.commands ?? [], error: snap?.discoveryError ?? null };
+          }
+          const { commands, error, pendingSession } = await providers.skills.list(provider, context);
+          return { commands, error, ...(pendingSession ? { pendingSession } : {}) };
+        });
+      // Rendering a restored message may read legacy skill names. Only an explicit refresh
+      // (opening the command menu or retrying) should expedite the provider's startup probes.
+      return providers.withOperation(target.provider, list, undefined, target.fresh ? "interactive" : "background");
+    },
     "providers.list": async () => providers.snapshots(),
     "providers.refresh": async ({ provider }) => {
       if (!providers.adapter(provider)) throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
-      assertProviderAvailable(providers, provider);
-      return providers.refresh(provider, { reloadPath: true });
+      assertMaintenanceAllowed(providers, provider);
+      return providers.recheck(provider);
     },
     "providers.refreshQuota": async ({ provider }) => {
       if (!providers.adapter(provider)) throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
-      assertProviderAvailable(providers, provider);
+      assertMaintenanceAllowed(providers, provider);
       const snapshot = await providers.refreshQuota(provider, { reconnectIfNotReady: true });
       if (!snapshot) throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
       return snapshot;
@@ -1265,7 +1280,7 @@ export function createRpcHandlers(
       const adapter = providers.adapter("codex");
       if (!adapter?.redeemReset) throw new InvalidRequest("Codex reset unavailable");
       try {
-        const outcome = await adapter.redeemReset(key, requestId, authorize);
+        const outcome = await providers.withOperation("codex", () => adapter.redeemReset!(key, requestId, authorize));
         const refreshed = await providers.refreshAfterReset().catch((error) => {
           extras.log?.("refresh after Codex reset failed", error);
           return false;
@@ -1334,6 +1349,7 @@ export function createRpcHandlers(
         return receipt;
       }
       checkCommand(envelope.commandId);
+      const identities = new Map(providers.registeredProviders().map((id) => [id, providers.identityEpoch(id)]));
       const work = (async () => {
         const budget = { stopRounds: MAX_STOP_ROUNDS, deadline: Date.now() + DELETE_DEADLINE_MS };
         for (;;) {
@@ -1357,12 +1373,13 @@ export function createRpcHandlers(
           let vaultStored: { requestId: string; commandId: string } | null = null;
           try {
             // Synchronous provider availability check right at the commit boundary (zero awaits before dispatch) (R1-2).
-            assertCommandProvidersAvailable(prepared.command, orchestrator, providers);
+            assertCommandProvidersAvailable(prepared.command, orchestrator, providers, identities);
             if (prepared.command.type === "settings.update" && prepared.command.patch.providerRuntimes) {
               if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view))
                 throw new Forbidden("local desktop required");
               ctx.authorize?.(["read", "admin"]);
-              for (const [provider, pref] of Object.entries(prepared.command.patch.providerRuntimes)) {
+              const changes = Object.entries(prepared.command.patch.providerRuntimes);
+              const validate = (provider: string, pref: (typeof changes)[number][1], drained: boolean) => {
                 const name = providers.providerName(provider);
                 const count = sessions.activeTurnsForProvider(provider);
                 if (count)
@@ -1372,16 +1389,27 @@ export function createRpcHandlers(
                   });
                 try {
                   providers.validatePreference(provider, pref);
+                  providers.assertRuntimeIdle(provider, drained);
                 } catch (error) {
                   if (error instanceof StructuredHostError)
                     throw new InvalidRequest(error.message, error.reason, error.reasonParams);
                   throw new InvalidRequest(error instanceof Error ? error.message : String(error));
                 }
-              }
+              };
+              for (const [provider, pref] of changes) validate(provider, pref, false);
+              await Promise.all(changes.map(([provider]) => sessions.closeIdleProviderSessions(provider)));
+              ctx.authorize?.(["read", "admin"]);
+              for (const [provider, pref] of changes) validate(provider, pref, true);
             }
             if (prepared.command.type === "thread.replyMessageQuestion") {
               const cmd = prepared.command;
-              validateMessageQuestionSource(orchestrator.readModel, cmd);
+              const { thread, sourceTurn } = validateMessageQuestionSource(orchestrator.readModel, cmd);
+              assertRpcPermissionSupported(
+                providers,
+                sourceTurn.model.provider,
+                turnPermission(orchestrator.readModel, thread.permissionMode, sourceTurn),
+                { allowUnknown: false },
+              );
               if (!sessions.hasDeliverableQuestion(cmd.threadId, cmd.sourceItemId)) {
                 throw new CommandRejected(
                   "question_expired",
@@ -1395,6 +1423,14 @@ export function createRpcHandlers(
                 throw new CommandRejected("answer_invalid", "redacted answers cannot be supplied by clients");
               }
               const req = orchestrator.readModel.request(cmd.requestId);
+              if (
+                req?.status === "pending" &&
+                req.threadId === cmd.threadId &&
+                req.request.kind === "delegation_approval" &&
+                cmd.answer.kind === "approve"
+              ) {
+                assertDelegationApprovalSupported(orchestrator.readModel, providers, req.request, identities);
+              }
               if (
                 req?.status === "pending" &&
                 req.threadId === cmd.threadId &&
@@ -1493,7 +1529,7 @@ export function createRpcHandlers(
       if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view))
         throw new Forbidden("local desktop required");
       return (
-        sessions.localServices(requireThread(orchestrator, threadId))?.list() ?? {
+        sessions.localServices(requireThread(orchestrator, threadId))?.services.list() ?? {
           supported: false,
           watch: false,
           services: [],
@@ -1503,16 +1539,19 @@ export function createRpcHandlers(
     "localServices.stop": async ({ threadId, serviceId }, ctx) => {
       if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view))
         throw new Forbidden("local desktop required");
-      const services = sessions.localServices(requireThread(orchestrator, threadId));
-      if (!services) throw new InvalidRequest("Local services unavailable");
+      const owner = sessions.localServices(requireThread(orchestrator, threadId));
+      if (!owner) throw new InvalidRequest("Local services unavailable");
+      const { services, provider } = owner;
       await services.stop(serviceId, () => {
         ctx.authorize?.(["read", "exec"]);
-        if (sessions.localServices(requireThread(orchestrator, threadId)) !== services)
+        if (sessions.localServices(requireThread(orchestrator, threadId))?.services !== services)
           throw new InvalidRequest("Session changed");
       });
+      providers.notifyIdle(provider);
       return {};
     },
-    "mcp.status": async ({ threadId }) => sessions.mcpStatus(requireThread(orchestrator, threadId)),
+    "mcp.status": async ({ threadId }, ctx) =>
+      sessions.mcpStatus(requireThread(orchestrator, threadId), ctx?.authorize),
     "thread.predictPrompt": async ({ threadId, turnId }, ctx) => {
       ctx?.authorize?.();
       sessions.predictPrompt(requireThread(orchestrator, threadId), turnId);
@@ -1531,8 +1570,8 @@ export function createRpcHandlers(
     },
     "mcp.login": async ({ threadId, server }, ctx) =>
       sessions.mcpLogin(requireThread(orchestrator, threadId), server, ctx?.authorize),
-    "mcp.submitCallback": async ({ threadId, server, callbackUrl }) => {
-      await sessions.mcpSubmitCallback(requireThread(orchestrator, threadId), server, callbackUrl);
+    "mcp.submitCallback": async ({ threadId, server, callbackUrl }, ctx) => {
+      await sessions.mcpSubmitCallback(requireThread(orchestrator, threadId), server, callbackUrl, ctx?.authorize);
       return {};
     },
     "request.pauseAutoResolve": async ({ threadId, requestId }, ctx) => ({
@@ -1581,7 +1620,26 @@ function requireThread(orchestrator: Orchestrator, threadId: string): string {
   return threadId;
 }
 
-function assertProviderAvailable(providers: ProviderRegistry, provider: string): void {
+function assertProviderAvailable(
+  providers: ProviderRegistry,
+  provider: string,
+  expectedIdentity?: number,
+  scope: "work" | "identity" = "work",
+): void {
+  if (!providers.adapter(provider)) {
+    if (scope === "work") assertMaintenanceAllowed(providers, provider);
+    return;
+  }
+  try {
+    if (scope === "identity") providers.assertIdentity(provider, expectedIdentity);
+    else providers.assertAdmission(provider, expectedIdentity);
+  } catch (error) {
+    if (error instanceof StructuredHostError) throw new InvalidRequest(error.message, error.reason, error.reasonParams);
+    throw new InvalidRequest(error instanceof Error ? error.message : String(error));
+  }
+}
+
+function assertMaintenanceAllowed(providers: ProviderRegistry, provider: string): void {
   if (providers.isDisabled(provider)) {
     throw new InvalidRequest(providers.disabledError(provider), "provider_disabled", {
       name: providers.providerName(provider),
@@ -1594,58 +1652,167 @@ function assertProviderAvailable(providers: ProviderRegistry, provider: string):
   }
 }
 
+function assertRpcPermissionSupported(
+  providers: ProviderRegistry,
+  provider: ProviderId,
+  requested: PermissionMode,
+  options: { allowUnknown: boolean },
+): void {
+  const check = checkProviderPermission(providers, provider, requested);
+  if (check.kind === "unknown_provider") {
+    if (!options.allowUnknown) throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
+    return;
+  }
+  if (check.kind === "unsupported") {
+    throw new CommandRejected("permission_mode_unsupported", describeUnsupportedPermission(provider, requested, check));
+  }
+}
+
+function assertDelegationApprovalSupported(
+  read: ReadModel,
+  providers: ProviderRegistry,
+  request: Extract<NonNullable<ReturnType<ReadModel["request"]>>["request"], { kind: "delegation_approval" }>,
+  identities: ReadonlyMap<string, number>,
+): void {
+  const task = read.task(request.taskId);
+  if (!task || task.status !== "pending_approval") return;
+  if (request.followup) {
+    const child = read.thread(task.childThreadId);
+    if (
+      !child ||
+      child.archivedAt !== null ||
+      read.messageIdTaken(request.followup.messageId) ||
+      !atLeastAsStrict(child.permissionMode, request.permissionMode)
+    ) {
+      return;
+    }
+    const provider = (task.followupModel ?? child.model).provider;
+    assertProviderAvailable(providers, provider, identities.get(provider));
+    assertRpcPermissionSupported(providers, provider, child.permissionMode, { allowUnknown: false });
+    return;
+  }
+  if (task.projectId !== null && !read.project(task.projectId)) return;
+  const effectiveMode = delegatedMode(task.permissionMode, read.settings());
+  const provider = task.target.provider;
+  assertProviderAvailable(providers, provider, identities.get(provider));
+  assertRpcPermissionSupported(providers, provider, effectiveMode, { allowUnknown: false });
+}
+
 /**
- * Synchronous commit-boundary provider check executed immediately before `orchestrator.dispatch`
- * with zero awaits in between, ensuring neither disabled nor updating providers can start a new turn (R1-2).
+ * Synchronous commit-boundary provider and permission check executed immediately before `orchestrator.dispatch`
+ * with zero awaits in between, ensuring neither disabled/updating providers nor unsupported permission modes
+ * can be accepted or dispatched (R1-2).
  */
 function assertCommandProvidersAvailable(
   command: CommandEnvelope["command"],
   orchestrator: Orchestrator,
   providers: ProviderRegistry,
+  identities: ReadonlyMap<string, number>,
 ): void {
+  const check = (provider: string) => assertProviderAvailable(providers, provider, identities.get(provider));
   const read = orchestrator.readModel;
-  if (command.type === "thread.create" || command.type === "thread.setModel") {
-    assertProviderAvailable(providers, command.model.provider);
+  if (command.type === "thread.create") {
+    check(command.model.provider);
+    assertRpcPermissionSupported(providers, command.model.provider, command.permissionMode, { allowUnknown: true });
+    return;
+  }
+  if (command.type === "thread.setModel") {
+    check(command.model.provider);
+    const thread = read.thread(command.threadId);
+    if (thread) {
+      // Side sessions must support the same read-only baseline even after an explicit permission change.
+      if (thread.origin === "side") {
+        assertRpcPermissionSupported(providers, command.model.provider, "plan", { allowUnknown: false });
+      }
+      assertRpcPermissionSupported(providers, command.model.provider, thread.permissionMode, { allowUnknown: true });
+    }
+    return;
+  }
+  if (command.type === "thread.setPermissionMode") {
+    const thread = read.thread(command.threadId);
+    if (thread) {
+      assertRpcPermissionSupported(providers, thread.model.provider, command.permissionMode, { allowUnknown: true });
+    }
+    return;
+  }
+  if (command.type === "settings.update" && command.patch.providerPermissionModes) {
+    const inspected = read.inspectSettings();
+    if (inspected.status === "corrupt" || inspected.status === "unsupported_version") return;
+    for (const [provider, mode] of Object.entries(command.patch.providerPermissionModes)) {
+      if (mode !== null) {
+        assertRpcPermissionSupported(providers, provider, mode, { allowUnknown: true });
+      }
+    }
     return;
   }
   if (command.type === "thread.retryCodex") {
-    assertProviderAvailable(providers, "codex");
+    check("codex");
+    const thread = read.thread(command.threadId);
+    const turn = thread ? read.latestTurn(thread.id) : undefined;
+    if (thread && turn && turn.id === command.turnId && thread.permissionMode === command.expectedPermissionMode) {
+      const provider = turn.model.provider;
+      check(provider);
+      assertRpcPermissionSupported(providers, provider, thread.permissionMode, { allowUnknown: false });
+    }
     return;
   }
   if (command.type === "thread.sendMessage") {
-    const provider = command.modelOverride?.provider ?? read.thread(command.threadId)?.model.provider;
+    const thread = read.thread(command.threadId);
+    const provider = command.modelOverride?.provider ?? thread?.model.provider;
     if (provider && !providers.adapter(provider)) {
       throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
     }
-    if (provider) assertProviderAvailable(providers, provider);
+    if (provider) check(provider);
+    if (!thread || !provider) return;
+    if (command.expectedPermissionMode !== undefined && thread.permissionMode !== command.expectedPermissionMode)
+      return;
+    if (thread.origin === "side" && command.modelOverride) {
+      assertRpcPermissionSupported(providers, provider, "plan", { allowUnknown: false });
+    }
+    const activeTurn = read.activeTurn(thread.id);
+    const guest = userGuest(command.modelOverride ?? null);
+    const willSteer = Boolean(
+      command.steer && activeTurn && !command.text.trimStart().startsWith("/") && canSteerInto(activeTurn, guest),
+    );
+    const mode = willSteer ? turnPermission(read, thread.permissionMode, activeTurn) : thread.permissionMode;
+    assertRpcPermissionSupported(providers, provider, mode, { allowUnknown: false });
     return;
   }
   if (command.type === "thread.replyMessageQuestion") {
     const item = read.item(command.sourceItemId);
     const turn = item?.threadId === command.threadId ? read.turn(item.turnId) : undefined;
     const provider = turn?.model.provider ?? read.thread(command.threadId)?.model.provider;
-    if (provider) assertProviderAvailable(providers, provider);
+    if (provider) assertMaintenanceAllowed(providers, provider);
     return;
   }
   if (command.type === "queue.sendNow") {
-    const entry = read.queueEntry(command.messageId);
-    const provider = entry?.guest?.model.provider ?? read.thread(command.threadId)?.model.provider;
-    if (provider) assertProviderAvailable(providers, provider);
-    return;
-  }
-  if (command.type === "queue.resume") {
-    const provider = nextResumedTurnProvider(command, read);
-    if (provider) assertProviderAvailable(providers, provider);
-    return;
-  }
-  if (command.type === "queue.restore" && !read.activeTurn(command.threadId)) {
     const thread = read.thread(command.threadId);
-    if (!thread) return;
-    // Share the exact decider selection logic (`messageIdTaken`, duplicate filtering, position sort) (R1-2).
-    const { entries, ordered } = buildRestoredQueue(command, read, thread, Date.now());
-    if (entries.length === 0) return;
-    const next = firstRunnable(ordered);
-    if (next) assertProviderAvailable(providers, next.guest?.model.provider ?? thread.model.provider);
+    const entry = read.queueEntry(command.messageId);
+    const provider = entry?.guest?.model.provider ?? thread?.model.provider;
+    if (provider) check(provider);
+    if (!thread || !entry || entry.threadId !== thread.id) return;
+    if (entry.steering || entry.preparing || entry.origin !== "user" || entry.questionReply) return;
+    if (entry.expectedPermissionMode != null && entry.expectedPermissionMode !== thread.permissionMode) return;
+    const targetProvider = entry.guest?.model.provider ?? thread.model.provider;
+    const active = read.activeTurn(thread.id);
+    if (active) {
+      if (entry.text.trimStart().startsWith("/") || !canSteerInto(active, entry.guest)) return;
+      assertRpcPermissionSupported(providers, targetProvider, turnPermission(read, thread.permissionMode, active), {
+        allowUnknown: false,
+      });
+      return;
+    }
+    assertRpcPermissionSupported(providers, targetProvider, thread.permissionMode, { allowUnknown: false });
+    return;
+  }
+  if (command.type === "queue.resume" || command.type === "queue.restore") {
+    for (const provider of resumedIdentityProviders(command, read)) {
+      assertProviderAvailable(providers, provider, identities.get(provider), "identity");
+    }
+    const target = nextQueuedTurnTarget(command, read);
+    if (!target) return;
+    check(target.provider);
+    assertRpcPermissionSupported(providers, target.provider, target.mode, { allowUnknown: false });
   }
 }
 

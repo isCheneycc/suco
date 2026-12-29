@@ -3,8 +3,10 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   ACTIVE_TASK_STATUSES,
+  type ArtifactRef,
   type Command,
-  DEFAULT_SETTINGS,
+  FRESH_ENVIRONMENT_SETTINGS,
+  type ProviderId,
   Settings,
   type SettingsPatch,
   stashDocHasVisibleContent,
@@ -24,6 +26,11 @@ import { CommandRejected, type EventDraft } from "./types.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+export interface ActiveTaskGeneration {
+  readonly generation: number;
+  readonly originSince: number;
+}
+
 export interface DecideContext {
   environmentId: string;
   scratchRoot: string;
@@ -33,6 +40,15 @@ export interface DecideContext {
   newId: () => string;
   /** Read-only check for Host-local in-memory undo evidence of recently withdrawn legacy UI queue entries. */
   legacyUiUndo?: LegacyUiUndoLookup;
+  /** Derived from the sender's own outputs at dispatch, never supplied by the caller. */
+  deliveryArtifacts?: ArtifactRef[];
+  /**
+   * Synchronous in-memory Host check: true if `provider` is blocked on an identity/source change or had a
+   * confirmed identity change since `since`. Consulted only on automatic delivery boundaries, never persisted.
+   */
+  providerIdentityChangedSince?: (provider: ProviderId, since: number) => boolean;
+  /** In-memory start record for an active task's current generation (unaffected by updatedAt/startedAt churn). */
+  taskGenerationStart?: (taskId: string, generation: number) => ActiveTaskGeneration | undefined;
 }
 
 /**
@@ -398,11 +414,7 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
       const threads = readModel.threads().toSorted((a, b) => b.depth - a.depth);
       const inspected = readModel.inspectSettings();
       const shouldResetSettings =
-        inspected.status !== "missing" &&
-        (inspected.status === "corrupt" ||
-          inspected.status === "unsupported_version" ||
-          inspected.status === "partial" ||
-          !isDeepStrictEqual(inspected.settings, DEFAULT_SETTINGS));
+        inspected.status !== "ok" || !isDeepStrictEqual(inspected.settings, FRESH_ENVIRONMENT_SETTINGS);
       return [
         ...threads.map((t) => ({ type: "thread.deleted", payload: { threadId: t.id } }) as const),
         ...readModel.projects().map((p) => ({ type: "project.deleted", payload: { projectId: p.id } }) as const),
@@ -412,7 +424,7 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
           .composerStashes()
           .map((s) => ({ type: "stash.deleted", payload: { stashId: s.id, preserveResources: false } }) as const),
         ...(shouldResetSettings
-          ? [{ type: "settings.changed", payload: { settings: DEFAULT_SETTINGS } } as const]
+          ? [{ type: "settings.changed", payload: { settings: FRESH_ENVIRONMENT_SETTINGS } } as const]
           : []),
       ];
     }
@@ -517,6 +529,8 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
       return conversation.markSteerUncertain(command, ctx);
     case "queue.prepareResolved":
       return conversation.resolveQueuePrepare(command, ctx);
+    case "queue.pauseForProviderChange":
+      return conversation.pauseQueueForProviderChange(command, ctx);
     case "item.record":
       return conversation.recordItem(command, ctx);
     case "request.record":

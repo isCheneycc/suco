@@ -4,6 +4,7 @@ import {
   type Command,
   DEFAULT_KNOWN_PROVIDERS,
   DEFAULT_SETTINGS,
+  FRESH_ENVIRONMENT_SETTINGS,
   failSafeSettings,
   SETTINGS_SCHEMA_VERSION,
   parseStoredSettings,
@@ -213,7 +214,7 @@ describe("clear local data", () => {
       expectedScope: h.orchestrator.clearScope(),
     });
     assert.deepEqual([h.read.threads().length, h.read.projects().length], [0, 0]);
-    assert.deepEqual(h.read.settings(), DEFAULT_SETTINGS);
+    assert.deepEqual(h.read.settings(), FRESH_ENVIRONMENT_SETTINGS);
   });
 });
 
@@ -445,7 +446,7 @@ describe("A-02: Host settings field isolation, conservative fallbacks, and versi
         `${c.label}: raw DB row remains byte-for-byte untouched`,
       );
 
-      // Explicit data.clear still succeeds and resets to v1 DEFAULT_SETTINGS
+      // Explicit data.clear still succeeds and restores the new environment defaults
       orchestrator.dispatch({
         commandId: "clear-all",
         command: {
@@ -455,7 +456,7 @@ describe("A-02: Host settings field isolation, conservative fallbacks, and versi
         },
       });
       assert.equal(read.inspectSettings().status, "ok");
-      assert.deepEqual(read.settings(), DEFAULT_SETTINGS);
+      assert.deepEqual(read.settings(), FRESH_ENVIRONMENT_SETTINGS);
       const resetStored = JSON.parse(
         String((db.prepare("SELECT value FROM settings WHERE id = 1").get() as { value: string }).value),
       ) as Record<string, unknown>;
