@@ -5,6 +5,7 @@ mod clipboard;
 mod markdown;
 #[cfg(target_os = "macos")]
 mod openui;
+mod thumbnail;
 mod verified;
 
 use nsh_core::prelude::*;
@@ -13,6 +14,7 @@ use nsh_core::prelude::*;
 fn native(registry: &mut Registry) {
     registry.class::<markdown::ReplyMarkdown>();
     registry.module::<clipboard::ImageClipboard>();
+    registry.module::<thumbnail::ImageThumbnail>();
     registry.module::<Files>();
     registry.module::<Memory>();
     registry.module::<OpenUiRuntime>();

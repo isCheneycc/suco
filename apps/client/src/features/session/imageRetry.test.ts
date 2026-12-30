@@ -257,3 +257,22 @@ test("a terminal decoder error survives ticket eviction until an explicit retry 
   assert.equal(imageFailureForRequest(terminal, { ...failed, endpoint: { ...failed.endpoint } }), null);
   assert.equal(imageFailureForRequest(terminal, { ...failed, version: "v2" }), null);
 });
+
+test("createImageGrantCache separates distinct artifact filePaths under the same asset key", () => {
+  const cache = createImageGrantCache(4);
+  const reqA: ImageRequest = { ...request, live: undefined, version: "rev1", filePath: "a.png" };
+  const reqB: ImageRequest = { ...request, live: undefined, version: "rev1", filePath: "b.png" };
+  cache.set({ ...reqA, valid: () => true, expiresAt: 60_000, url: "http://127.0.0.1:4300/a" });
+  cache.set({ ...reqB, valid: () => true, expiresAt: 60_000, url: "http://127.0.0.1:4300/b" });
+
+  assert.equal(cache.size(), 2);
+  assert.equal(cache.get(reqA, () => null, 10_000)?.url, "http://127.0.0.1:4300/a");
+  assert.equal(cache.get(reqB, () => null, 10_000)?.url, "http://127.0.0.1:4300/b");
+
+  cache.forget(reqA.asset, "http://127.0.0.1:4300/a");
+  assert.equal(
+    cache.get(reqA, () => null, 10_000),
+    null,
+  );
+  assert.equal(cache.get(reqB, () => null, 10_000)?.url, "http://127.0.0.1:4300/b");
+});

@@ -76,6 +76,22 @@ import {
   thumbImageSize,
   zoomPreviewAt,
 } from "./imagePreviewLayout.ts";
+import {
+  imageAssetKey,
+  resolveThumbnailDescriptor,
+  selectThumbnailTier,
+  type ThumbnailDescriptor,
+} from "./imageThumbnail.ts";
+import {
+  acquireCachedThumbnail,
+  invalidateThumbnailAsset,
+  markThumbnailDecodeFailed,
+  reportThumbnailAuthForbidden,
+  thumbnailCacheEpoch,
+  thumbnailInvalidationVersion,
+  warmThumbnail,
+  type ThumbnailLease,
+} from "../../services/thumbnails.ts";
 import { t } from "../../platform/i18n.ts";
 
 /** An image to preview: an attachment the Host keeps, or one a reply shows from a URL of its own. */
@@ -84,6 +100,7 @@ export type PreviewImage =
       attachment: ResourceRef;
       live?: ContentTarget["live"];
       filePath?: string;
+      mime?: string;
       tool?: boolean;
       threadId?: string;
       localUrl?: string;
@@ -100,7 +117,8 @@ const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp
 /** Whether an attachment shows as an image: one the models take as an image, or one too large for them. */
 export const showsAsImage = (attachment: ResourceRef) => IMAGE_TYPES.has(attachment.mime);
 
-const keyOf = (image: PreviewImage) => ("attachment" in image ? assetIdentityOf(image.attachment) : image.src);
+const keyOf = (image: PreviewImage) =>
+  "attachment" in image ? imageAssetKey(image.attachment, image.filePath) : image.src;
 const nameOf = (image: PreviewImage) => ("attachment" in image ? resourceName(image.attachment) : image.name);
 
 const MAX_IMAGE_ATTEMPTS = 256;
@@ -162,18 +180,72 @@ const recentGrants = createImageGrantCache();
 /** Delay before showing "加载中…" in the full preview so local/cached images never flash loading copy. */
 const LOADING_HINT_DELAY_MS = 180;
 
+interface ThumbnailSourceTarget {
+  readonly descriptor: ThumbnailDescriptor | null;
+  readonly threadId?: string;
+}
+
+function thumbnailLeaseKey(descriptor: ThumbnailDescriptor, attempt: number): string {
+  return JSON.stringify([
+    descriptor.envId,
+    descriptor.assetKey,
+    descriptor.version,
+    descriptor.memberPath,
+    descriptor.tier,
+    attempt,
+  ]);
+}
+
+function isForbiddenGrantError(reason: unknown): boolean {
+  return typeof reason === "object" && reason !== null && (reason as { code?: unknown }).code === "forbidden";
+}
+
 /**
- * Acquires a readable image URL for a thumbnail or preview. Reuses an unexpired verified grant from `recentGrants`
- * (keeping a safety margin and falling back once to a fresh `contentGrant` on load error) so opening a preview avoids
- * an extra RPC and hits NSH's in-memory L3 encoded-byte cache.
+ * Acquires a readable image URL for a thumbnail or preview.
+ * - When `thumbnail` is provided (inline thumbnails, never full preview), synchronously reuses a bounded,
+ *   authorized Blob URL from `thumbnails.ts` across ticket expirations and warms misses in the background
+ *   after native load succeeds.
+ * - Full previews (`thumbnail` omitted) always authorize original pixels independently via `recentGrants`
+ *   (unexpired margin) or a fresh `contentGrant`.
  */
-function imageSource(current: () => PreviewImage) {
-  const url = signal<string | null>(null);
+function imageSource(current: () => PreviewImage, thumbnail?: () => ThumbnailSourceTarget) {
+  const visible = contentVisible();
+  let activeLease: ThumbnailLease | null = null;
+  let activeLeaseKey: string | null = null;
+  let skippedThumbnailKey: string | null = null;
+  // Synchronously acquire an already-cached thumbnail before the first JSX evaluation so remounting a
+  // previously viewed session renders its exact image URL and natural geometry on frame 1 without flashing.
+  let initialUrl: string | null = null;
+  let initialThumbNatural: Size | null = null;
+  if (thumbnail && untracked(visible)) {
+    const target = untracked(thumbnail);
+    const image = untracked(current);
+    if (target.descriptor && "attachment" in image && !image.localUrl) {
+      const asset = imageAssetKey(image.attachment, image.filePath);
+      const attempt = attempts.get(asset) ? untracked(attempts.get(asset)!.value) : 0;
+      const lease = acquireCachedThumbnail(target.descriptor, target.threadId);
+      if (lease) {
+        activeLease = lease;
+        activeLeaseKey = thumbnailLeaseKey(target.descriptor, attempt);
+        initialUrl = lease.url;
+        initialThumbNatural = lease.naturalSize;
+      }
+    }
+  }
+  const url = signal<string | null>(initialUrl);
+  const thumbnailNaturalSize = signal<Size | null>(initialThumbNatural);
   const error = signal<unknown | null>(null);
   const refresh = signal(0);
-  const visible = contentVisible();
   let granted: CachedImageGrant | undefined;
   let displayed: CachedImageGrant | undefined;
+  const releaseActiveLease = () => {
+    const lease = activeLease;
+    activeLease = null;
+    activeLeaseKey = null;
+    thumbnailNaturalSize.set(null);
+    lease?.release();
+  };
+  cleanup(releaseActiveLease);
   // The native Image can unmount while its thumbnail or preview owner survives.
   // Register on that branch, not on the lifetime of this source or its request effect.
   const mountImage = () => {
@@ -213,6 +285,13 @@ function imageSource(current: () => PreviewImage) {
     return true;
   };
   effect(() => {
+    // Observe global thumbnail invalidations even while offscreen so revoked Blob URLs are dropped immediately.
+    if (thumbnail) thumbnailInvalidationVersion();
+    if (activeLease && activeLease.epoch !== thumbnailCacheEpoch()) {
+      const revokedUrl = activeLease.url;
+      releaseActiveLease();
+      if (untracked(url) === revokedUrl) url.set(null);
+    }
     if (!visible()) {
       clearAutoRetry();
       return;
@@ -224,6 +303,7 @@ function imageSource(current: () => PreviewImage) {
     const image = current();
     error.set(null);
     if ("src" in image) {
+      releaseActiveLease();
       reusedUrl = null;
       lastRequest = null;
       terminal = undefined;
@@ -232,12 +312,13 @@ function imageSource(current: () => PreviewImage) {
       return;
     }
     const ref = image.attachment;
-    const asset = assetIdentityOf(ref);
+    const asset = imageAssetKey(ref, image.filePath);
     const attemptEntry = acquireAttempt(asset);
     cleanup(() => releaseAttempt(asset, attemptEntry));
     const attempt = attemptEntry.value();
     const endpoint = connection.contentEndpoint();
     if (image.localUrl) {
+      releaseActiveLease();
       reusedUrl = null;
       lastRequest = null;
       terminal = undefined;
@@ -267,6 +348,37 @@ function imageSource(current: () => PreviewImage) {
         });
       return;
     }
+    if (thumbnail) {
+      const target = thumbnail();
+      const descriptor = target.descriptor;
+      const leaseKey = descriptor ? thumbnailLeaseKey(descriptor, attempt) : null;
+      if (
+        activeLease &&
+        leaseKey !== null &&
+        activeLeaseKey === leaseKey &&
+        activeLease.epoch === thumbnailCacheEpoch() &&
+        skippedThumbnailKey !== leaseKey &&
+        untracked(url) === activeLease.url
+      ) {
+        return;
+      }
+      if (!autoRetryCount && descriptor !== null && leaseKey !== null && skippedThumbnailKey !== leaseKey) {
+        const lease = acquireCachedThumbnail(descriptor, target.threadId);
+        if (lease) {
+          const prevLease = activeLease;
+          activeLease = lease;
+          activeLeaseKey = leaseKey;
+          thumbnailNaturalSize.set(lease.naturalSize);
+          reusedUrl = null;
+          displayed = undefined;
+          terminal = undefined;
+          url.set(lease.url);
+          prevLease?.release();
+          return;
+        }
+      }
+      releaseActiveLease();
+    }
     if (!endpoint) {
       reusedUrl = null;
       lastRequest = null;
@@ -293,6 +405,7 @@ function imageSource(current: () => PreviewImage) {
     if (!lastRequest || !sameImageRequestIdentity(lastRequest, request)) {
       lastRequest = request;
       skippedReusedUrl = null;
+      skippedThumbnailKey = null;
       autoRetryCount = 0;
     }
     const now = Date.now();
@@ -364,7 +477,8 @@ function imageSource(current: () => PreviewImage) {
         url.set(value.url);
       },
       (reason) => {
-        if (!active || !valid()) return;
+        if (!active || !valid() || connection.contentEndpoint() !== endpoint) return;
+        if (isForbiddenGrantError(reason)) reportThumbnailAuthForbidden();
         if (isRetryableImageGrantError(reason) && scheduleSilentRetry()) return;
         error.set(reason);
       },
@@ -372,20 +486,43 @@ function imageSource(current: () => PreviewImage) {
   });
   return {
     url,
+    thumbnailNaturalSize,
     mountImage,
+    onImageLoaded: (loadedUrl: string, naturalSize: Size) => {
+      if (!thumbnail || activeLease?.url === loadedUrl) return;
+      if (!granted || granted.url !== loadedUrl) return;
+      const target = untracked(thumbnail);
+      if (!target.descriptor) return;
+      warmThumbnail({
+        descriptor: target.descriptor,
+        ticketUrl: granted.url,
+        ticketExpiresAt: granted.expiresAt,
+        threadId: target.threadId,
+        naturalHint: naturalSize,
+        valid: granted.valid,
+      });
+    },
     failure: () => {
       const e = error();
       if (e !== null) return e === "" ? "" : describeFailure(e);
       // A different view failing the same ticket must not unmount this image.
-      return lastRequest ? null : failureOf(url());
+      return lastRequest || activeLease ? null : failureOf(url());
     },
     onImageError: (failedUrl: string, message: string) => {
       // Ignore late native error events belonging to a superseded URL.
       if (untracked(url) !== failedUrl) return;
       displayed = undefined;
+      if (activeLease && failedUrl === activeLease.url) {
+        markThumbnailDecodeFailed(activeLease);
+        skippedThumbnailKey = activeLeaseKey;
+        releaseActiveLease();
+        url.set(null);
+        refresh.set(untracked(refresh) + 1);
+        return;
+      }
       const image = untracked(current);
       if (reusedUrl !== null && failedUrl === reusedUrl) {
-        if ("attachment" in image) recentGrants.forget(assetIdentityOf(image.attachment), failedUrl);
+        if ("attachment" in image) recentGrants.forget(imageAssetKey(image.attachment, image.filePath), failedUrl);
         granted = undefined;
         skippedReusedUrl = failedUrl;
         reusedUrl = null;
@@ -393,7 +530,7 @@ function imageSource(current: () => PreviewImage) {
         return;
       }
       if ("attachment" in image && !image.localUrl) {
-        recentGrants.forget(assetIdentityOf(image.attachment), failedUrl);
+        recentGrants.forget(imageAssetKey(image.attachment, image.filePath), failedUrl);
         granted = undefined;
         url.set(null);
         if (scheduleSilentRetry()) return;
@@ -483,7 +620,9 @@ const failureOf = (url: string | null) => (url === null ? null : (failures().get
 function retry(image: PreviewImage, failedUrl: string | null) {
   failures.set(clearImageFailure(failures(), failedUrl));
   if ("attachment" in image) {
-    bumpAttempt(assetIdentityOf(image.attachment));
+    const asset = imageAssetKey(image.attachment, image.filePath);
+    invalidateThumbnailAsset(asset);
+    bumpAttempt(asset);
   }
 }
 
@@ -514,6 +653,8 @@ export function ImageThumb(props: {
   full?: boolean;
   live?: ContentTarget["live"];
   filePath?: string;
+  mime?: string;
+  threadId?: string;
   square?: boolean;
   dim?: boolean;
   label: string;
@@ -521,7 +662,7 @@ export function ImageThumb(props: {
   onPin?: () => void;
 }) {
   const valid = deviceCache.capture();
-  const key = () => assetIdentityOf(props.attachment);
+  const key = () => imageAssetKey(props.attachment, props.filePath);
   const source = () => ({
     attachment: props.attachment,
     localUrl: props.localUrl,
@@ -529,8 +670,29 @@ export function ImageThumb(props: {
     ticketExpiresAt: props.ticketExpiresAt,
     live: props.live,
     filePath: props.filePath,
+    mime: props.mime,
+    threadId: props.threadId,
   });
-  const { url, failure, onImageError, mountImage } = imageSource(source);
+  const thumbnailTarget = () => ({
+    descriptor: resolveThumbnailDescriptor({
+      attachment: props.attachment,
+      live: props.live,
+      filePath: props.filePath,
+      localUrl: props.localUrl,
+      mime: props.mime,
+      tier: selectThumbnailTier({
+        full: props.full,
+        width: props.width,
+        height: props.height,
+        square: props.square,
+      }),
+    }),
+    threadId: props.threadId,
+  });
+  const { url, thumbnailNaturalSize, failure, onImageError, onImageLoaded, mountImage } = imageSource(
+    source,
+    thumbnailTarget,
+  );
   const clipboard = imageCopy(key, source, "toast");
   // Unique one-shot marker key for this mounted thumbnail instance: when the preview Dialog finishes receiving the
   // window's real size, `takeFlight` rotates the marker in the same commit as assigning the preview image's
@@ -545,11 +707,13 @@ export function ImageThumb(props: {
   });
   effect(() => {
     const k = key();
-    const warm = sizeOf(k);
+    const warm = thumbnailNaturalSize() ?? sizeOf(k);
     if (warm && untracked(localSize)?.key !== k) localSize.set({ key: k, size: warm });
   });
   const natural = () => {
     const k = key();
+    const thumbNat = thumbnailNaturalSize();
+    if (isValidSize(thumbNat)) return thumbNat;
     const local = localSize();
     return local?.key === k ? local.size : sizeOf(k);
   };
@@ -563,7 +727,7 @@ export function ImageThumb(props: {
   const press = () => {
     const src = url();
     if (failure() !== null) {
-      retry({ attachment: props.attachment }, src);
+      retry({ attachment: props.attachment, filePath: props.filePath }, src);
       return;
     }
     const size = natural();
@@ -649,8 +813,10 @@ export function ImageThumb(props: {
                 onLoad={({ size }) => {
                   if (!valid() || !loaded(src())) return;
                   const k = untracked(key);
-                  localSize.set({ key: k, size });
-                  rememberSize(k, size);
+                  const measured = untracked(thumbnailNaturalSize) ?? size;
+                  localSize.set({ key: k, size: measured });
+                  rememberSize(k, measured);
+                  onImageLoaded(src(), measured);
                 }}
                 onError={({ message }) => {
                   if (valid()) onImageError(src(), message);
@@ -711,6 +877,7 @@ export function MessageImages(props: {
           {(image, index) => (
             <ImageThumb
               attachment={image()}
+              threadId={props.threadId}
               height={props.images.length > 2 ? 60 : 84}
               dim={props.dim}
               label={t("attachments.previewNamed", { name: resourceName(image()) })}

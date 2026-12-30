@@ -96,33 +96,39 @@ export interface ImageGrantCache {
   clear(): void;
 }
 
+function grantCacheKey(request: Pick<ImageRequest, "asset" | "filePath">): string {
+  return request.filePath ? JSON.stringify([request.asset, request.filePath]) : request.asset;
+}
+
 /** Bounded in-memory cache of recently granted image ticket URLs, invalidated on reconnect, expiry, or failure. */
 export function createImageGrantCache(maxEntries = 128): ImageGrantCache {
   const entries = new Map<string, CachedImageGrant>();
   return {
     get(request, failureOf, now) {
-      const entry = entries.get(request.asset);
+      const key = grantCacheKey(request);
+      const entry = entries.get(key);
       if (!entry) return null;
       if (!entry.valid() || entry.expiresAt <= now) {
-        entries.delete(request.asset);
+        entries.delete(key);
         return null;
       }
       if (!canReuseGrant(entry, request, failureOf(entry.url), now)) return null;
-      touchMapLru(entries, request.asset, entry, maxEntries);
+      touchMapLru(entries, key, entry, maxEntries);
       return entry;
     },
     set(grant) {
-      touchMapLru(entries, grant.asset, grant, maxEntries);
+      touchMapLru(entries, grantCacheKey(grant), grant, maxEntries);
     },
     forget(asset, url) {
-      const entry = entries.get(asset);
-      if (entry?.url === url) entries.delete(asset);
+      for (const [key, entry] of entries) {
+        if (entry.asset === asset && entry.url === url) entries.delete(key);
+      }
     },
     prune(now) {
       let removed = 0;
-      for (const [asset, entry] of entries) {
+      for (const [key, entry] of entries) {
         if (!entry.valid() || entry.expiresAt <= now) {
-          entries.delete(asset);
+          entries.delete(key);
           removed++;
         }
       }

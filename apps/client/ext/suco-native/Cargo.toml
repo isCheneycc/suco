@@ -25,6 +25,29 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
   "NSPasteboard",
   "NSPasteboardItem",
 ] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "CFBase",
+  "CFData",
+  "CFDictionary",
+  "CFNumber",
+  "CFString",
+  "CFCGTypes",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+  "std",
+  "CGBitmapContext",
+  "CGColorSpace",
+  "CGContext",
+  "CGImage",
+] }
+objc2-image-io = { version = "0.3", default-features = false, features = [
+  "std",
+  "CGImageDestination",
+  "CGImageProperties",
+  "CGImageSource",
+  "objc2-core-graphics",
+] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString"] }
 
 [build-dependencies]
