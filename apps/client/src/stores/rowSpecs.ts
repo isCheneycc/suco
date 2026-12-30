@@ -21,6 +21,13 @@ import {
   UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
 } from "@suco/shared";
 import type { ConversationRow, EpisodeDelegation, EpisodeStep } from "./conversation.ts";
+import {
+  buildEpisodeWorkRows,
+  buildToolGroupWorkRows,
+  EPISODE_CHECKLIST_REVEAL_KEY,
+  hasHistoryWorkChunks,
+  type ReadyChunkItems,
+} from "./historyWorkRows.ts";
 import { tr, trPlural } from "./i18n.ts";
 import { requestSearchableText } from "./requestSpecs.ts";
 import {
@@ -45,7 +52,7 @@ export const EPISODE_DELEGATION_PREVIEW_LIMIT = 3;
 export const CODE_FOLD_LINES = 50;
 
 /** Synthetic reveal key for matching checklist snapshots rendered at the top of an expanded episode. */
-export const EPISODE_CHECKLIST_REVEAL_KEY = "__episode_checklist__";
+export { EPISODE_CHECKLIST_REVEAL_KEY };
 
 /** Same provider and model; effort and speed changes are not a switch. */
 export function sameModel(a: ModelSelection, b: ModelSelection): boolean {
@@ -183,6 +190,9 @@ export const codeBlockKey = (owner: string, block: { language?: string; code: st
 
 /** Which collapsible regions and inner items are currently expanded (`⌘F` searches only visible text). */
 export interface FindVisibility {
+  /** Read only already loaded details. A find query must never request or pin a page. */
+  getWorkChunkItems?: ReadyChunkItems;
+  getToolOutput?: (itemId: string) => string | undefined;
   isEpisodeOpen?: (episodeId: string, innerKeys: readonly string[]) => boolean;
   /** Whether a delegation wave's `> 3` overflow list is expanded (`false` when omitted). */
   isEpisodeDelegationsOpen?: (groupId: string) => boolean;
@@ -553,17 +563,26 @@ function visibleAssistantText(
   });
 }
 
-function toolItemText(item: Extract<Item, { kind: "tool_call" }>, liveOutput?: string | null): string {
-  const parts = [toolLabel(item.tool)];
+type ToolItem = Extract<Item, { kind: "tool_call" }>;
+
+/** Command groups show just the details, while individual tools also have a separate label. */
+function toolDetailText(item: ToolItem, visibility: FindVisibility, liveOutput: string | null): string {
+  const parts: string[] = [];
   if (item.tool.kind === "command") {
     const shown = displayCommand(item.tool);
     if (shown !== "") parts.push(shown);
-    if (item.tool.command.trim() !== "" && item.tool.command.trim() !== shown) parts.push(item.tool.command);
   }
   if (item.tool.kind === "file_change") parts.push(...item.tool.changes.map((c) => c.path));
-  const output = liveOutput ?? item.output;
+  const output = liveOutput ?? item.output ?? (item.outputDeferred ? visibility.getToolOutput?.(item.id) : undefined);
   if (output) parts.push(output);
   return parts.join("\n");
+}
+
+function toolVisibleText(item: ToolItem, visibility: FindVisibility, liveOutput: string | null): string {
+  const label = toolLabel(item.tool);
+  if (!toolHasExpandableDetails(item, liveOutput) || !visibility.isToolOpen?.(item.id)) return label;
+  const details = toolDetailText(item, visibility, liveOutput);
+  return details ? label + "\n" + details : label;
 }
 
 function reasoningVisibleText(id: string, text: string, streaming: boolean, visibility: FindVisibility): string {
@@ -575,39 +594,61 @@ function checklistVisibleText(checklist: TurnChecklist): string {
   return [...(checklist.explanation ? [checklist.explanation] : []), ...checklist.steps.map((s) => s.title)].join("\n");
 }
 
-/** Visible text of one command item rendered inside an expanded `CommandGroupRow` (unwrapped command + output only). */
-function commandGroupItemVisibleText(entry: Extract<EpisodeStep, { kind: "tool" }>): string {
-  const parts: string[] = [];
-  if (entry.item.tool.kind === "command") {
-    const shown = displayCommand(entry.item.tool);
-    if (shown !== "") parts.push(shown);
-  }
-  const output = entry.liveOutput ?? entry.item.output;
-  if (output) parts.push(output);
-  return parts.join("\n");
+interface FoldEntry {
+  key: string;
+  text: string;
 }
 
-/**
- * Single source of truth for a `command_group` step's visible text & reveal keys in `⌘F`:
- * - Collapsed: only the group header (`step.key`).
- * - Expanded: group header (`step.key`), followed by each child item (`inner.key`) with ONLY its rendered
- *   `displayCommand` and output (never hidden per-item `toolLabel` or raw shell wrapper `item.tool.command`).
- */
-function commandGroupVisibleEntries(
-  step: Extract<EpisodeStep, { kind: "command_group" }>,
-  visibility: FindVisibility,
-): Array<{ key: string; text: string }> {
-  const entries: Array<{ key: string; text: string }> = [{ key: step.key, text: commandGroupLabel(step.items.length) }];
+function* stepEntries(step: EpisodeStep, visibility: FindVisibility): Iterable<FoldEntry> {
+  if (step.kind !== "command_group") {
+    yield { key: step.key, text: episodeStepText(step, visibility) };
+    return;
+  }
+  yield { key: step.key, text: commandGroupLabel(step.items.length) };
   if (visibility.isCommandGroupOpen?.(step.key)) {
     for (const inner of step.items) {
-      const text = commandGroupItemVisibleText(inner);
-      if (text !== "") entries.push({ key: inner.key, text });
+      const text = toolDetailText(inner.item, visibility, inner.liveOutput);
+      if (text !== "") yield { key: inner.key, text };
     }
   }
-  return entries;
 }
 
-function episodeStepText(step: EpisodeStep, visibility: FindVisibility): string {
+/** A fold exposes the same ordered entries to both matching and reveal, including the interiors of compacted runs. */
+function* foldEntries(row: ConversationRowOf<"tools" | "episode">, visibility: FindVisibility): Iterable<FoldEntry> {
+  const runs = row.historyWorkRuns;
+  if (row.kind === "episode") {
+    for (const checklist of row.checklists ?? []) {
+      yield { key: EPISODE_CHECKLIST_REVEAL_KEY, text: checklistVisibleText(checklist) };
+    }
+  }
+  const work = runs?.length
+    ? row.kind === "episode"
+      ? buildEpisodeWorkRows([], row.steps, runs)
+      : buildToolGroupWorkRows(row.rows, runs)
+    : [];
+  if (!hasHistoryWorkChunks(work)) {
+    if (row.kind === "episode") {
+      for (const step of row.steps) yield* stepEntries(step, visibility);
+    } else {
+      for (const inner of row.rows) yield { key: inner.key, text: rowSearchableText(inner, visibility) };
+    }
+    return;
+  }
+  for (const entry of work) {
+    if (entry.kind === "outer") {
+      if (entry.data.kind === "step") yield* stepEntries(entry.data.step, visibility);
+      else if (entry.data.kind === "item") yield { key: entry.key, text: rowSearchableText(entry.data, visibility) };
+      continue;
+    }
+    for (const item of visibility.getWorkChunkItems?.(entry.key) ?? []) {
+      if (item.kind === "tool_call") yield { key: item.id, text: toolVisibleText(item, visibility, null) };
+      if (item.kind === "reasoning")
+        yield { key: item.id, text: reasoningVisibleText(item.id, item.text, false, visibility) };
+    }
+  }
+}
+
+function episodeStepText(step: Exclude<EpisodeStep, { kind: "command_group" }>, visibility: FindVisibility): string {
   switch (step.kind) {
     case "commentary":
       return visibleAssistantText(
@@ -623,13 +664,7 @@ function episodeStepText(step: EpisodeStep, visibility: FindVisibility): string 
     case "live_reasoning":
       return reasoningVisibleText(step.live.itemId, step.live.text, true, visibility);
     case "tool":
-      return toolHasExpandableDetails(step.item, step.liveOutput) && visibility.isToolOpen?.(step.item.id)
-        ? toolItemText(step.item, step.liveOutput)
-        : toolLabel(step.item.tool);
-    case "command_group":
-      return commandGroupVisibleEntries(step, visibility)
-        .map((entry) => entry.text)
-        .join("\n");
+      return toolVisibleText(step.item, visibility, step.liveOutput);
     case "request":
       return requestSearchableText(step.request);
     default:
@@ -701,9 +736,7 @@ export const ROW_SPECS = {
     searchableText(row, visibility) {
       const item = row.item;
       if (item.kind === "tool_call") {
-        return toolHasExpandableDetails(item, row.liveOutput) && visibility.isToolOpen?.(item.id)
-          ? toolItemText(item, row.liveOutput)
-          : toolLabel(item.tool);
+        return toolVisibleText(item, visibility, row.liveOutput);
       }
       if (item.kind === "context_compaction") {
         return compactionLabel(item.status, row.compactionSuperseded === true);
@@ -825,7 +858,7 @@ export const ROW_SPECS = {
     containsKey: (row, key) => row.key === key || row.rows.some((inner) => inner.key === key),
     searchableText(row, visibility) {
       return visibility.isToolsOpen?.(row.rows.map((r) => r.key))
-        ? [row.summary, ...row.rows.map((inner) => rowSearchableText(inner, visibility))].join("\n")
+        ? [row.summary, ...Array.from(foldEntries(row, visibility), (entry) => entry.text)].join("\n")
         : row.summary;
     },
   },
@@ -844,17 +877,12 @@ export const ROW_SPECS = {
     cellKind: () => "episode",
     containsKey: (row, key) => row.key === key || row.innerKeys.includes(key),
     searchableText(row, visibility) {
-      const checklists = row.checklists ?? [];
       const hasBody = episodeCanExpand(row);
       const head = row.checklistFailed
         ? `${row.summary}\n${trPlural("checklist.failedSteps.one", "checklist.failedSteps.other", row.checklistFailed)}`
         : row.summary;
       if (hasBody && visibility.isEpisodeOpen?.(row.episodeId, row.innerKeys)) {
-        return [
-          head,
-          ...checklists.map(checklistVisibleText),
-          ...row.steps.map((step) => episodeStepText(step, visibility)),
-        ].join("\n");
+        return [head, ...Array.from(foldEntries(row, visibility), (entry) => entry.text)].join("\n");
       }
       const preview = row.live && hasBody ? (row.liveActivity?.preview ?? []) : [];
       if (preview.length > 0) {
@@ -917,6 +945,10 @@ export function rowPrefetchMarkdown(row: ConversationRow): string | null {
  */
 export function rowOrdinal(row: ConversationRow, turns?: ReadonlyMap<string, Turn>): number | undefined {
   switch (row.kind) {
+    case "task":
+      return row.task.ordinal;
+    case "delegations":
+      return row.delegations.find((entry) => entry.sourceOrdinal !== null)?.sourceOrdinal ?? undefined;
     case "item":
       return row.item.ordinal;
     case "request":
@@ -962,33 +994,19 @@ export function rowOrdinal(row: ConversationRow, turns?: ReadonlyMap<string, Tur
   }
 }
 
-/**
- * For an expanded `episode` row matching a `⌘F` query, returns the inner reveal key (`step.key`, or
- * `EPISODE_CHECKLIST_REVEAL_KEY` when a checklist matches) so the internal scroll view can bring it into view.
- * Returns `null` when collapsed, unmatched, or only the header matches.
- */
+/** The first matching inner entry, or null when the fold is closed or only its header matches. */
 export function findEpisodeMatchKey(
-  row: Extract<ConversationRow, { kind: "episode" }>,
+  row: ConversationRowOf<"episode" | "tools">,
   query: string,
   visibility: FindVisibility = {},
 ): string | null {
   const q = query.trim().toLowerCase();
   if (q === "") return null;
-  const checklists = row.checklists ?? [];
-  if (!episodeCanExpand(row) || !visibility.isEpisodeOpen?.(row.episodeId, row.innerKeys)) {
-    return null;
-  }
-  for (const checklist of checklists) {
-    if (checklistVisibleText(checklist).toLowerCase().includes(q)) return EPISODE_CHECKLIST_REVEAL_KEY;
-  }
-  for (const step of row.steps) {
-    if (step.kind === "command_group") {
-      for (const entry of commandGroupVisibleEntries(step, visibility)) {
-        if (entry.text.toLowerCase().includes(q)) return entry.key;
-      }
-      continue;
-    }
-    if (episodeStepText(step, visibility).toLowerCase().includes(q)) return step.key;
+  if (row.kind === "episode") {
+    if (!episodeCanExpand(row) || !visibility.isEpisodeOpen?.(row.episodeId, row.innerKeys)) return null;
+  } else if (!visibility.isToolsOpen?.(row.rows.map((inner) => inner.key))) return null;
+  for (const entry of foldEntries(row, visibility)) {
+    if (entry.text.toLowerCase().includes(q)) return entry.key;
   }
   return null;
 }

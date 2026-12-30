@@ -16,5 +16,66 @@
   "env": {
     "builtin": true
   },
+  "overrides": [
+    {
+      "files": ["apps/client/App.tsx", "apps/client/src/**/*.{ts,tsx}"],
+      "excludeFiles": ["**/*.test.{ts,tsx}", "**/testFixtures.ts"],
+      "rules": {
+        "import/no-cycle": ["error", { "ignoreTypes": true }],
+        "import/no-self-import": "error",
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "@suco/protocol",
+                "message": "Import \"@suco/protocol/client\" in client runtime code to avoid bundling Host schemas."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["apps/client/src/stores/**/*.{ts,tsx}", "apps/client/src/platform/**/*.{ts,tsx}"],
+      "excludeFiles": ["**/*.test.{ts,tsx}", "**/testFixtures.ts"],
+      "rules": {
+        "typescript/consistent-type-imports": [
+          "error",
+          {
+            "disallowTypeAnnotations": true
+          }
+        ],
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "@suco/protocol",
+                "message": "Import \"@suco/protocol/client\" in client runtime code to avoid bundling Host schemas."
+              }
+            ],
+            "patterns": [
+              {
+                "regex": "^(?:\\./)?(?:\\.\\./)+(?:[^/]+/)*?(?:features|layouts)(?:/|$)",
+                "message": "stores/ and platform/ must not depend on features/ or layouts/."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["packages/shared/src/**/*.ts", "packages/protocol/src/**/*.ts"],
+      "excludeFiles": ["**/*.test.ts"],
+      "rules": {
+        "import/no-cycle": ["error", { "ignoreTypes": true }],
+        "import/no-self-import": "error",
+        "import/no-nodejs-modules": "error",
+        "no-eval": "error",
+        "no-new-func": "error"
+      }
+    }
+  ],
   "ignorePatterns": ["docs.local/**", "**/dist/**", "**/.nsh/**", "**/target/**"]
 }

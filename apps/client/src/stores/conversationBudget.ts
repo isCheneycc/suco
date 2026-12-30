@@ -6,9 +6,10 @@ import {
   CONVERSATION_CACHE_LIMIT,
   CONVERSATION_TAIL_MAX_BYTES,
   CONVERSATION_TAIL_MAX_ENTRIES,
-  ProtectedLruOrder,
+  type ProtectedLruOrder,
 } from "./boundedCache.ts";
 import type { ConversationState } from "./conversation.ts";
+import { retainedWorkRuns } from "./historyWorkRuns.ts";
 
 /**
  * Protection levels for cached conversations (DIP: callers classify ownership/activity without coupling
@@ -37,6 +38,7 @@ export function strongerProtectionTier(
 const ITEM_OVERHEAD_BYTES = 160;
 const REQUEST_OVERHEAD_BYTES = 256;
 const TURN_OVERHEAD_BYTES = 256;
+export const WORK_RUN_OVERHEAD_BYTES = 160;
 
 const itemByteMemo = new WeakMap<Item, number>();
 const requestByteMemo = new WeakMap<RuntimeRequestRecord, number>();
@@ -187,6 +189,7 @@ export function estimateConversationBytes(state: ConversationState): number {
   for (const item of state.items.values()) total += estimateItemBytes(item);
   for (const req of state.requests.values()) total += estimateRequestBytes(req);
   for (const turn of state.turns.values()) total += estimateTurnBytes(turn);
+  if (state.historyWorkRuns) total += state.historyWorkRuns.length * WORK_RUN_OVERHEAD_BYTES;
   stateByteMemo.set(state, total);
   return total;
 }
@@ -202,6 +205,11 @@ export interface TrimHistoryOptions {
    * `ordinal >= minOrdinal` are retained so no middle gap is ever created.
    */
   minOrdinal?: number | null;
+  /**
+   * Allows trimming older persisted items of a long `pending`/`running` turn down to the tail budget while
+   * preserving the running `Turn` metadata, all `pending` requests, `minOrdinal`, and a contiguous suffix.
+   */
+  allowTrimRunningTurn?: boolean;
 }
 
 type TailEntry =
@@ -210,14 +218,15 @@ type TailEntry =
 
 /**
  * Trims older history entries from `state` while strictly preserving a contiguous suffix `[oldestOrdinal .. latest]`.
- * Never drops items/requests belonging to `pending`/`running` turns or `pending` requests.
+ * Always keeps pending requests and running turn metadata. Persisted items of active turns are pinned unless opted out.
  * Returns the exact same `state` reference when nothing is trimmed.
  */
 export function trimConversationToTail(state: ConversationState, options: TrimHistoryOptions = {}): ConversationState {
   const maxEntries = Math.max(1, Math.floor(options.maxEntries ?? CONVERSATION_TAIL_MAX_ENTRIES));
   const maxBytes = Math.max(1, Math.floor(options.maxBytes ?? CONVERSATION_TAIL_MAX_BYTES));
+  const allowTrimRunningTurn = options.allowTrimRunningTurn === true;
   const hasExplicitFloor = options.minOrdinal !== undefined && options.minOrdinal !== null;
-  const memoKey = hasExplicitFloor ? null : `${maxEntries}:${maxBytes}`;
+  const memoKey = hasExplicitFloor ? null : `${maxEntries}:${maxBytes}:${allowTrimRunningTurn ? 1 : 0}`;
 
   const totalEntries = state.items.size + state.requests.size;
   if (totalEntries <= 1) return state;
@@ -255,7 +264,9 @@ export function trimConversationToTail(state: ConversationState, options: TrimHi
 
   if (combined.length <= 1) return state;
 
-  // Never trim away entries belonging to an active/pending turn or a still-pending request.
+  // Always preserve `pending`/`running` Turn records and `pending` requests.
+  // When `allowTrimRunningTurn` is enabled (background/oversized long-turn capping), older persisted items of a
+  // running turn may be trimmed to budget while staying re-readable from Host storage.
   const pinnedTurnIds = new Set<string>();
   for (const turn of state.turns.values()) {
     if (turn.status === "pending" || turn.status === "running") pinnedTurnIds.add(turn.id);
@@ -264,7 +275,7 @@ export function trimConversationToTail(state: ConversationState, options: TrimHi
   let requiredFloor = options.minOrdinal ?? Number.POSITIVE_INFINITY;
   for (const entry of combined) {
     const pinned =
-      (entry.turnId !== null && pinnedTurnIds.has(entry.turnId)) ||
+      (!allowTrimRunningTurn && entry.turnId !== null && pinnedTurnIds.has(entry.turnId)) ||
       (entry.kind === "request" && entry.request.status === "pending");
     if (pinned && entry.ordinal < requiredFloor) {
       requiredFloor = entry.ordinal;
@@ -350,12 +361,15 @@ export function trimConversationToTail(state: ConversationState, options: TrimHi
   for (const [id, turn] of state.turns) {
     if (keptTurnIds.has(id)) turns.set(id, turn);
   }
+  const historyWorkRuns = retainedWorkRuns(state.historyWorkRuns, items);
+  const { historyWorkRuns: _prevRuns, ...base } = state;
 
   return {
-    ...state,
+    ...base,
     turns,
     items,
     requests,
+    ...(historyWorkRuns ? { historyWorkRuns } : {}),
     hasMore: true,
     oldestOrdinal,
   };
@@ -374,6 +388,12 @@ export interface BudgetPruneOptions<T extends ReadyConversationLike> {
   maxTotalBytes?: number;
   tailMaxEntries?: number;
   tailMaxBytes?: number;
+  /** Allows trimming persisted items of oversized background/hot running turns down to the tail budget. */
+  allowTrimRunningTurn?: boolean;
+  /** Proactively trims any single `background`/`hot` conversation exceeding this entry count to `tailMaxEntries`. */
+  perEntryTailTriggerEntries?: number;
+  /** Proactively trims any single `background`/`hot` conversation exceeding this byte estimate to `tailMaxBytes`. */
+  perEntryTailTriggerBytes?: number;
 }
 
 export interface BudgetPruneResult<T> {
@@ -398,6 +418,9 @@ export function pruneConversationsWithBudget<T extends ReadyConversationLike>(
   const maxTotalBytes = Math.max(0, Math.floor(options.maxTotalBytes ?? CONVERSATION_BUDGET_BYTES));
   const tailMaxEntries = options.tailMaxEntries ?? CONVERSATION_TAIL_MAX_ENTRIES;
   const tailMaxBytes = options.tailMaxBytes ?? CONVERSATION_TAIL_MAX_BYTES;
+  const allowTrimRunningTurn = options.allowTrimRunningTurn === true;
+  const perEntryTriggerEntries = options.perEntryTailTriggerEntries;
+  const perEntryTriggerBytes = options.perEntryTailTriggerBytes;
 
   // Step 1: enforce unprotected count limit via existing ProtectedLruOrder (also syncs stale/untracked keys).
   const tiers = new Map<string, ConversationProtectionTier>();
@@ -418,12 +441,38 @@ export function pruneConversationsWithBudget<T extends ReadyConversationLike>(
   const currentMap = (): ReadonlyMap<string, T> => nextMap ?? entries;
   const bytesById = new Map<string, number>();
   let totalBytes = 0;
+
+  // Step 1.5: proactively cap individual oversized `background` / `hot` conversations (e.g. long running turns)
+  // before global budget is breached so a single background session cannot grow unboundedly.
+  const hasPerEntryTrigger = perEntryTriggerEntries !== undefined || perEntryTriggerBytes !== undefined;
   for (const [id, value] of currentMap()) {
-    if (value.status === "ready" && value.state) {
-      const b = estimateConversationBytes(value.state);
-      bytesById.set(id, b);
-      totalBytes += b;
+    if (value.status !== "ready" || !value.state) continue;
+    let state = value.state;
+    let b = estimateConversationBytes(state);
+    if (hasPerEntryTrigger) {
+      const tier = tierOf(id, value);
+      if (tier === "background" || tier === "hot") {
+        const entryCount = state.items.size + state.requests.size;
+        const overEntries = perEntryTriggerEntries !== undefined && entryCount > perEntryTriggerEntries;
+        const overBytes = perEntryTriggerBytes !== undefined && b > perEntryTriggerBytes;
+        if (overEntries || overBytes) {
+          const nextState = trimConversationToTail(state, {
+            maxEntries: tailMaxEntries,
+            maxBytes: tailMaxBytes,
+            allowTrimRunningTurn,
+          });
+          if (nextState !== state) {
+            state = nextState;
+            b = estimateConversationBytes(state);
+            nextMap ??= new Map(entries);
+            nextMap.set(id, options.replaceState(value, state));
+            trimmed.push(id);
+          }
+        }
+      }
     }
+    bytesById.set(id, b);
+    totalBytes += b;
   }
 
   if (totalBytes <= maxTotalBytes) {
@@ -457,114 +506,17 @@ export function pruneConversationsWithBudget<T extends ReadyConversationLike>(
       const nextState = trimConversationToTail(value.state, {
         maxEntries: tailMaxEntries,
         maxBytes: tailMaxBytes,
+        allowTrimRunningTurn,
       });
       if (nextState === value.state) continue;
       const afterBytes = estimateConversationBytes(nextState);
       nextMap ??= new Map(entries);
       nextMap.set(id, options.replaceState(value, nextState));
-      trimmed.push(id);
+      if (!trimmed.includes(id)) trimmed.push(id);
       bytesById.set(id, afterBytes);
       totalBytes -= beforeBytes - afterBytes;
     }
   }
 
   return { next: nextMap ?? entries, evicted, trimmed };
-}
-
-/**
- * Pure per-thread tracker separating "original pre-search/pre-locate baseline to restore when safe"
- * from "armed to execute once an in-flight `loadOlder` settles" (R2-M3).
- * Ensures re-opening `⌘F`, scrolling up, or starting a new `locate()` pauses execution without
- * forgetting a stronger earlier baseline, and prevents stale in-flight RPCs from trimming active targets.
- */
-export class TrimBaselineTracker {
-  readonly #entries = new Map<string, { minOrdinal: number; armed: boolean }>();
-
-  /** Records or raises the baseline floor for `threadId` and disarms any pending auto-trim. */
-  record(threadId: string, minOrdinal: number): void {
-    const existing = this.#entries.get(threadId);
-    const nextMin = existing ? Math.max(existing.minOrdinal, minOrdinal) : minOrdinal;
-    this.#entries.set(threadId, { minOrdinal: nextMin, armed: false });
-  }
-
-  /** Pauses execution (disarms) while preserving any stored baseline floor for later recovery. */
-  pause(threadId: string): void {
-    const existing = this.#entries.get(threadId);
-    if (existing) existing.armed = false;
-  }
-
-  /** Returns the stored baseline floor for `threadId`, or `null` if none is tracked. */
-  baselineOf(threadId: string): number | null {
-    return this.#entries.get(threadId)?.minOrdinal ?? null;
-  }
-
-  /**
-   * Resolves the effective floor for a trim request.
-   * - When `loadingOlder` is `true`, stores `max(existing, requested)` and arms auto-flush on settle.
-   * - When `loadingOlder` is `false`, consumes the stored entry and returns the effective floor to trim now.
-   */
-  request(
-    threadId: string,
-    requestedMinOrdinal: number | null | undefined,
-    loadingOlder: boolean,
-  ): { mode: "defer"; minOrdinal: number } | { mode: "now"; minOrdinal: number | null } {
-    const existing = this.#entries.get(threadId);
-    const hasRequested = requestedMinOrdinal !== undefined && requestedMinOrdinal !== null;
-    const effective =
-      existing !== undefined
-        ? hasRequested
-          ? Math.max(existing.minOrdinal, requestedMinOrdinal)
-          : existing.minOrdinal
-        : hasRequested
-          ? requestedMinOrdinal
-          : null;
-
-    if (loadingOlder) {
-      const stored = effective ?? 0;
-      this.#entries.set(threadId, { minOrdinal: stored, armed: true });
-      return { mode: "defer", minOrdinal: stored };
-    }
-
-    this.#entries.delete(threadId);
-    return { mode: "now", minOrdinal: effective !== null && effective > 0 ? effective : null };
-  }
-
-  /** If `threadId` is still armed when `loadOlder` settles, returns its floor and consumes it; else `null`. */
-  takeArmed(threadId: string): number | null {
-    const existing = this.#entries.get(threadId);
-    if (!existing || !existing.armed) return null;
-    this.#entries.delete(threadId);
-    return existing.minOrdinal;
-  }
-
-  delete(threadId: string): void {
-    this.#entries.delete(threadId);
-  }
-
-  clear(): void {
-    this.#entries.clear();
-  }
-}
-
-/** A reader's hard floor takes precedence over the soft search baseline. Do not consume
- * that baseline while any reader still has an unsettled or unknown visible range. */
-export function planHistoryTrim(
-  baselines: TrimBaselineTracker,
-  threadId: string,
-  options: TrimHistoryOptions,
-  loadingOlder: boolean,
-  readerFloors: readonly (number | null)[],
-): TrimHistoryOptions | null {
-  let protectedFloor = Infinity;
-  for (const floor of readerFloors) {
-    if (floor === null) return null;
-    protectedFloor = Math.min(protectedFloor, floor);
-  }
-  const decision = baselines.request(threadId, options.minOrdinal, loadingOlder);
-  if (decision.mode === "defer") return null;
-  // An explicit tail budget may reclaim an already oversized pre-search cache.
-  const budgeted = options.maxEntries !== undefined || options.maxBytes !== undefined;
-  const target = budgeted ? options.minOrdinal : decision.minOrdinal;
-  const minOrdinal = Math.min(target ?? Infinity, protectedFloor);
-  return Number.isFinite(minOrdinal) ? { ...options, minOrdinal } : options;
 }

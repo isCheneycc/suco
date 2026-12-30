@@ -36,12 +36,8 @@ export interface ComposerPort {
   transferComposerDraft(fromThreadId: string, toThreadId: string): Promise<void>;
   pendingPromoteConflictIds(): ReadonlySet<string>;
   editQueuedInComposer(entry: QueueEntry): Promise<void>;
-  editSentInComposer(
-    message: Extract<Item, { kind: "user_message" }>,
-    sentTo: ModelSelection | null,
-    rollBack: () => Promise<boolean>,
-    restoreOnDone?: boolean,
-  ): Promise<void>;
+  /** Hold room until the operation settles. A null result means the caller must not start it. */
+  reserveComposerAttachments(threadId: string, count: number): (() => void) | null;
   putBackSentInComposer(message: Extract<Item, { kind: "user_message" }>, sentTo: ModelSelection | null): void;
   mentionableProviders(): readonly MentionableProvider[];
 }
@@ -57,7 +53,7 @@ const NOOP_PORT: ComposerPort = {
   transferComposerDraft: () => Promise.resolve(),
   pendingPromoteConflictIds: () => EMPTY_CONFLICT_IDS,
   editQueuedInComposer: () => Promise.resolve(),
-  editSentInComposer: () => Promise.resolve(),
+  reserveComposerAttachments: () => null,
   putBackSentInComposer() {},
   mentionableProviders: () => EMPTY_PROVIDERS,
 };
@@ -105,13 +101,8 @@ export function editQueuedInComposer(entry: QueueEntry): Promise<void> {
   return activePort.editQueuedInComposer(entry);
 }
 
-export function editSentInComposer(
-  message: Extract<Item, { kind: "user_message" }>,
-  sentTo: ModelSelection | null,
-  rollBack: () => Promise<boolean>,
-  restoreOnDone?: boolean,
-): Promise<void> {
-  return activePort.editSentInComposer(message, sentTo, rollBack, restoreOnDone);
+export function reserveComposerAttachments(threadId: string, count: number): (() => void) | null {
+  return activePort.reserveComposerAttachments(threadId, count);
 }
 
 export function putBackSentInComposer(

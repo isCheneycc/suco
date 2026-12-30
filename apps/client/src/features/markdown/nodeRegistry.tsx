@@ -2,12 +2,12 @@
 // Built-in inline/asset/message nodes (`file-ref`, `asset-card`, `asset-chip`, `skill`, `model`, `command`)
 // live here with zero imports from `features/session/Message.tsx` or `LegacyUiBlock.tsx`; higher-layer L4 block
 // renderers (e.g. `openui`, `mermaid`, read-only `suco-ui`) register at startup from `App.tsx`.
-import { cleanup, type JSX, type PressEvent, signal, Text, View } from "nsh";
+import { cleanup, colorScheme, type JSX, type PressEvent, signal, Text, View } from "nsh";
 import type { MarkdownExtension, TextViewCodeBlock, TextViewCustomNode, TextViewDocument } from "nsh/base";
-import { type Effort, modelMentionsIn, type ProviderId } from "@suco/protocol/client";
+import { type Effort, type MentionMode, modelMentionsIn, type ProviderId } from "@suco/protocol/client";
 import { Icon, ProviderIcon, SkillChip, TooltipText } from "../../components/index.ts";
 import { openInEditor } from "../../platform/editor.ts";
-import { codeFont, codeText, inlineMetrics, inlineTextClass, readingFont } from "../../platform/fonts.ts";
+import { codeFont, codeText, inlineMetrics, inlineTextClass, readingFont, replyStyle } from "../../platform/fonts.ts";
 import { isInlineBlockKind, type InlineBlockKind, type InlineHost } from "../../stores/typography.ts";
 import { t } from "../../platform/i18n.ts";
 import { contentVisible } from "../../platform/visibility.ts";
@@ -18,18 +18,29 @@ import {
   FILE_REF_NODE,
   formatFileTargetPath,
   INLINE_BLOCK_ATTR,
+  INLINE_GAP_LEFT_ATTR,
+  INLINE_GAP_RIGHT_ATTR,
   INLINE_REF_BUBBLE_MAX_WIDTH,
   INLINE_REF_MAX_WIDTH,
   LOCAL_PORT_NODE,
   WEB_ICON_NODE,
 } from "../../stores/fileLinks.ts";
+import {
+  debossMentionBackground,
+  debossMentionBoxShadow,
+  debossMentionMetrics,
+  debossMentionMistGradient,
+  debossMentionSeamGradient,
+  debossMentionSeamShadow,
+  effortTone,
+} from "../../stores/effortPalette.ts";
 import { fileCategory } from "../../stores/filePresentation.ts";
 import type { MarkdownFenceState } from "../../stores/rowSpecs.ts";
 import { Button as BaseButton } from "nsh/base";
 import { openThread } from "../../stores/ui.ts";
 import { orchestration, providers } from "../../stores/host.ts";
 import { commandIn, SKILL_NODE, withoutProvider } from "../../stores/mentions.ts";
-import { providerAccent, providerDisplayName } from "../../stores/providerMeta.ts";
+import { providerDisplayName } from "../../stores/providerMeta.ts";
 import { showToast } from "../../stores/toast.ts";
 import type { UiBlockActionPort } from "../../stores/uiActions.ts";
 import { isImageUrl, openPreview, previewable } from "../session/Images.tsx";
@@ -118,6 +129,7 @@ export interface MarkdownFenceExtensionSpec {
 
 const fileNameOf = (url: string) => url.split(/[?#]/)[0]!.split("/").pop() || url;
 const commandTagClass = () => `rounded-sm bg-primary/10 px-1 ${codeFont()} ${codeText()} text-primary`;
+const MODEL_INLINE_GAP = 3.5;
 
 /** Renders inline file references produced by `transformDocument`, reading live thread/folder context (M5). */
 function FileRefNodeView(props: {
@@ -195,42 +207,131 @@ function FileRefNodeView(props: {
   );
 }
 
-/** A picked model in a sent message: its provider's mark and its name. */
+/** A picked model in a sent message: recessed deboss well with inlaid mineral light-seam (2B). */
 function ModelPiece(props: {
   provider: ProviderId;
   label: string;
   effort?: Effort;
+  mode?: MentionMode;
+  inBubble?: boolean;
+  maxWidth?: () => number;
   host?: InlineHost;
   block?: InlineBlockKind;
+  gapLeft?: boolean;
+  gapRight?: boolean;
 }) {
   const short = () => withoutProvider(props.label, providerDisplayName(props.provider, providers()));
   const inline = () => inlineMetrics(props.host ?? "message", props.block);
-  return (
-    <Text
+  const metrics = () => debossMentionMetrics(inline(), replyStyle().weight);
+  const labelStyle = () => metrics().label;
+  const totalGap = () => (props.gapLeft ? MODEL_INLINE_GAP : 0) + (props.gapRight ? MODEL_INLINE_GAP : 0);
+  const widthCap = () => {
+    const baseCap = props.maxWidth?.() ?? (props.inBubble ? INLINE_REF_BUBBLE_MAX_WIDTH : INLINE_REF_MAX_WIDTH);
+    return Math.max(48, baseCap - totalGap());
+  };
+  const lockedMode = (): MentionMode | undefined =>
+    props.mode === "reply" || props.mode === "delegate" ? props.mode : undefined;
+  const tone = () => (props.effort ? effortTone(props.effort, colorScheme()) : null);
+  const effortInfo = () => {
+    const resolvedTone = tone();
+    return props.effort && resolvedTone ? { effort: props.effort, tone: resolvedTone } : null;
+  };
+  const tooltipDetail = () =>
+    [
+      providerDisplayName(props.provider, providers()),
+      props.effort ? t(`picker.effort.${props.effort}`) : null,
+      lockedMode() ? t(`composerMenu.tagMode.${lockedMode()!}`) : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  const accessibilityLabel = () =>
+    [
+      props.label,
+      props.effort ? t(`picker.effort.${props.effort}`) : null,
+      lockedMode() ? t(`composerMenu.tagMode.${lockedMode()!}`) : null,
+    ]
+      .filter(Boolean)
+      .join(t("checklist.listJoiner"));
+  const chip = (
+    <View
       copyText={short()}
-      class={`font-medium ${providerAccent(props.provider, providers()) === "primary" ? "text-primary" : "text-foreground"}`}
+      accessibilityLabel={accessibilityLabel()}
+      tooltip={<TooltipText text={short()} detail={tooltipDetail()} />}
+      class="relative min-w-0 flex-row items-center gap-[5px] rounded-[7px] corner-squircle pl-[6px] pr-[7.5px]"
       style={{
-        textDecorationLine: "underline",
-        textDecorationStyle: "dotted",
-        textDecorationThickness: 1.5,
-        textUnderlineOffset: 4,
+        maxWidth: widthCap(),
+        height: metrics().height,
+        backgroundImage: debossMentionBackground(colorScheme()),
+        boxShadow: debossMentionBoxShadow(colorScheme()),
       }}
-      accessibilityLabel={props.label}
     >
-      <ProviderIcon provider={props.provider} size={inline().standaloneProviderIconSize} /> {short()}
-      <If when={props.effort}>
-        {(effort) => (
-          <Text
-            class="text-muted-foreground"
-            style={{ fontSize: inline().detail.size, fontWeight: inline().detail.weight }}
-          >
-            {"  "}
-            {t(`picker.effort.${effort()}`)}
-          </Text>
+      <If when={tone()}>
+        {(resolvedTone) => (
+          <View
+            class="pointer-events-none absolute inset-y-0 right-0 w-[45%] rounded-r-[7px] corner-squircle"
+            style={{ backgroundImage: debossMentionMistGradient(resolvedTone(), colorScheme()) }}
+          />
         )}
       </If>
-    </Text>
+      <ProviderIcon provider={props.provider} size={metrics().iconSize} />
+      <Text
+        class={`line-clamp-1 min-w-0 shrink ${readingFont()} text-foreground`}
+        style={{
+          userSelect: "none",
+          fontSize: labelStyle().size,
+          lineHeight: labelStyle().lineHeight,
+          fontWeight: labelStyle().weight,
+          letterSpacing: -0.15,
+        }}
+      >
+        {short()}
+      </Text>
+      <If when={lockedMode()}>
+        {(mode) => <Icon name={mode()} size={inline().compactIconSize} class="shrink-0 text-action" />}
+      </If>
+      <If when={effortInfo()}>
+        {(info) => (
+          <View class="relative ml-[2px] shrink-0 self-stretch justify-center">
+            <Text
+              class={readingFont()}
+              style={{
+                userSelect: "none",
+                fontSize: metrics().effortSize,
+                lineHeight: labelStyle().lineHeight,
+                fontWeight: metrics().effortWeight,
+                color: info().tone.label,
+                translate: [0, -0.5],
+              }}
+            >
+              {t(`picker.effort.${info().effort}`)}
+            </Text>
+            <If when={metrics().showSeam}>
+              <View
+                class="pointer-events-none absolute -left-[1.5px] -right-[1.5px] bottom-[0.5px] h-[1.5px] rounded-full"
+                style={{
+                  backgroundImage: debossMentionSeamGradient(info().tone, colorScheme()),
+                  boxShadow: debossMentionSeamShadow(info().tone, colorScheme()),
+                }}
+              />
+            </If>
+          </View>
+        )}
+      </If>
+    </View>
   );
+  if (props.gapLeft || props.gapRight) {
+    return (
+      <Text
+        style={{
+          paddingLeft: props.gapLeft ? MODEL_INLINE_GAP : 0,
+          paddingRight: props.gapRight ? MODEL_INLINE_GAP : 0,
+        }}
+      >
+        {chip}
+      </Text>
+    );
+  }
+  return chip;
 }
 
 /** Renders provider slash/dollar commands reactively against the live command catalog (M5). */
@@ -522,13 +623,19 @@ registerMarkdownCustomNode(SKILL_NODE, (node, ctx) => {
 registerMarkdownCustomNode("model", (node, ctx) => {
   const attr = (i: string) => node.attributes?.[i] ?? "";
   const provider = attr("2") as ProviderId;
+  const mention = modelMentionsIn(node.text ?? "")[0];
   return (
     <ModelPiece
       provider={provider}
-      effort={modelMentionsIn(node.text ?? "")[0]?.effort}
+      effort={mention?.effort}
+      mode={mention?.mode ?? undefined}
       label={attr("1").trim() || attr("3")}
+      inBubble={ctx.inBubble}
+      maxWidth={ctx.inlineMaxWidth}
       host={hostOf(ctx)}
       block={blockOf(node)}
+      gapLeft={node.attributes?.[INLINE_GAP_LEFT_ATTR] === "1"}
+      gapRight={node.attributes?.[INLINE_GAP_RIGHT_ATTR] === "1"}
     />
   );
 });

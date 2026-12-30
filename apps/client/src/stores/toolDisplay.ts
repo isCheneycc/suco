@@ -1363,6 +1363,7 @@ export function toolHasExpandableDetails(
 ): boolean {
   if (item.tool.kind === "command" && displayCommand(item.tool) !== "") return true;
   if (item.tool.kind === "file_change" && item.tool.changes.length > 0) return true;
+  if (item.outputDeferred) return true;
   const output = liveOutput ?? item.output;
   if (output !== null && output.trim() !== "") return true;
   return false;

@@ -5,7 +5,6 @@ import {
   isSessionBusy,
   notifySessionBusyChanged,
   onSessionBusyChange,
-  registerHiddenSessionGuard,
   registerSessionBusyGuard,
 } from "./sessionLifecycle.ts";
 
@@ -42,14 +41,5 @@ describe("sessionLifecycle unified busy guards", () => {
 
     stopSide();
     unsub();
-  });
-
-  test("legacy registerHiddenSessionGuard continues to veto release cleanly", () => {
-    let busy = true;
-    const stop = registerHiddenSessionGuard(() => busy);
-    assert.equal(canReleaseHiddenSession(), false);
-    busy = false;
-    assert.equal(canReleaseHiddenSession(), true);
-    stop();
   });
 });

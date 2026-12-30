@@ -261,6 +261,24 @@ const ready = (
     olderError: more.olderError ?? null,
   }) as const;
 
+const detachedReady = (
+  oldestOrdinal: number | null,
+  newestOrdinal: number | null,
+  opts: { hasMore?: boolean; loadingOlder?: boolean; loadingNewer?: boolean; newerError?: string | null } = {},
+) => ({
+  status: "ready" as const,
+  state: {
+    hasMore: opts.hasMore ?? true,
+    oldestOrdinal,
+    hasNewer: true,
+    newestOrdinal,
+  },
+  loadingOlder: opts.loadingOlder ?? false,
+  olderError: null,
+  loadingNewer: opts.loadingNewer ?? false,
+  newerError: opts.newerError ?? null,
+});
+
 describe("side panel order", () => {
   test("goes through the Tab's order with every group open, whatever is folded", () => {
     // Wave A opened as a tree, newest first: C, B, then A's chain (#4, #1 with #3, #2 under it).
@@ -307,6 +325,22 @@ describe("locate in the conversation", () => {
       error: "timeout",
       retry: "older",
     });
+  });
+
+  test("handles detached windows with hasNewer in both directions and reports newer errors", () => {
+    assert.deepEqual(locateStep(detachedReady(100, 200), 150), { kind: "show" });
+    assert.deepEqual(locateStep(detachedReady(100, 200), 50), { kind: "loadOlder" });
+    assert.deepEqual(locateStep(detachedReady(100, 200), 250), { kind: "loadNewer" });
+    assert.deepEqual(locateStep(detachedReady(100, 200, { loadingNewer: true }), 250), { kind: "wait" });
+    assert.deepEqual(locateStep(detachedReady(100, 200, { loadingNewer: true }), 50), { kind: "wait" });
+    assert.deepEqual(locateStep(detachedReady(100, 200, { newerError: "net" }), 250), {
+      kind: "failed",
+      error: "net",
+      retry: "older",
+    });
+    // Beginning of thread (`hasMore: false`, `hasNewer: true`): older target shows (notFound), newer target loads newer.
+    assert.deepEqual(locateStep(detachedReady(10, 100, { hasMore: false }), 5), { kind: "show" });
+    assert.deepEqual(locateStep(detachedReady(10, 100, { hasMore: false }), 250), { kind: "loadNewer" });
   });
 });
 

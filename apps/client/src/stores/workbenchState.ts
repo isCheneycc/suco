@@ -144,7 +144,7 @@ export function reconcileWorkbenches(threads: ReadonlyMap<string, unknown>) {
   }
 }
 
-// Protect only the currently visible main & side/delegation conversations as `active` (never evicted or trimmed).
+// Keep selected conversations resident. Only panes actually reading the shared tail pin its full range.
 // Hidden warm workbench conversation slots are registered as `hot` directly by `WorkbenchPanel` only while resident.
 addProtectedConversations(() => {
   const ids: string[] = [];
@@ -153,7 +153,7 @@ addProtectedConversations(() => {
   const visible = untracked(visibleConversation);
   if (visible) ids.push(visible.threadId);
   return ids;
-}, "active");
+}, "hot");
 
 export function sameWorkbenchFrame(targetThreadId: string): boolean {
   const current = untracked(panel);

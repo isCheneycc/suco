@@ -3,7 +3,9 @@ import { describe, it } from "node:test";
 import {
   ANCHOR_RECONCILE_TOLERANCE,
   createReadingPositionStore,
+  decideDeferredReadingRestore,
   FOLLOW_END_POSITION,
+  type ReadingPosition,
   readingPositionFromSaved,
   resolveInitialListScroll,
   shouldReconcileAnchor,
@@ -18,7 +20,7 @@ describe("readingPositionFromSaved", () => {
     );
   });
 
-  it("converts matching SavedReadingPosition with anchor, offset, far, fresh, and endMark", () => {
+  it("converts matching SavedReadingPosition with anchor, memberKey, ordinal, offset, far, fresh, and endMark", () => {
     assert.deepEqual(
       readingPositionFromSaved({ targetThreadId: "t-1", y: 420, anchorKey: "item:m-5", anchorOffset: 18 }, "t-1"),
       {
@@ -50,6 +52,26 @@ describe("readingPositionFromSaved", () => {
         far: true,
         fresh: true,
         endMark: { message: "item:m-20", row: "item:m-21" },
+      },
+    );
+    assert.deepEqual(
+      readingPositionFromSaved(
+        {
+          targetThreadId: "t-1",
+          y: null,
+          anchorKey: "ep:1",
+          anchorOffset: 14,
+          anchorMemberKey: "item:inner-1",
+          anchorOrdinal: 42,
+        },
+        "t-1",
+      ),
+      {
+        mode: "reading",
+        anchor: { key: "ep:1", offset: 14, memberKey: "item:inner-1", ordinal: 42 },
+        offsetY: null,
+        far: false,
+        fresh: false,
       },
     );
   });
@@ -88,6 +110,22 @@ describe("readingPositionFromSaved", () => {
 });
 
 describe("createReadingPositionStore", () => {
+  it("keeps only surviving stable anchors on reconnect and none on device clear", () => {
+    const positions = createReadingPositionStore();
+    const anchor = { key: "line", ordinal: 710, offset: 13 };
+    for (const id of ["here", "deleted"]) {
+      positions.set(id, { mode: "reading", offsetY: 18200, anchor, far: true });
+    }
+    positions.requestFollowEnd("sent");
+    positions.reset(new Set(["here", "sent"]));
+    assert.deepEqual(positions.get("here"), { mode: "reading", offsetY: null, anchor, far: true });
+    assert.equal(positions.get("deleted").mode, "followEnd");
+    assert.equal(positions.followEndSeq("sent"), 1);
+    positions.reset();
+    assert.equal(positions.size(), 0);
+    assert.equal(positions.followEndSeq("sent"), 0);
+  });
+
   it("returns followEnd for unknown threads and deletes entries when set back to followEnd", () => {
     const store = createReadingPositionStore(4);
     assert.deepEqual(store.get("t-1"), FOLLOW_END_POSITION);
@@ -132,9 +170,14 @@ describe("createReadingPositionStore", () => {
     assert.equal(store.get("d").mode, "reading");
   });
 
-  it("invalidates offsetY on eviction/trim while preserving anchors and degrading offset-only entries", () => {
+  it("invalidates offsetY on eviction/trim while preserving anchors (including memberKey/ordinal) and degrading offset-only entries", () => {
     const store = createReadingPositionStore(8);
-    store.set("anchored", { mode: "reading", anchor: { key: "item:42", offset: 14 }, offsetY: 5000, far: true });
+    store.set("anchored", {
+      mode: "reading",
+      anchor: { key: "item:42", offset: 14, memberKey: "m:42", ordinal: 42 },
+      offsetY: 5000,
+      far: true,
+    });
     store.set("offset-only", { mode: "reading", anchor: null, offsetY: 3000, far: false });
     store.set("untouched", { mode: "reading", anchor: { key: "item:9", offset: 0 }, offsetY: 800, far: false });
 
@@ -142,7 +185,7 @@ describe("createReadingPositionStore", () => {
 
     assert.deepEqual(store.get("anchored"), {
       mode: "reading",
-      anchor: { key: "item:42", offset: 14 },
+      anchor: { key: "item:42", offset: 14, memberKey: "m:42", ordinal: 42 },
       offsetY: null,
       far: true,
     });
@@ -274,6 +317,54 @@ describe("resolveInitialListScroll", () => {
     );
   });
 
+  it("holds initialScrollAtEnd false when anchor needs direct seek, and supports custom memberKey resolver", () => {
+    assert.deepEqual(
+      resolveInitialListScroll(
+        {
+          mode: "reading",
+          anchor: { key: "ep:old", offset: 10, memberKey: "item:inner-5", ordinal: 50 },
+          offsetY: null,
+          far: true,
+        },
+        rows,
+        true,
+        {
+          findIndex: () => -1,
+          needsSeek: (a) => a.ordinal === 50,
+        },
+      ),
+      {
+        initialScrollAtEnd: false,
+        initialScrollIndex: undefined,
+        needsRestore: true,
+        initialAway: true,
+        initialFar: true,
+      },
+    );
+    assert.deepEqual(
+      resolveInitialListScroll(
+        {
+          mode: "reading",
+          anchor: { key: "ep:old", offset: 10, memberKey: "item:3", ordinal: 50 },
+          offsetY: null,
+          far: true,
+        },
+        rows,
+        true,
+        {
+          findIndex: (a) => (a.memberKey === "item:3" ? 2 : -1),
+        },
+      ),
+      {
+        initialScrollAtEnd: false,
+        initialScrollIndex: 2,
+        needsRestore: true,
+        initialAway: true,
+        initialFar: true,
+      },
+    );
+  });
+
   it("waits for restore when rows are not ready yet", () => {
     assert.deepEqual(
       resolveInitialListScroll(
@@ -320,5 +411,176 @@ describe("shouldReconcileAnchor", () => {
     assert.equal(shouldReconcileAnchor({ index: 5, offset: 20 - ANCHOR_RECONCILE_TOLERANCE - 0.1 }, 5, 20), true);
     assert.equal(shouldReconcileAnchor({ index: 5, offset: Number.NaN }, 5, 20), true);
     assert.equal(shouldReconcileAnchor({ index: 5, offset: 21 }, 5, 20, 0.5), true);
+  });
+});
+
+describe("decideDeferredReadingRestore", () => {
+  const savedA037: ReadingPosition = {
+    mode: "reading",
+    anchor: { key: "item:A037", offset: 14, memberKey: "item:A037", ordinal: 37 },
+    offsetY: null,
+    far: true,
+    fresh: false,
+  };
+
+  it("resumes saved reading position when cold-mount explicit locate is dismissed in-flight or after failure", () => {
+    assert.deepEqual(
+      decideDeferredReadingRestore({
+        deferredPosition: savedA037,
+        reason: "dismiss",
+        cancelledExplicitSeek: true,
+        active: true,
+        followEndRequested: false,
+        forbidden: false,
+      }),
+      { kind: "resume", position: savedA037 },
+    );
+
+    // Rollback strictly above the saved anchor ordinal (e.g. fromOrdinal 500 > 37) leaves A037 valid.
+    assert.deepEqual(
+      decideDeferredReadingRestore({
+        deferredPosition: savedA037,
+        reason: "dismiss",
+        cancelledExplicitSeek: true,
+        active: true,
+        followEndRequested: false,
+        forbidden: false,
+        rolledBackFromOrdinal: 500,
+      }),
+      { kind: "resume", position: savedA037 },
+    );
+  });
+
+  it("keeps deferred reading position across explicit retry of the same cold-mount locate", () => {
+    assert.deepEqual(
+      decideDeferredReadingRestore({
+        deferredPosition: savedA037,
+        reason: "retry",
+        cancelledExplicitSeek: true,
+        active: true,
+        followEndRequested: false,
+        forbidden: false,
+      }),
+      { kind: "keep" },
+    );
+  });
+
+  it("never overrides scroll, find, jump-to-end, send, superseding locate, success, hidden, forbidden, rollback, or ordinary non-seek cancel", () => {
+    for (const reason of ["scroll", "find", "end", "send", "superseded", "succeeded", "hidden"] as const) {
+      assert.deepEqual(
+        decideDeferredReadingRestore({
+          deferredPosition: savedA037,
+          reason,
+          cancelledExplicitSeek: true,
+          active: true,
+          followEndRequested: false,
+          forbidden: false,
+        }),
+        { kind: "clear" },
+        `expected clear for reason=${reason}`,
+      );
+    }
+
+    // No explicit seek was cancelled (e.g. locate already landed or non-seek dismiss).
+    assert.deepEqual(
+      decideDeferredReadingRestore({
+        deferredPosition: savedA037,
+        reason: "dismiss",
+        cancelledExplicitSeek: false,
+        active: true,
+        followEndRequested: false,
+        forbidden: false,
+      }),
+      { kind: "clear" },
+    );
+
+    // Inactive / hidden view.
+    assert.deepEqual(
+      decideDeferredReadingRestore({
+        deferredPosition: savedA037,
+        reason: "dismiss",
+        cancelledExplicitSeek: true,
+        active: false,
+        followEndRequested: false,
+        forbidden: false,
+      }),
+      { kind: "clear" },
+    );
+
+    // Follow-end requested (send / jump-to-end).
+    assert.deepEqual(
+      decideDeferredReadingRestore({
+        deferredPosition: savedA037,
+        reason: "dismiss",
+        cancelledExplicitSeek: true,
+        active: true,
+        followEndRequested: true,
+        forbidden: false,
+      }),
+      { kind: "clear" },
+    );
+
+    // Permission lost (`forbidden`).
+    assert.deepEqual(
+      decideDeferredReadingRestore({
+        deferredPosition: savedA037,
+        reason: "dismiss",
+        cancelledExplicitSeek: true,
+        active: true,
+        followEndRequested: false,
+        forbidden: true,
+      }),
+      { kind: "clear" },
+    );
+
+    // Rollback invalidated A037 (`fromOrdinal <= 37`), or invalidated an offset-only / ordinal-less position.
+    assert.deepEqual(
+      decideDeferredReadingRestore({
+        deferredPosition: savedA037,
+        reason: "dismiss",
+        cancelledExplicitSeek: true,
+        active: true,
+        followEndRequested: false,
+        forbidden: false,
+        rolledBackFromOrdinal: 37,
+      }),
+      { kind: "clear" },
+    );
+    assert.deepEqual(
+      decideDeferredReadingRestore({
+        deferredPosition: { mode: "reading", anchor: null, offsetY: 800, far: true },
+        reason: "dismiss",
+        cancelledExplicitSeek: true,
+        active: true,
+        followEndRequested: false,
+        forbidden: false,
+        rolledBackFromOrdinal: 500,
+      }),
+      { kind: "clear" },
+    );
+
+    // Null or followEnd deferred position.
+    assert.deepEqual(
+      decideDeferredReadingRestore({
+        deferredPosition: null,
+        reason: "dismiss",
+        cancelledExplicitSeek: true,
+        active: true,
+        followEndRequested: false,
+        forbidden: false,
+      }),
+      { kind: "clear" },
+    );
+    assert.deepEqual(
+      decideDeferredReadingRestore({
+        deferredPosition: FOLLOW_END_POSITION,
+        reason: "dismiss",
+        cancelledExplicitSeek: true,
+        active: true,
+        followEndRequested: false,
+        forbidden: false,
+      }),
+      { kind: "clear" },
+    );
   });
 });

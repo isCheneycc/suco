@@ -5,7 +5,6 @@ import {
   canNameModels,
   type ComposerPort,
   editQueuedInComposer,
-  editSentInComposer,
   focusComposer,
   followUpWith,
   insertInComposer,
@@ -14,6 +13,7 @@ import {
   pendingPromoteConflictIds,
   putBackSentInComposer,
   registerComposerPort,
+  reserveComposerAttachments,
   transferComposerDraft,
 } from "./composerPort.ts";
 import type { ComposerTag } from "./composerText.ts";
@@ -22,6 +22,7 @@ describe("composerPort", () => {
   test("provides safe no-op fallbacks when unregistered", async () => {
     assert.equal(insertModelTag(null, { kind: "model", text: "@m", label: "m", detail: "Codex" }), false);
     assert.equal(pendingPromoteConflictIds().size, 0);
+    assert.equal(reserveComposerAttachments("t1", 3), null);
     assert.deepEqual(mentionableProviders(), []);
     insertInComposer("t1", "hello");
     focusComposer("t1");
@@ -70,8 +71,9 @@ describe("composerPort", () => {
       async editQueuedInComposer(entry) {
         calls.push(`editQueued:${entry.id}`);
       },
-      async editSentInComposer(msg, sentTo, _rollBack, restoreOnDone) {
-        calls.push(`editSent:${msg.id}:${sentTo?.model ?? "none"}:${String(restoreOnDone)}`);
+      reserveComposerAttachments(threadId, count) {
+        calls.push(`reserve:${threadId}:${count}`);
+        return () => calls.push(`release:${threadId}`);
       },
       putBackSentInComposer(msg, sentTo) {
         calls.push(`putBack:${msg.id}:${sentTo?.model ?? "none"}`);
@@ -89,8 +91,10 @@ describe("composerPort", () => {
     await transferComposerDraft("s1", "c1");
     assert.equal(pendingPromoteConflictIds(), conflicts);
     await editQueuedInComposer(queueEntry);
-    await editSentInComposer(userMessage, model, async () => true, false);
+    const release = reserveComposerAttachments(userMessage.threadId, 3);
+    assert.ok(release);
     putBackSentInComposer(userMessage, null);
+    release();
     assert.equal(mentionableProviders().length, 1);
 
     assert.deepEqual(calls, [
@@ -101,8 +105,9 @@ describe("composerPort", () => {
       "followUp:t1:gpt-6.3-astra",
       "transfer:s1->c1",
       "editQueued:q1",
-      "editSent:m1:gpt-6.3-astra:false",
+      "reserve:t1:3",
       "putBack:m1:none",
+      "release:t1",
     ]);
 
     // Stale unregister must not clear a replacement port.

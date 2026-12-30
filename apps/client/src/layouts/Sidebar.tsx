@@ -1,6 +1,6 @@
 // The sidebar: collapse, update (when available), new conversation and quota in the top bar, then a slim
 // list header (view switcher once a group exists, otherwise "Projects", plus "Add Project…") above the list.
-import { uiText } from "../platform/fonts.ts";
+import { uiIconSize, uiLabelText, uiText } from "../platform/fonts.ts";
 import { t } from "../platform/i18n.ts";
 import { Text, View } from "nsh";
 import { Button } from "nsh/base";
@@ -142,10 +142,18 @@ export function Sidebar(props: { onCollapse: () => void; collapseLabel: string }
               selected={mainView().kind === "archived"}
               onPress={openArchived}
               style={rowDensity("sidebar").style}
-              class="group flex-row items-center gap-2.5 rounded-lg corner-squircle px-2.5 hover:bg-sidebar-accent selected:bg-sidebar-accent"
+              class="group flex-row items-center gap-2 rounded-lg corner-squircle px-2.5 hover:bg-sidebar-accent selected:bg-sidebar-accent"
             >
-              <Icon name="archive" class="text-muted-foreground" />
-              <Text class={`flex-1 ${uiText("sm")} text-muted-foreground`}>{t("sidebar.archived")}</Text>
+              <Icon
+                name="archive"
+                size={uiIconSize(16)}
+                class="shrink-0 text-faint group-hover:text-muted-foreground group-selected:text-muted-foreground"
+              />
+              <Text
+                class={`flex-1 ${uiLabelText()} text-muted-foreground group-hover:text-sidebar-foreground group-selected:text-sidebar-foreground`}
+              >
+                {t("sidebar.archived")}
+              </Text>
               <Text class={`${uiText("xs")} text-faint`}>{archivedCount()}</Text>
             </Button>
           </View>

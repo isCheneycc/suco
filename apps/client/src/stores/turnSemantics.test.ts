@@ -134,6 +134,24 @@ function buildState(turns: Turn[], items: Item[], requests: RuntimeRequestRecord
 }
 
 describe("turnSemantics", () => {
+  test("only a loaded turn boundary proves an unphased historical reply was final", () => {
+    const state = {
+      ...buildState(
+        [makeTurn("t1", 1), makeTurn("t2", 2)],
+        [
+          userMsg("u1", "t1", 1),
+          assistant("r1", "t1", 2, "第一轮"),
+          userMsg("u2", "t2", 3),
+          assistant("r2", "t2", 4, "正在检查"),
+        ],
+      ),
+      hasNewer: true,
+    };
+    const sem = analyzeTurnSemantics(conversationRows(state, []), state);
+    assert.equal(sem.assistantDisposition.get("r1"), "delivered");
+    assert.equal(sem.assistantDisposition.get("r2"), "preserved");
+  });
+
   test("classifies delivered, preserved, and progress replies per turn segment independently of later turns or trailing maintenance", () => {
     const t1 = makeTurn("t1", 1, { model: AGY_MODEL });
     const t2 = makeTurn("t2", 2, { model: AGY_MODEL, requestedBy: "system" });

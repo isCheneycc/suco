@@ -15,6 +15,9 @@ export function localPort(url: string): number | null {
 export const WEB_ICON_NODE = "web-icon";
 /** Internal attribute stamped on inline custom nodes inside non-body blocks (`h1`–`h6`, `table`, `th`). */
 export const INLINE_BLOCK_ATTR = "__sucoBlock";
+/** Internal attributes stamped on inline `model` custom nodes that need visual breathing room beside adjacent text/chips. */
+export const INLINE_GAP_LEFT_ATTR = "__sucoGapLeft";
+export const INLINE_GAP_RIGHT_ATTR = "__sucoGapRight";
 export const FILE_REF_NODE = "file-ref";
 export const ASSET_CARD_NODE = "asset-card";
 export const ASSET_CHIP_NODE = "asset-chip";
@@ -433,6 +436,178 @@ function transformInlines(
   });
 }
 
+// Characters that already provide visual separation before a model chip (opening brackets/quotes and fullwidth
+// CJK punctuation with built-in trailing whitespace).
+const NO_GAP_LEFT_CHARS = new Set("([{\"'‘“（【「『《〈〔，。、：；！？—…·");
+// Characters that already provide visual separation after a model chip (closing brackets/quotes, punctuation, and
+// fullwidth opening brackets/quotes with built-in leading whitespace).
+const NO_GAP_RIGHT_CHARS = new Set(")]}'\"’”）】」』》〉〕,.;:!?，。、：；！？—…·（【「『《〈〔“‘");
+
+type VisibleInlineToken =
+  | { kind: "text"; text: string }
+  | { kind: "break" }
+  | { kind: "model"; modelIndex: number }
+  | { kind: "chip" };
+
+function isTransparentInlineWrapper(node: DocInline): node is Extract<
+  DocInline,
+  {
+    type:
+      | "strong"
+      | "emphasis"
+      | "strikethrough"
+      | "underline"
+      | "superscript"
+      | "subscript"
+      | "small"
+      | "highlight"
+      | "textStyle"
+      | "link";
+  }
+> {
+  switch (node.type) {
+    case "strong":
+    case "emphasis":
+    case "strikethrough":
+    case "underline":
+    case "superscript":
+    case "subscript":
+    case "small":
+    case "highlight":
+    case "textStyle":
+    case "link":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function hasModelInline(inlines: readonly DocInline[]): boolean {
+  for (const node of inlines) {
+    if (node.type === "custom" && node.name === "model") return true;
+    if (isTransparentInlineWrapper(node) && hasModelInline(node.content)) return true;
+  }
+  return false;
+}
+
+function needsGapBefore(prev: VisibleInlineToken | undefined): boolean {
+  if (!prev || prev.kind === "break" || prev.kind === "model") return false;
+  if (prev.kind === "chip") return true;
+  const lastChar = [...prev.text].at(-1);
+  if (!lastChar) return false;
+  return !/\s/u.test(lastChar) && !NO_GAP_LEFT_CHARS.has(lastChar);
+}
+
+function needsGapAfter(next: VisibleInlineToken | undefined): boolean {
+  if (!next || next.kind === "break") return false;
+  if (next.kind === "model" || next.kind === "chip") return true;
+  const firstChar = [...next.text][0];
+  if (!firstChar) return false;
+  return !/\s/u.test(firstChar) && !NO_GAP_RIGHT_CHARS.has(firstChar);
+}
+
+/**
+ * Stamps conditional visual spacing attributes (`INLINE_GAP_LEFT_ATTR` / `INLINE_GAP_RIGHT_ATTR`) on inline `model`
+ * nodes based on their adjacent visible tokens across transparent formatting wrappers, without inserting spaces or
+ * mutating text/copy offsets.
+ */
+export function stampModelInlineGaps(inlines: DocInline[]): DocInline[] {
+  if (!hasModelInline(inlines)) return inlines;
+
+  const tokens: VisibleInlineToken[] = [];
+  let modelCount = 0;
+  const collect = (nodes: readonly DocInline[]) => {
+    for (const node of nodes) {
+      if (isTransparentInlineWrapper(node)) {
+        collect(node.content);
+        continue;
+      }
+      switch (node.type) {
+        case "text":
+          if (node.text !== "") tokens.push({ kind: "text", text: node.text });
+          break;
+        case "code":
+          if (node.code !== "") tokens.push({ kind: "text", text: node.code });
+          break;
+        case "math":
+          if (node.tex !== "") tokens.push({ kind: "text", text: node.tex });
+          break;
+        case "break":
+          tokens.push({ kind: "break" });
+          break;
+        case "custom":
+          if (node.name === WEB_ICON_NODE) break;
+          if (node.name === "model") {
+            tokens.push({ kind: "model", modelIndex: modelCount++ });
+          } else if (node.name === "command") {
+            if (node.text) tokens.push({ kind: "text", text: node.text });
+          } else {
+            tokens.push({ kind: "chip" });
+          }
+          break;
+        case "image":
+        case "footnoteReference":
+        case "keyboard":
+          tokens.push({ kind: "chip" });
+          break;
+      }
+    }
+  };
+  collect(inlines);
+
+  const gaps: { left: boolean; right: boolean }[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    if (token.kind !== "model") continue;
+    gaps[token.modelIndex] = {
+      left: needsGapBefore(tokens[i - 1]),
+      right: needsGapAfter(tokens[i + 1]),
+    };
+  }
+
+  let nextModel = 0;
+  const rewrite = (nodes: DocInline[]): DocInline[] => {
+    let changed = false;
+    const out = nodes.map((node): DocInline => {
+      if (isTransparentInlineWrapper(node)) {
+        const nextContent = rewrite(node.content);
+        if (nextContent !== node.content) {
+          changed = true;
+          return { ...node, content: nextContent };
+        }
+        return node;
+      }
+      if (node.type === "custom" && node.name === "model") {
+        const gap = gaps[nextModel++] ?? { left: false, right: false };
+        if (!gap.left && !gap.right) return node;
+        changed = true;
+        return {
+          ...node,
+          attributes: {
+            ...node.attributes,
+            ...(gap.left ? { [INLINE_GAP_LEFT_ATTR]: "1" } : {}),
+            ...(gap.right ? { [INLINE_GAP_RIGHT_ATTR]: "1" } : {}),
+          },
+        };
+      }
+      return node;
+    });
+    return changed ? out : nodes;
+  };
+
+  return rewrite(inlines);
+}
+
+function transformBlockInlines(
+  inlines: readonly DocInline[],
+  files: boolean,
+  inlineFileLinks: boolean,
+  streamingSource?: string,
+  blockKind?: NonBodyBlockKind,
+): DocInline[] {
+  return stampModelInlineGaps(transformInlines(inlines, files, inlineFileLinks, streamingSource, blockKind));
+}
+
 function transformBlocks(
   blocks: readonly DocBlock[],
   files: boolean,
@@ -443,7 +618,7 @@ function transformBlocks(
     const end = index === blocks.length - 1 ? streamingSource : undefined;
     switch (block.type) {
       case "paragraph": {
-        const content = transformInlines(block.content, files, inlineFileLinks, end);
+        const content = transformBlockInlines(block.content, files, inlineFileLinks, end);
         // A following word or soft break can still make this a sentence.
         if (files && (end === undefined || /\n[ \t]*\r?\n[ \t]*$/.test(end))) {
           const nonBlank = content.filter((n) => n.type !== "text" || n.text.trim());
@@ -454,7 +629,7 @@ function transformBlocks(
       }
       case "heading": {
         const level = Math.min(6, Math.max(1, Math.round(block.level || 4))) as 1 | 2 | 3 | 4 | 5 | 6;
-        return { ...block, content: transformInlines(block.content, files, inlineFileLinks, end, `h${level}`) };
+        return { ...block, content: transformBlockInlines(block.content, files, inlineFileLinks, end, `h${level}`) };
       }
       case "blockquote":
         return { ...block, children: transformBlocks(block.children, files, inlineFileLinks, end) };
@@ -476,7 +651,7 @@ function transformBlocks(
           ...block,
           head: block.head.map((cell, i) => ({
             ...cell,
-            content: transformInlines(
+            content: transformBlockInlines(
               cell.content,
               files,
               inlineFileLinks,
@@ -489,7 +664,7 @@ function transformBlocks(
                 rows: block.rows.map((row, i, rows) =>
                   row.map((cell, j) => ({
                     ...cell,
-                    content: transformInlines(
+                    content: transformBlockInlines(
                       cell.content,
                       files,
                       inlineFileLinks,
@@ -504,13 +679,13 @@ function transformBlocks(
       case "details":
         return {
           ...block,
-          summary: transformInlines(block.summary, files, inlineFileLinks),
+          summary: transformBlockInlines(block.summary, files, inlineFileLinks),
           children: transformBlocks(block.children, files, inlineFileLinks, end),
         };
       case "custom":
         return {
           ...block,
-          ...(block.content ? { content: transformInlines(block.content, files, inlineFileLinks, end) } : {}),
+          ...(block.content ? { content: transformBlockInlines(block.content, files, inlineFileLinks, end) } : {}),
           ...(block.children ? { children: transformBlocks(block.children, files, inlineFileLinks, end) } : {}),
         };
       case "codeBlock":

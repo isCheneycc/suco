@@ -1,3 +1,5 @@
+import { captureRowAnchor, rowEntryOrdinalRange, resolveAnchorRowIndex } from "./historyAnchor.ts";
+import { rowOrdinal } from "./rowSpecs.ts";
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
@@ -607,6 +609,36 @@ describe("foldEpisodes", () => {
     assert.ok(m1Row?.kind === "item" && m1Row.end?.id === "t1" && m1Row.end.error === "parent failed");
   });
 
+  test("a cold return seeks the first call of a repeated follow-up, not the task launch", () => {
+    const task = makeTask("k1", 2, { generation: 3, status: "running", completedAt: null });
+    const followup = (id: string, ordinal: number) =>
+      toolCall(id, "later", ordinal, {
+        kind: "mcp",
+        server: "suco",
+        tool: "task_followup",
+        input: { taskId: task.id, message: "继续" },
+      });
+    const later = turn("later", 3);
+    const items = [
+      userMsg("u2", "later", 500),
+      followup("fu1", 501),
+      followup("fu2", 502),
+      assistant("done", "later", 503, "收到"),
+    ];
+    const rows = build([turn("first", 1), later], [userMsg("u1", "first", 1), ...items], { tasks: [task] });
+    const index = rows.findIndex((r) => r.key === "delegations:followup:fu1");
+    const wave = rows[index];
+    assert.ok(wave?.kind === "delegations");
+    assert.equal(wave.delegations[0]?.followups, 2);
+    const anchor = captureRowAnchor(rows, index, 13);
+    assert.ok(anchor);
+    assert.equal(anchor.ordinal, 501);
+    assert.equal(rowOrdinal(wave), 501);
+    assert.deepEqual(rowEntryOrdinalRange(wave), { min: 501, max: 501 });
+    const cold = build([later], items, { tasks: [task] });
+    assert.equal(cold[resolveAnchorRowIndex(cold, anchor)]?.key, wave.key);
+  });
+
   test("R1-2: cross-episode task_followup keeps old request timing frozen and attributes follow-up wake/timing to new request", () => {
     const t1 = turn("t1", 1, { startedAt: 10_000, completedAt: 12_000 });
     const t2 = turn("t2", 2, { requestedBy: "system", startedAt: 22_000, completedAt: 24_000 });
@@ -749,6 +781,31 @@ describe("foldEpisodes", () => {
       rows.some((r) => r.kind === "episode" && r.episodeId === "steer"),
       false,
     );
+  });
+
+  test("a window ending mid-turn keeps the reply visible without showing the full duration or completion", () => {
+    const state = fromHistory({
+      sequence: 1,
+      threadId: "t1",
+      turns: [turn("t1", 1, { startedAt: 10_000, completedAt: 29_000 })],
+      items: [
+        userMsg("start", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "command", command: "pnpm check", cwd: null }),
+        assistant("r1", "t1", 3, "已完成初步检查。"),
+      ],
+      requests: [],
+      hasMore: false,
+      hasNewer: true,
+    });
+    const rows = buildRows(
+      { state, entries: orderedEntries(state), tasks: [], pending: [], clearPending: false, queue: [] },
+      [],
+    );
+    const ep = rows.find((row) => row.kind === "episode");
+    assert.ok(ep && !ep.live);
+    assert.notEqual(ep.summary, formatWorkedLabel(19_000));
+    const reply = rows.find((row) => row.key === "r1");
+    assert.ok(reply?.kind === "item" && !reply.end);
   });
 
   test("R1-4: paginated settled episode with partialStart falls back to short summary instead of faking duration", () => {
@@ -2675,9 +2732,9 @@ describe("foldEpisodes", () => {
 
     // Up to 3 delegations keep pure chronological order even with mixed statuses.
     const three = [
-      { key: "task:k1", task: kDone1, followups: 0 },
-      { key: "task:k4", task: kFail, followups: 0 },
-      { key: "task:k2", task: kDone2, followups: 0 },
+      { key: "task:k1", task: kDone1, sourceOrdinal: kDone1.ordinal, followups: 0 },
+      { key: "task:k4", task: kFail, sourceOrdinal: kFail.ordinal, followups: 0 },
+      { key: "task:k2", task: kDone2, sourceOrdinal: kDone2.ordinal, followups: 0 },
     ];
     assert.deepEqual(
       orderEpisodeDelegations(three).map((d) => d.task.id),
@@ -2686,11 +2743,11 @@ describe("foldEpisodes", () => {
 
     // > 3 delegations prioritize failed/attention -> running -> completed while preserving chronological order per tier.
     const five = [
-      { key: "task:k1", task: kDone1, followups: 0 },
-      { key: "task:k2", task: kDone2, followups: 0 },
-      { key: "task:k3", task: kDone3, followups: 0 },
-      { key: "task:k4", task: kFail, followups: 0 },
-      { key: "task:k5", task: kRun, followups: 0 },
+      { key: "task:k1", task: kDone1, sourceOrdinal: kDone1.ordinal, followups: 0 },
+      { key: "task:k2", task: kDone2, sourceOrdinal: kDone2.ordinal, followups: 0 },
+      { key: "task:k3", task: kDone3, sourceOrdinal: kDone3.ordinal, followups: 0 },
+      { key: "task:k4", task: kFail, sourceOrdinal: kFail.ordinal, followups: 0 },
+      { key: "task:k5", task: kRun, sourceOrdinal: kRun.ordinal, followups: 0 },
     ];
     assert.deepEqual(
       orderEpisodeDelegations(five).map((d) => d.task.id),

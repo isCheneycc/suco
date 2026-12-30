@@ -20,7 +20,7 @@ import { currentLocale } from "./i18n.ts";
 import { patchLiveActivityPreviewReasoning } from "./liveActivity.ts";
 import type { AppLocale } from "./locale.ts";
 import type { ToolLabelOptions } from "./toolDisplay.ts";
-import { groupTools } from "./toolGroups.ts";
+import { groupTools, toolCallCounts, toolsSummary } from "./toolGroups.ts";
 import { analyzeTurnSemantics } from "./turnSemantics.ts";
 
 export type RowSplice = readonly [at: number, removed: number, inserted: number];
@@ -138,13 +138,59 @@ export interface RowInputs {
 
 /** The rows in full: the conversation's, the row for the model at work, the divider and what waits to run. */
 export function buildRows(inputs: RowInputs, live: Iterable<LiveItem>): ConversationRow[] {
-  const { rows: all, hiddenActivity } = conversationRowsWithEvidence(inputs.state, live, inputs.entries, inputs.tasks);
-  const semantics = analyzeTurnSemantics(all, inputs.state, inputs.pending, hiddenActivity);
-  const grouped = groupTools(groupActivities(attachEnds(all, semantics), inputs.state, inputs.pending));
-  const { rows: shown, needsThinkingTurn } = foldEpisodesWithMeta(grouped, inputs.state, inputs.tasks, inputs.pending, {
-    labelOptions: inputs.labelOptions,
-    semantics,
-  });
+  const detached = inputs.state.hasNewer === true;
+  const effectiveLive: Iterable<LiveItem> = detached ? [] : live;
+  const newestOrdinal =
+    detached && inputs.entries.length > 0 ? inputs.entries[inputs.entries.length - 1]!.ordinal : null;
+  const effectiveTasks = detached
+    ? newestOrdinal === null
+      ? []
+      : inputs.tasks.filter((task) => task.ordinal <= newestOrdinal)
+    : inputs.tasks;
+  const effectivePending = detached
+    ? inputs.pending.filter((request) => inputs.state.requests.has(request.id))
+    : inputs.pending;
+  const { rows: all, hiddenActivity } = conversationRowsWithEvidence(
+    inputs.state,
+    effectiveLive,
+    inputs.entries,
+    effectiveTasks,
+  );
+  const semantics = analyzeTurnSemantics(all, inputs.state, effectivePending, hiddenActivity);
+  const grouped = groupTools(groupActivities(attachEnds(all, semantics), inputs.state, effectivePending));
+  const { rows: shown, needsThinkingTurn } = foldEpisodesWithMeta(
+    grouped,
+    inputs.state,
+    effectiveTasks,
+    effectivePending,
+    {
+      labelOptions: inputs.labelOptions,
+      semantics,
+    },
+  );
+  // Only the enclosing fold may request these bodies. Use actual member IDs:
+  // a turn can contain several folds separated by delegations or approvals.
+  const runs = inputs.state.historyWorkRuns;
+  if (runs?.length) {
+    for (const row of shown) {
+      if (row.kind !== "episode" && row.kind !== "tools") continue;
+      const keys = new Set(row.kind === "episode" ? row.innerKeys : row.rows.map((inner) => inner.key));
+      const owned = runs.filter((run) => keys.has(run.firstId) && keys.has(run.lastId));
+      if (owned.length === 0) continue;
+      row.historyWorkRuns = owned;
+      if (row.kind === "tools") {
+        const calls = row.rows.flatMap((inner) => {
+          const item = inner.item;
+          return item.kind === "tool_call" && toolCallCounts({ ...inner, item }) ? [item.tool] : [];
+        });
+        row.summary = toolsSummary(
+          calls,
+          owned.reduce((count, run) => count + run.toolCount - 2, 0),
+        );
+      }
+    }
+  }
+  if (detached) return shown;
   // Always last when there is anything (empty when nothing is at work): the end the list follows keeps its rows.
   if (all.length > 0) shown.push({ kind: "thinking", key: "thinking", turn: needsThinkingTurn });
   if (inputs.clearPending) shown.push({ kind: "divider", key: "divider:next" });
@@ -272,20 +318,22 @@ export function createRowSourceMemo() {
     live: readonly LiveItem[],
   ): MessageRowSnapshot => {
     const threadId = state.threadId;
-    const shape = liveShape(state, live);
+    const detached = state.hasNewer === true;
+    const effectiveLive = detached ? [] : live;
+    const shape = detached ? "" : liveShape(state, effectiveLive);
     const locale = currentLocale();
     const meta: SnapshotMeta = { threadId, locale };
     const prev = last && last.threadId === threadId && last.locale === locale ? last : null;
     if (prev && prev.shape === shape && sameDeps(prev.deps, deps)) {
       if (!shape) return prev.snapshot;
-      const patched = patch(prev.snapshot.rows, prev.where, live, threadId, prev.labelOptions);
+      const patched = patch(prev.snapshot.rows, prev.where, effectiveLive, threadId, prev.labelOptions);
       if (!patched.changed) return prev.snapshot;
       const snapshot = createRowSnapshot(patched.rows, meta, prev.snapshot[SNAPSHOT_ID], NOOP_SPLICE);
       last = { ...prev, snapshot };
       return snapshot;
     }
     const builtInputs = inputs();
-    const rows = buildRows(builtInputs, live);
+    const rows = buildRows(builtInputs, effectiveLive);
     const where = slots(rows);
     const span = prev ? reconcileRowRebuild(prev.snapshot.rows, rows) : undefined;
     const snapshot =
@@ -308,9 +356,8 @@ export function createMessageRowCache(capacity = 6) {
     }
   >();
   return {
-    get(state: ConversationState) {
-      const id = state.threadId;
-      let entry = recent.get(id);
+    get(state: ConversationState, cacheKey = state.threadId) {
+      let entry = recent.get(cacheKey);
       if (!entry) {
         entry = {
           state,
@@ -318,11 +365,11 @@ export function createMessageRowCache(capacity = 6) {
           source: createRowSourceMemo(),
         };
       } else if (entry.state !== state) {
-        // Keep the per-thread source memo across state updates so `spliceFrom` links appends & older-page prepends.
+        // Keep the per-pane/thread source memo across state updates so `spliceFrom` links appends & prepends.
         entry = { state, entries: orderedEntries(state), source: entry.source };
       }
-      recent.delete(id);
-      recent.set(id, entry);
+      recent.delete(cacheKey);
+      recent.set(cacheKey, entry);
       if (recent.size > capacity) recent.delete(recent.keys().next().value!);
       return entry;
     },
@@ -335,7 +382,17 @@ export function createMessageRowCache(capacity = 6) {
         recent.delete(oldest);
       }
     },
-    forget: (id: string) => recent.delete(id),
+    releasePane: (key: string) => recent.delete(key),
+    forget: (id: string) => {
+      let removed = false;
+      for (const [key, entry] of recent) {
+        if (entry.state.threadId === id) {
+          recent.delete(key);
+          removed = true;
+        }
+      }
+      return removed;
+    },
     clear: () => recent.clear(),
   };
 }

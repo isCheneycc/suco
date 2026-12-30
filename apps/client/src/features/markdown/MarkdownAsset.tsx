@@ -1,18 +1,19 @@
 import { contentVisible } from "../../platform/visibility.ts";
-import { cleanup, computed, effect, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
 import { Menu as DesktopMenu } from "nsh/desktop";
 import {
   parseAssetLocator,
   resourceContentPath,
   resourceName,
   resourceVersion,
-  assetIdentityOf,
   type ResolvedAssetItem,
   type ResourceRef,
 } from "@suco/protocol/client";
 import { connection } from "../../services/host.ts";
+import { hasCachedThumbnail } from "../../services/thumbnails.ts";
 import { deviceCache, onOrchestrationEvent } from "../../stores/host.ts";
-import { createClientAssets } from "../../stores/assets.ts";
+import { createClientAssets, recordedAsset } from "../../stores/assets.ts";
+import { touchMapLru } from "../../stores/boundedCache.ts";
 import { t } from "../../platform/i18n.ts";
 import { codeFont, inlineMetrics, inlineMonoText, inlineTextClass, readingFont, uiText } from "../../platform/fonts.ts";
 import type { InlineBlockKind, InlineHost } from "../../stores/typography.ts";
@@ -35,14 +36,28 @@ import { fileCategory, fileFormatLabel, isPathLikeLabel, resourceMetaPath } from
 import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 import { InlineFileLabel, inlineFileClass } from "./InlineFileLabel.tsx";
 import { ImageThumb, openPreview, showsAsImage, sizeText, type PreviewImage } from "../session/Images.tsx";
+import { imageAssetKey, resolveThumbnailDescriptor } from "../session/imageThumbnail.ts";
 
 const assets = createClientAssets((params) => connection.request("assets.resolve", params));
+// Bounded cache of immutable resolved image descriptors (never storing grant tickets) so remounting
+// a Markdown image with a warm cached thumbnail renders synchronously on frame 1 without skeleton flash.
+const MAX_IMMUTABLE_IMAGE_RESOLUTIONS = 128;
+const immutableImageResolutions = new Map<
+  string,
+  { readonly threadId: string; readonly item: Extract<ResolvedAssetItem, { kind: "resolved" }> }
+>();
+function evictImmutableResolutionsForThread(threadId: string) {
+  for (const [key, entry] of immutableImageResolutions) {
+    if (entry.threadId === threadId) immutableImageResolutions.delete(key);
+  }
+}
 // Resolver results can carry endpoint-bound tickets, including across a same-port reconnect.
 type ContentEndpoint = ReturnType<typeof connection.contentEndpoint>;
 let resolverEndpoint: ContentEndpoint = null;
 function assetsFor(endpoint: NonNullable<ContentEndpoint>) {
   if (resolverEndpoint !== endpoint) {
     assets.clear();
+    immutableImageResolutions.clear();
     resolverEndpoint = endpoint;
   }
   return assets;
@@ -52,6 +67,7 @@ function assetsFor(endpoint: NonNullable<ContentEndpoint>) {
 let nextVersion = 0;
 const artifactAccess = signal({ baseline: 0, versions: new Map<string, number>() });
 function resetArtifactAccess() {
+  immutableImageResolutions.clear();
   artifactAccess.set({ baseline: ++nextVersion, versions: new Map() });
 }
 onOrchestrationEvent((event) => {
@@ -62,10 +78,12 @@ onOrchestrationEvent((event) => {
     if (message.kind !== "user_message" || message.session?.kind !== "incoming" || !message.resources.length) return;
     id = message.threadId;
   } else return;
+  evictImmutableResolutionsForThread(id);
   artifactAccess.update(({ baseline, versions }) => ({ baseline, versions: new Map(versions).set(id, ++nextVersion) }));
 });
 registerManagedCache({
   name: "markdown.assets",
+  onThreadDeleted: evictImmutableResolutionsForThread,
   onReset: resetArtifactAccess,
   onClear: () => {
     assets.clear();
@@ -193,7 +211,6 @@ export function MarkdownAsset(props: {
 }) {
   const host = (): InlineHost => (props.inBubble ? "message" : "reply");
   const inline = () => inlineMetrics(host(), props.block);
-  const result = signal<ResolvedAssetItem | null>(null);
   const binding = () => resolveAssetFileSource(props.context);
   const previewThread = () => binding().previewThreadId;
   const resolveThread = () => binding().resolveThreadId;
@@ -208,11 +225,73 @@ export function MarkdownAsset(props: {
     const { baseline, versions } = artifactAccess();
     return versions.get(id) ?? baseline;
   });
+  const resolveSync = (
+    context: MarkdownContext,
+    raw: string,
+    version: number | undefined,
+    key: string,
+    endpoint: ContentEndpoint,
+  ): Extract<ResolvedAssetItem, { kind: "resolved" }> | null => {
+    const { threadId, turnId, resources, assetTargets, streaming } = context;
+    if (!threadId || !endpoint) return null;
+    const loc = parseAssetLocator(raw, { streaming });
+    if (loc.kind === "incomplete_stream" || loc.kind === "external_url") return null;
+    const recorded = recordedAsset({
+      threadId,
+      turnId,
+      accessVersion: version,
+      resources,
+      workspacePath: context.workspacePath,
+      assetWorkspaceId: context.assetWorkspaceId,
+      recordedOnly: context.recordedOnly,
+      assetTargets,
+      raw,
+      streaming,
+    });
+    if (recorded) return { kind: "resolved", ref: recorded, mime: recorded.mime };
+    if (streaming || resolverEndpoint !== endpoint) return null;
+    const cached = immutableImageResolutions.get(key);
+    if (!cached) return null;
+    const descriptor = resolveThumbnailDescriptor({
+      attachment: cached.item.ref,
+      filePath: cached.item.filePath,
+      mime: cached.item.mime,
+      tier: "inline",
+    });
+    if (!descriptor || !hasCachedThumbnail(descriptor)) return null;
+    touchMapLru(immutableImageResolutions, key, cached, MAX_IMMUTABLE_IMAGE_RESOLUTIONS);
+    return cached.item;
+  };
   // A retained list may become visible again after its read ticket expires.
   // Keep only a successful immutable resolution for these exact inputs.
   let retained: { context: MarkdownContext; valid: () => boolean } | undefined;
   let previousEndpoint: ContentEndpoint = null;
   let previousKey = "";
+  let initialResult: ResolvedAssetItem | null = null;
+  if (untracked(visible)) {
+    const initEndpoint = untracked(connection.contentEndpoint);
+    const initContext = props.context;
+    const initRaw = props.raw;
+    const initVersion = untracked(accessVersion);
+    const initKey = JSON.stringify([
+      initContext.threadId,
+      initContext.turnId,
+      initContext.assetWorkspaceId,
+      initContext.recordedOnly,
+      initRaw,
+      initVersion,
+    ]);
+    const syncItem = resolveSync(initContext, initRaw, initVersion, initKey, initEndpoint);
+    if (syncItem) {
+      initialResult = syncItem;
+      previousEndpoint = initEndpoint;
+      previousKey = initKey;
+      if (!initContext.streaming && syncItem.mime.startsWith("image/") && resourceVersion(syncItem.ref)) {
+        retained = { context: initContext, valid: deviceCache.capture() };
+      }
+    }
+  }
+  const result = signal<ResolvedAssetItem | null>(initialResult);
   effect(() => {
     if (!visible()) return;
     const endpoint = connection.contentEndpoint();
@@ -246,6 +325,14 @@ export function MarkdownAsset(props: {
     }
     if (retained?.context === context && retained.valid()) return;
     retained = undefined;
+    const syncItem = resolveSync(context, raw, version, key, endpoint);
+    if (syncItem) {
+      if (!streaming && syncItem.mime.startsWith("image/") && resourceVersion(syncItem.ref)) {
+        retained = { context, valid: deviceCache.capture() };
+      }
+      result.set(syncItem);
+      return;
+    }
     let active = true;
     cleanup(() => {
       active = false;
@@ -274,6 +361,20 @@ export function MarkdownAsset(props: {
           resourceVersion(value.ref)
         ) {
           retained = { context, valid };
+          touchMapLru(
+            immutableImageResolutions,
+            key,
+            {
+              threadId,
+              item: {
+                kind: "resolved",
+                ref: value.ref,
+                ...(value.filePath ? { filePath: value.filePath } : {}),
+                mime: value.mime,
+              },
+            },
+            MAX_IMMUTABLE_IMAGE_RESOLUTIONS,
+          );
         }
         result.set(value);
       });
@@ -304,11 +405,12 @@ export function MarkdownAsset(props: {
     const list: PreviewImage[] = [];
     const seen = new Set<string>();
     let index = -1;
+    const targetKey = imageAssetKey(ref, resolved()?.filePath);
     for (const attachment of props.context.resources ?? []) {
-      const key = assetIdentityOf(attachment);
+      const key = imageAssetKey(attachment);
       if (!showsAsImage(attachment) || seen.has(key)) continue;
       seen.add(key);
-      if (key === assetIdentityOf(ref)) index = list.length;
+      if (key === targetKey) index = list.length;
       list.push({ attachment, threadId: previewThread(), tool: true });
     }
     if (index < 0) {
@@ -319,6 +421,7 @@ export function MarkdownAsset(props: {
         tool: true,
         live: live(),
         filePath: resolved()?.filePath,
+        mime: resolved()?.mime,
       });
     }
     return { list, index };
@@ -604,6 +707,8 @@ export function MarkdownAsset(props: {
               attachment={value().ref}
               live={live()}
               filePath={value().filePath}
+              mime={value().mime}
+              threadId={props.context.threadId}
               ticketUrl={grantUrl()}
               ticketExpiresAt={resolved()?.grant?.expiresAt}
               label={title()}

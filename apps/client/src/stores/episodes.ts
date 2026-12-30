@@ -137,6 +137,7 @@ interface RawEpisode {
   episodeId: string;
   waveId: string | null;
   partialStart: boolean;
+  partialEnd: boolean;
   /** Whether this paginated partial episode may adopt active delegations whose launch row sits on an unloaded page. */
   canAdoptUnloadedTasks: boolean;
   startedByWake: boolean;
@@ -354,7 +355,7 @@ function collectEpisodeTurns(ep: RawEpisode, state: ConversationState): Turn[] {
 }
 
 function computeEpisodeDurationMs(ep: RawEpisode, turns: readonly Turn[]): number | undefined {
-  if (ep.partialStart) return undefined;
+  if (ep.partialStart || ep.partialEnd) return undefined;
   if (turns.length === 0 || turns.some((t) => t.completedAt === null)) return undefined;
   let startAt = Number.POSITIVE_INFINITY;
   let endAt = Number.NEGATIVE_INFINITY;
@@ -392,6 +393,7 @@ interface WorkChunk {
 }
 
 interface DelegationWaveEntry {
+  sourceOrdinal: number | null;
   key: string;
   task: Task;
   followups: number;
@@ -440,7 +442,7 @@ function computeChunkDurationMs(
   trailingMaintenanceTurnIds?: ReadonlySet<string>,
 ): number | undefined {
   const chunk = pieces[chunkIdx];
-  if (!chunk || chunk.kind !== "work" || chunk.turnIds.size === 0) return undefined;
+  if (ep.partialEnd || !chunk || chunk.kind !== "work" || chunk.turnIds.size === 0) return undefined;
 
   const prevPiece = chunkIdx > 0 ? pieces[chunkIdx - 1] : undefined;
   const nextPiece = chunkIdx + 1 < pieces.length ? pieces[chunkIdx + 1] : undefined;
@@ -717,11 +719,14 @@ function isSilentDelegationNoise(
   return true;
 }
 
-function summarizeEpisode(steps: readonly EpisodeStep[]): string {
+function summarizeEpisode(steps: readonly EpisodeStep[], runs: ConversationState["historyWorkRuns"]): string {
   const tools: ToolCall[] = [];
   let hasAnyTool = false;
+  let omitted = 0;
   const collectTool = (step: Extract<EpisodeStep, { kind: "tool" }>) => {
     hasAnyTool = true;
+    const run = runs?.find((entry) => entry.firstId === step.item.id);
+    if (run) omitted += run.toolCount - 2;
     const row: ToolRow = {
       kind: "item",
       key: step.key,
@@ -739,7 +744,7 @@ function summarizeEpisode(steps: readonly EpisodeStep[]): string {
       for (const inner of step.items) collectTool(inner);
     }
   }
-  const summary = toolsSummary(tools);
+  const summary = toolsSummary(tools, omitted);
   if (summary !== "") return summary;
   if (hasAnyTool) return tr("tools.activity.tool");
   return tr("conversation.reasoningProcess");
@@ -768,7 +773,8 @@ function hasRowAbnormalEnd(row: ConversationRow): boolean {
 function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[]): void {
   const { state, tasks, pending, epIndex, lastOwner, lastTurnEpisode, semantics } = ctx;
   const epTurns = collectEpisodeTurns(ep, state);
-  const ownedTurns = epTurns.filter((t) => lastTurnEpisode.get(t.id) === epIndex);
+  // Checklists and live indicators belong to the actual end of a turn.
+  const ownedTurns = ep.partialEnd ? [] : epTurns.filter((t) => lastTurnEpisode.get(t.id) === epIndex);
   const endedChecklistTurns = ownedTurns.filter(
     (t) => !isTurnActive(t) && t.checklist !== null && t.checklist.steps.length > 0,
   );
@@ -865,7 +871,12 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           kind: "delegations",
           key: `delegations:${stableId}`,
           groupId: stableId,
-          delegations: activeEpisodeTasks.map((task) => ({ key: `active:${task.id}`, task, followups: 0 })),
+          delegations: activeEpisodeTasks.map((task) => ({
+            key: `active:${task.id}`,
+            task,
+            sourceOrdinal: null,
+            followups: 0,
+          })),
         });
         const segId = `after:${stableId}`;
         out.push({
@@ -914,7 +925,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     tail &&
     tail.kind === "item" &&
     tail.item.kind === "assistant_message" &&
-    (tailDisposition === "delivered" || (ep.endOverride !== null && tailDisposition === "preserved"))
+    (tailDisposition === "delivered" || ((ep.partialEnd || ep.endOverride !== null) && tailDisposition === "preserved"))
       ? tailIdx
       : -1;
 
@@ -1034,7 +1045,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       out.push(makeChecklistSnapshotRow(turn));
     };
 
-    const emitFlatFollowup = (task: Task, itemKey: string, pos: number) => {
+    const emitFlatFollowup = (task: Task, itemKey: string, pos: number, sourceOrdinal: number) => {
       const superseded = lastFlatPosForTask.get(task.id) !== pos || isTaskSuperseded(task);
       const prev = out.at(-1);
       if (prev?.kind === "delegations") {
@@ -1052,6 +1063,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
             key: `followup:${itemKey}`,
             task,
             ...(superseded ? { superseded: true } : {}),
+            sourceOrdinal,
             followups: 1,
           });
         }
@@ -1068,6 +1080,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
             key: groupId,
             task,
             ...(superseded ? { superseded: true } : {}),
+            sourceOrdinal,
             followups: 1,
           },
         ],
@@ -1115,7 +1128,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         const task = resolveFollowupTask(row);
         if (task) {
           const pos = flatPos++;
-          emitFlatFollowup(task, row.key, pos);
+          emitFlatFollowup(task, row.key, pos, row.item.ordinal);
           const tid = rowTurnId(row);
           if (tid && !hasTurnEndRow.has(tid) && lastNonEndIndexByTurn.get(tid) === i) emitSnapshot(tid);
           continue;
@@ -1135,7 +1148,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
             if (task) {
               flushSlice();
               const pos = flatPos++;
-              emitFlatFollowup(task, inner.key, pos);
+              emitFlatFollowup(task, inner.key, pos, inner.item.ordinal);
             } else {
               pendingSlice.push(inner);
             }
@@ -1242,6 +1255,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     task: Task,
     sourceKind: DelegationWaveEntry["sourceKind"],
     itemKey: string,
+    sourceOrdinal: number | null,
     launchTurnId: string | null,
     boundaryAt: number | null,
   ) => {
@@ -1258,11 +1272,13 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         else if (sourceKind === "task" && existing.sourceKind === "active") {
           existing.key = `task:${task.id}`;
           existing.sourceKind = "task";
+          existing.sourceOrdinal = sourceOrdinal;
         }
       } else {
         wave.entries.push({
           key: makeDelegationEntryKey(task.id, sourceKind, itemKey),
           task,
+          sourceOrdinal,
           followups: sourceKind === "followup" ? 1 : 0,
           sourceKind,
         });
@@ -1276,6 +1292,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           {
             key,
             task,
+            sourceOrdinal,
             followups: sourceKind === "followup" ? 1 : 0,
             sourceKind,
           },
@@ -1310,7 +1327,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     }
     for (const task of activeEpisodeTasks) {
       if (seenInWorkRows.has(task.id)) continue;
-      recordWaveEntry(task, "active", task.id, null, null);
+      recordWaveEntry(task, "active", task.id, null, null, null);
     }
   }
 
@@ -1328,7 +1345,14 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       const resolved = fids.map((id) => ctx.tasksById.get(id)).filter((task): task is Task => task !== undefined);
       if (resolved.length > 0) {
         for (const task of resolved) {
-          recordWaveEntry(task, "followup", toolRow.key, toolRow.item.turnId, toolRow.item.createdAt);
+          recordWaveEntry(
+            task,
+            "followup",
+            toolRow.key,
+            toolRow.item.ordinal,
+            toolRow.item.turnId,
+            toolRow.item.createdAt,
+          );
         }
         return;
       }
@@ -1499,7 +1523,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         continue;
       }
       case "task": {
-        recordWaveEntry(row.task, "task", row.key, currentTurnId, row.task.createdAt);
+        recordWaveEntry(row.task, "task", row.key, row.task.ordinal, currentTurnId, row.task.createdAt);
         continue;
       }
       case "request": {
@@ -1644,7 +1668,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           durationMs !== undefined
             ? formatWorkedLabel(durationMs)
             : mergedSteps.length > 0
-              ? summarizeEpisode(mergedSteps)
+              ? summarizeEpisode(mergedSteps, state.historyWorkRuns)
               : "";
         out.push({
           kind: "episode",
@@ -1682,7 +1706,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         durationMs !== undefined
           ? formatWorkedLabel(durationMs)
           : mergedSteps.length > 0
-            ? summarizeEpisode(mergedSteps)
+            ? summarizeEpisode(mergedSteps, state.historyWorkRuns)
             : "";
       const annotation = settledChecklists.length > 0 ? episodeChecklistAnnotation(settledChecklists) : null;
       const summary = baseSummary || (annotation?.suffix ?? "");
@@ -1718,7 +1742,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       hasStreamingCommentary: single.hasStreamingCommentary,
       hasPendingRequest: hasPending,
       pendingApprovalTools,
-      fallbackSummary: () => summarizeEpisode(single.steps),
+      fallbackSummary: () => summarizeEpisode(single.steps, state.historyWorkRuns),
       labelOptions: ctx.labelOptions,
     });
     const mergedSteps = mergeGenericCommandSteps(single.steps);
@@ -1834,6 +1858,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         key: entry.key,
         task: entry.task,
         ...(superseded ? { superseded: true } : {}),
+        sourceOrdinal: entry.sourceOrdinal,
         followups: entry.followups,
       };
     });
@@ -1951,7 +1976,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           durationMs !== undefined
             ? formatWorkedLabel(durationMs)
             : mergedSteps.length > 0
-              ? summarizeEpisode(mergedSteps)
+              ? summarizeEpisode(mergedSteps, state.historyWorkRuns)
               : "";
         const annotation = chunkChecklists.length > 0 ? episodeChecklistAnnotation(chunkChecklists) : null;
         const summary = baseSummary || (annotation?.suffix ?? "");
@@ -2038,7 +2063,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       hasStreamingCommentary: piece.hasStreamingCommentary,
       hasPendingRequest: chunkHasPending,
       pendingApprovalTools: chunkApprovals,
-      fallbackSummary: () => summarizeEpisode(piece.steps),
+      fallbackSummary: () => summarizeEpisode(piece.steps, state.historyWorkRuns),
       labelOptions: ctx.labelOptions,
     });
     earlierActivity.set(idx, liveActivity);
@@ -2085,7 +2110,10 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           pieces[i - 1]?.kind === "work" || pieces[i + 1]?.kind === "work"
             ? undefined
             : computeChunkDurationMs(ep, pieces, i, state, trailingMaintenanceTurnIds);
-        const summary = durationMs !== undefined ? formatWorkedLabel(durationMs) : summarizeEpisode(mergedSteps);
+        const summary =
+          durationMs !== undefined
+            ? formatWorkedLabel(durationMs)
+            : summarizeEpisode(mergedSteps, state.historyWorkRuns);
         out.push({
           kind: "episode",
           key: `episode:${segId}`,
@@ -2118,7 +2146,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           hasStreamingCommentary: piece.hasStreamingCommentary,
           hasPendingRequest: hasPending,
           pendingApprovalTools: trailingApprovals,
-          fallbackSummary: () => summarizeEpisode(piece.steps),
+          fallbackSummary: () => summarizeEpisode(piece.steps, state.historyWorkRuns),
           labelOptions: ctx.labelOptions,
         });
         const mergedSteps = mergeGenericCommandSteps(piece.steps);
@@ -2166,6 +2194,7 @@ function startEpisode(
     episodeId,
     waveId,
     partialStart,
+    partialEnd: false,
     canAdoptUnloadedTasks: opts.canAdoptUnloadedTasks ?? partialStart,
     startedByWake: opts.startedByWake === true,
     wakeTaskId: opts.wakeTaskId ?? null,
@@ -2230,8 +2259,9 @@ export function foldEpisodesWithMeta(
   /** Whether a clear request boundary (user/agent/guest/divider/report) has appeared in the loaded page so far. */
   let seenRequestStart = false;
 
-  const commitEp = () => {
+  const commitEp = (partialEnd = false) => {
     if (!ep) return;
+    ep.partialEnd = partialEnd;
     segments.push({ kind: "episode", ep });
     ep = null;
   };
@@ -2350,7 +2380,7 @@ export function foldEpisodesWithMeta(
     }
     ep.body.push(row);
   }
-  commitEp();
+  commitEp(state.hasNewer === true);
 
   // Pass 2: index each task's latest owning episode, touch count across episodes, latest episode per turnId,
   // and unique partial-episode ownership for active tasks on unloaded older pages (`M3`).

@@ -10,9 +10,7 @@ import {
 } from "./conversation.ts";
 import {
   estimateConversationBytes,
-  planHistoryTrim,
   pruneConversationsWithBudget,
-  TrimBaselineTracker,
   trimConversationToTail,
   type ConversationProtectionTier,
 } from "./conversationBudget.ts";
@@ -374,30 +372,6 @@ describe("M1 & S2 regression coverage", () => {
     assert.ok(estimateConversationBytes(trimmed) <= 200_000);
   });
 
-  test("R2-M3: TrimBaselineTracker preserves original baseline across pause, re-search, and locate", () => {
-    const tracker = new TrimBaselineTracker();
-    // Initial ⌘F opens at baseline 501, loads 201..600, then closes while loadOlder is still in flight.
-    tracker.record("t-1", 501);
-    assert.deepEqual(tracker.request("t-1", undefined, true), { mode: "defer", minOrdinal: 501 });
-
-    // Path 1: locate() immediately pauses the armed deferred trim without deleting baseline 501.
-    tracker.pause("t-1");
-    assert.equal(tracker.takeArmed("t-1"), null);
-    assert.equal(tracker.baselineOf("t-1"), 501);
-
-    // Path 2: re-opening ⌘F at lower oldestOrdinal 201 preserves stronger baseline 501.
-    tracker.record("t-1", 201);
-    assert.equal(tracker.baselineOf("t-1"), 501);
-    assert.deepEqual(tracker.request("t-1", undefined, false), { mode: "now", minOrdinal: 501 });
-    assert.equal(tracker.baselineOf("t-1"), null);
-
-    // Armed trim settles normally when not paused.
-    tracker.record("t-1", 501);
-    assert.deepEqual(tracker.request("t-1", undefined, true), { mode: "defer", minOrdinal: 501 });
-    assert.equal(tracker.takeArmed("t-1"), 501);
-    assert.equal(tracker.baselineOf("t-1"), null);
-  });
-
   test("M13: estimateConversationBytes accounts for structured assistant_message.blocks payloads", () => {
     const baseState = makeConversation("t-1", 2, 100);
     const baseBytes = estimateConversationBytes(baseState);
@@ -505,17 +479,92 @@ test("idle history trim preserves the visible floor, with headroom before the ne
   assert.ok(historyIsDeep(makeConversation("big", 10, 1024 * 1024)));
 });
 
-test("a search baseline is consumed only once all visible readers can release history", () => {
-  const tracker = new TrimBaselineTracker();
-  tracker.record("a", 501);
-  assert.equal(planHistoryTrim(tracker, "a", {}, false, [null]), null);
-  assert.equal(planHistoryTrim(tracker, "a", {}, true, [556]), null);
-  assert.equal(planHistoryTrim(tracker, "a", {}, false, [556, null]), null);
-  assert.equal(tracker.baselineOf("a"), 501);
-  assert.deepEqual(planHistoryTrim(tracker, "a", {}, false, [556, 481]), { minOrdinal: 481 });
-  assert.equal(tracker.baselineOf("a"), null);
-  tracker.record("a", 1);
-  const plan = planHistoryTrim(tracker, "a", HISTORY_TAIL, false, [580, 550]);
-  assert.ok(plan);
-  assert.equal(trimConversationToTail(makeConversation("a", 640, 10), plan).items.size, 200);
+describe("long running turn capping and proactive background tail limits", () => {
+  test("allowTrimRunningTurn trims persisted items of a long running turn while keeping pending requests and running Turn metadata", () => {
+    const runningTurn = makeTurn("long-run", 1, "running");
+    const items = new Map<string, Item>();
+    for (let i = 1; i <= 50; i++) {
+      const it = makeItem("t-1", "long-run", i, "x".repeat(500));
+      items.set(it.id, it);
+    }
+    const pendingReq = makePendingRequest("t-1", "long-run", 42);
+    const state: ConversationState = {
+      threadId: "t-1",
+      sequence: 100,
+      turns: new Map([["long-run", runningTurn]]),
+      items,
+      requests: new Map([[pendingReq.id, pendingReq]]),
+      hasMore: false,
+      oldestOrdinal: 1,
+    };
+
+    // With allowTrimRunningTurn, trims older persisted items while preserving pendingReq at 42 and running Turn metadata.
+    const trimmed = trimConversationToTail(state, {
+      maxEntries: 5,
+      maxBytes: 100_000,
+      allowTrimRunningTurn: true,
+    });
+    assert.equal(trimmed.hasMore, true);
+    assert.equal(trimmed.oldestOrdinal, 42);
+    assert.equal(trimmed.requests.has(pendingReq.id), true);
+    assert.equal(trimmed.turns.get("long-run"), runningTurn);
+    assert.equal(trimmed.items.size, 9); // ordinals 42..50 contiguous
+
+    // Without any pending request, trims all the way down to maxEntries while still preserving running Turn metadata.
+    const noPending: ConversationState = { ...state, requests: new Map() };
+    const trimmedNoPending = trimConversationToTail(noPending, {
+      maxEntries: 5,
+      maxBytes: 100_000,
+      allowTrimRunningTurn: true,
+    });
+    assert.equal(trimmedNoPending.hasMore, true);
+    assert.equal(trimmedNoPending.oldestOrdinal, 46);
+    assert.equal(trimmedNoPending.items.size, 5);
+    assert.equal(trimmedNoPending.turns.get("long-run"), runningTurn);
+  });
+
+  test("pruneConversationsWithBudget proactively caps an oversized background running turn even below global byte cap", () => {
+    const order = new ProtectedLruOrder();
+    const runningTurn = makeTurn("bg-run", 1, "running");
+    const items = new Map<string, Item>();
+    for (let i = 1; i <= 30; i++) {
+      const it = makeItem("bg-1", "bg-run", i, "x".repeat(200));
+      items.set(it.id, it);
+    }
+    const bgState: ConversationState = {
+      threadId: "bg-1",
+      sequence: 50,
+      turns: new Map([["bg-run", runningTurn]]),
+      items,
+      requests: new Map(),
+      hasMore: false,
+      oldestOrdinal: 1,
+    };
+    const activeState = makeConversation("active-1", 30, 200);
+    type Load = { status: "ready"; state: ConversationState; olderError: unknown | null };
+    const map = new Map<string, Load>([
+      ["bg-1", { status: "ready", state: bgState, olderError: null }],
+      ["active-1", { status: "ready", state: activeState, olderError: null }],
+    ]);
+    order.touch("bg-1");
+    order.touch("active-1");
+
+    const result = pruneConversationsWithBudget(map, order, {
+      classify: (id) => (id === "active-1" ? "active" : "background"),
+      replaceState: (load, nextState) => ({ ...load, state: nextState }),
+      maxUnprotected: 12,
+      maxTotalBytes: 16 * 1024 * 1024, // huge global budget
+      tailMaxEntries: 10,
+      tailMaxBytes: 100_000,
+      allowTrimRunningTurn: true,
+      perEntryTailTriggerEntries: 20,
+      perEntryTailTriggerBytes: 500_000,
+    });
+
+    assert.deepEqual(result.trimmed, ["bg-1"]);
+    assert.equal(result.next.get("bg-1")!.state.items.size, 10);
+    assert.equal(result.next.get("bg-1")!.state.turns.get("bg-run"), runningTurn);
+    // Active conversation is untouched.
+    assert.equal(result.next.get("active-1")!.state, activeState);
+  });
 });

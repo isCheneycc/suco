@@ -56,6 +56,13 @@ import {
   type EpisodeStep,
   orderEpisodeDelegations,
 } from "../../stores/conversation.ts";
+import {
+  buildEpisodeWorkRows,
+  type EpisodeWorkOuterEntry,
+  hasHistoryWorkChunks,
+} from "../../stores/historyWorkRows.ts";
+import type { ToolOutputTarget } from "../../stores/historyWorkDetails.ts";
+import type { HistoryWorkRun } from "../../stores/historyWorkRuns.ts";
 import { prefetchConversation } from "../../stores/conversations.ts";
 import { childWasMade, taskElapsedMs, taskErrorProvider } from "../../stores/delegations.ts";
 import { formatTurnError } from "../../stores/errors.ts";
@@ -102,6 +109,9 @@ import { EPISODE_STEP, Reasoning, ToolCallRow, WakeNotice } from "./Message.tsx"
 import { createThreadUiActionPort } from "./uiActionPort.ts";
 import { RequestCard } from "./RequestCard.tsx";
 import { ChecklistSnapshotCard } from "./dock/ChecklistSnapshotCard.tsx";
+import { useHistoryDetails } from "./historyDetails.ts";
+import { HistoryWorkList, trackRevealEl } from "./HistoryWorkList.tsx";
+import { needsDeferredOutput, ToolOutputBody, toToolOutputTarget, useDeferredOutputs } from "./ToolOutput.tsx";
 import { t, tp } from "../../platform/i18n.ts";
 
 const LIVE_COUNT_ROLL_DISTANCE = 10;
@@ -199,6 +209,7 @@ export function EpisodeRow(props: {
   innerKeys: readonly string[];
   checklists?: readonly TurnChecklist[];
   checklistFailed?: number;
+  historyWorkRuns?: readonly HistoryWorkRun[];
   revealTarget?: EpisodeRevealTarget | null;
   searchQuery?: string | null;
   /** Notifies the enclosing MessageList when a live preview finishes collapsing into settled state. */
@@ -213,6 +224,13 @@ export function EpisodeRow(props: {
       checklists: props.checklists,
     });
   const open = () => canExpand() && isEpisodeExpanded(props.episodeId, props.innerKeys);
+  const workRows = computed(() => {
+    if (!open()) return null;
+    const runs = props.historyWorkRuns;
+    if (!runs || runs.length === 0) return null;
+    const built = buildEpisodeWorkRows(checklists(), props.steps, runs);
+    return hasHistoryWorkChunks(built) ? built : null;
+  });
   const liveActivity = () => (props.live ? props.liveActivity : undefined);
   const headline = () => liveActivity()?.headline ?? props.summary;
   const checklistFailedLabel = () =>
@@ -542,20 +560,56 @@ export function EpisodeRow(props: {
       </Each>
       <If when={open()}>
         <View class="pl-6">
-          {/* Key-isolate the native `<Scroll>` by `episodeId` so virtual `<List>` cell recycling never leaks scroll offset
-          across episodes, while preserving continuity as the same episode streams and settles. */}
-          <Each of={[props.episodeId]} key={(id) => id}>
-            {() => (
-              <EpisodeBodyScroll
-                threadId={props.threadId}
-                live={props.live}
-                checklists={checklists()}
-                steps={props.steps}
-                revealTarget={props.revealTarget ?? null}
-                searchQuery={props.searchQuery}
-                renderSwitch={props.renderSwitch}
-              />
-            )}
+          {/* Key-isolate the native scroll container by `(threadId, episodeId)` so virtual `<List>` cell recycling never
+          leaks scroll offset across episodes, while preserving continuity as the same episode streams and settles. */}
+          <Each of={[`${props.threadId}:${props.episodeId}`]} key={(id) => id}>
+            {() => {
+              const capturedEpisodeId = untracked(() => props.episodeId);
+              let latestInnerKeys = untracked(() => props.innerKeys);
+              effect(() => {
+                if (props.episodeId === capturedEpisodeId) latestInnerKeys = props.innerKeys;
+              });
+              const isFoldOpen = () => isEpisodeExpanded(capturedEpisodeId, latestInnerKeys);
+              return (
+                <If
+                  when={workRows()}
+                  else={
+                    <EpisodeBodyScroll
+                      threadId={props.threadId}
+                      live={props.live}
+                      checklists={checklists()}
+                      steps={props.steps}
+                      revealTarget={props.revealTarget ?? null}
+                      searchQuery={props.searchQuery}
+                      renderSwitch={props.renderSwitch}
+                    />
+                  }
+                >
+                  {(rows) => (
+                    <HistoryWorkList
+                      threadId={props.threadId}
+                      foldKey={`episode:${props.threadId}:${props.episodeId}`}
+                      rows={rows()}
+                      compact
+                      live={props.live}
+                      revealTarget={props.revealTarget ?? null}
+                      isFoldOpen={isFoldOpen}
+                      renderOuter={(entry, helpers) => (
+                        <EpisodeWorkOuterRow
+                          threadId={props.threadId}
+                          entry={entry()}
+                          searchQuery={props.searchQuery}
+                          revealTarget={props.revealTarget ?? null}
+                          registerRevealEl={helpers.registerRevealEl}
+                          unregisterRevealEl={helpers.unregisterRevealEl}
+                          renderSwitch={props.renderSwitch}
+                        />
+                      )}
+                    />
+                  )}
+                </If>
+              );
+            }}
           </Each>
         </View>
       </If>
@@ -639,21 +693,37 @@ function CommandGroupRow(props: {
   registerRevealEl?: (key: string, node: ViewRef) => void;
   unregisterRevealEl?: (key: string, node: ViewRef) => void;
 }) {
+  const { store } = useHistoryDetails();
   const open = () => isToggled(props.groupKey);
   const label = () => commandGroupLabel(props.items.length);
-  const groupKey = untracked(() => props.groupKey);
-  let headerEl: ViewRef | undefined;
-  cleanup(() => {
-    if (headerEl !== undefined) props.unregisterRevealEl?.(groupKey, headerEl);
+  useDeferredOutputs({
+    open,
+    targets: () => {
+      const targets: ToolOutputTarget[] = [];
+      for (const entry of props.items) {
+        if (needsDeferredOutput(entry.item, entry.liveOutput)) {
+          targets.push(toToolOutputTarget(entry.item));
+        }
+      }
+      return targets;
+    },
+    stillOpen: () => {
+      const key = props.groupKey;
+      return () => isToggled(key);
+    },
   });
+  const retryGroupItem = (fallbackId: string) => {
+    const failedIds: string[] = [];
+    for (const entry of untracked(() => props.items)) {
+      if (!needsDeferredOutput(entry.item, entry.liveOutput)) continue;
+      const state = store.getOutputState(entry.item.id);
+      if (state.status === "error" && !state.forbidden) failedIds.push(entry.item.id);
+    }
+    store.retryOutputs(failedIds.length > 0 ? failedIds : [fallbackId]);
+  };
   return (
     <View class="gap-1">
-      <View
-        ref={(node) => {
-          headerEl = node;
-          props.registerRevealEl?.(groupKey, node);
-        }}
-      >
+      <View ref={trackRevealEl(() => props.groupKey, props.registerRevealEl, props.unregisterRevealEl)}>
         <BaseButton
           accessibilityLabel={t("message.toolCallA11y", { summary: label() })}
           expanded={open()}
@@ -675,24 +745,15 @@ function CommandGroupRow(props: {
         <View class={`${EPISODE_STEP.detail} gap-2 ${RADIUS.lg} bg-muted px-2.5 py-2`} selectable>
           <Each of={props.items} key={(entry) => entry.key}>
             {(entry, index) => {
-              const entryKey = untracked(() => entry().key);
-              let entryEl: ViewRef | undefined;
-              cleanup(() => {
-                if (entryEl !== undefined) props.unregisterRevealEl?.(entryKey, entryEl);
-              });
               const rawCommand = () => {
                 const tool = entry().item.tool;
                 if (tool.kind !== "command") return null;
                 const cmd = displayCommand(tool);
                 return cmd !== "" ? cmd : null;
               };
-              const output = () => entry().liveOutput ?? entry().item.output;
               return (
                 <View
-                  ref={(node) => {
-                    entryEl = node;
-                    props.registerRevealEl?.(entryKey, node);
-                  }}
+                  ref={trackRevealEl(() => entry().key, props.registerRevealEl, props.unregisterRevealEl)}
                   class={`gap-1 ${index() > 0 ? "border-t border-border pt-2" : ""}`}
                 >
                   <If when={rawCommand()}>
@@ -703,9 +764,7 @@ function CommandGroupRow(props: {
                       </Text>
                     )}
                   </If>
-                  <If when={output()}>
-                    {(text) => <Text class="font-mono text-xs leading-[18px] text-muted-foreground">{text()}</Text>}
-                  </If>
+                  <ToolOutputBody item={entry().item} liveOutput={entry().liveOutput} onRetry={retryGroupItem} />
                 </View>
               );
             }}
@@ -865,6 +924,56 @@ function EpisodeBodyScroll(props: {
   );
 }
 
+function EpisodeWorkOuterRow(props: {
+  threadId: string;
+  entry: EpisodeWorkOuterEntry;
+  searchQuery?: string | null;
+  revealTarget: EpisodeRevealTarget | null;
+  registerRevealEl: (key: string, node: ViewRef) => void;
+  unregisterRevealEl: (key: string, node: ViewRef) => void;
+  renderSwitch: (turn: Turn, from: ModelSelection | null, otherConversation: boolean) => JSX.Element;
+}) {
+  const checklistsEntry = () => (props.entry.kind === "checklists" ? props.entry : null);
+  const stepEntry = () => (props.entry.kind === "step" ? props.entry : null);
+  return (
+    <If
+      when={checklistsEntry()}
+      else={
+        <If when={stepEntry()}>
+          {(entry) => (
+            <View
+              ref={trackRevealEl(
+                () => (entry().step.kind === "command_group" ? null : entry().key),
+                props.registerRevealEl,
+                props.unregisterRevealEl,
+              )}
+            >
+              <EpisodeStepView
+                threadId={props.threadId}
+                step={entry().step}
+                searchQuery={props.searchQuery}
+                searchActive={props.revealTarget?.key === entry().key}
+                registerRevealEl={props.registerRevealEl}
+                unregisterRevealEl={props.unregisterRevealEl}
+                renderSwitch={props.renderSwitch}
+              />
+            </View>
+          )}
+        </If>
+      }
+    >
+      {(entry) => (
+        <View
+          ref={trackRevealEl(() => EPISODE_CHECKLIST_REVEAL_KEY, props.registerRevealEl, props.unregisterRevealEl)}
+          class="gap-1.5"
+        >
+          <Each of={entry().checklists}>{(c) => <ChecklistSnapshotCard checklist={c()} active={false} />}</Each>
+        </View>
+      )}
+    </If>
+  );
+}
+
 function EpisodeStepView(props: {
   threadId: string;
   step: EpisodeStep;
@@ -939,7 +1048,13 @@ function EpisodeStepView(props: {
           />
         )}
       </If>
-      <If when={asStep("request")}>{(s) => <RequestCard record={s().request} />}</If>
+      <If when={asStep("request")}>
+        {(s) => (
+          <Each of={[s().key]} key={(key) => key}>
+            {() => <RequestCard record={s().request} />}
+          </Each>
+        )}
+      </If>
       <If when={asStep("wake")}>
         {(s) => (
           <WakeNotice

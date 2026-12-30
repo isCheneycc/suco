@@ -36,7 +36,10 @@ import {
   textBlockMetrics,
   themedTextStyle,
   type TextRole,
+  type UiIconSize,
   type UiSize,
+  uiIconSize as computeUiIconSize,
+  uiLabelTextClass,
   uiListMarkerClass,
   uiTextClass,
   uiTextMetrics as computeUiTextMetrics,
@@ -99,6 +102,16 @@ export function bulletFont(): string {
 
 export function uiText(size: UiSize, weight = 400, leading?: number): string {
   return uiTextClass(uiStyle(), size, weight, leading);
+}
+
+/** Single-line `sm`-scale UI label paired with icons, using unitless `1.4` leading for optical vertical centering. */
+export function uiLabelText(weight = 400): string {
+  return uiLabelTextClass(uiStyle(), weight);
+}
+
+/** Discrete icon size for UI icons paired with `uiText`, tracking UI font size shifts. */
+export function uiIconSize(base: UiIconSize = 16): UiIconSize {
+  return computeUiIconSize(uiStyle(), base);
 }
 
 export function uiTextMetrics(size: number, weight: number, leading: number) {

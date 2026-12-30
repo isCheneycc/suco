@@ -7,6 +7,8 @@ import {
   type DocInline,
   FILE_REF_NODE,
   INLINE_BLOCK_ATTR,
+  INLINE_GAP_LEFT_ATTR,
+  INLINE_GAP_RIGHT_ATTR,
   WEB_ICON_NODE,
   formatFileTargetPath,
   INLINE_REF_BUBBLE_MAX_WIDTH,
@@ -18,6 +20,7 @@ import {
   localPort,
   type MarkdownDocument,
   markdownSummary,
+  stampModelInlineGaps,
   transformDocument,
   truncateInlineFileLabel,
 } from "./fileLinks.ts";
@@ -671,4 +674,219 @@ test("transformDocument stamps __sucoBlock on external image web-icons inside us
   assert.equal((thLink.content[0] as Extract<DocInline, { type: "custom" }>).attributes?.[INLINE_BLOCK_ATTR], "th");
   const tdLink = table.rows![0]![0]!.content[0] as Extract<DocInline, { type: "link" }>;
   assert.equal((tdLink.content[0] as Extract<DocInline, { type: "custom" }>).attributes?.[INLINE_BLOCK_ATTR], "table");
+});
+
+const modelNode = (label = "Gemini Neon", id = "gemini-neon"): Extract<DocInline, { type: "custom" }> => ({
+  type: "custom",
+  name: "model",
+  text: `@${label}{suco-model:antigravity/${id}}`,
+  attributes: { "1": label, "2": "antigravity", "3": id },
+});
+
+const gapAttrs = (node: DocInline | undefined) => {
+  assert.equal(node?.type, "custom");
+  return {
+    left: node.attributes?.[INLINE_GAP_LEFT_ATTR],
+    right: node.attributes?.[INLINE_GAP_RIGHT_ATTR],
+  };
+};
+
+describe("stampModelInlineGaps & transformDocument model spacing", () => {
+  test("fast-paths inline streams without model nodes by returning the same array reference", () => {
+    const inlines: DocInline[] = [
+      { type: "text", text: "普通段落" },
+      { type: "strong", content: [{ type: "text", text: "加粗" }] },
+    ];
+    assert.equal(stampModelInlineGaps(inlines), inlines);
+  });
+
+  test("stamps left/right gaps only where adjacent text lacks natural spacing or punctuation separation", () => {
+    // 标题基线对比测试[model] 去讨论 → left only
+    const leftOnly = stampModelInlineGaps([
+      { type: "text", text: "标题基线对比测试" },
+      modelNode(),
+      { type: "text", text: " 去讨论" },
+    ]);
+    assert.deepEqual(gapAttrs(leftOnly[1]), { left: "1", right: undefined });
+
+    // 测试[model]继续 → both sides
+    const both = stampModelInlineGaps([{ type: "text", text: "测试" }, modelNode(), { type: "text", text: "继续" }]);
+    assert.deepEqual(gapAttrs(both[1]), { left: "1", right: "1" });
+
+    // 你和 [model] 去讨论 → neither side
+    const spaced = stampModelInlineGaps([
+      { type: "text", text: "你和 " },
+      modelNode(),
+      { type: "text", text: " 去讨论" },
+    ]);
+    assert.deepEqual(gapAttrs(spaced[1]), { left: undefined, right: undefined });
+
+    // （[model]）, ([model]), 测试：[model]、继续, [model]。 → no redundant gaps
+    for (const [before, after] of [
+      ["（", "）"],
+      ["(", ")"],
+      ["测试：", "、继续"],
+      [null, "。"],
+    ] as const) {
+      const stream: DocInline[] = [
+        ...(before !== null ? [{ type: "text" as const, text: before }] : []),
+        modelNode(),
+        { type: "text", text: after },
+      ];
+      const out = stampModelInlineGaps(stream);
+      const model = out[before !== null ? 1 : 0];
+      assert.deepEqual(gapAttrs(model), { left: undefined, right: undefined }, `${before ?? ""}[model]${after}`);
+    }
+  });
+
+  test("stamps exactly one gap between consecutive model chips without doubling", () => {
+    const out = stampModelInlineGaps([modelNode("Neon", "neon"), modelNode("Astra", "astra")]);
+    assert.deepEqual(gapAttrs(out[0]), { left: undefined, right: "1" });
+    assert.deepEqual(gapAttrs(out[1]), { left: undefined, right: undefined });
+
+    // Shared object references in the same inline stream stay independent per occurrence.
+    const shared = modelNode();
+    const pair = stampModelInlineGaps([{ type: "text", text: "找" }, shared, shared, { type: "text", text: "聊聊" }]);
+    assert.deepEqual(gapAttrs(pair[1]), { left: "1", right: "1" });
+    assert.deepEqual(gapAttrs(pair[2]), { left: undefined, right: "1" });
+  });
+
+  test("scans adjacent visible tokens across transparent wrappers, empty text, web icons, chips, and hard breaks", () => {
+    // **测试**[model]
+    const afterStrong = stampModelInlineGaps([
+      { type: "strong", content: [{ type: "text", text: "测试" }] },
+      { type: "text", text: "" },
+      modelNode(),
+    ]);
+    assert.deepEqual(gapAttrs(afterStrong[2]), { left: "1", right: undefined });
+
+    // *[model]*继续
+    const insideEm = stampModelInlineGaps([
+      { type: "emphasis", content: [modelNode()] },
+      { type: "text", text: "继续" },
+    ]);
+    const em = insideEm[0];
+    assert.equal(em?.type, "emphasis");
+    assert.deepEqual(gapAttrs(em.content[0]), { left: undefined, right: "1" });
+
+    // Block start, block end, and around hard breaks (`break`) → no gaps
+    const solo = stampModelInlineGaps([modelNode()]);
+    assert.deepEqual(gapAttrs(solo[0]), { left: undefined, right: undefined });
+    const withBreaks = stampModelInlineGaps([
+      { type: "text", text: "第一行" },
+      { type: "break" },
+      modelNode(),
+      { type: "break" },
+      { type: "text", text: "第三行" },
+    ]);
+    assert.deepEqual(gapAttrs(withBreaks[2]), { left: undefined, right: undefined });
+
+    // Adjacent chips and astral Unicode characters get gaps, while WEB_ICON_NODE is ignored.
+    const withChips = stampModelInlineGaps([
+      { type: "custom", name: FILE_REF_NODE, text: "a.ts", attributes: { path: "a.ts" } },
+      modelNode(),
+      {
+        type: "link",
+        url: "https://example.com",
+        content: [
+          { type: "custom", name: WEB_ICON_NODE, text: "" },
+          { type: "text", text: "。说明" },
+        ],
+      },
+    ]);
+    assert.deepEqual(gapAttrs(withChips[1]), { left: "1", right: undefined });
+
+    const withEmoji = stampModelInlineGaps([{ type: "text", text: "🚀" }, modelNode(), { type: "text", text: "✨" }]);
+    assert.deepEqual(gapAttrs(withEmoji[1]), { left: "1", right: "1" });
+  });
+
+  test("treats command nodes with leading whitespace/punctuation as text and checks inline code boundaries", () => {
+    for (const [prefix, token] of [
+      [" ", "/review"],
+      ["，", "/review"],
+      ["（", "/review"],
+    ] as const) {
+      const raw = `${prefix}${token}`;
+      const withCommand = stampModelInlineGaps([
+        modelNode(),
+        { type: "custom", name: "command", text: raw, attributes: { "1": prefix, "2": token } },
+      ]);
+      const withPlainText = stampModelInlineGaps([modelNode(), { type: "text", text: raw }]);
+      assert.deepEqual(gapAttrs(withCommand[0]), { left: undefined, right: undefined }, raw);
+      assert.deepEqual(gapAttrs(withCommand[0]), gapAttrs(withPlainText[0]), `matches plain text for ${raw}`);
+    }
+
+    // Command immediately preceding a model chip still needs left breathing room.
+    const afterCommand = stampModelInlineGaps([
+      { type: "custom", name: "command", text: "/review", attributes: { "1": "", "2": "/review" } },
+      modelNode(),
+    ]);
+    assert.deepEqual(gapAttrs(afterCommand[1]), { left: "1", right: undefined });
+
+    // Inline code boundaries follow the same first/last character rules as plain text.
+    const tightCode = stampModelInlineGaps([{ type: "code", code: "foo" }, modelNode(), { type: "code", code: "bar" }]);
+    assert.deepEqual(gapAttrs(tightCode[1]), { left: "1", right: "1" });
+
+    const spacedCode = stampModelInlineGaps([
+      { type: "code", code: "foo " },
+      modelNode(),
+      { type: "code", code: " bar" },
+    ]);
+    assert.deepEqual(gapAttrs(spacedCode[1]), { left: undefined, right: undefined });
+
+    const bracketCode = stampModelInlineGaps([{ type: "code", code: "(" }, modelNode(), { type: "code", code: ")" }]);
+    assert.deepEqual(gapAttrs(bracketCode[1]), { left: undefined, right: undefined });
+  });
+
+  test("transformDocument preserves __sucoBlock alongside model gap attributes across headings, tables, details, and custom blocks", () => {
+    const doc: MarkdownDocument = {
+      blocks: [
+        {
+          type: "heading",
+          level: 4,
+          content: [{ type: "text", text: "标题基线对比测试" }, modelNode(), { type: "text", text: " 去讨论" }],
+        },
+        {
+          type: "table",
+          head: [{ content: [{ type: "text", text: "表头" }, modelNode()] }],
+          rows: [[{ content: [modelNode(), { type: "text", text: "单元格" }] }]],
+        },
+        {
+          type: "details",
+          summary: [{ type: "text", text: "摘要" }, modelNode()],
+          children: [],
+        },
+        {
+          type: "custom",
+          name: "callout",
+          content: [modelNode(), { type: "text", text: "说明" }],
+        },
+      ],
+    };
+
+    const out = transformDocument(doc, { files: false, inlineFileLinks: true });
+
+    const h4Model = (out.blocks[0] as Extract<DocBlock, { type: "heading" }>).content[1] as Extract<
+      DocInline,
+      { type: "custom" }
+    >;
+    assert.equal(h4Model.attributes?.[INLINE_BLOCK_ATTR], "h4");
+    assert.equal(h4Model.attributes?.[INLINE_GAP_LEFT_ATTR], "1");
+    assert.equal(h4Model.attributes?.[INLINE_GAP_RIGHT_ATTR], undefined);
+    assert.equal(h4Model.attributes?.["1"], "Gemini Neon");
+
+    const table = out.blocks[1] as Extract<DocBlock, { type: "table" }>;
+    const thModel = table.head[0]!.content[1] as Extract<DocInline, { type: "custom" }>;
+    assert.equal(thModel.attributes?.[INLINE_BLOCK_ATTR], "th");
+    assert.equal(thModel.attributes?.[INLINE_GAP_LEFT_ATTR], "1");
+    const tdModel = table.rows![0]![0]!.content[0] as Extract<DocInline, { type: "custom" }>;
+    assert.equal(tdModel.attributes?.[INLINE_BLOCK_ATTR], "table");
+    assert.equal(tdModel.attributes?.[INLINE_GAP_RIGHT_ATTR], "1");
+
+    const summaryModel = (out.blocks[2] as Extract<DocBlock, { type: "details" }>).summary[1];
+    assert.deepEqual(gapAttrs(summaryModel), { left: "1", right: undefined });
+
+    const customModel = (out.blocks[3] as Extract<DocBlock, { type: "custom" }>).content?.[0];
+    assert.deepEqual(gapAttrs(customModel), { left: undefined, right: "1" });
+  });
 });

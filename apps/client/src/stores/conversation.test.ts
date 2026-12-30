@@ -1739,4 +1739,114 @@ describe("rollback in the loaded record (PRD §7.2 D)", () => {
     const restored = queueRestoreBatches([providerChangedEntry])[0]![0]!;
     assert.equal(restored.pauseReason, "provider_changed");
   });
+
+  test("detached window (hasNewer) suppresses trailing turnEnd, future tasks, unrecorded live items, and thinkingTurn", () => {
+    const t1 = turn("a", { ordinal: 1, completedAt: 200 });
+    const t2 = turn("b", { ordinal: 2, completedAt: 400 });
+    const t3 = turn("c", { ordinal: 3, status: "running", completedAt: null });
+    const windowState = fromHistory({
+      ...page({
+        turns: [t1, t2],
+        items: [item("a1", "a", 1), item("b1", "b", 2)],
+        hasMore: false,
+      }),
+      hasNewer: true,
+    });
+    const inWindowTask = {
+      id: "task-in",
+      requesterThreadId: "t1",
+      childThreadId: "c1",
+      ordinal: 2,
+      status: "completed",
+    } as unknown as Task;
+    const futureTask = {
+      id: "task-future",
+      requesterThreadId: "t1",
+      childThreadId: "c2",
+      ordinal: 99,
+      status: "running",
+    } as unknown as Task;
+
+    const rows = conversationRows(windowState, [live("future-live", "c", "streaming tail")], undefined, [
+      inWindowTask,
+      futureTask,
+    ]);
+    // Turn "a" ended before turn "b" started, so "end:a" stays; trailing turn "b" is partialEnd so NO fake "end:b",
+    // NO future task, and NO unrecorded tail live item.
+    assert.deepEqual(
+      rows.map((r) => r.key),
+      ["a1", "end:a", "b1", "task:task-in"],
+    );
+
+    const runningWindow = fromHistory({
+      ...page({
+        turns: [t3],
+        items: [{ ...item("c1", "c", 10), kind: "user_message" } as Item],
+      }),
+      hasNewer: true,
+    });
+    assert.equal(thinkingTurn(runningWindow, conversationRows(runningWindow, [])), null);
+  });
+
+  test("applyConversationEvent ignores newer tail writes on detached window and clears hasNewer when rollback reaches window", () => {
+    let detached = fromHistory({
+      ...page({
+        sequence: 10,
+        turns: [turn("a", { ordinal: 1 }), turn("b", { ordinal: 2 })],
+        items: [item("a1", "a", 1), item("b1", "b", 2)],
+        hasMore: false,
+      }),
+      hasNewer: true,
+    });
+    seq = 10;
+    // New turn at tail is ignored on detached window.
+    detached = applyConversationEvent(
+      detached,
+      event("turn.requested", {
+        turn: turn("z", { ordinal: 10 }),
+        message: { ...item("z1", "z", 50), kind: "user_message" },
+      }),
+    );
+    assert.equal(detached.turns.has("z"), false);
+    assert.equal(detached.items.has("z1"), false);
+
+    // Out-of-window item beyond newestOrdinal is ignored, while in-window update applies.
+    detached = applyConversationEvent(detached, event("item.recorded", { item: item("future", "z", 51) }));
+    assert.equal(detached.items.has("future"), false);
+    detached = applyConversationEvent(detached, event("item.recorded", { item: item("b1", "b", 2, "edited") }));
+    assert.equal((detached.items.get("b1") as Extract<Item, { kind: "assistant_message" }>).text, "edited");
+
+    // Rollback strictly beyond window+1 keeps hasNewer=true.
+    detached = applyConversationEvent(
+      detached,
+      event("thread.rolledBack", {
+        threadId: "t1",
+        fromTurnOrdinal: 9,
+        fromOrdinal: 40,
+        conversations: [],
+        contextClearPending: false,
+        promoted: [],
+        lastTaskNumber: null,
+        rolledBackAt: 1,
+      }),
+    );
+    assert.equal(detached.hasNewer, true);
+
+    // Rollback reaching the window clears hasNewer (window is now live tail).
+    detached = applyConversationEvent(
+      detached,
+      event("thread.rolledBack", {
+        threadId: "t1",
+        fromTurnOrdinal: 2,
+        fromOrdinal: 2,
+        conversations: [],
+        contextClearPending: false,
+        promoted: [],
+        lastTaskNumber: null,
+        rolledBackAt: 2,
+      }),
+    );
+    assert.equal(detached.hasNewer, undefined);
+    assert.deepEqual([...detached.items.keys()], ["a1"]);
+  });
 });

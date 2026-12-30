@@ -579,12 +579,11 @@ export function transferComposerDraft(fromThreadId: string, toThreadId: string):
     const fromDraft = draftStore.get(fromKey);
     const toDraft = draftStore.get(toKey);
     const fromAttachments = attachmentsOf(fromThreadId);
-    const toAttachments = attachmentsOf(toThreadId);
     const plan = planComposerDraftTransfer({
       fromHasText: fromDraft !== undefined,
       fromAttachmentCount: fromAttachments.length,
       toHasText: toDraft !== undefined,
-      toAttachmentCount: toAttachments.length,
+      toAttachmentCount: attachmentSlotCount(toThreadId),
       maxAttachments: MESSAGE_MAX_ATTACHMENTS,
     });
 
@@ -621,6 +620,14 @@ export function transferComposerDraft(fromThreadId: string, toThreadId: string):
     if (resolution === "defer") {
       // Dismissed without choosing (e.g. Escape): keep both drafts & attachments intact and defer for retry (R2-1).
       return "deferred";
+    }
+
+    // A rollback may be reserving slots or have restored its message while the conflict was open.
+    // Preserve both drafts for the next reconciliation if the chosen transfer no longer fits.
+    if (resolution === "merge" || resolution === "use_side") {
+      const replaced = resolution === "use_side" ? attachmentsOf(toThreadId).length : 0;
+      if (attachmentSlotCount(toThreadId) - replaced + attachmentsOf(fromThreadId).length > MESSAGE_MAX_ATTACHMENTS)
+        return "deferred";
     }
 
     if (resolution === "use_side") {
@@ -985,7 +992,7 @@ function putBack(entry: QueueEntry, sentTo: ModelSelection | null): void {
   });
 }
 
-/** Puts a rolled-back sent user message back into its thread's composer (used by `applyCommittedEditOnce`). */
+/** Puts a rolled-back sent user message back into its thread's composer. */
 export function putBackSentInComposer(
   message: Extract<Item, { kind: "user_message" }>,
   sentTo: ModelSelection | null,
@@ -1012,30 +1019,6 @@ export function putBackSentInComposer(
     },
     sentTo,
   );
-}
-
-/**
- * "编辑并重发": `rollBack` rolls the conversation back to before a sent message, then the message goes back
- * in the composer as a queued one being edited does (`editQueuedInComposer`), to be changed and sent again. Nothing
- * happens when the composer has no room for its resources (said so) or the rollback did not go through.
- */
-export async function editSentInComposer(
-  message: Extract<Item, { kind: "user_message" }>,
-  sentTo: ModelSelection | null,
-  rollBack: () => Promise<boolean>,
-  restoreOnDone = true,
-): Promise<void> {
-  const current = deviceCache.capture();
-  const release = reserveAttachments(message.threadId, message.resources.length);
-  if (!release) return;
-  let done: boolean;
-  try {
-    done = await rollBack();
-  } finally {
-    release();
-  }
-  if (!current() || !done || !restoreOnDone) return;
-  putBackSentInComposer(message, sentTo);
 }
 
 /** "本轮 → X": the model the next message goes to instead of the conversation's, and a way back. */
@@ -1203,6 +1186,7 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
         const deferred = fullAccessStartsNextTurn(
           orchestration().activeTurns.get(thread.id),
           liveSessions().get(thread.id),
+          untracked(providers),
         );
         showToast(deferred ? t("composer.fullAccessNextTurnToast") : t("composer.fullAccessToast"));
       });
@@ -2762,7 +2746,7 @@ registerComposerPort({
   transferComposerDraft,
   pendingPromoteConflictIds,
   editQueuedInComposer,
-  editSentInComposer,
+  reserveComposerAttachments: reserveAttachments,
   putBackSentInComposer,
   mentionableProviders,
 });

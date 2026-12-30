@@ -17,6 +17,7 @@ import {
   type TurnChecklist,
   type UnknownEvent,
 } from "@suco/protocol/client";
+import { retainedWorkRuns, type HistoryWorkRun } from "./historyWorkRuns.ts";
 import type { LiveEpisodeActivity } from "./liveActivity.ts";
 import { isPendingBlockingRequest, requestPendingSurface } from "./requestSpecs.ts";
 import {
@@ -79,11 +80,17 @@ export interface ConversationState {
   readonly sequence: number;
   readonly turns: ReadonlyMap<string, Turn>;
   readonly items: ReadonlyMap<string, Item>;
+  /** Local reading windows only. Interiors are hydrated from thread.history on demand. */
+  readonly historyWorkRuns?: readonly HistoryWorkRun[];
   readonly requests: ReadonlyMap<string, RuntimeRequestRecord>;
   /** Older items or requests exist before the loaded pages. */
   readonly hasMore: boolean;
+  /** Newer items or requests exist after this detached reading window (`true` = detached from live tail). */
+  readonly hasNewer?: boolean;
   /** The lowest ordinal loaded: the next older page ends before it. `null`: nothing loaded. */
   readonly oldestOrdinal: number | null;
+  /** The highest ordinal loaded in a window (derivable from items/requests when omitted). */
+  readonly newestOrdinal?: number | null;
 }
 
 function lowest(page: ThreadHistory, current: number | null): number | null {
@@ -92,7 +99,32 @@ function lowest(page: ThreadHistory, current: number | null): number | null {
   return low;
 }
 
+function highestInPage(page: ThreadHistory, current: number | null): number | null {
+  let high = current;
+  for (const entry of [...page.items, ...page.requests]) {
+    if (high === null || entry.ordinal > high) high = entry.ordinal;
+  }
+  return high;
+}
+
+function highestFromMaps(
+  items: ReadonlyMap<string, Item>,
+  requests: ReadonlyMap<string, RuntimeRequestRecord>,
+): number | null {
+  let high: number | null = null;
+  for (const item of items.values()) if (high === null || item.ordinal > high) high = item.ordinal;
+  for (const req of requests.values()) if (high === null || req.ordinal > high) high = req.ordinal;
+  return high;
+}
+
+/** Highest loaded ordinal across items and requests, using `newestOrdinal` when explicitly tracked. */
+export function highestOrdinal(state: Pick<ConversationState, "items" | "requests" | "newestOrdinal">): number | null {
+  if (state.newestOrdinal !== undefined) return state.newestOrdinal;
+  return highestFromMaps(state.items, state.requests);
+}
+
 export function fromHistory(page: ThreadHistory): ConversationState {
+  const detached = page.hasNewer === true;
   return {
     threadId: page.threadId,
     sequence: page.sequence,
@@ -101,6 +133,7 @@ export function fromHistory(page: ThreadHistory): ConversationState {
     requests: new Map(page.requests.map((r) => [r.id, r])),
     hasMore: page.hasMore,
     oldestOrdinal: lowest(page, null),
+    ...(detached ? { hasNewer: true, newestOrdinal: highestInPage(page, null) } : {}),
   };
 }
 
@@ -112,6 +145,7 @@ function keepNewer<T extends { id: string }>(current: ReadonlyMap<string, T>, ol
 
 /** Adds an older page. What is already loaded is newer than the page (events kept it current), so it wins. */
 export function prependHistory(state: ConversationState, page: ThreadHistory): ConversationState {
+  const nextNewest = state.newestOrdinal !== undefined ? highestInPage(page, state.newestOrdinal) : undefined;
   return {
     ...state,
     turns: keepNewer(state.turns, page.turns),
@@ -119,6 +153,7 @@ export function prependHistory(state: ConversationState, page: ThreadHistory): C
     requests: keepNewer(state.requests, page.requests),
     hasMore: page.hasMore,
     oldestOrdinal: lowest(page, state.oldestOrdinal),
+    ...(nextNewest !== undefined ? { newestOrdinal: nextNewest } : {}),
   };
 }
 
@@ -144,6 +179,21 @@ export function prependHistoryWithBufferedEvents(
 
 const withEntry = <T>(map: ReadonlyMap<string, T>, id: string, value: T) => new Map(map).set(id, value);
 
+/** Extracts the target thread id of an orchestration event (or `undefined` for non-thread / unknown events). */
+export function eventThreadId(event: OrchestrationEvent | UnknownEvent): string | undefined {
+  if (event.type === "unknown") return undefined;
+  switch (event.type) {
+    case "turn.requested":
+      return event.payload.turn.threadId;
+    case "item.recorded":
+      return event.payload.item.threadId;
+    case "request.opened":
+      return event.payload.request.threadId;
+    default:
+      return (event.payload as { threadId?: string }).threadId;
+  }
+}
+
 /**
  * Applies an orchestration event when it is this thread's and newer than the state; returns the same state
  * otherwise (so callers can skip a re-render). Events come in sequence order: only the page's own sequence needs
@@ -154,28 +204,23 @@ export function applyConversationEvent(
   event: OrchestrationEvent | UnknownEvent,
 ): ConversationState {
   if (event.sequence <= state.sequence || event.type === "unknown") return state;
+  if (eventThreadId(event) !== state.threadId) return state;
   const advanced = { ...state, sequence: event.sequence };
-  const payload = event.payload as { threadId?: string };
-  const threadOf = (): string | undefined => {
-    switch (event.type) {
-      case "turn.requested":
-        return event.payload.turn.threadId;
-      case "item.recorded":
-        return event.payload.item.threadId;
-      case "request.opened":
-        return event.payload.request.threadId;
-      default:
-        return payload.threadId;
-    }
+  const detached = state.hasNewer === true;
+  const trackNewest = (ordinal: number): { newestOrdinal?: number | null } => {
+    if (state.newestOrdinal === undefined) return {};
+    const next = state.newestOrdinal === null || ordinal > state.newestOrdinal ? ordinal : state.newestOrdinal;
+    return { newestOrdinal: next };
   };
-  if (threadOf() !== state.threadId) return state;
   switch (event.type) {
     case "turn.requested": {
+      if (detached) return advanced;
       const { turn, message } = event.payload;
       return {
         ...advanced,
         turns: withEntry(state.turns, turn.id, turn),
         items: withEntry(state.items, message.id, message),
+        ...trackNewest(message.ordinal),
       };
     }
     case "turn.started": {
@@ -216,8 +261,14 @@ export function applyConversationEvent(
       if (!turn) return advanced;
       return { ...advanced, turns: withEntry(state.turns, turn.id, { ...turn, checklist: event.payload.checklist }) };
     }
-    case "turn.steered":
-      return { ...advanced, items: withEntry(state.items, event.payload.message.id, event.payload.message) };
+    case "turn.steered": {
+      const steered = event.payload.message;
+      if (detached && !state.items.has(steered.id)) {
+        const newest = highestOrdinal(state);
+        if (newest === null || steered.ordinal > newest) return advanced;
+      }
+      return { ...advanced, items: withEntry(state.items, steered.id, steered), ...trackNewest(steered.ordinal) };
+    }
     case "turn.completed": {
       const turn = state.turns.get(event.payload.turnId);
       if (!turn) return advanced;
@@ -226,10 +277,8 @@ export function applyConversationEvent(
     }
     case "item.recorded": {
       const recorded = event.payload.item;
-      // Maintain the contiguous-suffix invariant `[oldestOrdinal .. latest]`: when older pages remain unloaded,
-      // an out-of-window update (e.g. a late subagent tool result on an earlier turn) must not create a hole.
-      // Host storage already has the updated row and future `loadOlder` will read it (and in-flight `loadOlder`
-      // replays buffered events once the page arrives).
+      // Maintain the contiguous-window invariant `[oldestOrdinal .. newestOrdinal]`: when older or newer pages remain
+      // unloaded, an out-of-window update must not create a hole.
       if (
         state.hasMore &&
         state.oldestOrdinal !== null &&
@@ -238,7 +287,11 @@ export function applyConversationEvent(
       ) {
         return advanced;
       }
-      return { ...advanced, items: withEntry(state.items, recorded.id, recorded) };
+      if (detached && !state.items.has(recorded.id)) {
+        const newest = highestOrdinal(state);
+        if (newest === null || recorded.ordinal > newest) return advanced;
+      }
+      return { ...advanced, items: withEntry(state.items, recorded.id, recorded), ...trackNewest(recorded.ordinal) };
     }
     case "thread.rolledBack":
       return rolledBack(advanced, event.payload.fromTurnOrdinal, event.payload.fromOrdinal);
@@ -252,7 +305,11 @@ export function applyConversationEvent(
       ) {
         return advanced;
       }
-      return { ...advanced, requests: withEntry(state.requests, opened.id, opened) };
+      if (detached && !state.requests.has(opened.id)) {
+        const newest = highestOrdinal(state);
+        if (newest === null || opened.ordinal > newest) return advanced;
+      }
+      return { ...advanced, requests: withEntry(state.requests, opened.id, opened), ...trackNewest(opened.ordinal) };
     }
     case "request.answered": {
       const request = state.requests.get(event.payload.requestId);
@@ -301,13 +358,30 @@ export function applyConversationEvent(
  * their items and requests, and requests of no turn from thread position `fromOrdinal` on.
  */
 function rolledBack(state: ConversationState, fromTurnOrdinal: number, fromOrdinal: number): ConversationState {
+  const prevNewest = highestOrdinal(state);
   const gone = new Set([...state.turns.values()].filter((t) => t.ordinal >= fromTurnOrdinal).map((t) => t.id));
   const turns = new Map([...state.turns].filter(([id]) => !gone.has(id)));
-  const items = new Map([...state.items].filter(([, i]) => !gone.has(i.turnId)));
+  const items = new Map([...state.items].filter(([, i]) => !gone.has(i.turnId) && i.ordinal < fromOrdinal));
   const requests = new Map(
-    [...state.requests].filter(([, r]) => (r.turnId === null ? r.ordinal < fromOrdinal : !gone.has(r.turnId))),
+    [...state.requests].filter(([, r]) =>
+      r.turnId === null ? r.ordinal < fromOrdinal : !gone.has(r.turnId) && r.ordinal < fromOrdinal,
+    ),
   );
-  return { ...state, turns, items, requests };
+  const historyWorkRuns = retainedWorkRuns(state.historyWorkRuns, items);
+  const removedAny = gone.size > 0 || items.size !== state.items.size || requests.size !== state.requests.size;
+  const reachedTail = state.hasNewer === true && (removedAny || (prevNewest !== null && fromOrdinal <= prevNewest + 1));
+  const nextHasNewer = state.hasNewer === true && !reachedTail;
+  const { hasNewer: _prevHasNewer, newestOrdinal: _prevNewest, historyWorkRuns: _prevRuns, ...base } = state;
+  const trackNewest = state.newestOrdinal !== undefined || nextHasNewer;
+  return {
+    ...base,
+    turns,
+    items,
+    requests,
+    ...(historyWorkRuns ? { historyWorkRuns } : {}),
+    ...(nextHasNewer ? { hasNewer: true } : {}),
+    ...(trackNewest ? { newestOrdinal: highestFromMaps(items, requests) } : {}),
+  };
 }
 
 /** One chronological step inside a flat collapsible work episode (`stores/episodes.ts`), live or settled. */
@@ -341,6 +415,8 @@ export type EpisodeStep =
 
 /** One delegation entry rendered in a chronological `delegations` timeline wave. */
 export interface EpisodeDelegation {
+  /** The entry that gave this row its key. Active placeholders have no loaded source yet. */
+  readonly sourceOrdinal: number | null;
   readonly key: string;
   readonly task: Task;
   /** Task was later followed up in another episode, so live status/workMs belong to a later generation. */
@@ -420,6 +496,7 @@ export type ConversationRow =
   | {
       kind: "tools";
       key: string;
+      historyWorkRuns?: readonly HistoryWorkRun[];
       rows: readonly Extract<ConversationRow, { kind: "item" }>[];
       summary: string;
       outcomes: readonly ToolOutcome[];
@@ -449,6 +526,7 @@ export type ConversationRow =
   | {
       kind: "episode";
       key: string;
+      historyWorkRuns?: readonly HistoryWorkRun[];
       episodeId: string;
       live: boolean;
       spinning: boolean;
@@ -640,6 +718,8 @@ export function conversationRowsWithEvidence(
   entries: readonly ConversationEntry[] = orderedEntries(state),
   tasks: readonly Task[] = [],
 ): { rows: ConversationRow[]; hiddenActivity: HiddenTurnActivity[] } {
+  const partialEnd = state.hasNewer === true;
+  const upperBound = partialEnd ? highestOrdinal(state) : null;
   const streaming = new Map<string, LiveItem>();
   const toolOutput = new Map<string, string>();
   const unrecorded = new Map<string, LiveItem[]>();
@@ -648,15 +728,21 @@ export function conversationRowsWithEvidence(
     if (item.threadId !== state.threadId) continue;
     if (item.kind === "tool_output") toolOutput.set(item.itemId, item.text);
     else if (state.items.has(item.itemId)) streaming.set(item.itemId, item);
-    else {
+    else if (!partialEnd) {
       const list = unrecorded.get(item.turnId);
       if (list) list.push(item);
       else unrecorded.set(item.turnId, [item]);
     }
   }
   const rows: ConversationRow[] = [];
-  const closeTurn = (turnId: string | null) => {
+  const closeTurn = (turnId: string | null, isFinal = false) => {
     if (turnId === null) return;
+    if (isFinal && partialEnd) {
+      // Truncated tail of a detached window: do not synthesize a fake completion marker or flush an empty guest header.
+      unrecorded.delete(turnId);
+      header = null;
+      return;
+    }
     flushHeader();
     for (const item of unrecorded.get(turnId) ?? []) rows.push({ kind: "live", key: item.itemId, live: item });
     unrecorded.delete(turnId);
@@ -678,10 +764,11 @@ export function conversationRowsWithEvidence(
     if (header) rows.push({ kind: "guest", key: `guest:${header.id}`, turn: header });
     header = null;
   };
-  // Delegation blocks in thread order; those before the loaded pages wait until those pages load.
+  // Delegation blocks in thread order; those outside the loaded window wait until those pages load.
   const blocks = tasks
     .filter((t) => t.requesterThreadId === state.threadId)
     .filter((t) => !state.hasMore || state.oldestOrdinal === null || t.ordinal >= state.oldestOrdinal)
+    .filter((t) => !partialEnd || (upperBound !== null && t.ordinal <= upperBound))
     .toSorted((a, b) => a.ordinal - b.ordinal);
   let nextBlock = 0;
   const blocksBefore = (ordinal: number) => {
@@ -787,11 +874,13 @@ export function conversationRowsWithEvidence(
     });
   }
   blocksBefore(Number.POSITIVE_INFINITY);
-  closeTurn(current);
+  closeTurn(current, true);
   // Streaming text of a turn with nothing recorded in the loaded range yet.
-  for (const [turnId, items] of unrecorded) {
-    if (!state.turns.has(turnId) && state.items.size > 0) continue;
-    for (const item of items) rows.push({ kind: "live", key: item.itemId, live: item });
+  if (!partialEnd) {
+    for (const [turnId, items] of unrecorded) {
+      if (!state.turns.has(turnId) && state.items.size > 0) continue;
+      for (const item of items) rows.push({ kind: "live", key: item.itemId, live: item });
+    }
   }
   return { rows, hiddenActivity };
 }
@@ -830,6 +919,7 @@ export function thinkingTurn(
   /** The thread's requests still waiting, loaded or not (a long turn's earlier ones may be on an older page). */
   pending: readonly RuntimeRequestRecord[] = [],
 ): Turn | null {
+  if (state.hasNewer === true) return null;
   let latest: Turn | null = null;
   for (const turn of state.turns.values()) if (!latest || turn.ordinal > latest.ordinal) latest = turn;
   if (!latest || (latest.status !== "pending" && latest.status !== "running") || latest.interruptRequestedAt !== null) {

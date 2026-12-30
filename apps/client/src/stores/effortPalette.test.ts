@@ -4,6 +4,12 @@ import type { Effort } from "@suco/protocol";
 import {
   activeCyberProgram,
   cyberProgramLabel,
+  debossMentionBackground,
+  debossMentionBoxShadow,
+  debossMentionMetrics,
+  debossMentionMistGradient,
+  debossMentionSeamGradient,
+  debossMentionSeamShadow,
   effortAt,
   effortCapsuleShadow,
   effortFlowSilkGradient,
@@ -19,6 +25,7 @@ import {
   resolvedEffortForDisplay,
   visibleCyberPrograms,
 } from "./effortPalette.ts";
+import { INLINE_BLOCK_KINDS, inlineMetricsForHost, textBlockMetrics } from "./typography.ts";
 
 const ALL_EFFORTS: readonly Effort[] = ["low", "medium", "high", "xhigh", "max", "ultra"];
 
@@ -122,6 +129,177 @@ describe("effortPalette (Quiet Luxury mineral system)", () => {
         assert.ok(effortThumbShadow(tone, mode).includes("rgba("));
       }
     }
+  });
+
+  test("deboss mention helpers produce light/dark deboss gradients, localized mist, and zero-black-edge seams", () => {
+    assert.equal(debossMentionBackground("light"), "linear-gradient(180deg, #e7e7e4 0%, #ecece9 100%)");
+    assert.equal(debossMentionBackground("dark"), "linear-gradient(180deg, #1f1f1f 0%, #232323 100%)");
+
+    assert.equal(
+      debossMentionBoxShadow("light"),
+      "inset 0 1px 2px rgba(28, 28, 28, 0.095), inset 0 0 0 0.5px rgba(28, 28, 28, 0.065), 0 1px 0 rgba(255, 255, 255, 0.88)",
+    );
+    assert.equal(
+      debossMentionBoxShadow("dark"),
+      "inset 0 1px 2.5px rgba(0, 0, 0, 0.58), inset 0 0 0 0.5px rgba(0, 0, 0, 0.38), 0 1px 0 rgba(255, 255, 255, 0.075)",
+    );
+
+    // Representative concrete snapshots (xhigh light & dark) to catch accidental stop/alpha drift.
+    const xhighLight = effortTone("xhigh", "light");
+    const xhighDark = effortTone("xhigh", "dark");
+    assert.equal(
+      debossMentionMistGradient(xhighLight, "light"),
+      "radial-gradient(ellipse at 74% 96%, rgba(166, 99, 50, 0.13) 0%, rgba(166, 99, 50, 0) 72%)",
+    );
+    assert.equal(
+      debossMentionMistGradient(xhighDark, "dark"),
+      "radial-gradient(ellipse at 74% 96%, rgba(217, 165, 102, 0.24) 0%, rgba(217, 165, 102, 0) 72%)",
+    );
+    assert.equal(
+      debossMentionSeamGradient(xhighLight, "light"),
+      "linear-gradient(90deg, rgba(228, 190, 130, 0) 0%, #E4BE82 22%, #A66332 76%, rgba(166, 99, 50, 0) 100%)",
+    );
+    assert.equal(
+      debossMentionSeamGradient(xhighDark, "dark"),
+      "linear-gradient(90deg, rgba(255, 229, 180, 0) 0%, #FFE5B4 26%, #D9A566 74%, rgba(217, 165, 102, 0) 100%)",
+    );
+    assert.equal(debossMentionSeamShadow(xhighLight, "light"), "0 0 4px rgba(166, 99, 50, 0.3)");
+    assert.equal(debossMentionSeamShadow(xhighDark, "dark"), "0 0 4px rgba(217, 165, 102, 0.48)");
+
+    // Invariants across all 6 efforts × light/dark without mirroring production template strings.
+    for (const effort of ALL_EFFORTS) {
+      for (const mode of ["light", "dark"] as const) {
+        const tone = effortTone(effort, mode);
+        const mist = debossMentionMistGradient(tone, mode);
+        assert.ok(!mist.includes("transparent"), `${effort}/${mode} mist must avoid transparent keyword`);
+        const mistRgba = mist.match(/rgba\((\d+, \d+, \d+), ([0-9.]+)\)/g);
+        assert.equal(mistRgba?.length, 2, `${effort}/${mode} mist should have peak + alpha-0 tail stops`);
+        assert.ok(mist.includes(hexToRgba(tone.glow, 0)), `${effort}/${mode} mist must fade to glow rgb with alpha 0`);
+
+        const seam = debossMentionSeamGradient(tone, mode);
+        assert.ok(!seam.includes("transparent"), `${effort}/${mode} seam must avoid transparent keyword`);
+        const expectedStartHex = mode === "dark" ? tone.highlight : tone.stops[0];
+        const expectedEndHex = mode === "dark" ? tone.glow : tone.stops[1];
+        assert.ok(
+          seam.startsWith(`linear-gradient(90deg, ${hexToRgba(expectedStartHex, 0)} 0%, ${expectedStartHex} `),
+          `${effort}/${mode} seam start must fade from matching RGB alpha-0`,
+        );
+        assert.ok(
+          seam.endsWith(`${expectedEndHex} 7${mode === "dark" ? "4" : "6"}%, ${hexToRgba(expectedEndHex, 0)} 100%)`),
+          `${effort}/${mode} seam end must fade to matching RGB alpha-0`,
+        );
+
+        const shadow = debossMentionSeamShadow(tone, mode);
+        assert.match(shadow, /^0 0 4px rgba\(\d+, \d+, \d+, 0\.\d+\)$/);
+      }
+    }
+  });
+
+  test("debossMentionMetrics stays within NSH/Figtree baseline budgets across 10–28pt and all block kinds", () => {
+    for (const host of ["message", "reply"] as const) {
+      for (const block of INLINE_BLOCK_KINDS) {
+        for (let size = 10; size <= 28; size += 1) {
+          const hostMetrics = textBlockMetrics(host, { size, weight: 400 }, block);
+          const inline = inlineMetricsForHost(hostMetrics, "prose");
+          const m = debossMentionMetrics(inline, 400);
+
+          assert.ok(m.height <= hostMetrics.lineHeight, `${host}/${block}/${size}: height exceeds host lineHeight`);
+          assert.ok(m.height >= m.label.lineHeight, `${host}/${block}/${size}: height narrower than label lineHeight`);
+
+          const hostUp = 0.5 * hostMetrics.lineHeight + 0.35 * hostMetrics.size;
+          const hostDown = 0.5 * hostMetrics.lineHeight - 0.35 * hostMetrics.size;
+          const chipUp = 0.5 * m.height + 0.35 * m.label.size;
+          const chipDown = 0.5 * m.height - 0.35 * m.label.size;
+          assert.ok(
+            chipDown <= hostDown + 1e-9,
+            `${host}/${block}/${size}: chipDown (${chipDown}) exceeds hostDown (${hostDown})`,
+          );
+          assert.ok(chipUp <= hostUp + 1e-9, `${host}/${block}/${size}: chipUp (${chipUp}) exceeds hostUp (${hostUp})`);
+          assert.ok(
+            Math.ceil(chipDown) <= Math.ceil(hostDown),
+            `${host}/${block}/${size}: rounded chipDown exceeds rounded hostDown`,
+          );
+          assert.ok(
+            Math.ceil(chipUp) <= Math.ceil(hostUp),
+            `${host}/${block}/${size}: rounded chipUp exceeds rounded hostUp`,
+          );
+
+          assert.ok(
+            m.iconSize >= 11 && m.iconSize <= 22,
+            `${host}/${block}/${size}: iconSize ${m.iconSize} out of cap`,
+          );
+          assert.ok(
+            m.effortSize >= 10 && m.effortSize <= 18,
+            `${host}/${block}/${size}: effortSize ${m.effortSize} out of cap`,
+          );
+        }
+      }
+    }
+
+    // Default 16pt (`baseWeight = 400`): body keeps 22pt, H4 recovers to 20pt, H3/H2/H1 scale cleanly.
+    const defaultMsg = debossMentionMetrics(
+      inlineMetricsForHost(textBlockMetrics("message", { size: 16, weight: 400 }, "body"), "prose"),
+      400,
+    );
+    assert.equal(defaultMsg.height, 22);
+    assert.equal(defaultMsg.label.size, 14);
+    assert.equal(defaultMsg.label.lineHeight, 18);
+    assert.equal(defaultMsg.label.weight, 500);
+    assert.equal(defaultMsg.iconSize, 13);
+    assert.equal(defaultMsg.effortSize, 11);
+    assert.equal(defaultMsg.effortWeight, 600);
+    assert.equal(defaultMsg.showSeam, true);
+
+    const h4 = debossMentionMetrics(
+      inlineMetricsForHost(textBlockMetrics("message", { size: 16, weight: 400 }, "h4"), "prose"),
+      400,
+    );
+    assert.equal(h4.height, 20);
+    assert.equal(h4.label.weight, 500);
+    assert.equal(h4.effortWeight, 600);
+    assert.equal(h4.showSeam, true);
+
+    const expectedHeadingHeights = [
+      ["h3", 22],
+      ["h2", 26],
+      ["h1", 34],
+    ] as const;
+    for (const [heading, expectedHeight] of expectedHeadingHeights) {
+      const m = debossMentionMetrics(
+        inlineMetricsForHost(textBlockMetrics("message", { size: 16, weight: 400 }, heading), "prose"),
+        400,
+      );
+      assert.equal(m.height, expectedHeight, `16pt ${heading} height`);
+      assert.equal(m.label.weight, 500, `16pt ${heading} must not stack heading host weight onto 400`);
+      assert.equal(m.effortWeight, 600, `16pt ${heading} effort weight`);
+    }
+
+    // Heavier base reading weight (500) steps label to 600 and effort to 700 without extra heading weight stacking.
+    for (const block of ["body", "h1", "h4"] as const) {
+      const boldBase = debossMentionMetrics(
+        inlineMetricsForHost(textBlockMetrics("reply", { size: 16, weight: 500 }, block), "prose"),
+        500,
+      );
+      assert.equal(boldBase.label.weight, 600, `baseWeight 500 ${block} label weight`);
+      assert.equal(boldBase.effortWeight, 700, `baseWeight 500 ${block} effort weight`);
+    }
+
+    // Bottom seam hides on tight 10–12pt H4 headings and appears from 13–28pt H4.
+    for (let size = 10; size <= 28; size += 1) {
+      const m = debossMentionMetrics(
+        inlineMetricsForHost(textBlockMetrics("message", { size, weight: 400 }, "h4"), "prose"),
+        400,
+      );
+      assert.equal(m.showSeam, size >= 13, `${size}pt H4 showSeam`);
+    }
+
+    // Large 28pt H1 caps decorative icon and effort sizes to protect model name legibility.
+    const bigH1 = debossMentionMetrics(
+      inlineMetricsForHost(textBlockMetrics("reply", { size: 28, weight: 400 }, "h1"), "prose"),
+      400,
+    );
+    assert.equal(bigH1.iconSize, 22);
+    assert.equal(bigH1.effortSize, 18);
   });
 
   test("hexToRgba converts hex colors and clamps alpha", () => {

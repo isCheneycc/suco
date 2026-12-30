@@ -18,7 +18,6 @@ interface ScopedGuard {
 }
 
 const scopedGuards = new Set<ScopedGuard>();
-const legacyGuards = new Set<() => boolean>();
 const changeListeners = new Set<() => void>();
 
 /** Notifies subscribers (Composer, WorkbenchPanel, AppShell) that a busy guard may have changed state. */
@@ -54,21 +53,10 @@ export function isSessionBusy(pane: BusyGuardPane, threadId: string): boolean {
   return false;
 }
 
-/** Registers an unscoped hidden-session teardown veto predicate. */
-export function registerHiddenSessionGuard(isBusy: () => boolean): () => void {
-  legacyGuards.add(isBusy);
-  return () => {
-    if (legacyGuards.delete(isBusy)) notifySessionBusyChanged();
-  };
-}
-
-/** Returns `true` when no registered guard (across main pane, workbench side pane, or global) vetoes release. */
+/** Returns `true` when no registered guard (across main pane or workbench side pane) vetoes release. */
 export function canReleaseHiddenSession(): boolean {
   for (const entry of scopedGuards) {
     if (entry.isBusy()) return false;
-  }
-  for (const isBusy of legacyGuards) {
-    if (isBusy()) return false;
   }
   return true;
 }

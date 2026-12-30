@@ -100,7 +100,7 @@ export function groupTools(rows: readonly ConversationRow[]): ConversationRow[] 
  *   `查看图片` / `生成图片` / `加载技能` / `调用工具`
  * - mixed local activity kinds: `N 步操作`
  */
-export function toolsSummary(tools: readonly ToolCall[]): string {
+export function toolsSummary(tools: readonly ToolCall[], additionalSteps = 0): string {
   if (tools.length === 0) return "";
   let delegates = 0;
   const locals: ToolActivity[] = [];
@@ -109,7 +109,7 @@ export function toolsSummary(tools: readonly ToolCall[]): string {
     if (activity.kind === "delegate") delegates += 1;
     else locals.push(activity);
   }
-  const localCount = locals.length;
+  const localCount = locals.length + additionalSteps;
   if (localCount === 0) {
     return trPlural("tools.summary.delegationsOnly.one", "tools.summary.delegationsOnly.other", delegates);
   }
@@ -121,7 +121,8 @@ export function toolsSummary(tools: readonly ToolCall[]): string {
   }
 
   const kinds = new Set(locals.map((a) => a.kind));
-  if (kinds.size > 1) return trPlural("tools.summary.stepsOnly.one", "tools.summary.stepsOnly.other", localCount);
+  if (additionalSteps > 0 || kinds.size > 1)
+    return trPlural("tools.summary.stepsOnly.one", "tools.summary.stepsOnly.other", localCount);
 
   const onlyKind = locals[0]!.kind;
   if (onlyKind === "web") {

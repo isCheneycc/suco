@@ -11,7 +11,8 @@ import type {
   UnknownEvent,
 } from "@suco/protocol/client";
 import { DeviceCache } from "../services/streams.ts";
-import { notifyClear, notifyReset, notifyThreadDeleted } from "./memoryGovernor.ts";
+import { notifyClear, notifyReset, notifyThreadDeleted, registerManagedCache } from "./memoryGovernor.ts";
+import { createLiveItemStore } from "./liveItems.ts";
 import { clearSentDocs } from "./sentDocs.ts";
 import type { StreamHandlers } from "../services/connection.ts";
 import { applyEventWithChange, EMPTY_STATE, fromSnapshot, type OrchestrationState } from "./orchestrationState.ts";
@@ -52,42 +53,14 @@ export const liveResetVersion = signal(0);
 export const sessionPlugins = signal<SessionPlugins>(new Map());
 
 /**
- * Streaming text by item id. Mutated in place on each delta; each thread's version (`watchLive`) ticks at
- * most once a frame, so a view only redraws for its own thread's text.
+ * Streaming text by item id, managed with bounded tool outputs and completion release (`stores/liveItems.ts`).
+ * Each watched thread's version (`watchLive`) ticks at most once a frame, so a view only redraws for its own thread.
  */
-export const liveItems = new Map<string, LiveItem>();
-const EMPTY_LIVE_ITEMS: readonly LiveItem[] = [];
-const liveItemsByThread = new Map<string, Map<string, LiveItem>>();
-
-function setLiveItem(item: LiveItem) {
-  liveItems.set(item.itemId, item);
-  let byThread = liveItemsByThread.get(item.threadId);
-  if (!byThread) {
-    byThread = new Map();
-    liveItemsByThread.set(item.threadId, byThread);
-  }
-  byThread.set(item.itemId, item);
-}
-
-function deleteLiveItem(id: string) {
-  const existing = liveItems.get(id);
-  if (!existing) return;
-  liveItems.delete(id);
-  const byThread = liveItemsByThread.get(existing.threadId);
-  if (byThread) {
-    byThread.delete(id);
-    if (byThread.size === 0) liveItemsByThread.delete(existing.threadId);
-  }
-}
-
-function clearLiveItems() {
-  liveItems.clear();
-  liveItemsByThread.clear();
-}
+const liveItemStore = createLiveItemStore();
+export const liveItems: ReadonlyMap<string, LiveItem> = liveItemStore.items;
 
 export function liveItemsOf(threadId: string): readonly LiveItem[] {
-  const byThread = liveItemsByThread.get(threadId);
-  return byThread && byThread.size > 0 ? [...byThread.values()] : EMPTY_LIVE_ITEMS;
+  return liveItemStore.itemsOf(threadId);
 }
 
 // A hidden native list keeps its rows but drops this subscription. Deltas still accumulate
@@ -106,10 +79,10 @@ export function watchLive(threadId: string, version: Signal<number>) {
 const LIVE_FLUSH_MS = 16;
 let liveFlush: ReturnType<typeof setTimeout> | null = null;
 const touched = new Set<string>();
-/** Marks threads whose live text changed; `null`: all of them (the whole live state was replaced). */
-function touchLive(threadId: string | null) {
-  if (threadId === null) for (const id of liveVersions.keys()) touched.add(id);
-  else if (liveVersions.has(threadId)) touched.add(threadId);
+function touchLiveThreads(threadIds: readonly string[]) {
+  for (const id of threadIds) {
+    if (liveVersions.has(id)) touched.add(id);
+  }
   if (!touched.size) return;
   liveFlush ??= setTimeout(() => {
     liveFlush = null;
@@ -122,6 +95,11 @@ function touchLive(threadId: string | null) {
     });
   }, LIVE_FLUSH_MS);
 }
+
+registerManagedCache({
+  name: "stores.liveItems",
+  estimatedBytes: () => liveItemStore.estimatedBytes(),
+});
 
 type EventListener = (event: OrchestrationEvent | UnknownEvent) => void;
 const eventListeners = new Set<EventListener>();
@@ -156,15 +134,6 @@ export const messageQuestionSessions = createMessageQuestionStore(signal, {
 });
 
 function applyLocal(event: OrchestrationEvent | UnknownEvent) {
-  if (event.type === "turn.completed" || event.type === "thread.deleted") {
-    const byThread = liveItemsByThread.get(event.payload.threadId);
-    if (byThread) {
-      for (const [id, item] of byThread) {
-        if (event.type === "thread.deleted" || item.turnId === event.payload.turnId) deleteLiveItem(id);
-      }
-    }
-    touchLive(event.payload.threadId);
-  }
   const prevState = untracked(orchestration);
   const { state, changed } = applyEventWithChange(prevState, event);
   latestSequence = event.sequence;
@@ -208,6 +177,7 @@ function applyLocal(event: OrchestrationEvent | UnknownEvent) {
   }
   if (changed) orchestration.set(state);
   for (const listener of eventListeners) listener(event);
+  touchLiveThreads(liveItemStore.applyOrchestrationEvent(event));
   if (event.type === "thread.deleted") notifyThreadDeleted(event.payload.threadId);
 }
 
@@ -215,6 +185,7 @@ export const deviceCache = new DeviceCache();
 deviceCache.onClear(() => {
   clearSentDocs();
   messageQuestionSessions.clear();
+  liveItemStore.clear();
   if (liveFlush) clearTimeout(liveFlush);
   liveFlush = null;
   touched.clear();
@@ -231,6 +202,7 @@ export const streamHandlers: StreamHandlers = {
       batch(() => {
         latestSequence = 0;
         latestCursor = null;
+        touchLiveThreads(liveItemStore.clear());
         promptSessions.prune(EMPTY_STATE.pendingRequests);
         messageQuestionSessions.clear();
         orchestration.set(EMPTY_STATE);
@@ -252,6 +224,7 @@ export const streamHandlers: StreamHandlers = {
       batch(() => {
         latestSequence = state.sequence;
         latestCursor = cursor;
+        touchLiveThreads(liveItemStore.reconcileOrchestrationReset(state.threads, state.activeTurns));
         promptSessions.prune(state.pendingRequests);
         orchestration.set(state);
         messageQuestionSessions.onOrchestrationReset(untracked(liveSessions), state, prevQueues);
@@ -300,16 +273,16 @@ export const streamHandlers: StreamHandlers = {
   },
   live: {
     reset(state) {
+      let changedLive: readonly string[] = [];
       batch(() => {
-        clearLiveItems();
-        for (const item of state.items) setLiveItem(item);
+        changedLive = liveItemStore.applyLiveReset(state.items);
         const nextSessions = new Map(state.sessions.map((s) => [s.threadId, s]));
         liveSessions.set(nextSessions);
         liveResetVersion.set(untracked(liveResetVersion) + 1);
         messageQuestionSessions.onLiveReset(nextSessions, untracked(orchestration));
         sessionPlugins.set(withSessionPlugins(new Map(), state.sessions));
       });
-      touchLive(null);
+      touchLiveThreads(changedLive);
     },
     session(session) {
       const next = new Map(liveSessions());
@@ -322,14 +295,7 @@ export const streamHandlers: StreamHandlers = {
       if (session.plugins) sessionPlugins.set(withSessionPlugins(sessionPlugins(), [session]));
     },
     delta(delta) {
-      const item = liveItems.get(delta.itemId);
-      if (item) {
-        item.text += delta.text;
-        if (delta.phase && !item.phase) item.phase = delta.phase;
-      } else {
-        setLiveItem({ ...delta, truncated: false });
-      }
-      touchLive(delta.threadId);
+      touchLiveThreads(liveItemStore.applyDelta(delta));
     },
     mcpLogin(result) {
       for (const listener of mcpLoginListeners) listener(result);

@@ -1,11 +1,11 @@
 // Going to a place in a conversation: "定位到主对话" for a delegation's block, and a
-// message ⌘K found. Opens the conversation, loads older pages until the target is in (`locateStep`),
+// message ⌘K found. Opens the conversation, seeks to the target window if needed (`locateStep`),
 // then scrolls to it and highlights it a moment. The conversation's message list does the loading and scrolling (it
 // owns the list); this holds where it stands, for the delegations Tab or the conversation to show.
 import { batch, signal } from "nsh";
 import type { Task } from "@suco/protocol/client";
 import { describeFailure } from "../../services/host.ts";
-import { beginHistoryNavigation, retryConversation } from "../../stores/conversations.ts";
+import { retryConversation } from "../../stores/conversations.ts";
 import { panel, revealMain } from "../../layouts/panels.ts";
 import { drawers, mainView, openThread } from "../../stores/ui.ts";
 import { t } from "../../platform/i18n.ts";
@@ -32,10 +32,7 @@ export const locating = signal<Locating | null>(null);
 /** The message list's row key of what is located. */
 export const rowKeyOf = (target: LocateTarget) => (target.kind === "task" ? `task:${target.taskId}` : target.itemId);
 
-function locate(target: LocateTarget, threadId: string, ordinal: number, retry = false): void {
-  // Pause any armed post-search trim immediately (before an in-flight RPC can truncate the located target)
-  // while preserving the stored baseline floor for later recovery once the user returns to the bottom.
-  beginHistoryNavigation(threadId, ordinal, retry);
+function locate(target: LocateTarget, threadId: string, ordinal: number): void {
   // A retained list must see the target on activation, before it decides whether to scroll to the end.
   batch(() => {
     const view = mainView();
@@ -63,7 +60,7 @@ export function retryLocate(): void {
   const { target, threadId, ordinal, retry } = current;
   // Re-evaluate the target against the current range. Another reader may already have fetched it.
   if (retry === "history") retryConversation(threadId);
-  locate(target, threadId, ordinal, true);
+  locate(target, threadId, ordinal);
 }
 
 /**

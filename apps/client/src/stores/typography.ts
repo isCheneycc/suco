@@ -409,6 +409,20 @@ export function fontFamilyClass(
 /** The component scales and emphasis steps were authored at this size and weight. */
 export const UI_DESIGN_BASE = { size: 14, weight: 400 } as const;
 
+/** Discrete UI icon sizes matching `Icon.tsx`'s supported steps (even optical steps from 12pt to 20pt). */
+export const UI_ICON_SIZES = [12, 14, 16, 18, 20] as const;
+export type UiIconSize = (typeof UI_ICON_SIZES)[number];
+
+/** Scales a text-paired UI icon across discrete even optical sizes following shifts from `UI_DESIGN_BASE`. */
+export function uiIconSize(style: TextStyle, base: UiIconSize = 16): UiIconSize {
+  const target = base + (style.size - UI_DESIGN_BASE.size);
+  let picked: UiIconSize = UI_ICON_SIZES[0];
+  for (const candidate of UI_ICON_SIZES) {
+    if (candidate <= target) picked = candidate;
+  }
+  return picked;
+}
+
 /** NSH's named text sizes include leading. Arbitrary sizes without explicit leading use the font's own metrics. */
 const UI_SCALES = {
   xs: [12, 16],
@@ -455,6 +469,15 @@ export function uiTextClass(style: TextStyle, scale: UiSize, weight = 400, leadi
   const omitDefaultLeading = delta === 0 && typeof scale === "string" && leading === undefined;
   const spacing = resolvedLeading === undefined || omitDefaultLeading ? "" : ` leading-[${resolvedLeading}px]`;
   return `${text}${spacing}${boldness === 400 ? "" : ` font-[${boldness}]`}`;
+}
+
+/**
+ * Single-line `sm`-scale UI labels paired with icons. Keeps unitless `1.4` leading so NSH preserves all five
+ * single-line row heights (`17–23 pt`) without rounding `16 pt` up to `23 pt` before CoreText places the baseline
+ * (which otherwise triggers an extra +1 pt strut shift on macOS).
+ */
+export function uiLabelTextClass(style: TextStyle, weight = 400): string {
+  return `${uiTextClass(style, 14, weight)} leading-[1.4]`;
 }
 
 /** UI-scaled Markdown list markers match the item's scaled size and leading, one weight step bolder, with tabular digits. */

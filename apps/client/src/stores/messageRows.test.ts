@@ -2,8 +2,19 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { Item, LiveItem, Task, ThreadHistory, Turn } from "@suco/protocol";
 import { fromHistory, orderedEntries } from "./conversation.ts";
+import { locateStep } from "./delegations.ts";
+import { findRowAfterWindowChange, resolveAnchorRowIndex } from "./historyAnchor.ts";
+import { compactHistoryWork, containingWorkRun, isHistoryWorkTool } from "./historyWorkRuns.ts";
 import { withFallbackLocale } from "./i18n.ts";
-import { rowContainsKey, rowOrdinal, rowSearchableText } from "./rowSpecs.ts";
+import { buildEpisodeWorkRows, buildToolGroupWorkRows, findWorkRevealIndex } from "./historyWorkRows.ts";
+import {
+  type FindVisibility,
+  findEpisodeMatchKey,
+  findRows,
+  rowContainsKey,
+  rowOrdinal,
+  rowSearchableText,
+} from "./rowSpecs.ts";
 import {
   buildRows,
   createMessageRowCache,
@@ -93,6 +104,195 @@ function history(): ThreadHistory {
     hasMore: false,
   };
 }
+
+const workTools = (start: number, count: number) =>
+  Array.from({ length: count }, (_, i) => command("cmd" + (start + i), "a", start + i, "completed"));
+const workHistory = (items: Item[]) =>
+  fromHistory({
+    ...history(),
+    items,
+    turns: [turn("a", 1, "completed")],
+  });
+const projectWork = (state: ReturnType<typeof workHistory>) =>
+  buildRows(
+    {
+      state,
+      entries: orderedEntries(state),
+      tasks: [],
+      pending: [],
+      clearPending: false,
+      queue: [],
+    },
+    [],
+  );
+
+describe("compact work rows", () => {
+  test("find and reveal follow displayed commands before and after compaction, without opening unloaded bodies", () => {
+    for (const count of [31, 32, 1000]) {
+      const tools = workTools(2, count).map((item): Item => {
+        assert.ok(item.kind === "tool_call");
+        return {
+          ...item,
+          tool: { kind: "command", command: "/bin/zsh -lc 'echo " + item.id + "'", cwd: null },
+          output: null,
+          outputDeferred: true,
+        };
+      });
+      const state = compactHistoryWork(workHistory([user("u", "a", 1), ...tools, reply("r", "a", count + 2)]));
+      const rows = projectWork(state);
+      const fold = rows.find((row) => row.kind === "episode");
+      assert.ok(fold);
+      const work = buildEpisodeWorkRows([], fold.steps, fold.historyWorkRuns);
+      const chunk = work.findIndex(
+        (entry) => entry.kind === "chunk" && entry.startOrdinal <= 7 && entry.endOrdinal >= 7,
+      );
+      assert.equal(chunk >= 0, count >= 32);
+      const entries = work[chunk];
+      const visibility: FindVisibility = {
+        isEpisodeOpen: () => true,
+        isCommandGroupOpen: () => true,
+        isToolOpen: () => true,
+        getWorkChunkItems: (key) =>
+          entries?.kind === "chunk" && key === entries.key
+            ? tools.filter((t) => t.ordinal >= entries.startOrdinal && t.ordinal <= entries.endOrdinal)
+            : undefined,
+      };
+      assert.deepEqual(findRows(rows, "zsh -lc", visibility), []);
+      assert.equal(findEpisodeMatchKey(fold, "echo cmd7", visibility), "cmd7");
+      assert.deepEqual(findRows(rows, "needle", visibility), []);
+      visibility.getToolOutput = (id) => (id === "cmd7" || id === "cmd" + (count + 1) ? "Needle" : undefined);
+      assert.deepEqual(findRows(rows, "needle", visibility), [rows.indexOf(fold)]);
+      assert.equal(findEpisodeMatchKey(fold, "needle", visibility), "cmd7");
+      assert.equal(findWorkRevealIndex(work, "cmd7", visibility.getWorkChunkItems), chunk >= 0 ? chunk : 0);
+      assert.deepEqual(findRows(rows, "needle", { ...visibility, isEpisodeOpen: () => false }), []);
+      assert.deepEqual(
+        findRows(rows, "needle", { ...visibility, isToolOpen: () => false, isCommandGroupOpen: () => false }),
+        [],
+      );
+      if (chunk >= 0) {
+        assert.equal(
+          findEpisodeMatchKey(fold, "needle", { ...visibility, getWorkChunkItems: () => undefined }),
+          "cmd" + (count + 1),
+        );
+        assert.equal(findEpisodeMatchKey(fold, "needle", { ...visibility, isCommandGroupOpen: () => false }), "cmd7");
+      }
+    }
+  });
+
+  test("plain tool folds search hydrated items and reasoning in chunk order, respecting collapse", () => {
+    const items = workTools(2, 40);
+    const deferred = items[4]!;
+    assert.ok(deferred.kind === "tool_call");
+    items[4] = { ...deferred, output: null, outputDeferred: true };
+    items[5] = { ...base("thought", "a", 7), kind: "reasoning", text: "Brief\n\nreasoning detail" };
+    const state = compactHistoryWork(workHistory(items));
+    const rows = [...state.items.values()].map((item) => ({
+      kind: "item" as const,
+      key: item.id,
+      item,
+      turn: state.turns.get("a")!,
+      liveOutput: null,
+    }));
+    const fold = {
+      kind: "tools" as const,
+      key: "tools",
+      summary: "summary",
+      outcomes: [],
+      rows,
+      historyWorkRuns: state.historyWorkRuns,
+    };
+    const work = buildToolGroupWorkRows(rows, state.historyWorkRuns);
+    const visibility: FindVisibility = {
+      isToolsOpen: () => true,
+      isToolOpen: () => true,
+      isReasoningOpen: () => true,
+      getWorkChunkItems: (key) => (key === work[1]!.key ? items.slice(1, 8) : undefined),
+      getToolOutput: (id) => (id === deferred.id ? "only-loaded" : undefined),
+    };
+    assert.equal(findEpisodeMatchKey(fold, "reasoning detail", visibility), "thought");
+    assert.equal(findEpisodeMatchKey(fold, "only-loaded", visibility), deferred.id);
+    assert.deepEqual(findRows([fold], "only-loaded", visibility), [0]);
+    assert.deepEqual(findRows([fold], "only-loaded", { ...visibility, isToolsOpen: () => false }), []);
+    assert.deepEqual(findRows([fold], "only-loaded", { ...visibility, getWorkChunkItems: () => undefined }), []);
+    const standalone = { ...rows[0]!, key: deferred.id, item: items[4]! };
+    assert.deepEqual(findRows([standalone], "only-loaded", visibility), [0]);
+    assert.deepEqual(findRows([standalone], "only-loaded", { ...visibility, isToolOpen: () => false }), []);
+    assert.deepEqual(findRows([{ ...standalone, liveOutput: "live" }], "only-loaded", visibility), []);
+  });
+
+  test("keeps real endpoints, anchors and exact seek semantics across a two-sided merge", () => {
+    const full = workHistory([user("u", "a", 1), ...workTools(2, 1000), reply("r", "a", 1002)]);
+    const raw = projectWork(workHistory(workTools(400, 10)));
+    const previous = raw.find((row) => row.kind === "episode" || row.kind === "tools");
+    assert.ok(previous);
+    const state = compactHistoryWork(full);
+    assert.equal(full.items.size, 1002);
+    assert.equal(state.items.size, 4);
+    assert.equal(compactHistoryWork(state), state);
+    const rows = projectWork(state);
+    const index = rows.findIndex((row) => row.kind === "episode");
+    const fold = rows[index];
+    assert.ok(fold?.kind === "episode");
+    assert.equal(fold.historyWorkRuns?.[0]?.toolCount, 1000);
+    assert.equal(fold.historyWorkRuns?.[0]?.firstId, "cmd2");
+    assert.equal(fold.historyWorkRuns?.[0]?.lastId, "cmd1001");
+    assert.equal(findRowAfterWindowChange(previous, rows), index);
+    assert.equal(resolveAnchorRowIndex(rows, { key: "cmd400", ordinal: 400, offset: 12 }), index);
+    const load = { status: "ready" as const, state, olderError: null, loadingOlder: false };
+    assert.equal(locateStep(load, 2).kind, "show");
+    assert.equal(locateStep(load, 501).kind, "seek");
+    assert.equal(locateStep(load, 1001).kind, "show");
+    assert.equal(locateStep({ ...load, loadingNewer: true }, 501).kind, "wait");
+  });
+
+  test("keeps small folds unchanged and splits at messages, missing ordinals or live work", () => {
+    const short = workHistory(workTools(2, 17));
+    assert.equal(compactHistoryWork(short), short);
+    const running = command("running", "a", 85, "running");
+    const state = compactHistoryWork(
+      workHistory([
+        user("u", "a", 1),
+        ...workTools(2, 40),
+        reply("result", "a", 42),
+        ...workTools(43, 42),
+        running,
+        ...workTools(86, 40),
+        // Ordinal 126 belongs to a separate request or task, not the item stream.
+        ...workTools(127, 40),
+        reply("final", "a", 167),
+      ]),
+    );
+    assert.deepEqual(
+      state.historyWorkRuns?.map((run) => [run.firstOrdinal, run.lastOrdinal]),
+      [
+        [2, 41],
+        [43, 84],
+        [86, 125],
+        [127, 166],
+      ],
+    );
+    assert.equal(state.items.get("running"), running);
+    assert.equal(containingWorkRun(state, 42), undefined);
+    assert.equal(containingWorkRun(state, 126), undefined);
+    const tool = command("x", "a", 50, "completed");
+    assert.ok(tool.kind === "tool_call");
+    assert.equal(
+      isHistoryWorkTool({ ...tool, tool: { kind: "mcp", server: "suco", tool: "task_followup", input: {} } }),
+      false,
+    );
+    assert.equal(isHistoryWorkTool({ ...tool, status: "declined" }), false);
+  });
+
+  test("coalesces a new page on either side without retaining bodies or recounting overlapping live data", () => {
+    const first = compactHistoryWork(workHistory(workTools(101, 100)));
+    const incoming = workHistory([...workTools(1, 100), ...workTools(151, 100)]);
+    const combined = compactHistoryWork({ ...first, items: new Map([...first.items, ...incoming.items]) });
+    assert.equal(combined.items.size, 2);
+    assert.equal(combined.historyWorkRuns?.length, 1);
+    assert.equal(combined.historyWorkRuns?.[0]?.toolCount, 250);
+    assert.ok(combined.items.has("cmd1") && combined.items.has("cmd250"));
+  });
+});
 
 function inputsOf(state: ReturnType<typeof fromHistory>): RowInputs {
   return { state, entries: orderedEntries(state), tasks: [], pending: [], clearPending: false, queue: [] };
@@ -1143,4 +1343,146 @@ test("a visible partial fold after a fresh-context separator can change identity
   assert.equal(anchor.offset, 6);
   edge.observe(partial, window, visible, async () => ({ index: 0, offset: 6 }));
   assert.equal(await edge.merged(whole), null);
+});
+
+describe("detached history window isolation and pane-scoped row cache", () => {
+  test("detached window (`hasNewer: true`) excludes live stream, future tasks, unrelated pending requests, divider:next, thinking, and queue", () => {
+    const baseState = fromHistory({
+      sequence: 10,
+      threadId: "t1",
+      turns: [turn("a", 1, "completed"), turn("b", 2, "running")],
+      items: [user("u1", "a", 10), reply("r1", "a", 11)],
+      requests: [],
+      hasMore: true,
+    });
+    const detachedState = { ...baseState, hasNewer: true };
+    const inWindowTask: Task = {
+      id: "task-in",
+      requesterThreadId: "t1",
+      childThreadId: "c-in",
+      title: "In window",
+      task: "work",
+      context: null,
+      projectId: null,
+      target: MODEL,
+      contextMode: "task_only",
+      permissionMode: "auto",
+      writeScope: null,
+      scopeCheck: null,
+      source: "agent",
+      generation: 1,
+      status: "completed",
+      summary: "done",
+      error: null,
+      outerTaskId: null,
+      outerGeneration: null,
+      startedAt: 1,
+      workMs: 10,
+      resultTurnId: null,
+      ordinal: 11,
+      number: 1,
+      waveId: "w1",
+      waveTitle: "wave 1",
+      waveStartedAt: 1,
+      createdAt: 11,
+      updatedAt: 11,
+      completedAt: 12,
+    };
+    const futureTask: Task = {
+      ...inWindowTask,
+      id: "task-future",
+      childThreadId: "c-future",
+      title: "Future task",
+      status: "running",
+      ordinal: 500,
+      number: 2,
+      waveId: "w2",
+    };
+    const liveStream = live("live-tail", "b", "streaming at tail");
+    const inputs: RowInputs = {
+      state: detachedState,
+      entries: orderedEntries(detachedState),
+      tasks: [inWindowTask, futureTask],
+      pending: [
+        {
+          id: "req-future",
+          runtimeInstanceId: null,
+          pendingVersion: 1,
+          threadId: "t1",
+          turnId: "b",
+          ordinal: 505,
+          request: {
+            kind: "tool_approval",
+            tool: { kind: "command", command: "rm", cwd: null },
+            reason: null,
+            allowForSession: false,
+          },
+          status: "pending",
+          answer: null,
+          deliveryStatus: "delivered",
+          createdAt: 505,
+          closedAt: null,
+        },
+      ],
+      clearPending: true,
+      queue: [
+        {
+          id: "q1",
+          threadId: "t1",
+          position: 1,
+          text: "queued follow-up",
+          resources: [],
+          references: [],
+          steering: false,
+          preparing: false,
+          pausedAt: null,
+          pauseReason: null,
+          origin: "user",
+          taskId: null,
+          generation: null,
+          guest: null,
+          createdAt: 600,
+        },
+      ],
+    };
+
+    const rows = buildRows(inputs, [liveStream]);
+    assert.ok(rows.some((r) => rowContainsKey(r, "task:task-in")));
+    assert.ok(!rows.some((r) => rowContainsKey(r, "task:task-future")));
+    assert.ok(!rows.some((r) => r.kind === "live"));
+    assert.ok(!rows.some((r) => r.kind === "thinking"));
+    assert.ok(!rows.some((r) => r.kind === "waiting"));
+    assert.ok(!rows.some((r) => r.kind === "queued" || r.kind === "queueHeld"));
+    assert.ok(!rows.some((r) => r.key === "divider:next"));
+
+    // Memoized source ignores live deltas on detached windows without rebuilding or patching.
+    const memo = createRowSourceMemo();
+    let builds = 0;
+    const snap1 = memo([detachedState], detachedState, () => (builds++, inputs), [liveStream]);
+    liveStream.text += " more";
+    const snap2 = memo([detachedState], detachedState, () => (builds++, inputs), [liveStream]);
+    assert.equal(builds, 1);
+    assert.strictEqual(snap2, snap1);
+  });
+
+  test("createMessageRowCache isolates per-pane entries and forget(threadId) clears all panes for that thread", () => {
+    const cache = createMessageRowCache(4);
+    const tail = fromHistory(history());
+    const older = {
+      ...fromHistory({ ...history(), turns: [turn("a", 1, "completed")], items: [user("u1", "a", 1)] }),
+      hasNewer: true,
+    };
+    const mainEntry = cache.get(tail, "main:t1");
+    const sideEntry = cache.get(older, "side:t1");
+    assert.equal(cache.size(), 2);
+    assert.notStrictEqual(mainEntry.source, sideEntry.source);
+    assert.strictEqual(cache.get(tail, "main:t1").source, mainEntry.source);
+    assert.strictEqual(cache.get(older, "side:t1").source, sideEntry.source);
+    cache.releasePane("side:t1");
+    assert.equal(cache.size(), 1);
+    assert.strictEqual(cache.get(tail, "main:t1").source, mainEntry.source);
+    assert.notStrictEqual(cache.get(older, "side:t1").source, sideEntry.source);
+    assert.equal(cache.forget("t1"), true);
+    assert.equal(cache.size(), 0);
+  });
 });

@@ -8,6 +8,7 @@ import type {
   LiveSession,
   ModelSelection,
   ProviderId,
+  ProviderSnapshot,
   Task,
   Thread,
   ToolItemStatus,
@@ -838,7 +839,12 @@ export function writableScope(
   thread: Pick<Thread, "model" | "permissionMode">,
   session?: Pick<LiveSession, "state" | "provider" | "appliedPermissionMode">,
   active?: Pick<Turn, "model" | "status">,
-): "computer" | "none" | "folder" | "grok" | "unconfirmed" {
+  snapshots?:
+    | readonly (Pick<ProviderSnapshot, "provider"> & {
+        capabilities: Pick<ProviderSnapshot["capabilities"], "writableScope">;
+      })[]
+    | null,
+): "computer" | "none" | "folder" | "provider_policy" | "unconfirmed" {
   if (session?.state === "opening" || (session?.state === "open" && session.appliedPermissionMode === null)) {
     return "unconfirmed";
   }
@@ -852,6 +858,9 @@ export function writableScope(
   if (!mode) return "unconfirmed";
   if (mode === "full") return "computer";
   if (mode === "plan") return "none";
-  if ((active ?? thread).model.provider === "grok") return "grok";
-  return "folder";
+  const provider = (active ?? thread).model.provider;
+  const scope = snapshots?.find((s) => s.provider === provider)?.capabilities.writableScope;
+  if (scope === "workspace") return "folder";
+  if (scope === "provider_policy") return "provider_policy";
+  return "unconfirmed";
 }

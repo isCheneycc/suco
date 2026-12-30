@@ -62,6 +62,10 @@ export interface SavedReadingPosition {
   /** Stable row key + in-row offset captured via `ListRef.measureScrollPosition()` for height-resilient restore. */
   readonly anchorKey?: string;
   readonly anchorOffset?: number;
+  /** Real member key inside a folded row so restore survives fold-key changes across page merges/trims. */
+  readonly anchorMemberKey?: string;
+  /** Entry ordinal of the anchored row so `historyReader` can seek directly on cold mount. */
+  readonly anchorOrdinal?: number;
   readonly far?: boolean;
   readonly fresh?: boolean;
   readonly endMessage?: string | null;

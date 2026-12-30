@@ -10,6 +10,7 @@ import {
 } from "./src/features/markdown/index.ts";
 import { LegacyUiBlock } from "./src/features/session/blocks/LegacyUiBlock.tsx";
 import { initMermaidRendering } from "./src/services/mermaid.ts";
+import { initImageThumbnails } from "./src/services/thumbnails.ts";
 import { MERMAID_MAX_DIAGRAMS_PER_MESSAGE } from "./src/stores/mermaid.ts";
 import { MermaidBlock } from "./src/features/session/blocks/MermaidBlock.tsx";
 import { openUiFenceExtension } from "./src/features/session/openUiFence.tsx";
@@ -110,6 +111,7 @@ async function main() {
     render: (block, ctx) => <MermaidBlock block={block} ctx={ctx} />,
   });
   initMermaidRendering();
+  initImageThumbnails();
   initMarkdownPrefetch();
   registerCommands({
     openSettings,

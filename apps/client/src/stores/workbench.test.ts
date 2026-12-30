@@ -472,4 +472,33 @@ test("M4/N2/S2: preserves anchor-only reading positions across trim invalidation
   const afterReset = clearWorkbenchReadingPositions(invalidated, "side-anchored");
   assert.equal(afterReset.positions.has(sideTabId), false);
   assert.deepEqual(afterReset.positions.get(untouchedTabId), multi.positions.get(untouchedTabId));
+
+  // Preserves anchorMemberKey and anchorOrdinal across savePosition, invalidation, and child detachment.
+  let anchored = createWorkbench("owner");
+  anchored = openTab(anchored, { kind: "delegations", sourceThreadId: "owner", inspectedChildId: "child-2" });
+  const inspectTabId = anchored.activeTabId!;
+  anchored = savePosition(anchored, inspectTabId, "child-2", 600, {
+    key: "ep:2",
+    offset: 16,
+    memberKey: "item:inner-42",
+    ordinal: 42,
+  });
+  const afterInv = invalidateWorkbenchOffsets(anchored, new Set(["child-2"]));
+  assert.deepEqual(afterInv.positions.get(inspectTabId), {
+    targetThreadId: "child-2",
+    y: null,
+    anchorKey: "ep:2",
+    anchorOffset: 16,
+    anchorMemberKey: "item:inner-42",
+    anchorOrdinal: 42,
+  });
+  const promoted = openTab(afterInv, { kind: "child", sourceThreadId: "owner", targetThreadId: "child-2" });
+  assert.deepEqual(promoted.positions.get(promoted.activeTabId!), {
+    targetThreadId: "child-2",
+    y: null,
+    anchorKey: "ep:2",
+    anchorOffset: 16,
+    anchorMemberKey: "item:inner-42",
+    anchorOrdinal: 42,
+  });
 });

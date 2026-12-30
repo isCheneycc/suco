@@ -28,6 +28,9 @@ import {
   textChoices,
   themedTextStyle,
   UI_DESIGN_BASE,
+  UI_ICON_SIZES,
+  uiIconSize,
+  uiLabelTextClass,
   uiListMarkerClass,
   uiTextClass,
   uiWeight,
@@ -107,7 +110,11 @@ test("changing the actual product default cannot move the component design basel
     const ui = parseTypography({}).ui;
     assert.equal(uiTextClass(ui, "sm"), "text-[13px] leading-[19px] font-[500]");
     assert.equal(uiWeight(ui.weight, 500), 600);
+    assert.equal(uiIconSize(ui), 14);
+    assert.equal(uiLabelTextClass(ui), "text-[13px] font-[500] leading-[1.4]");
     assert.equal(uiTextClass(UI_DESIGN_BASE, "sm"), "text-sm");
+    assert.equal(uiIconSize(UI_DESIGN_BASE), 16);
+    assert.equal(uiLabelTextClass(UI_DESIGN_BASE), "text-[14px] leading-[1.4]");
   } finally {
     DEFAULT_TYPOGRAPHY.ui = original;
   }
@@ -398,4 +405,62 @@ test("inlineMonoMetrics caps size to host label and derives leading from final m
   // Regression check: 27pt message + 10pt code derives 14pt leading (not 35pt) so small mono stays compact.
   const largeMessage = inlineMetricsForHost(hostTextMetrics({ size: 27, weight: 400 }, "message"), "prose");
   assert.deepEqual(inlineMonoMetrics(largeMessage, 10), { size: 10, weight: 400, lineHeight: 14 });
+});
+
+test("uiIconSize steps text-paired UI icons across discrete optical sizes and tracks theme overrides", () => {
+  assert.deepEqual(
+    TEXT_SIZES.ui.map((size) => uiIconSize({ size, weight: 400 }, 16)),
+    [14, 14, 16, 16, 18],
+  );
+  assert.deepEqual(
+    TEXT_SIZES.ui.map((size) => uiIconSize({ size, weight: 400 }, 14)),
+    [12, 12, 14, 14, 16],
+  );
+  assert.deepEqual(
+    TEXT_SIZES.ui.map((size) => uiIconSize({ size, weight: 400 }, 12)),
+    [12, 12, 12, 12, 14],
+  );
+  assert.deepEqual(
+    TEXT_SIZES.ui.map((size) => uiIconSize({ size, weight: 400 }, 20)),
+    [18, 18, 20, 20, 20],
+  );
+  for (const base of UI_ICON_SIZES) {
+    assert.equal(uiIconSize(UI_DESIGN_BASE, base), base);
+  }
+  const themedSmall = themedTextStyle(
+    "ui",
+    DEFAULT_TYPOGRAPHY,
+    extractThemeTypography({ theme: { "font-size-ui": "12pt" } }),
+  );
+  const themedLarge = themedTextStyle(
+    "ui",
+    DEFAULT_TYPOGRAPHY,
+    extractThemeTypography({ theme: { "font-size-ui": "16pt" } }),
+  );
+  assert.equal(uiIconSize(themedSmall), 14);
+  assert.equal(uiIconSize(themedLarge), 18);
+  // Weight changes do not alter the discrete icon size.
+  assert.equal(uiIconSize({ size: 14, weight: 700 }), 16);
+});
+
+test("uiLabelTextClass preserves unitless 1.4 leading across UI sizes, weights, and theme overrides", () => {
+  assert.deepEqual(
+    TEXT_SIZES.ui.map((size) => uiLabelTextClass({ size, weight: 400 })),
+    [
+      "text-[12px] leading-[1.4]",
+      "text-[13px] leading-[1.4]",
+      "text-[14px] leading-[1.4]",
+      "text-[15px] leading-[1.4]",
+      "text-[16px] leading-[1.4]",
+    ],
+  );
+  assert.equal(uiLabelTextClass({ size: 16, weight: 700 }), "text-[16px] font-[700] leading-[1.4]");
+  assert.equal(uiLabelTextClass({ size: 14, weight: 500 }, 500), "text-[14px] font-[600] leading-[1.4]");
+  assert.equal(uiLabelTextClass({ size: 16, weight: 700 }, 600), "text-[16px] font-[700] leading-[1.4]");
+  const themed = themedTextStyle(
+    "ui",
+    { ...DEFAULT_TYPOGRAPHY, ui: { size: 14, weight: 500 } },
+    extractThemeTypography({ theme: { "font-size-ui": "16pt" } }),
+  );
+  assert.equal(uiLabelTextClass(themed), "text-[16px] font-[500] leading-[1.4]");
 });

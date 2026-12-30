@@ -130,6 +130,7 @@ import {
 import { hasMarkdownFence, StreamPacer } from "../../stores/streamPacer.ts";
 import { AssistantContentBlocks } from "./blocks/AssistantContentBlocks.tsx";
 import type { LivePresentationHooks } from "./rowRegistry.tsx";
+import { needsDeferredOutput, ToolOutputBody, toToolOutputTarget, useDeferredOutputs } from "./ToolOutput.tsx";
 import { createThreadUiActionPort } from "./uiActionPort.ts";
 
 const MESSAGE_ENTER_EASING = Easing.bezier(0.23, 1, 0.32, 1);
@@ -626,10 +627,14 @@ export function ToolCallRow(props: {
   const layout = () => (props.compact ? EPISODE_STEP : STANDALONE_STEP);
   const expandable = () => toolHasExpandableDetails(props.item, props.liveOutput);
   const open = () => expandable() && isToggled(`tool:${props.item.id}`);
-  const output = () => {
-    const text = props.liveOutput ?? props.item.output;
-    return text !== null && text.trim() !== "" ? text : null;
-  };
+  useDeferredOutputs({
+    open,
+    targets: () => (needsDeferredOutput(props.item, props.liveOutput) ? [toToolOutputTarget(props.item)] : []),
+    stillOpen: () => {
+      const key = `tool:${props.item.id}`;
+      return () => isToggled(key);
+    },
+  });
   const running = () => toolRunning(props.item, props.approval);
   const status = computed(() => toolRowStatus(props.item.status, props.approval));
   const ownerTurn = () => {
@@ -730,17 +735,11 @@ export function ToolCallRow(props: {
               </View>
             )}
           </Each>
-          <If when={output()}>
-            {(text) => (
-              <View class={rawCommand() !== null || files().length > 0 ? "border-t border-border pt-1.5" : ""}>
-                <Text
-                  class={`font-mono text-xs leading-[18px] ${props.item.status === "failed" ? "text-destructive" : "text-muted-foreground"}`}
-                >
-                  {text()}
-                </Text>
-              </View>
-            )}
-          </If>
+          <ToolOutputBody
+            item={props.item}
+            liveOutput={props.liveOutput}
+            divided={rawCommand() !== null || files().length > 0}
+          />
         </View>
       </If>
     </View>

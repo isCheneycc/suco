@@ -122,14 +122,26 @@ export function savePosition(
   id: number,
   targetThreadId: string,
   y: number | null,
-  anchor?: { readonly key: string; readonly offset: number } | null,
+  anchor?: {
+    readonly key: string;
+    readonly offset: number;
+    readonly memberKey?: string;
+    readonly ordinal?: number;
+  } | null,
   meta?: SavePositionMeta,
 ): Workbench {
   if (conversationId(s.tabs.find((t) => t.id === id)) !== targetThreadId) return s;
   const validY = y !== null && Number.isFinite(y) ? y : null;
   const validAnchor =
     anchor && anchor.key !== ""
-      ? { key: anchor.key, offset: Number.isFinite(anchor.offset) ? anchor.offset : 0 }
+      ? {
+          key: anchor.key,
+          offset: Number.isFinite(anchor.offset) ? anchor.offset : 0,
+          ...(anchor.memberKey !== undefined && anchor.memberKey !== "" ? { memberKey: anchor.memberKey } : {}),
+          ...(anchor.ordinal !== undefined && Number.isFinite(anchor.ordinal) && anchor.ordinal > 0
+            ? { ordinal: Math.floor(anchor.ordinal) }
+            : {}),
+        }
       : null;
   if (validY === null && validAnchor === null) {
     const positions = withoutPosition(s, id);
@@ -138,7 +150,14 @@ export function savePosition(
   const entry: SavedReadingPosition = {
     targetThreadId,
     y: validY,
-    ...(validAnchor ? { anchorKey: validAnchor.key, anchorOffset: validAnchor.offset } : {}),
+    ...(validAnchor
+      ? {
+          anchorKey: validAnchor.key,
+          anchorOffset: validAnchor.offset,
+          ...(validAnchor.memberKey !== undefined ? { anchorMemberKey: validAnchor.memberKey } : {}),
+          ...(validAnchor.ordinal !== undefined ? { anchorOrdinal: validAnchor.ordinal } : {}),
+        }
+      : {}),
     ...(meta?.far !== undefined ? { far: meta.far } : {}),
     ...(meta?.fresh !== undefined ? { fresh: meta.fresh } : {}),
     ...(meta?.endMark ? { endMessage: meta.endMark.message, endRow: meta.endMark.row } : {}),
@@ -236,7 +255,14 @@ export function openTab(s: Workbench, request: TabRequest, preview = false): Wor
             detached.activeTabId!,
             position.targetThreadId,
             position.y,
-            position.anchorKey !== undefined ? { key: position.anchorKey, offset: position.anchorOffset ?? 0 } : null,
+            position.anchorKey !== undefined
+              ? {
+                  key: position.anchorKey,
+                  offset: position.anchorOffset ?? 0,
+                  ...(position.anchorMemberKey !== undefined ? { memberKey: position.anchorMemberKey } : {}),
+                  ...(position.anchorOrdinal !== undefined ? { ordinal: position.anchorOrdinal } : {}),
+                }
+              : null,
             {
               ...(position.far !== undefined ? { far: position.far } : {}),
               ...(position.fresh !== undefined ? { fresh: position.fresh } : {}),

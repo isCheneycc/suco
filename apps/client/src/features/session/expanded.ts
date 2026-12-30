@@ -18,6 +18,23 @@ const episodeOpen = signal<ReadonlyMap<string, boolean>>(new Map());
 const toggledOwners = new Map<string, string>();
 const episodeOwners = new Map<string, string>();
 
+// Nested lists are recycled independently of their parent message row.
+// Keep only stable keys and a measured offset, never a chunk or its contents.
+interface WorkPosition {
+  threadId: string;
+  rowKey: string;
+  offset: number;
+}
+const workPositions = new Map<string, WorkPosition>();
+
+export function workPosition(foldKey: string): WorkPosition | undefined {
+  return workPositions.get(foldKey);
+}
+
+export function rememberWorkPosition(foldKey: string, position: WorkPosition): void {
+  touchMapLru(workPositions, foldKey, position, EXPANDED_MAX_ENTRIES);
+}
+
 /** Whether the block under `key` is toggled from its default (opened, or folded where open is the default). */
 export const isToggled = (key: string): boolean => toggled().has(key);
 
@@ -132,6 +149,7 @@ export function setEpisodeDelegationsOpen(groupId: string, open: boolean, thread
 
 function clearExpanded(): void {
   batch(() => {
+    workPositions.clear();
     toggledOwners.clear();
     episodeOwners.clear();
     if (untracked(toggled).size > 0) toggled.set(new Set());
@@ -141,9 +159,12 @@ function clearExpanded(): void {
 
 registerManagedCache({
   name: "session.expanded",
-  estimatedBytes: () => (untracked(toggled).size + untracked(episodeOpen).size) * 80,
+  estimatedBytes: () => (untracked(toggled).size + untracked(episodeOpen).size) * 80 + workPositions.size * 512,
   onThreadDeleted(threadId) {
     batch(() => {
+      for (const [key, position] of workPositions) {
+        if (position.threadId === threadId) workPositions.delete(key);
+      }
       const currentToggled = untracked(toggled);
       let toggledChanged = false;
       const nextToggled = new Set(currentToggled);

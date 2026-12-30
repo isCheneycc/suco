@@ -392,6 +392,11 @@ export function analyzeTurnSemantics(
     const active = turn !== undefined && isTurnActive(turn);
     const ended = turn !== undefined && !active;
     const abnormal = turn !== undefined && isAbnormalTurnEnd(turn);
+    // A completed turn can continue on the next page. Only a loaded boundary
+    // proves that the last unphased message is the turn's final reply.
+    const partialEnd =
+      state.hasNewer === true &&
+      !turnRows.some(({ row }) => row.kind === "turnEnd" || (row.kind === "item" && row.end !== undefined));
 
     let lastSegmentActiveMaintenance = false;
     let lastSegmentTerminal = false;
@@ -436,7 +441,7 @@ export function analyzeTurnSemantics(
           assistantDisposition.set(item.id, "delivered");
         } else if (i < lastSubstantiveIdx) {
           assistantDisposition.set(item.id, "progress");
-        } else if (!isLastSegment) {
+        } else if (!isLastSegment || partialEnd) {
           assistantDisposition.set(item.id, "preserved");
         } else if (ended) {
           assistantDisposition.set(item.id, abnormal ? "preserved" : "delivered");

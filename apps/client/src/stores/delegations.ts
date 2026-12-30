@@ -2,6 +2,7 @@
 // delegated, by wave (default) or by model, newest or oldest first, searched and filtered; and the steps "locate in
 // the conversation" goes through. Pure, for node:test: the panel passes the model labels in.
 import type { ProviderId, Task } from "@suco/protocol/client";
+import { containingWorkRun, type HistoryWorkRun } from "./historyWorkRuns.ts";
 import type { OrchestrationState } from "./orchestrationState.ts";
 import { isPendingBlockingRequest, requestLinkedTaskId } from "./requestSpecs.ts";
 
@@ -334,18 +335,29 @@ export type LoadedConversation =
   | { status: "failed"; error: unknown; forbidden: boolean }
   | {
       status: "ready";
-      state: { hasMore: boolean; oldestOrdinal: number | null };
+      state: {
+        hasMore: boolean;
+        oldestOrdinal: number | null;
+        hasNewer?: boolean;
+        newestOrdinal?: number | null;
+        historyWorkRuns?: readonly HistoryWorkRun[];
+      };
       loadingOlder: boolean;
       olderError: unknown | null;
+      loadingNewer?: boolean;
+      newerError?: unknown | null;
     };
 
 /**
- * The next step to bring the delegation block at `ordinal` into the loaded conversation: wait (loading), load the page
- * before the oldest one, show it (loaded far enough back), or stop on a failure with its error.
+ * The next step to bring the delegation block at `ordinal` into the loaded conversation: wait (loading),
+ * fetch older/newer history (via `reader.seek` or paging), show it (loaded across the target), or stop on
+ * a failure with its error.
  */
 export type LocateStep =
   | { kind: "wait" }
+  | { kind: "seek" }
   | { kind: "loadOlder" }
+  | { kind: "loadNewer" }
   | { kind: "show" }
   | { kind: "failed"; error: unknown; retry: "history" | "older" | null };
 
@@ -353,8 +365,22 @@ export function locateStep(load: LoadedConversation, ordinal: number): LocateSte
   if (load === undefined || load.status === "loading") return { kind: "wait" };
   if (load.status === "failed") return { kind: "failed", error: load.error, retry: load.forbidden ? null : "history" };
   const { state } = load;
-  if (!state.hasMore || (state.oldestOrdinal !== null && state.oldestOrdinal <= ordinal)) return { kind: "show" };
-  if (load.olderError !== null) return { kind: "failed", error: load.olderError, retry: "older" };
-  if (load.loadingOlder) return { kind: "wait" };
-  return { kind: "loadOlder" };
+  if (containingWorkRun(state, ordinal)) {
+    return load.loadingOlder || load.loadingNewer ? { kind: "wait" } : { kind: "seek" };
+  }
+  const below = state.hasMore && (state.oldestOrdinal === null || ordinal < state.oldestOrdinal);
+  if (below) {
+    if (load.olderError !== null) return { kind: "failed", error: load.olderError, retry: "older" };
+    if (load.loadingOlder || load.loadingNewer === true) return { kind: "wait" };
+    return { kind: "loadOlder" };
+  }
+  const above =
+    state.hasNewer === true &&
+    (state.newestOrdinal === undefined || state.newestOrdinal === null || ordinal > state.newestOrdinal);
+  if (above) {
+    if (load.newerError != null) return { kind: "failed", error: load.newerError, retry: "older" };
+    if (load.loadingOlder || load.loadingNewer === true) return { kind: "wait" };
+    return { kind: "loadNewer" };
+  }
+  return { kind: "show" };
 }

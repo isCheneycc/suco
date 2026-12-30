@@ -375,7 +375,15 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
   },
   tools: (ctx) => {
     const r = keepWhile(ctx.row, (value) => rowOf(value, "tools"));
-    return <ToolGroup rows={r().rows} summary={r().summary} />;
+    return (
+      <ToolGroup
+        rows={r().rows}
+        summary={r().summary}
+        historyWorkRuns={r().historyWorkRuns}
+        revealTarget={ctx.revealTarget()}
+        searchQuery={ctx.searchQuery()}
+      />
+    );
   },
   delegations: (ctx) => {
     const r = keepWhile(ctx.row, (value) => rowOf(value, "delegations"));
@@ -405,6 +413,7 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
         innerKeys={r().innerKeys}
         checklists={r().checklists}
         checklistFailed={r().checklistFailed}
+        historyWorkRuns={r().historyWorkRuns}
         revealTarget={ctx.revealTarget()}
         searchQuery={ctx.searchQuery()}
         onSettled={ctx.livePresentation?.onEpisodeSettled}

@@ -998,28 +998,64 @@ test("M3 & S3: Codex startup snapshots never regress terminal states, message re
   assert.deepEqual(orderB, orderA);
 });
 
-test("idle scope reflects the selected policy, not the previously opened process", () => {
-  const grok = { ...CODEX, provider: "grok" };
-  const session = { state: "open", provider: "grok", appliedPermissionMode: "full" } as const;
-  assert.equal(writableScope({ model: CODEX, permissionMode: "full" }), "computer");
-  assert.equal(writableScope({ model: CODEX, permissionMode: "plan" }), "none");
-  assert.equal(writableScope({ model: CODEX, permissionMode: "ask" }), "folder");
+const SCOPE_SNAPSHOTS = [
+  { provider: "codex", capabilities: { writableScope: "workspace" as const } },
+  { provider: "custom-policy", capabilities: { writableScope: "provider_policy" as const } },
+  { provider: "legacy-unknown", capabilities: {} },
+];
+
+test("idle scope reflects the selected policy and declared writableScope capability", () => {
+  const policyModel = { ...CODEX, provider: "custom-policy" };
+  const session = { state: "open", provider: "custom-policy", appliedPermissionMode: "full" } as const;
+  assert.equal(
+    writableScope({ model: CODEX, permissionMode: "full" }, undefined, undefined, SCOPE_SNAPSHOTS),
+    "computer",
+  );
+  assert.equal(writableScope({ model: CODEX, permissionMode: "plan" }, undefined, undefined, SCOPE_SNAPSHOTS), "none");
+  assert.equal(writableScope({ model: CODEX, permissionMode: "ask" }, undefined, undefined, SCOPE_SNAPSHOTS), "folder");
   for (const permissionMode of ["ask", "auto", "review"] as const) {
-    assert.equal(writableScope({ model: grok, permissionMode }, session), "grok");
+    assert.equal(
+      writableScope({ model: policyModel, permissionMode }, session, undefined, SCOPE_SNAPSHOTS),
+      "provider_policy",
+    );
   }
+  assert.equal(
+    writableScope(
+      { model: { ...CODEX, provider: "legacy-unknown" }, permissionMode: "ask" },
+      undefined,
+      undefined,
+      SCOPE_SNAPSHOTS,
+    ),
+    "unconfirmed",
+  );
+  assert.equal(writableScope({ model: CODEX, permissionMode: "ask" }, undefined, undefined, null), "unconfirmed");
+  assert.equal(writableScope({ model: CODEX, permissionMode: "full" }, undefined, undefined, null), "computer");
+  assert.equal(writableScope({ model: CODEX, permissionMode: "plan" }, undefined, undefined, null), "none");
 });
 
-test("live scope follows the guest's actual grant, including unknown and read-only modes", () => {
+test("live scope follows the guest's actual grant and capability, including unknown and read-only modes", () => {
   const main = { model: CODEX, permissionMode: "full" } as const;
-  const guest = { model: { ...CODEX, provider: "grok" }, status: "running" } as const;
-  const live = { state: "open", provider: "grok", appliedPermissionMode: "review" } as const;
-  assert.equal(writableScope(main, live, guest), "grok");
-  assert.equal(writableScope(main, { ...live, appliedPermissionMode: "plan" }, guest), "none");
-  assert.equal(writableScope(main, { ...live, appliedPermissionMode: null }, guest), "unconfirmed");
-  assert.equal(writableScope(main, { ...live, state: "opening" }, guest), "unconfirmed");
-  assert.equal(writableScope(main, { ...live, provider: "codex" }, guest), "unconfirmed");
-  assert.equal(writableScope(main, undefined, guest), "unconfirmed");
-  assert.equal(writableScope(main, { ...live, state: "closed", appliedPermissionMode: null }), "computer");
+  const guest = { model: { ...CODEX, provider: "custom-policy" }, status: "running" } as const;
+  const live = { state: "open", provider: "custom-policy", appliedPermissionMode: "review" } as const;
+  assert.equal(writableScope(main, live, guest, SCOPE_SNAPSHOTS), "provider_policy");
+  assert.equal(writableScope(main, { ...live, appliedPermissionMode: "plan" }, guest, SCOPE_SNAPSHOTS), "none");
+  assert.equal(writableScope(main, { ...live, appliedPermissionMode: null }, guest, SCOPE_SNAPSHOTS), "unconfirmed");
+  assert.equal(writableScope(main, { ...live, state: "opening" }, guest, SCOPE_SNAPSHOTS), "unconfirmed");
+  assert.equal(writableScope(main, { ...live, provider: "codex" }, guest, SCOPE_SNAPSHOTS), "unconfirmed");
+  assert.equal(writableScope(main, undefined, guest, SCOPE_SNAPSHOTS), "unconfirmed");
+  assert.equal(
+    writableScope(main, { ...live, state: "closed", appliedPermissionMode: null }, undefined, SCOPE_SNAPSHOTS),
+    "computer",
+  );
+  assert.equal(
+    writableScope(
+      { model: { ...CODEX, provider: "custom-policy" }, permissionMode: "ask" },
+      { state: "open", provider: "codex", appliedPermissionMode: "ask" },
+      { model: CODEX, status: "running" },
+      SCOPE_SNAPSHOTS,
+    ),
+    "folder",
+  );
 });
 
 const OPUS = (model: string) => ({ provider: "claude", model, effort: null, speed: null, ultracode: false }) as const;

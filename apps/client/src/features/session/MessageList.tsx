@@ -1,3 +1,4 @@
+import { createHistoryDetails, HistoryDetails } from "./historyDetails.ts";
 import { createHistoryPaging, HISTORY_SCROLL_INTERVAL } from "./historyPaging.ts";
 import { watchOutputs } from "../resources/outputs.ts";
 // The conversation's message stream, oldest first: at its end it follows a reply as it streams; scrolled up
@@ -29,6 +30,8 @@ import {
   findRows,
   type FindVisibility,
   hasAssistantContent,
+  highestOrdinal,
+  type ConversationState,
   orderEpisodeDelegations,
   rowContainsKey,
 } from "../../stores/conversation.ts";
@@ -59,7 +62,9 @@ import {
   STALE_GROWTH_DEFER_MS,
 } from "../../stores/messageScroll.ts";
 import {
+  decideDeferredReadingRestore,
   FOLLOW_END_POSITION,
+  type LocateEndReason,
   mainReadingPositions,
   type ReadingPosition,
   readingPositionFromSaved,
@@ -76,18 +81,18 @@ import {
   newMessageSince,
 } from "../../stores/messageRows.ts";
 import {
-  beginHistoryNavigation,
-  type ConversationLoad,
-  conversations,
-  hasConversationTrimBaseline,
-  loadOlder,
-  onConversationInvalidated,
-  openConversation,
-  pauseConversationTrim,
-  recordConversationTrimBaseline,
-  retryConversation,
-  trimConversation,
-} from "../../stores/conversations.ts";
+  captureRowAnchor,
+  expandedBoundaryRecovery,
+  findRowAfterWindowChange,
+  needsAnchorSeek,
+  resolveAnchorRowIndex,
+  resolveMissingAnchorFallback,
+  rowEntryOrdinalRange,
+  stateHasNewer,
+} from "../../stores/historyAnchor.ts";
+import { historyNeedsTrim, type HistoryDirection } from "../../stores/historyPaging.ts";
+import { createHistoryReader } from "../../stores/historyReader.ts";
+import { type ConversationLoad, conversations, onConversationInvalidated } from "../../stores/conversations.ts";
 import {
   liveItemsOf,
   liveResetVersion,
@@ -96,7 +101,7 @@ import {
   orchestrationSync,
   watchLive,
 } from "../../stores/host.ts";
-import { registerManagedCache } from "../../stores/memoryGovernor.ts";
+import { getMemoryPressureLevel, registerManagedCache } from "../../stores/memoryGovernor.ts";
 import {
   activeFindIndex,
   beginRemoteFind,
@@ -105,10 +110,13 @@ import {
   EMPTY_REMOTE_FIND_STATE,
   failRemoteFind,
   type FindNavState,
+  invalidateRemoteFind,
   isRemoteQueryTooLong,
   type LocalFindMatch,
   type MergedThreadFindResult,
   mergeThreadFindMatches,
+  needsRemoteFindRefresh,
+  needsRemoteTopRefresh,
   nextRemotePageParams,
   reconcileFindAfterRemoteLoad,
   type RemoteFindState,
@@ -174,12 +182,14 @@ const EMPTY_MERGED_FIND: MergedThreadFindResult = {
   queryTooLong: false,
   remoteStatus: "idle",
   remoteError: null,
+  unqueriedRanges: [],
 };
 
 interface PendingRemoteJump {
   readonly threadId: string;
   readonly itemId: string;
   readonly ordinal: number;
+  readonly direction: HistoryDirection;
   readonly query: string;
   readonly seq: number;
   readonly error: unknown | null;
@@ -194,10 +204,10 @@ registerManagedCache({
     mainReadingPositions.delete(threadId);
     sideFollowEndTracker.delete(threadId);
   },
-  onReset: () => {
+  onReset: (liveThreadIds) => {
     rowCache.clear();
-    mainReadingPositions.clear();
-    sideFollowEndTracker.clear();
+    mainReadingPositions.reset(liveThreadIds);
+    sideFollowEndTracker.reset(liveThreadIds);
   },
   onClear: () => {
     rowCache.clear();
@@ -217,6 +227,22 @@ onConversationInvalidated(({ evicted, trimmed }) => {
   }
 });
 
+function loadWithBounds(current: ConversationLoad | undefined) {
+  return current?.status === "ready"
+    ? { ...current, state: { ...current.state, newestOrdinal: highestOrdinal(current.state) } }
+    : current;
+}
+
+function boundsKeyOf(current: ConversationLoad | undefined): string {
+  if (current?.status !== "ready") return current?.status ?? "none";
+  return `${current.state.hasMore}:${current.state.oldestOrdinal}:${stateHasNewer(current.state)}:${highestOrdinal(current.state)}`;
+}
+
+function sameLocateRequest(a: ReturnType<typeof locating>, b: ReturnType<typeof locating>): boolean {
+  if (!a || !b) return false;
+  return a.threadId === b.threadId && a.ordinal === b.ordinal && rowKeyOf(a.target) === rowKeyOf(b.target);
+}
+
 /** `pane`: where it shows (the main view, or the side panel); its find bar and keys are its own. */
 export function MessageList(props: { threadId: string; pane: Pane }) {
   const active = contentVisible();
@@ -226,22 +252,50 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   effect(() => {
     if (active()) cleanup(watchLive(props.threadId, liveVersion));
   });
-  // Tracks the thread id only: a failed load must not retry by itself when it writes its state.
-  effect(() => {
-    const threadId = props.threadId;
-    untracked(() => openConversation(threadId));
+
+  // Unified lightweight reading position shared across main and side/child message lists.
+  // For side panels, owner and tab id are captured before teardown so a late unmount cannot write into another stack.
+  const stack = props.pane === "side" ? untracked(workbench) : null;
+  const tabId = stack?.activeTabId;
+  const readingThread = props.threadId;
+  const followEndStore = props.pane === "main" ? mainReadingPositions : sideFollowEndTracker;
+  let seenFollowEndSeq = followEndStore.followEndSeq(readingThread);
+  const initialPosition: ReadingPosition =
+    props.pane === "main"
+      ? mainReadingPositions.get(readingThread)
+      : readingPositionFromSaved(tabId != null ? stack?.positions.get(tabId) : undefined, readingThread);
+  let readingOffsetY: number | null = initialPosition.mode === "reading" ? initialPosition.offsetY : null;
+  let readingAnchor: ScrollAnchor | null = initialPosition.mode === "reading" ? initialPosition.anchor : null;
+
+  const initialLocate = props.pane === "main" ? untracked(locating) : null;
+  const initialLocateActive = Boolean(initialLocate?.threadId === readingThread && initialLocate.phase === "loading");
+  // When cold-mounting for an explicit locate, let the locate effect drive `reader.seek(ordinal)` (tagged `"explicit"`)
+  // instead of a `"restore"` seek so dismissing locate can cancel it cleanly via `reader.cancelSeek()`.
+  const initialReaderOrdinal = initialLocateActive
+    ? null
+    : initialPosition.mode === "reading"
+      ? (initialPosition.anchor?.ordinal ?? null)
+      : null;
+
+  const reader = createHistoryReader(readingThread, active, initialReaderOrdinal, props.pane);
+  const cancelReaderSeek = () => reader.cancelSeek();
+  // A warm slot can retain the previous native list, but never a deep scan
+  // that switched away before the idle trim. Save its anchor before release.
+  const hiddenRowsReleased = signal(false);
+  const load = computed<ConversationLoad | undefined>((previous) => {
+    if (active()) return reader.load();
+    return hiddenRowsReleased() ? undefined : previous;
   });
-  const load = computed<ConversationLoad | undefined>((previous) =>
-    active() ? conversations().get(props.threadId) : previous,
-  );
+  const details = createHistoryDetails(readingThread, active, load);
   const failure = () => {
     const current = load();
     return current?.status === "failed" ? current : null;
   };
-  const state = computed(() => {
+  const state = computed<ConversationState | null>(() => {
     const current = load();
     return current?.status === "ready" ? current.state : null;
   });
+  const detached = computed(() => stateHasNewer(state()));
   const threadTasks = computed<readonly Task[]>((previous) => {
     if (!active()) return previous ?? [];
     const next: Task[] = [];
@@ -253,17 +307,22 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     }
     return next;
   });
+  const rowCacheKey = `${props.pane}:${readingThread}`;
+  // An unmounted list must not keep an entire browsing window alive alongside
+  // the small return slice stored by the reader.
+  cleanup(() => rowCache.releasePane(rowCacheKey));
   const rowSource = computed<MessageRowSnapshot>((previous) => {
-    if (!active()) return previous ?? EMPTY_ROW_SNAPSHOT;
+    if (!active()) return hiddenRowsReleased() ? EMPTY_ROW_SNAPSHOT : (previous ?? EMPTY_ROW_SNAPSHOT);
     const current = state();
     if (!current) return EMPTY_ROW_SNAPSHOT;
-    liveVersion();
+    const isDetached = stateHasNewer(current);
+    if (!isDetached) liveVersion();
     const o = orchestration();
-    const { entries, source } = rowCache.get(current);
+    const { entries, source } = rowCache.get(current, rowCacheKey);
     const tasks = threadTasks();
-    const pending = o.pendingRequests.get(props.threadId);
-    const queue = o.queues.get(props.threadId);
-    const clearPending = o.threads.get(props.threadId)?.contextClearPending === true;
+    const pending = isDetached ? undefined : o.pendingRequests.get(props.threadId);
+    const queue = isDetached ? undefined : o.queues.get(props.threadId);
+    const clearPending = !isDetached && o.threads.get(props.threadId)?.contextClearPending === true;
     return source(
       [current, tasks, pending, queue, clearPending, activeLocale()],
       current,
@@ -276,7 +335,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         queue: queue ?? [],
         labelOptions: EPISODE_LABEL_OPTIONS,
       }),
-      liveItemsOf(props.threadId),
+      isDetached ? [] : liveItemsOf(props.threadId),
     );
   });
   const rows = () => rowSource().rows;
@@ -302,6 +361,8 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   cleanup(clearRemoteJumpScroll);
 
   const findVisibility: FindVisibility = {
+    getWorkChunkItems: details.getWorkChunkItems,
+    getToolOutput: details.getToolOutput,
     isEpisodeOpen: isEpisodeExpanded,
     isEpisodeDelegationsOpen: isEpisodeDelegationsExpanded,
     isToolsOpen: isToolsExpanded,
@@ -319,7 +380,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       .toReversed()
       .map((rowIndex) => {
         const row = all[rowIndex]!;
-        const ordinal = rowOrdinal(row, turns);
+        const ordinal = rowOrdinal(row, turns) ?? rowEntryOrdinalRange(row)?.max;
         return {
           kind: "local",
           rowIndex,
@@ -353,6 +414,8 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       remote: remoteFind(),
       hasMoreHistory: current.hasMore,
       oldestLoadedOrdinal: current.oldestOrdinal,
+      hasNewerHistory: stateHasNewer(current),
+      newestLoadedOrdinal: highestOrdinal(current),
       loadedItemIds: current.items,
       dismissedRemoteIds: findNav().dismissedRemoteIds,
     });
@@ -370,12 +433,12 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     const entry = activeEntry();
     return entry?.kind === "local" ? entry.rowKey : null;
   };
-  const foundEpisodeTarget = computed<{ rowKey: string; target: EpisodeRevealTarget } | null>(() => {
+  const foundFoldTarget = computed<{ rowKey: string; target: EpisodeRevealTarget } | null>(() => {
     const f = finding();
     const entry = activeEntry();
     if (!f || !entry || entry.kind !== "local") return null;
     const row = rows()[entry.rowIndex];
-    if (!row || row.kind !== "episode") return null;
+    if (!row || (row.kind !== "episode" && row.kind !== "tools")) return null;
     const key = findEpisodeMatchKey(row, f.query, findVisibility);
     return key === null ? null : { rowKey: row.key, target: { key, seq: f.seq } };
   });
@@ -418,32 +481,43 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     findNav.set(nextNav);
     finding.set({ query: f.query, seq });
     if (action.kind === "none") {
+      cancelFindSeek();
       pendingRemoteJump.set(null);
       return;
     }
     if (action.kind === "focus_local") {
+      cancelFindSeek();
       pendingRemoteJump.set(null);
       list?.scrollToIndex({ index: action.entry.rowIndex, animated: false, viewPosition: 0.5 });
       return;
     }
     if (action.kind === "jump_remote") {
-      beginHistoryNavigation(props.threadId, action.entry.ordinal);
-      recordConversationTrimBaseline(props.threadId, untracked(state)?.oldestOrdinal ?? null);
+      cancelFindSeek();
+      const current = untracked(state);
+      const newest = current && highestOrdinal(current);
+      const direction: HistoryDirection =
+        current && stateHasNewer(current) && (newest === null || action.entry.ordinal > newest) ? "newer" : "older";
       pendingRemoteJump.set({
         threadId: props.threadId,
         itemId: action.entry.itemId,
         ordinal: action.entry.ordinal,
+        direction,
         query: f.query,
         seq,
         error: null,
       });
       return;
     }
-    // M9: at tail of current remote page while more pages exist -> fetch next page without wrapping modulo.
+    // M9 / M4: fetch the next remote page or crossed unqueried gap without wrapping modulo.
+    cancelFindSeek();
     pendingRemoteJump.set(null);
     const current = untracked(state);
     if (!current) {
       findNav.set({ ...nextNav, pendingStep: null });
+      return;
+    }
+    if ("beforeOrdinal" in action) {
+      dispatchRemoteSearch({ query: f.query.trim(), beforeOrdinal: action.beforeOrdinal });
       return;
     }
     const nextParams = nextRemotePageParams({
@@ -451,6 +525,8 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       query: f.query,
       hasMoreHistory: current.hasMore,
       oldestLoadedOrdinal: current.oldestOrdinal,
+      hasNewerHistory: stateHasNewer(current),
+      newestLoadedOrdinal: highestOrdinal(current),
     });
     if (nextParams) {
       dispatchRemoteSearch(nextParams);
@@ -466,14 +542,30 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     executeFindAction(f, outcome.nav, outcome.action);
   };
 
-  // Debounced initial Host `thread.search` for unloaded older history: runs once per query when `hasMore` is true
-  // and `query.length <= THREAD_SEARCH_QUERY_MAX` (S3), discarding stale responses via monotonic sequence tracking.
-  const hasMoreHistory = computed(() => state()?.hasMore === true);
+  // Debounced Host `thread.search` for unloaded history (older and/or newer): runs once per query when
+  // unloaded history exists and `query.length <= THREAD_SEARCH_QUERY_MAX` (S3), and refreshes top-down if a
+  // previously attached search later detaches from the live tail (e.g. after `reader.seek`).
+  const hasUnloadedHistory = computed(() => {
+    const current = state();
+    return current !== null && (current.hasMore || stateHasNewer(current));
+  });
+  const remoteRefreshNeeded = computed(() => {
+    const query = activeFindQuery();
+    const current = state();
+    if (!query || !current) return false;
+    return needsRemoteFindRefresh({
+      remote: remoteFind(),
+      query,
+      hasMoreHistory: current.hasMore,
+      hasNewerHistory: stateHasNewer(current),
+    });
+  });
   effect(() => {
     if (!active()) return;
     const query = activeFindQuery();
-    const hasMore = hasMoreHistory();
-    if (!query || !hasMore || isRemoteQueryTooLong(query)) {
+    const hasUnloaded = hasUnloadedHistory();
+    const refreshNeeded = remoteRefreshNeeded();
+    if (!query || !hasUnloaded || isRemoteQueryTooLong(query)) {
       untracked(() => {
         if (remoteFind().status !== "idle" || remoteFind().query !== "") {
           remoteFind.set(resetRemoteFind(remoteFind()));
@@ -481,24 +573,41 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       });
       return;
     }
+    if (!refreshNeeded && untracked(() => remoteFind().query === query && remoteFind().hasRequested)) return;
     let cancelled = false;
     const timer = setTimeout(() => {
       if (cancelled || !untracked(active)) return;
       const current = untracked(state);
       const currentFinding = untracked(finding);
       if (!current || !currentFinding) return;
-      const requestParams = shouldQueryRemoteHistory({
-        query: currentFinding.query,
-        hasMore: current.hasMore,
-        oldestLoadedOrdinal: current.oldestOrdinal,
-      });
+      const hasNewer = stateHasNewer(current);
+      const curRemote = untracked(remoteFind);
+      if (needsRemoteTopRefresh({ remote: curRemote, query: currentFinding.query, hasNewerHistory: hasNewer })) {
+        dispatchRemoteSearch({ query: currentFinding.query.trim(), beforeOrdinal: undefined });
+        return;
+      }
+      const requestParams =
+        curRemote.query === currentFinding.query.trim() && curRemote.status === "idle" && curRemote.hasRequested
+          ? nextRemotePageParams({
+              remote: curRemote,
+              query: currentFinding.query,
+              hasMoreHistory: current.hasMore,
+              oldestLoadedOrdinal: current.oldestOrdinal,
+              hasNewerHistory: hasNewer,
+              newestLoadedOrdinal: highestOrdinal(current),
+            })
+          : shouldQueryRemoteHistory({
+              query: currentFinding.query,
+              hasMore: current.hasMore,
+              hasNewer,
+              oldestLoadedOrdinal: current.oldestOrdinal,
+            });
       if (!requestParams) {
-        remoteFind.set(resetRemoteFind(untracked(remoteFind)));
+        if (!curRemote.hasRequested) remoteFind.set(resetRemoteFind(curRemote));
         return;
       }
       // Avoid duplicating an initial request already dispatched immediately by a user `go()` step.
-      const curRemote = untracked(remoteFind);
-      if (curRemote.query === requestParams.query && curRemote.hasRequested) return;
+      if (curRemote.query === requestParams.query && curRemote.hasRequested && curRemote.status !== "idle") return;
       dispatchRemoteSearch(requestParams);
     }, THREAD_FIND_DEBOUNCE_MS);
     cleanup(() => {
@@ -524,13 +633,75 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     });
   });
 
-  // On-demand loader for an explicitly chosen remote `⌘F` match: fetches only up to `pending.ordinal`,
+  // On-demand loader for an explicitly chosen remote `⌘F` match: jumps directly via `reader.seek(ordinal)`,
   // expands its enclosing fold if needed, validates `threadId + query + seq` on async landing, and reconciles
-  // the stable key/ordinal cursor (M8 #1/#2 + M9).
+  // the stable key/ordinal cursor (M8 #1/#2 + M9 + S1).
+  let findSeekTarget: PendingRemoteJump | null = null;
+  let findSeekInFlight = false;
+  let findSeekOwnsFailure = false;
+  let findSeekToken = 0;
+  let findSeekBoundsBefore: string | null = null;
+  const findSeekSettled = signal(0);
+  const cancelFindSeek = () => {
+    if (!findSeekInFlight && !findSeekOwnsFailure) return;
+    findSeekToken++;
+    findSeekInFlight = false;
+    findSeekOwnsFailure = false;
+    findSeekTarget = null;
+    findSeekBoundsBefore = null;
+    cancelReaderSeek();
+  };
+  let locateSeekTarget: ReturnType<typeof locating> = null;
+  let locateSeekInFlight = false;
+  let locateSeekOwnsFailure = false;
+  let locateSeekToken = 0;
+  let locateSeekBoundsBefore: string | null = null;
+  const locateSeekSettled = signal(0);
+  let deferredRestorePosition: ReadingPosition | null = null;
+  let deferredLocateOwner: ReturnType<typeof locating> = null;
+  let observedRollbackFromOrdinal: number | null = null;
+  let resumeDeferredReadingRestore: ((position: Extract<ReadingPosition, { mode: "reading" }>) => void) | null = null;
+  const clearDeferredRestore = () => {
+    deferredRestorePosition = null;
+    deferredLocateOwner = null;
+  };
+  const cancelLocateSeek = (reason: LocateEndReason = "dismiss") => {
+    const cancelledExplicitSeek = locateSeekInFlight || locateSeekOwnsFailure;
+    if (cancelledExplicitSeek) {
+      locateSeekToken++;
+      locateSeekInFlight = false;
+      locateSeekOwnsFailure = false;
+      locateSeekTarget = null;
+      locateSeekBoundsBefore = null;
+      cancelReaderSeek();
+    }
+    if (deferredRestorePosition === null) return;
+    const curLoad = untracked(load);
+    const decision = decideDeferredReadingRestore({
+      deferredPosition: deferredRestorePosition,
+      reason,
+      cancelledExplicitSeek,
+      active: untracked(active),
+      followEndRequested: followEndStore.followEndSeq(readingThread) !== seenFollowEndSeq,
+      forbidden: curLoad?.status === "failed" && curLoad.forbidden === true,
+      rolledBackFromOrdinal: observedRollbackFromOrdinal,
+    });
+    if (decision.kind === "keep") return;
+    clearDeferredRestore();
+    if (decision.kind === "resume") {
+      resumeDeferredReadingRestore?.(decision.position);
+    }
+  };
   effect(() => {
     if (!active()) return;
+    findSeekSettled();
     const pending = pendingRemoteJump();
-    if (!pending || pending.error !== null) return;
+    if (!pending || pending.error !== null) {
+      if (!pending) cancelFindSeek();
+      findSeekTarget = null;
+      findSeekBoundsBefore = null;
+      return;
+    }
     const currentFinding = finding();
     if (
       !currentFinding ||
@@ -538,21 +709,48 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       currentFinding.seq !== pending.seq ||
       props.threadId !== pending.threadId
     ) {
-      untracked(() => pendingRemoteJump.set(null));
+      untracked(() => {
+        cancelFindSeek();
+        pendingRemoteJump.set(null);
+      });
       return;
     }
-    const step = locateStep(load(), pending.ordinal);
+    const isFresh = findSeekTarget !== pending;
+    if (isFresh && (findSeekInFlight || findSeekOwnsFailure)) {
+      untracked(cancelFindSeek);
+    }
+    if (findSeekInFlight) return;
+    const currentLoad = load();
+    const step = locateStep(loadWithBounds(currentLoad), pending.ordinal);
     if (step.kind === "wait") return;
     untracked(() => {
-      if (step.kind === "loadOlder") {
-        recordConversationTrimBaseline(props.threadId, untracked(state)?.oldestOrdinal ?? null);
-        void loadOlder(props.threadId);
-        return;
+      const shouldSeek =
+        step.kind === "seek" ||
+        step.kind === "loadOlder" ||
+        step.kind === "loadNewer" ||
+        (isFresh && step.kind === "failed" && step.retry !== null);
+      if (shouldSeek) {
+        const curBounds = boundsKeyOf(currentLoad);
+        if (isFresh || curBounds !== findSeekBoundsBefore) {
+          findSeekTarget = pending;
+          findSeekBoundsBefore = curBounds;
+          findSeekInFlight = true;
+          findSeekOwnsFailure = false;
+          const token = ++findSeekToken;
+          void reader.seek(pending.ordinal).then(() => {
+            if (token !== findSeekToken) return;
+            findSeekInFlight = false;
+            findSeekOwnsFailure = untracked(load)?.status === "failed";
+            findSeekSettled.set(untracked(findSeekSettled) + 1);
+          });
+          return;
+        }
       }
       if (step.kind === "failed") {
         pendingRemoteJump.set({ ...pending, error: step.error });
         return;
       }
+      findSeekOwnsFailure = false;
       const all = rows();
       const matched = all.find((r) => rowContainsKey(r, pending.itemId));
       pendingRemoteJump.set(null);
@@ -588,33 +786,30 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
             if (unhighlight) clearTimeout(unhighlight);
             unhighlight = setTimeout(() => highlighted.set(null), 2000);
           }
-          const rowIndex = untracked(rows).findIndex((r) => r.key === targetRowKey);
+          const latestRows = untracked(rows);
+          const rowIndex = latestRows.findIndex((r) => r.key === targetRowKey);
           if (rowIndex >= 0) {
             cancelAutoScroll({ releaseTracker: true });
             list?.scrollToIndex({ index: rowIndex, animated: false, viewPosition: 0.5 });
+            readingAnchor = captureRowAnchor(latestRows, rowIndex, 0);
+            reader.remember(readingAnchor?.ordinal ?? pending.ordinal);
           }
         }
       }, 0);
     });
   });
 
-  // Unified lightweight reading position shared across main and side/child message lists.
-  // For side panels, owner and tab id are captured before teardown so a late unmount cannot write into another stack.
-  const stack = props.pane === "side" ? untracked(workbench) : null;
-  const id = stack?.activeTabId;
-  const readingThread = props.threadId;
-  const followEndStore = props.pane === "main" ? mainReadingPositions : sideFollowEndTracker;
-  let seenFollowEndSeq = followEndStore.followEndSeq(readingThread);
-  const initialPosition: ReadingPosition =
-    props.pane === "main"
-      ? mainReadingPositions.get(readingThread)
-      : readingPositionFromSaved(id != null ? stack?.positions.get(id) : undefined, readingThread);
-  let readingOffsetY: number | null = initialPosition.mode === "reading" ? initialPosition.offsetY : null;
-  let readingAnchor: ScrollAnchor | null = initialPosition.mode === "reading" ? initialPosition.anchor : null;
-
-  const initRows = untracked(() => (state() !== null ? rows() : []));
-  const initialPlan = resolveInitialListScroll(initialPosition, initRows, initRows.length > 0);
+  const initState = untracked(state);
+  const initRows = untracked(() => (initState !== null ? rows() : []));
+  const initialPlan = resolveInitialListScroll(initialPosition, initRows, initRows.length > 0, {
+    findIndex: (anchor) => resolveAnchorRowIndex(initRows, anchor),
+    needsSeek: (anchor) => needsAnchorSeek(anchor, initState),
+  });
   let restored = !initialPlan.needsRestore;
+  if (initialLocateActive && initialPlan.needsRestore && initialPosition.mode === "reading") {
+    deferredRestorePosition = initialPosition;
+    deferredLocateOwner = initialLocate;
+  }
 
   // Start `away` as `true` when restoring a saved scrolled-up reading position so the initial
   // baseline effect never trims the anchor away before `scrollToIndex` runs (R3-S1).
@@ -635,21 +830,46 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     }),
   );
 
+  let getFirstVisible: (() => { key: string; index: number } | undefined) | undefined;
+  const effectiveAnchorForPersist = (): ScrollAnchor | null => {
+    if (readingAnchor !== null) return readingAnchor;
+    const visible = getFirstVisible ? untracked(getFirstVisible) : undefined;
+    if (!visible) return null;
+    const currentRows = untracked(rows);
+    const idx =
+      currentRows[visible.index]?.key === visible.key
+        ? visible.index
+        : currentRows.findIndex((r) => r.key === visible.key);
+    return idx >= 0 ? captureRowAnchor(currentRows, idx, 0) : null;
+  };
   const currentReadingPosition = (): ReadingPosition => {
-    if (!untracked(away)) return FOLLOW_END_POSITION;
-    if (readingAnchor === null && readingOffsetY === null) return FOLLOW_END_POSITION;
+    const isReading = untracked(away) || untracked(detached);
+    if (!isReading) return FOLLOW_END_POSITION;
+    const anchor = effectiveAnchorForPersist();
+    if (anchor === null && readingOffsetY === null) return FOLLOW_END_POSITION;
     return {
       mode: "reading",
-      anchor: readingAnchor,
+      anchor,
       offsetY: readingOffsetY,
-      far: untracked(far),
+      far: untracked(far) || untracked(detached),
       fresh: untracked(fresh),
       endMark: end,
     };
   };
-  const persistReadingPosition = () => {
+  const syncReaderMemory = () => {
     if (!restored) return;
     if (followEndStore.followEndSeq(readingThread) !== seenFollowEndSeq) return;
+    if (!untracked(away) && !untracked(detached)) {
+      reader.remember(null);
+      return;
+    }
+    const anchor = effectiveAnchorForPersist();
+    reader.remember(anchor?.ordinal ?? null);
+  };
+  const persistReadingPosition = () => {
+    if (!restored || deferredRestorePosition !== null) return;
+    if (followEndStore.followEndSeq(readingThread) !== seenFollowEndSeq) return;
+    syncReaderMemory();
     if (props.pane === "main") {
       mainReadingPositions.set(readingThread, currentReadingPosition());
     }
@@ -657,43 +877,36 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   const resolveListMountPlan = () =>
     untracked(() => {
       const position: ReadingPosition = restored ? currentReadingPosition() : initialPosition;
+      const currentState = state();
       const currentRows = rows();
-      return resolveInitialListScroll(position, currentRows, state() !== null && currentRows.length > 0);
+      return resolveInitialListScroll(position, currentRows, currentState !== null && currentRows.length > 0, {
+        findIndex: (anchor) => resolveAnchorRowIndex(currentRows, anchor),
+        needsSeek: (anchor) => needsAnchorSeek(anchor, currentState),
+      });
     });
 
-  // Pre-search / pre-locate baselines live in `conversations.ts` (`TrimBaselineTracker`) so re-opening `⌘F`,
-  // locating an already-loaded message, or unmounting mid-`loadOlder` all share one source of truth.
-  const flushTrimIfSafe = () => {
-    if (!restored) return;
-    if (!hasConversationTrimBaseline(props.threadId)) return;
-    if (untracked(locating)?.threadId === props.threadId) return;
-    trimConversation(props.threadId);
-  };
   const closeFind = () => {
     const hadFind = untracked(finding) !== null;
     if (!hadFind) return false;
     clearRemoteJumpScroll();
+    cancelFindSeek();
     pendingRemoteJump.set(null);
     findNav.set(createFindNavState());
     remoteFind.set(resetRemoteFind(untracked(remoteFind)));
     finding.set(null);
-    if (!untracked(away)) {
-      flushTrimIfSafe();
-    }
     return true;
   };
-  effect(() => {
-    if (away()) {
-      untracked(() => pauseConversationTrim(props.threadId));
-    }
-  });
   // ⌘F and Esc reach the find bar through the pane router (`panes.ts`): the side panel's bar is not the main one's.
   let findField: InputRef | undefined;
   effect(() => {
     if (!active()) {
       closeFind();
-      if (props.pane === "main" && !untracked(away)) untracked(flushTrimIfSafe);
-      if (untracked(locating)?.threadId === props.threadId) locating.set(null);
+      if (untracked(locating)?.threadId === props.threadId) {
+        cancelLocateSeek("hidden");
+        locating.set(null);
+      } else {
+        clearDeferredRestore();
+      }
       list?.clearSelection();
       return;
     }
@@ -705,7 +918,6 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           cancelPendingSendIntent();
           cancelAutoScroll({ releaseTracker: true });
           if (untracked(finding) === null) {
-            recordConversationTrimBaseline(props.threadId, untracked(state)?.oldestOrdinal ?? null);
             remoteFind.set(resetRemoteFind(untracked(remoteFind)));
             pendingRemoteJump.set(null);
             findNav.set(createFindNavState());
@@ -731,6 +943,9 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
             });
             if (decision === "ignore_stale_send") return;
             if (decision === "absorb_by_anchor") {
+              clearDeferredRestore();
+              if (untracked(detached)) reader.latest();
+              reader.remember(null);
               // Consume follow-end sequence & persist state without clobbering the active turn anchor animation.
               seenFollowEndSeq = followEndStore.followEndSeq(readingThread);
               away.set(false);
@@ -998,7 +1213,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   };
 
   const captureReadingAnchor = (immediate = false) => {
-    if (!list || !restored || !untracked(active) || !untracked(away)) return;
+    if (!list || !restored || !untracked(active) || (!untracked(away) && !untracked(detached))) return;
     if (!immediate) {
       const remaining = ANCHOR_MEASURE_THROTTLE_MS - (Date.now() - lastAnchorMeasureAt);
       if (measureInFlight || remaining > 0) {
@@ -1022,13 +1237,16 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     void list.measureScrollPosition().then(
       (pos) => {
         if (seq === measureSeq) measureInFlight = false;
-        if (disposed || seq !== measureSeq || !untracked(active) || !untracked(away)) return;
+        if (disposed || seq !== measureSeq || !untracked(active) || (!untracked(away) && !untracked(detached))) return;
         if (!pos || !Number.isFinite(pos.index) || !Number.isFinite(pos.offset)) return;
         const currentRows = untracked(rows);
         const prevRow = snapshotRows[pos.index];
         const curRow = currentRows[pos.index];
         if (!prevRow || !curRow || curRow.key !== prevRow.key) return;
-        readingAnchor = { key: curRow.key, offset: pos.offset };
+        const captured = captureRowAnchor(currentRows, pos.index, pos.offset);
+        if (!captured) return;
+        readingAnchor = captured;
+        reader.remember(captured.ordinal ?? null);
       },
       () => {
         if (seq === measureSeq) measureInFlight = false;
@@ -1037,15 +1255,19 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   };
 
   const applyScrollState = (isAway: boolean, isFar: boolean, offsetY: number, immediateAnchor = false) => {
-    if (isAway !== untracked(away)) away.set(isAway);
-    if (isFar !== untracked(far)) far.set(isFar);
-    if (!isAway && untracked(endFailed)) endFailed.set(false);
+    const isDetached = untracked(detached);
+    const effectiveAway = isDetached ? true : isAway;
+    const effectiveFar = isDetached ? true : isFar;
+    if (effectiveAway !== untracked(away)) away.set(effectiveAway);
+    if (effectiveFar !== untracked(far)) far.set(effectiveFar);
+    if (!effectiveAway && untracked(endFailed)) endFailed.set(false);
     if (restored) {
       const prevOffsetY = readingOffsetY;
-      readingOffsetY = isAway ? offsetY : null;
-      if (!isAway) {
+      readingOffsetY = effectiveAway ? offsetY : null;
+      if (!effectiveAway) {
         invalidateAnchorMeasure();
         readingAnchor = null;
+        reader.remember(null);
       } else if (reconcileTarget === null) {
         // Drop any stale anchor immediately when the offset moved so a fast switch never pairs a new Y with an old row.
         if (prevOffsetY === null || Math.abs(offsetY - prevOffsetY) > 1) {
@@ -1098,6 +1320,8 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   };
 
   const jumpToEnd = () => {
+    const wasDetached = untracked(detached);
+    clearDeferredRestore();
     takeViewport("end");
     clearScrollTimers();
     resetAnchorState("following");
@@ -1106,14 +1330,25 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     readingAnchor = null;
     readingOffsetY = null;
     seenFollowEndSeq = followEndStore.followEndSeq(readingThread);
+    reader.latest();
+    reader.remember(null);
     away.set(false);
     far.set(false);
+    fresh.set(false);
     endFailed.set(false);
     persistReadingPosition();
     if (!list) return;
     scrollTracker.expectEnd();
     armSettleTimer();
     list.scrollToEnd({ animated: false });
+    if (wasDetached) {
+      queueMicrotask(() => {
+        if (disposed || !untracked(active) || untracked(away) || !list) return;
+        scrollTracker.expectEnd();
+        armSettleTimer();
+        list.scrollToEnd({ animated: false });
+      });
+    }
   };
 
   const scheduleReconcile = (delayMs: number, targetAnchor: ScrollAnchor | null) => {
@@ -1132,13 +1367,13 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       }
       if (targetAnchor === null) {
         reconcileTarget = null;
-        if (readingOffsetY === null) jumpToEnd();
+        if (readingOffsetY === null && !untracked(detached)) jumpToEnd();
         return;
       }
       const snapshotRows = untracked(rows);
-      if (!snapshotRows.some((r) => r.key === targetAnchor.key)) {
+      if (resolveAnchorRowIndex(snapshotRows, targetAnchor) < 0) {
         reconcileTarget = null;
-        if (readingOffsetY === null) jumpToEnd();
+        if (readingOffsetY === null && !untracked(detached)) jumpToEnd();
         return;
       }
       void list.measureScrollPosition().then(
@@ -1153,17 +1388,18 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           }
           reconcileTarget = null;
           const liveRows = untracked(rows);
-          const liveIndex = liveRows.findIndex((r) => r.key === targetAnchor.key);
+          const liveIndex = resolveAnchorRowIndex(liveRows, targetAnchor);
           if (liveIndex < 0) {
-            if (readingOffsetY === null) jumpToEnd();
+            if (readingOffsetY === null && !untracked(detached)) jumpToEnd();
             return;
           }
-          readingAnchor = targetAnchor;
+          const resolvedRow = liveRows[liveIndex]!;
+          readingAnchor = captureRowAnchor(liveRows, liveIndex, targetAnchor.offset) ?? targetAnchor;
           const measuredKey =
             measured !== null && Number.isFinite(measured.index) ? snapshotRows[measured.index]?.key : undefined;
           const aligned =
             measured !== null &&
-            measuredKey === targetAnchor.key &&
+            (measuredKey === resolvedRow.key || measuredKey === targetAnchor.key) &&
             !shouldReconcileAnchor({ index: liveIndex, offset: measured.offset }, liveIndex, targetAnchor.offset);
           if (!aligned) {
             clearDeferredScroll();
@@ -1222,7 +1458,12 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     if (gen !== baselineSyncGen) {
       baselineSyncGen = gen;
       entranceTracker.reset();
-      if (untracked(active) && untracked(state) !== null) refreshLiveBaseline();
+      if (untracked(active)) {
+        const curRemote = untracked(remoteFind);
+        const invalidated = invalidateRemoteFind(curRemote, { fromOrdinal: 1 });
+        if (invalidated !== curRemote) remoteFind.set(invalidated);
+        if (untracked(state) !== null) refreshLiveBaseline();
+      }
     }
   });
   let seenLiveReset = untracked(liveResetVersion);
@@ -1250,12 +1491,44 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       }
     });
   });
+  const invalidateRemoteFindForMutation = (
+    fromOrdinal: number,
+    options?: { dropHitsFrom?: boolean; itemId?: string },
+  ) => {
+    if (untracked(finding) === null) return;
+    const curRemote = untracked(remoteFind);
+    const nextRemote = invalidateRemoteFind(curRemote, {
+      fromOrdinal,
+      ...(options?.dropHitsFrom !== undefined ? { dropHitsFrom: options.dropHitsFrom } : {}),
+      ...(options?.itemId !== undefined ? { itemId: options.itemId } : {}),
+    });
+    if (nextRemote !== curRemote) remoteFind.set(nextRemote);
+  };
   cleanup(
     onOrchestrationEvent((event) => {
       if (disposed || !untracked(active)) return;
       if (!isPostReplayLiveEvent(event.sequence, untracked(orchestrationSync), baselineSyncGen)) return;
       const foreground = untracked(isAppForeground);
       if (event.type === "turn.requested" && event.payload.turn.threadId === props.threadId) {
+        if (event.payload.message.kind === "user_message" || event.payload.message.kind === "assistant_message") {
+          invalidateRemoteFindForMutation(event.payload.message.ordinal, { itemId: event.payload.message.id });
+        }
+        if (
+          untracked(detached) &&
+          (event.payload.message.kind === "user_message" || event.payload.message.kind === "assistant_message")
+        ) {
+          const msgId = event.payload.message.id;
+          const matchesIntent =
+            event.payload.message.kind === "user_message" &&
+            event.payload.message.origin === "user" &&
+            markPaneSendEvent(props.pane, props.threadId, msgId);
+          if (matchesIntent) {
+            jumpToEnd();
+            return;
+          }
+          fresh.set(true);
+          return;
+        }
         if (event.payload.message.kind !== "user_message" || event.payload.message.origin !== "user") return;
         const now = Date.now();
         const msgId = event.payload.message.id;
@@ -1284,6 +1557,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           restored = true;
           readingAnchor = null;
           readingOffsetY = null;
+          reader.remember(null);
           away.set(false);
           far.set(false);
           endFailed.set(false);
@@ -1295,6 +1569,11 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         return;
       }
       if (event.type === "turn.steered" && event.payload.threadId === props.threadId) {
+        invalidateRemoteFindForMutation(event.payload.message.ordinal, { itemId: event.payload.message.id });
+        if (untracked(detached)) {
+          fresh.set(true);
+          return;
+        }
         if (foreground && !untracked(reduceMotion) && !untracked(away)) {
           entranceTracker.grantUser(event.payload.message.id, Date.now());
         }
@@ -1311,6 +1590,15 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       }
       if (event.type === "item.recorded" && event.payload.item.threadId === props.threadId) {
         const item = event.payload.item;
+        if (item.kind === "user_message" || item.kind === "assistant_message") {
+          invalidateRemoteFindForMutation(item.ordinal, { itemId: item.id });
+        }
+        if (untracked(detached)) {
+          if (item.kind === "user_message" || (item.kind === "assistant_message" && hasAssistantContent(item))) {
+            fresh.set(true);
+          }
+          return;
+        }
         if (
           item.kind === "assistant_message" &&
           hasAssistantContent(item) &&
@@ -1322,9 +1610,28 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         }
         return;
       }
+      if (event.type === "request.opened" && event.payload.request.threadId === props.threadId) {
+        if (untracked(detached)) fresh.set(true);
+        return;
+      }
+      if (event.type === "task.created" && event.payload.task.requesterThreadId === props.threadId) {
+        if (untracked(detached)) fresh.set(true);
+        return;
+      }
       if (event.type === "thread.rolledBack" && event.payload.threadId === props.threadId) {
+        observedRollbackFromOrdinal =
+          observedRollbackFromOrdinal === null
+            ? event.payload.fromOrdinal
+            : Math.min(observedRollbackFromOrdinal, event.payload.fromOrdinal);
+        invalidateRemoteFindForMutation(event.payload.fromOrdinal, { dropHitsFrom: true });
         cancelPendingSendIntent();
         resetAnchorState("following");
+        if (readingAnchor?.ordinal !== undefined && readingAnchor.ordinal >= event.payload.fromOrdinal) {
+          clearDeferredRestore();
+          readingAnchor = null;
+          readingOffsetY = null;
+          jumpToEnd();
+        }
       }
     }),
   );
@@ -1372,28 +1679,30 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     isFollowing: () => active() && isAppForeground() && !away(),
     onEpisodeSettled: () => requestAnchorGeometry(),
   };
-  if (stack && id != null) {
+  if (stack && tabId != null) {
     const owner = stack.ownerThreadId;
     const workbenchSnapshot = () => {
-      if (followEndStore.followEndSeq(readingThread) !== seenFollowEndSeq || !untracked(away)) {
+      const isReading = untracked(away) || untracked(detached);
+      if (followEndStore.followEndSeq(readingThread) !== seenFollowEndSeq || !isReading) {
         return { targetThreadId: readingThread, y: null, anchor: null };
       }
       return {
         targetThreadId: readingThread,
         y: readingOffsetY,
-        anchor: readingAnchor,
-        far: untracked(far),
+        anchor: effectiveAnchorForPersist(),
+        far: untracked(far) || untracked(detached),
         fresh: untracked(fresh),
         endMark: end,
       };
     };
-    cleanup(registerWorkbenchReadingSnapshot(owner, id, workbenchSnapshot));
+    cleanup(registerWorkbenchReadingSnapshot(owner, tabId, workbenchSnapshot));
     cleanup(() => {
       if (followEndStore.followEndSeq(readingThread) !== seenFollowEndSeq) return;
       const snap = workbenchSnapshot();
+      reader.remember(snap.anchor?.ordinal ?? null);
       updateWorkbench(
         (s) =>
-          savePosition(s, id, snap.targetThreadId, snap.y, snap.anchor, {
+          savePosition(s, tabId, snap.targetThreadId, snap.y, snap.anchor, {
             ...(snap.far !== undefined ? { far: snap.far } : {}),
             ...(snap.fresh !== undefined ? { fresh: snap.fresh } : {}),
             ...(snap.endMark !== undefined ? { endMark: snap.endMark } : {}),
@@ -1402,51 +1711,102 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       );
     });
   }
-  // Cold-mount reading-position restoration: aligns the saved row anchor (plus one delayed drift check)
-  // or falls back to `offsetY` / `jumpToEnd` when history changed. Yields immediately to `locating`.
+  // Cold-mount & reactivation reading-position restoration: seeks directly via `reader.seek` when a saved
+  // anchor lies outside the loaded window (avoiding a flash to bottom), matches folded rows by real memberKey,
+  // and handles rollback/missing anchors cleanly. Yields immediately to `locating`.
+  let attemptedAnchorSeekOrdinal: number | null = null;
+  let anchorSeekInFlight = false;
+  const anchorSeekSettled = signal(0);
+  resumeDeferredReadingRestore = (position) => {
+    clearScrollTimers();
+    invalidateAnchorMeasure();
+    scrollTracker.release();
+    readingAnchor = position.anchor;
+    readingOffsetY = position.offsetY;
+    away.set(true);
+    far.set(position.far);
+    fresh.set(Boolean(position.fresh));
+    end = position.endMark ?? null;
+    restored = false;
+    attemptedAnchorSeekOrdinal = null;
+    anchorSeekSettled.set(untracked(anchorSeekSettled) + 1);
+  };
   effect(() => {
+    anchorSeekSettled();
     if (!active() || restored) return;
     if (locating()?.threadId === props.threadId) {
       untracked(() => cancelAutoScroll({ releaseTracker: true }));
       return;
     }
-    if (!state() || rows().length === 0 || !listReady() || !list) return;
+    const currentState = state();
+    if (!currentState || !listReady() || !list || anchorSeekInFlight) return;
+    const currentRows = rows();
+    if (currentRows.length === 0 && currentState.hasMore) return;
     clearRestoreTimer();
     restoreTimer = setTimeout(() => {
       restoreTimer = null;
-      if (disposed || restored || !untracked(active) || !list) return;
+      if (disposed || restored || !untracked(active) || !list || anchorSeekInFlight) return;
       if (untracked(locating)?.threadId === props.threadId) {
         cancelAutoScroll({ releaseTracker: true });
         return;
       }
-      const currentRows = untracked(rows);
-      if (currentRows.length === 0) return;
+      const latestState = untracked(state);
+      const latestRows = untracked(rows);
+      if (!latestState) return;
       clearDeferredScroll();
       clearSettleTimer();
       clearReconcileTimer();
       if (readingAnchor !== null) {
         const targetAnchor = readingAnchor;
-        const targetIndex = currentRows.findIndex((r) => r.key === targetAnchor.key);
+        const targetIndex = resolveAnchorRowIndex(latestRows, targetAnchor);
         if (targetIndex >= 0) {
           restored = true;
+          attemptedAnchorSeekOrdinal = null;
           scrollTracker.release();
+          const resolvedAnchor = captureRowAnchor(latestRows, targetIndex, targetAnchor.offset) ?? targetAnchor;
+          readingAnchor = resolvedAnchor;
+          reader.remember(resolvedAnchor.ordinal ?? null);
           list.scrollToIndex({
             index: targetIndex,
             viewPosition: 0,
-            viewOffset: -targetAnchor.offset,
+            viewOffset: -resolvedAnchor.offset,
             animated: false,
           });
-          scheduleReconcile(60, targetAnchor);
+          scheduleReconcile(60, resolvedAnchor);
           return;
         }
       }
-      if (readingOffsetY !== null) {
+      const allowSeek = readingAnchor?.ordinal !== undefined && attemptedAnchorSeekOrdinal !== readingAnchor.ordinal;
+      const fallback = resolveMissingAnchorFallback(readingAnchor, latestRows, latestState, readingOffsetY, allowSeek);
+      if (fallback.kind === "seek") {
+        attemptedAnchorSeekOrdinal = fallback.ordinal;
+        anchorSeekInFlight = true;
+        void reader.seek(fallback.ordinal).then(() => {
+          anchorSeekInFlight = false;
+          anchorSeekSettled.set(untracked(anchorSeekSettled) + 1);
+        });
+        return;
+      }
+      if (fallback.kind === "nearest") {
         restored = true;
+        attemptedAnchorSeekOrdinal = null;
         scrollTracker.release();
-        list.scrollToOffset({ offset: readingOffsetY, animated: false });
+        readingAnchor = captureRowAnchor(latestRows, fallback.index, 0);
+        readingOffsetY = null;
+        reader.remember(readingAnchor?.ordinal ?? fallback.ordinal);
+        list.scrollToIndex({ index: fallback.index, viewPosition: 0, viewOffset: 0, animated: false });
+        scheduleReconcile(60, readingAnchor);
+        return;
+      }
+      if (fallback.kind === "offset") {
+        restored = true;
+        attemptedAnchorSeekOrdinal = null;
+        scrollTracker.release();
+        list.scrollToOffset({ offset: fallback.offsetY, animated: false });
         return;
       }
       restored = true;
+      attemptedAnchorSeekOrdinal = null;
       jumpToEnd();
     }, 0);
     cleanup(clearRestoreTimer);
@@ -1458,11 +1818,12 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     lastContentHeight = e.contentSize.height;
     lastViewportHeight = e.size.height;
     if (untracked(draggingHistory) && Math.abs(lastScrollY - prevScrollY) > 1 && !paging.adjusting()) {
-      if (!dragMoved) {
+      const firstDragMove = !dragMoved;
+      if (firstDragMove) {
         dragMoved = true;
         scrollTracker.userScrollStart();
       }
-      browseHistory(lastScrollY < prevScrollY);
+      browseHistory(lastScrollY < prevScrollY ? "older" : "newer", { discrete: firstDragMove });
     }
     paging.geometry();
     let anchorState = untracked(turnAnchor);
@@ -1478,7 +1839,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           followWithin: FOLLOW_WITHIN,
         })
       ) {
-        paging.upward();
+        paging.browse("older");
         // Non-wheel/non-drag upward scroll (e.g. macOS keyboard Page Up / Home / Arrow Up) releases the anchor.
         cancelPendingSendIntent();
         clearDeferredScroll();
@@ -1546,22 +1907,63 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       if (!hasCachedMarkdownDocument(text, true)) cachedMarkdownDocument(text, true);
     }
   };
-  // Something new came while the user read further up: the way back says so. A new message, reply, request or
-  // delegation is new; a reply growing, calls folding into one row and what waits in the queue are not.
-  // Older pages loading at the top are not new: only a message that comes after the end there was (`newMessageSince`).
+  // Real-tail `fresh` & `atWork`: when viewing a detached historical window (`hasNewer === true`),
+  // newer messages and running turns are tracked from the global live tail, never confused with
+  // historical pages loaded by `loadOlder` / `loadNewer`.
+  const realTailMessageOrdinal = (): number | null => {
+    const globalLoad = conversations().get(props.threadId);
+    let maxOrd: number | null = null;
+    if (globalLoad?.status === "ready") {
+      for (const item of globalLoad.state.items.values()) {
+        if (
+          (item.kind === "user_message" || (item.kind === "assistant_message" && hasAssistantContent(item))) &&
+          (maxOrd === null || item.ordinal > maxOrd)
+        ) {
+          maxOrd = item.ordinal;
+        }
+      }
+      for (const req of globalLoad.state.requests.values()) {
+        if (maxOrd === null || req.ordinal > maxOrd) maxOrd = req.ordinal;
+      }
+    }
+    for (const task of threadTasks()) {
+      if (maxOrd === null || task.ordinal > maxOrd) maxOrd = task.ordinal;
+    }
+    return maxOrd;
+  };
+  let seenTailOrdinal: number | null = untracked(realTailMessageOrdinal);
   effect(() => {
     if (!state()) return;
+    const isDetached = detached();
+    if (isDetached) {
+      if (!untracked(away)) away.set(true);
+      if (!untracked(far)) far.set(true);
+      const latestTail = realTailMessageOrdinal();
+      if (seenTailOrdinal !== null && latestTail !== null && latestTail > seenTailOrdinal) {
+        fresh.set(true);
+      }
+      if (latestTail !== null) seenTailOrdinal = latestTail;
+      return;
+    }
     const all = rows();
     if (untracked(away) && newMessageSince(all, end)) fresh.set(true);
     end = endMark(all);
+    seenTailOrdinal = realTailMessageOrdinal();
   });
   effect(() => {
-    if (!away()) fresh.set(false);
+    if (!away() && !detached()) {
+      fresh.set(false);
+      seenTailOrdinal = untracked(realTailMessageOrdinal);
+    }
   });
   const atWork = computed(() => {
-    const current = state();
-    if (!current) return false;
-    for (const turn of current.turns.values()) if (turn.status === "pending" || turn.status === "running") return true;
+    if (orchestration().activeTurns.has(props.threadId)) return true;
+    const globalLoad = conversations().get(props.threadId);
+    if (globalLoad?.status === "ready") {
+      for (const turn of globalLoad.state.turns.values()) {
+        if (turn.status === "pending" || turn.status === "running") return true;
+      }
+    }
     return false;
   });
   let wasAtWork = false;
@@ -1570,7 +1972,8 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     if (wasAtWork && !working && untracked(away)) far.set(true);
     wasAtWork = working;
   });
-  const showBack = () => (anchorSuppressesAway(turnAnchor()) ? false : atWork() || endFailed() ? away() : far());
+  const showBack = () =>
+    anchorSuppressesAway(turnAnchor()) ? false : detached() || (atWork() || endFailed() ? away() : far());
 
   // "定位到主对话" (the delegations Tab) and a message ⌘K found: older pages load until the task's block or the
   // message is in, then it scrolls into view and is highlighted a moment. A failure or a target not there stops it;
@@ -1594,34 +1997,135 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   const draggingHistory = signal(false);
   let dragMoved = false;
   const paging = createHistoryPaging({
-    threadId: readingThread,
+    reader,
     active,
     ready: listReady,
     load,
     rows,
     list: () => list,
-    reading: away,
-    window: () => ({
-      top: lastScrollY,
-      viewport: lastViewportHeight,
-      content: lastContentHeight - Math.max(turnAnchor().footerHeight, paging.spacer()),
-    }),
+    window: () => {
+      const realContent = Math.max(0, lastContentHeight - Math.max(turnAnchor().footerHeight, paging.spacer()));
+      return {
+        top: lastScrollY,
+        bottom: Math.max(0, realContent - lastScrollY - lastViewportHeight),
+        viewport: lastViewportHeight,
+        content: realContent,
+      };
+    },
     navigating: () =>
       pendingRemoteJump()?.error === null ||
+      remoteJumpScrollTimer !== undefined ||
       (locating()?.threadId === readingThread && locating()?.phase === "loading") ||
       anchorOwnsScroll(turnAnchor()) ||
-      findNav().pendingStep !== null,
+      findNav().pendingStep !== null ||
+      anchorSeekInFlight ||
+      reconcileTarget !== null,
     canTrim: () =>
       restored &&
-      !finding() &&
       locating()?.threadId !== readingThread &&
       !anchorSuppressesAway(turnAnchor()) &&
       !draggingHistory() &&
       settleTimer() === null,
     settled: () => !scrollTracker.isSettling(),
+    foldVisibility: {
+      isEpisodeOpen: isEpisodeExpanded,
+      isToolsOpen: isToolsExpanded,
+    },
     restore(index, offset) {
       list?.scrollToIndex({ index, viewPosition: 0, viewOffset: -offset, animated: false });
     },
+    onFoldMerged(beforeRows, afterRows) {
+      for (const row of beforeRows) {
+        if (row.kind === "episode" && isEpisodeExpanded(row.episodeId, row.innerKeys)) {
+          const nextIdx = findRowAfterWindowChange(row, afterRows);
+          const next = nextIdx >= 0 ? afterRows[nextIdx] : undefined;
+          if (next?.kind === "episode" && next.episodeId !== row.episodeId) {
+            setEpisodeOpen(next.episodeId, true, props.threadId);
+          }
+        } else if (row.kind === "tools" && isToolsExpanded(row.rows.map((inner) => inner.key))) {
+          const nextIdx = findRowAfterWindowChange(row, afterRows);
+          const next = nextIdx >= 0 ? afterRows[nextIdx] : undefined;
+          if (next?.kind === "tools" && next.key !== row.key) {
+            setToolsExpanded(
+              next.rows.map((inner) => inner.key),
+              true,
+              props.threadId,
+            );
+          }
+        }
+      }
+    },
+    onTrimmed(anchorRow, anchorIndex, anchorOffset, afterRows, headTrimmed) {
+      if (!list) return;
+      if (!untracked(away) && !untracked(detached)) {
+        if (headTrimmed) {
+          scrollTracker.expectEnd();
+          armSettleTimer();
+          list.scrollToEnd({ animated: false });
+        }
+        return;
+      }
+      const nextIndex = findRowAfterWindowChange(anchorRow, afterRows);
+      if (nextIndex >= 0) {
+        const updated = captureRowAnchor(afterRows, nextIndex, anchorOffset);
+        if (updated) {
+          readingAnchor = updated;
+          reader.remember(updated.ordinal ?? null);
+        }
+        if (headTrimmed || nextIndex !== anchorIndex || afterRows[nextIndex]?.key !== anchorRow.key) {
+          readingOffsetY = null;
+          clearDeferredScroll();
+          clearSettleTimer();
+          scrollTracker.release();
+          list.scrollToIndex({ index: nextIndex, viewPosition: 0, viewOffset: -anchorOffset, animated: false });
+        }
+      }
+    },
+  });
+  getFirstVisible = () => paging.firstVisible();
+
+  // Recover trimmed entries when the user expands a truncated boundary `episode` / `tools` fold.
+  // Bounded per expansion gesture and stops once the window hits budget or errors, preventing trim/refetch loops.
+  const MAX_FOLD_RECOVERY_PAGES = 2;
+  let activeFoldRecovery: { direction: HistoryDirection; pages: number; lastCursor: number | null } | null = null;
+  let prevBoundaryExpanded = false;
+  effect(() => {
+    if (!active() || !listReady()) {
+      activeFoldRecovery = null;
+      prevBoundaryExpanded = false;
+      return;
+    }
+    const currentLoad = load();
+    if (currentLoad?.status !== "ready") return;
+    const currentState = currentLoad.state;
+    const recovery = expandedBoundaryRecovery(rows(), currentState, findVisibility);
+    if (!recovery) {
+      activeFoldRecovery = null;
+      prevBoundaryExpanded = false;
+      return;
+    }
+    const justExpanded = !prevBoundaryExpanded;
+    prevBoundaryExpanded = true;
+    const dir = recovery.direction;
+    const dirLoading = dir === "older" ? currentLoad.loadingOlder : currentLoad.loadingNewer === true;
+    const dirError = dir === "older" ? currentLoad.olderError : (currentLoad.newerError ?? null);
+    if (dirLoading || dirError !== null) return;
+    const cursor = dir === "older" ? currentState.oldestOrdinal : highestOrdinal(currentState);
+    if (justExpanded) {
+      activeFoldRecovery = { direction: dir, pages: 1, lastCursor: cursor };
+      untracked(() => paging.recoverFold(dir));
+      return;
+    }
+    if (
+      activeFoldRecovery &&
+      activeFoldRecovery.direction === dir &&
+      activeFoldRecovery.pages < MAX_FOLD_RECOVERY_PAGES &&
+      activeFoldRecovery.lastCursor !== cursor &&
+      !historyNeedsTrim(currentState, getMemoryPressureLevel())
+    ) {
+      activeFoldRecovery = { direction: dir, pages: activeFoldRecovery.pages + 1, lastCursor: cursor };
+      untracked(() => paging.recoverFold(dir));
+    }
   });
 
   // A page can still be shared after the originating view changed its mind. Only the latest
@@ -1631,35 +2135,45 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       paging.cancel();
       paging.spacer.set(0);
     }
+    if (owner !== "locate") clearDeferredRestore();
     const target = untracked(locating);
     if (
       owner !== "locate" &&
       props.pane === "main" &&
       target?.threadId === readingThread &&
       (owner !== "read" || target.phase === "loading")
-    )
+    ) {
+      cancelLocateSeek(owner === "read" ? "scroll" : owner);
       dismissLocate();
+    }
     if (scroll !== undefined || unhighlight !== null) cancelLocate();
     clearRemoteJumpScroll();
     const jump = untracked(pendingRemoteJump);
-    if (jump && (owner !== "read" || jump.error === null)) pendingRemoteJump.set(null);
+    if (jump && (owner !== "read" || jump.error === null)) {
+      cancelFindSeek();
+      pendingRemoteJump.set(null);
+    }
     const nav = untracked(findNav);
     if (nav.pendingStep !== null) findNav.set({ ...nav, pendingStep: null });
   }
 
-  const browseHistory = (up: boolean, explicit = false) => {
+  const browseHistory = (dir: HistoryDirection, options?: { explicit?: boolean; discrete?: boolean }) => {
     if (!untracked(active)) return;
     takeViewport("read");
     clearRestoreTimer();
     clearReconcileTimer();
     invalidateAnchorMeasure();
     restored = true;
-    if (!up) {
-      paging.cancel();
+    if (dir === "newer") {
+      if (!untracked(detached)) {
+        paging.cancel();
+        return;
+      }
+      if (untracked(endFailed)) endFailed.set(false);
+      paging.browse("newer", options);
       return;
     }
     cancelPendingSendIntent();
-    pauseConversationTrim(readingThread);
     clearDeferredScroll();
     clearSettleTimer();
     clearTurnAnchorTimers();
@@ -1667,15 +2181,23 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     if (next !== untracked(turnAnchor)) setTurnAnchorState(next);
     if (untracked(endFailed)) endFailed.set(false);
     scrollTracker.userWheelUp();
-    paging.upward(explicit);
+    paging.browse("older", options);
   };
-  const continueHistory = () => browseHistory(true, true);
+  const retryOlder = () => browseHistory("older", { explicit: true, discrete: true });
+  const retryNewer = () => browseHistory("newer", { explicit: true, discrete: true });
 
   let opened = false;
   effect(() => {
     if (!active()) {
       draggingHistory.set(false);
-      if (opened) untracked(persistReadingPosition);
+      if (opened) {
+        untracked(persistReadingPosition);
+        const parked = untracked(state);
+        if (parked && historyNeedsTrim(parked, getMemoryPressureLevel())) {
+          rowCache.releasePane(rowCacheKey);
+          hiddenRowsReleased.set(true);
+        }
+      }
       clearScrollTimers();
       invalidateAnchorMeasure();
       resetAnchorState(untracked(away) ? "reading" : "following");
@@ -1684,6 +2206,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       scrollTracker.deactivate();
       return;
     }
+    if (untracked(hiddenRowsReleased)) hiddenRowsReleased.set(false);
     if (untracked(state) !== null) untracked(refreshLiveBaseline);
     cleanup(() => {
       cancelLocate();
@@ -1701,11 +2224,20 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           return;
         }
         if (!restored) return;
-        if (away()) {
+        if (away() || detached()) {
           clearDeferredScroll();
           clearSettleTimer();
           clearReconcileTimer();
           scrollTracker.release();
+          const currentRows = rows();
+          if (readingAnchor !== null && resolveAnchorRowIndex(currentRows, readingAnchor) < 0) {
+            // The restoration effect may already have run when active() changed.
+            // Wake it explicitly even when the new window was served synchronously.
+            restored = false;
+            attemptedAnchorSeekOrdinal = null;
+            anchorSeekSettled.set(untracked(anchorSeekSettled) + 1);
+            return;
+          }
           scheduleReconcile(0, readingAnchor);
         } else {
           jumpToEnd();
@@ -1716,23 +2248,67 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   });
   effect(() => {
     if (!active() || props.pane !== "main") return;
+    locateSeekSettled();
     const target = locating();
-    if (!target || target.phase !== "loading" || target.threadId !== props.threadId) return;
+    if (!target || target.threadId !== props.threadId) {
+      untracked(() => cancelLocateSeek("dismiss"));
+      locateSeekTarget = null;
+      locateSeekBoundsBefore = null;
+      return;
+    }
+    if (target.phase !== "loading") {
+      if (target.phase !== "failed") untracked(() => cancelLocateSeek("succeeded"));
+      locateSeekTarget = null;
+      locateSeekBoundsBefore = null;
+      return;
+    }
+    const isFresh = locateSeekTarget !== target;
+    if (isFresh) {
+      untracked(() => {
+        const sameInitial = sameLocateRequest(deferredLocateOwner, target);
+        cancelLocateSeek(sameInitial ? "retry" : "superseded");
+        takeViewport("locate");
+        cancelPendingSendIntent();
+        cancelLocate();
+        cancelAutoScroll({ releaseTracker: true });
+      });
+    }
+    if (locateSeekInFlight) return;
+    const currentLoad = load();
+    const step = locateStep(loadWithBounds(currentLoad), target.ordinal);
+    const coldSeek =
+      isFresh && currentLoad?.status === "loading" && Number.isInteger(target.ordinal) && target.ordinal >= 1;
+    if (step.kind === "wait" && !coldSeek) return;
     untracked(() => {
-      takeViewport("locate");
-      cancelPendingSendIntent();
-      cancelLocate();
-      cancelAutoScroll({ releaseTracker: true });
-    });
-    const step = locateStep(load(), target.ordinal);
-    if (step.kind === "wait") return;
-    untracked(() => {
-      if (step.kind === "loadOlder") {
-        recordConversationTrimBaseline(props.threadId, untracked(state)?.oldestOrdinal ?? null);
-        return void loadOlder(props.threadId);
+      const shouldSeek =
+        coldSeek ||
+        step.kind === "seek" ||
+        step.kind === "loadOlder" ||
+        step.kind === "loadNewer" ||
+        (isFresh && step.kind === "failed" && step.retry !== null);
+      if (shouldSeek) {
+        const curBounds = boundsKeyOf(currentLoad);
+        if (isFresh || curBounds !== locateSeekBoundsBefore) {
+          locateSeekTarget = target;
+          locateSeekBoundsBefore = curBounds;
+          locateSeekInFlight = true;
+          locateSeekOwnsFailure = false;
+          const token = ++locateSeekToken;
+          void reader.seek(target.ordinal).then(() => {
+            if (token !== locateSeekToken) return;
+            locateSeekInFlight = false;
+            locateSeekOwnsFailure = untracked(load)?.status === "failed";
+            locateSeekSettled.set(untracked(locateSeekSettled) + 1);
+          });
+          return;
+        }
       }
-      if (step.kind === "failed")
-        return locating.set({ ...target, phase: "failed", error: step.error, retry: step.retry });
+      if (step.kind === "failed") {
+        locating.set({ ...target, phase: "failed", error: step.error, retry: step.retry });
+        return;
+      }
+      locateSeekOwnsFailure = false;
+      clearDeferredRestore();
       const key = rowKeyOf(target.target);
       const matched = rows().find((r) => rowContainsKey(r, key));
       if (!matched) return locating.set({ ...target, phase: "notFound" });
@@ -1776,10 +2352,13 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       const mine = generation;
       scroll = setTimeout(() => {
         if (!active() || mine !== generation) return;
-        const index = rows().findIndex((r) => rowContainsKey(r, key));
+        const latestRows = rows();
+        const index = latestRows.findIndex((r) => rowContainsKey(r, key));
         if (index >= 0) {
           cancelAutoScroll({ releaseTracker: true });
           list?.scrollToIndex({ index, animated: !reduceMotion(), viewPosition: 0.5 });
+          readingAnchor = captureRowAnchor(latestRows, index, 0);
+          reader.remember(readingAnchor?.ordinal ?? target.ordinal);
         }
       }, 50);
     });
@@ -1787,7 +2366,9 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   const findStatus = (): FindRemoteStatus => {
     const jump = pendingRemoteJump();
     if (jump) {
-      return jump.error !== null ? { state: "jump_failed", error: describeFailure(jump.error) } : { state: "jumping" };
+      return jump.error !== null
+        ? { state: "jump_failed", direction: jump.direction, error: describeFailure(jump.error) }
+        : { state: "jumping" };
     }
     const merged = mergedFind();
     if (merged.queryTooLong) {
@@ -1807,7 +2388,8 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     if (jump !== null && jump.error !== null) {
       takeViewport("find");
       cancelAutoScroll({ releaseTracker: true });
-      beginHistoryNavigation(props.threadId, jump.ordinal, true);
+      findSeekTarget = null;
+      findSeekBoundsBefore = null;
       pendingRemoteJump.set({ ...jump, error: null });
       return;
     }
@@ -1819,6 +2401,8 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       query: f.query,
       hasMoreHistory: current.hasMore,
       oldestLoadedOrdinal: current.oldestOrdinal,
+      hasNewerHistory: stateHasNewer(current),
+      newestLoadedOrdinal: highestOrdinal(current),
       retry: true,
     });
     if (retryParams) {
@@ -1836,7 +2420,18 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
             onRetry={
               failed().forbidden
                 ? undefined
-                : () => (retryableLocateIn(props.threadId) ? retryLocate() : retryConversation(props.threadId))
+                : () => {
+                    if (retryableLocateIn(props.threadId)) {
+                      retryLocate();
+                      return;
+                    }
+                    const jump = untracked(pendingRemoteJump);
+                    if (jump !== null && jump.error !== null) {
+                      retryFind();
+                      return;
+                    }
+                    reader.retry();
+                  }
             }
           />
         )}
@@ -1893,7 +2488,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                   list = node;
                   const ready = node !== undefined;
                   if (ready !== untracked(listReady)) listReady.set(ready);
-                  if (mounted && mountPlan.initialScrollAtEnd) {
+                  if (mounted && mountPlan.initialScrollAtEnd && !untracked(detached)) {
                     clearScrollTimers();
                     if (untracked(endFailed)) endFailed.set(false);
                     if (!restored) {
@@ -1921,10 +2516,12 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                 maintainVisibleContentPosition={
                   anchorOwnsScroll(turnAnchor()) || paging.spacer() > 0
                     ? undefined
-                    : {
-                        autoscrollToBottomThreshold: FOLLOW_WITHIN,
-                        animated: !reduceMotion(),
-                      }
+                    : detached() || away()
+                      ? { animated: !reduceMotion() }
+                      : {
+                          autoscrollToBottomThreshold: FOLLOW_WITHIN,
+                          animated: !reduceMotion(),
+                        }
                 }
                 scrollEventThrottle={HISTORY_SCROLL_INTERVAL}
                 onLayout={({ bounds }) => {
@@ -1940,12 +2537,12 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                   const dy = e.delta.y;
                   const dx = e.delta.x;
                   if (!(Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > 0)) return;
-                  browseHistory(dy < 0);
+                  browseHistory(dy < 0 ? "older" : "newer");
                 }}
                 onKeyDown={(e) => {
                   if (e.defaultPrevented) return;
-                  if (["PageUp", "ArrowUp", "Home"].includes(e.key)) browseHistory(true);
-                  if (["PageDown", "ArrowDown", "End"].includes(e.key)) browseHistory(false);
+                  if (["PageUp", "ArrowUp", "Home"].includes(e.key)) browseHistory("older", { discrete: true });
+                  if (["PageDown", "ArrowDown", "End"].includes(e.key)) browseHistory("newer", { discrete: true });
                 }}
                 onScroll={onScroll}
                 onContentSizeChange={(e) => {
@@ -1975,7 +2572,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                 onScrollDragEnd={() => {
                   draggingHistory.set(false);
                   scrollTracker.userScrollEnd();
-                  if (untracked(active) && untracked(away)) captureReadingAnchor(true);
+                  if (untracked(active) && (untracked(away) || untracked(detached))) captureReadingAnchor(true);
                 }}
                 onScrollEnd={(e) => {
                   if (!untracked(active) || !restored) {
@@ -1992,20 +2589,28 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                 }}
                 onPrefetch={onPrefetch}
                 onLoadMoreAtStart={paging.schedule}
-                onViewableItemsChange={({ viewableItems }) => paging.visible(viewableItems[0])}
+                onLoadMore={paging.schedule}
+                onViewableItemsChange={({ viewableItems }) => paging.visible(viewableItems)}
                 empty={
-                  <If when={!state()?.hasMore && orchestration().threads.get(props.threadId)?.origin === "side"}>
+                  <If
+                    when={
+                      !state()?.hasMore && !detached() && orchestration().threads.get(props.threadId)?.origin === "side"
+                    }
+                  >
                     <Hint text={t("messageList.sideEmptyHint")} class="px-6 py-8 text-center" />
                   </If>
                 }
-                header={<OlderStatus load={load} paused={paging.paused} onContinue={continueHistory} />}
+                header={<OlderStatus load={load} onRetry={retryOlder} />}
                 footer={
-                  <View
-                    ref={(node) => {
-                      anchorFooterRef = node;
-                    }}
-                    style={{ height: Math.max(turnAnchor().footerHeight, paging.spacer()), pointerEvents: "none" }}
-                  />
+                  <View>
+                    <NewerStatus load={load} onRetry={retryNewer} />
+                    <View
+                      ref={(node) => {
+                        anchorFooterRef = node;
+                      }}
+                      style={{ height: Math.max(turnAnchor().footerHeight, paging.spacer()), pointerEvents: "none" }}
+                    />
+                  </View>
                 }
               >
                 {(row) => {
@@ -2013,7 +2618,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                     const rowKey = row().key;
                     const loc = locatedEpisodeTarget();
                     if (loc?.rowKey === rowKey) return loc.target;
-                    const found = foundEpisodeTarget();
+                    const found = foundFoldTarget();
                     if (found?.rowKey === rowKey) return found.target;
                     return null;
                   };
@@ -2026,15 +2631,17 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                     return q !== null && matchedLocalKeys().has(row().key) ? q : null;
                   };
                   return (
-                    <ConversationRowHost
-                      threadId={props.threadId}
-                      row={row()}
-                      found={row().key === foundKey() || row().key === highlighted()}
-                      searchQuery={rowSearchQuery()}
-                      revealTarget={revealTarget()}
-                      highlightedTaskId={highlightedTaskId()}
-                      livePresentation={livePresentation}
-                    />
+                    <HistoryDetails.Provider value={details}>
+                      <ConversationRowHost
+                        threadId={props.threadId}
+                        row={row()}
+                        found={row().key === foundKey() || row().key === highlighted()}
+                        searchQuery={rowSearchQuery()}
+                        revealTarget={revealTarget()}
+                        highlightedTaskId={highlightedTaskId()}
+                        livePresentation={livePresentation}
+                      />
+                    </HistoryDetails.Provider>
                   );
                 }}
               </List>
@@ -2086,7 +2693,7 @@ type FindRemoteStatus =
   | { state: "jumping" }
   | { state: "query_too_long" }
   | { state: "remote_failed"; error: string }
-  | { state: "jump_failed"; error: string }
+  | { state: "jump_failed"; direction: HistoryDirection; error: string }
   | { state: "ready"; hasMore: boolean };
 
 /**
@@ -2119,7 +2726,9 @@ function FindBar(props: {
   const isError = () => props.status.state === "remote_failed" || props.status.state === "jump_failed";
   const statusTooltip = () => {
     if (props.status.state === "jump_failed") {
-      return t("messageList.olderLoadFailed", { error: props.status.error });
+      return t(props.status.direction === "newer" ? "messageList.newerLoadFailed" : "messageList.olderLoadFailed", {
+        error: props.status.error,
+      });
     }
     if (props.status.state === "remote_failed") {
       return t("messageList.remoteSearchFailed", { error: props.status.error });
@@ -2218,17 +2827,13 @@ function BackToEnd(props: { shown: boolean; fresh: boolean; onPress: () => void 
   );
 }
 
-/** Shown above the oldest loaded row (the list's header). */
-function OlderStatus(props: {
-  load: () => ConversationLoad | undefined;
-  paused: () => "limit" | "critical" | null;
-  onContinue: () => void;
-}) {
+/** Shown above the oldest loaded row (the list's header). No manual load button in normal browsing. */
+function OlderStatus(props: { load: () => ConversationLoad | undefined; onRetry: () => void }) {
   const load = () => {
     const current = props.load();
     return current?.status === "ready" ? current : null;
   };
-  // Reserve one fixed row across idle, loading, paused and done so the header cannot push content.
+  // Reserve one fixed row across idle, loading and done so the header cannot push content.
   const hadHistory = signal(false);
   effect(() => {
     if (load()?.state.hasMore) hadHistory.set(true);
@@ -2236,23 +2841,38 @@ function OlderStatus(props: {
   return (
     <If when={hadHistory()}>
       <View class="h-10 flex-row items-center justify-center gap-2 px-4">
-        <If when={!load()?.state.hasMore}>
-          <Text class={`${uiText("xs")} text-faint`}>{t("messageList.historyStart")}</Text>
-        </If>
         <If when={load()?.loadingOlder}>
           <Text class={`${uiText("xs")} text-faint`}>{t("messageList.loadingOlder")}</Text>
-        </If>
-        <If when={load()?.state.hasMore && !load()?.loadingOlder && load()?.olderError === null && props.paused()}>
-          <If when={props.paused() === "critical"}>
-            <Text class={`${uiText("xs")} text-faint`}>{t("messageList.historyMemoryHint")}</Text>
-          </If>
-          <Button label={t("messageList.loadOlder")} variant="ghost" size="sm" onPress={props.onContinue} />
         </If>
         <If when={load()?.olderError != null}>
           <Text class={`min-w-0 shrink line-clamp-2 ${uiText("xs")} text-destructive`}>
             {t("messageList.olderLoadFailed", { error: describeFailure(load()?.olderError) })}
           </Text>
-          <Button label={t("common.retry")} variant="ghost" size="sm" onPress={props.onContinue} />
+          <Button label={t("common.retry")} variant="ghost" size="sm" onPress={props.onRetry} />
+        </If>
+      </View>
+    </If>
+  );
+}
+
+/** Shown below the newest loaded row while fetching newer pages or recovering from a newer-page fetch error. */
+function NewerStatus(props: { load: () => ConversationLoad | undefined; onRetry: () => void }) {
+  const load = () => {
+    const current = props.load();
+    return current?.status === "ready" ? current : null;
+  };
+  const visible = () => Boolean(load()?.loadingNewer || load()?.newerError != null);
+  return (
+    <If when={visible()}>
+      <View class="h-10 flex-row items-center justify-center gap-2 px-4">
+        <If when={load()?.loadingNewer === true}>
+          <Text class={`${uiText("xs")} text-faint`}>{t("messageList.loadingNewer")}</Text>
+        </If>
+        <If when={load()?.newerError != null}>
+          <Text class={`min-w-0 shrink line-clamp-2 ${uiText("xs")} text-destructive`}>
+            {t("messageList.newerLoadFailed", { error: describeFailure(load()?.newerError) })}
+          </Text>
+          <Button label={t("common.retry")} variant="ghost" size="sm" onPress={props.onRetry} />
         </If>
       </View>
     </If>

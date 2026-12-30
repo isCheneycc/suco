@@ -2,6 +2,7 @@
 // Kept pure (no NSH imports) so node:test covers every tier, mode, clamping edge case, and Cyber visibility rule.
 import type { Effort } from "@suco/protocol/client";
 import { tr } from "./i18n.ts";
+import type { InlineMetrics, InlineTextMetrics } from "./typography.ts";
 
 export type PaletteMode = "light" | "dark";
 
@@ -96,6 +97,69 @@ export function effortThumbShadow(tone: EffortTone, mode: PaletteMode, active = 
     `0 0 ${active ? 10 : 7}px ${hexToRgba(tone.glow, mode === "dark" ? 0.72 : 0.48)}`,
     "0 0 2px rgba(255, 255, 255, 0.9)",
   ].join(", ");
+}
+
+export interface DebossMentionMetrics {
+  readonly label: InlineTextMetrics;
+  readonly height: number;
+  readonly iconSize: number;
+  readonly effortSize: number;
+  readonly effortWeight: number;
+  readonly showSeam: boolean;
+}
+
+/**
+ * Derives baseline-safe deboss model mention geometry from host inline metrics.
+ * Reserves a 2pt safety margin inside `host.lineHeight` so baseline-aligned chips never expand compact heading
+ * line height (e.g. 22pt body, 20pt H4 at 16pt), tracks the base reading weight rather than stacking heading
+ * boldness, caps decorative icon and effort sizes on large headings, and hides the bottom seam when vertical
+ * clearance drops below 6pt.
+ */
+export function debossMentionMetrics(inline: InlineMetrics, baseWeight?: number): DebossMentionMetrics {
+  const labelBase = inline.compact;
+  const height = Math.max(10, Math.min(labelBase.lineHeight + 4, inline.host.lineHeight - 2));
+  const labelLineHeight = Math.min(labelBase.lineHeight, height);
+  const resolvedBaseWeight = baseWeight ?? inline.host.weight;
+  const labelWeight = Math.min(700, resolvedBaseWeight + 100);
+  const label: InlineTextMetrics = { size: labelBase.size, weight: labelWeight, lineHeight: labelLineHeight };
+  const iconSize = Math.min(22, labelLineHeight, Math.max(11, labelBase.size - 1));
+  const effortSize = Math.min(18, Math.max(10, labelBase.size - 3));
+  const effortWeight = Math.min(700, labelWeight + 100);
+  const showSeam = height - effortSize >= 6;
+  return { label, height, iconSize, effortSize, effortWeight, showSeam };
+}
+
+/** Recessed CNC deboss track gradient for sent-message model mentions. */
+export function debossMentionBackground(mode: PaletteMode): string {
+  return mode === "dark"
+    ? "linear-gradient(180deg, #1f1f1f 0%, #232323 100%)"
+    : "linear-gradient(180deg, #e7e7e4 0%, #ecece9 100%)";
+}
+
+/** Localized right-edge mineral mist layered inside the deboss well when an effort tier is active. */
+export function debossMentionMistGradient(tone: EffortTone, mode: PaletteMode): string {
+  return `radial-gradient(ellipse at 74% 96%, ${hexToRgba(tone.glow, mode === "dark" ? 0.24 : 0.13)} 0%, ${hexToRgba(tone.glow, 0)} 72%)`;
+}
+
+/** Recessed deboss well inner shadow and subtle bottom specular rim for sent-message model mentions. */
+export function debossMentionBoxShadow(mode: PaletteMode): string {
+  if (mode === "dark") {
+    return "inset 0 1px 2.5px rgba(0, 0, 0, 0.58), inset 0 0 0 0.5px rgba(0, 0, 0, 0.38), 0 1px 0 rgba(255, 255, 255, 0.075)";
+  }
+  return "inset 0 1px 2px rgba(28, 28, 28, 0.095), inset 0 0 0 0.5px rgba(28, 28, 28, 0.065), 0 1px 0 rgba(255, 255, 255, 0.88)";
+}
+
+/** Bottom-inlaid 1.5px mineral light-seam gradient beneath the effort label inside a deboss model mention. */
+export function debossMentionSeamGradient(tone: EffortTone, mode: PaletteMode): string {
+  if (mode === "dark") {
+    return `linear-gradient(90deg, ${hexToRgba(tone.highlight, 0)} 0%, ${tone.highlight} 26%, ${tone.glow} 74%, ${hexToRgba(tone.glow, 0)} 100%)`;
+  }
+  return `linear-gradient(90deg, ${hexToRgba(tone.stops[0], 0)} 0%, ${tone.stops[0]} 22%, ${tone.stops[1]} 76%, ${hexToRgba(tone.stops[1], 0)} 100%)`;
+}
+
+/** Subtle mineral ambient glow cast by the inlaid bottom light-seam. */
+export function debossMentionSeamShadow(tone: EffortTone, mode: PaletteMode): string {
+  return `0 0 4px ${hexToRgba(tone.glow, mode === "dark" ? 0.48 : 0.3)}`;
 }
 
 /**
