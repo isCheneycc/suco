@@ -1,9 +1,10 @@
 // The right panel's overview (models, context, environment and Git, the provider's own sub-agents,
 // plus MCP servers and plugins). Models, context and sub-agents come from the loaded conversation; Git is asked of
 // the Host and asked again when a turn of the thread ends or the repository's `.git` changes.
-import { uiFont, uiText } from "../../platform/fonts.ts";
+import { uiFont, uiIconSize, uiLabelText, uiText } from "../../platform/fonts.ts";
 import {
   cleanup,
+  Clipboard,
   colorScheme,
   computed,
   effect,
@@ -74,7 +75,13 @@ import { Line, Section, tokens } from "./parts.tsx";
 import { openDelegation } from "../side/side.ts";
 import { sendMessage } from "../session/actions.ts";
 import { EFFORT_LABELS } from "../session/Pickers.tsx";
-import { providerDisplayName, providerMcpStatusCapability } from "../../stores/providerMeta.ts";
+import {
+  describeMcpServer,
+  providerDisplayName,
+  providerMcpStatusCapability,
+  type McpAuthGuide,
+  type ProviderMcpStatusCapability,
+} from "../../stores/providerMeta.ts";
 import { t, tp } from "../../platform/i18n.ts";
 
 /** Keeps slash commands like `/mcp` together so CoreText does not split `/` onto the previous line. */
@@ -82,8 +89,8 @@ const preventSlashBreak = (text: string) => text.replace(/\/(?=[A-Za-z0-9_-])/g,
 
 /** How many native sub-agents show before folding behind "查看全部". */
 const AGENT_PREVIEW_LIMIT = 3;
-/** How many plugins show before folding the rest behind "查看更多". */
-const PLUGIN_PREVIEW_LIMIT = 5;
+/** How many plugins or configured MCP servers show before folding the rest behind "查看更多". */
+const LIST_PREVIEW_LIMIT = 5;
 
 const MCP_STATE_TONES: Record<McpServer["state"], string> = {
   connected: "text-success",
@@ -148,6 +155,12 @@ export function OverviewPanel(props: {
     const id = thread().projectId;
     return id === null ? undefined : orchestration().projects.get(id);
   };
+  const workspace = () => orchestration().workspaces.get(thread().workspaceId);
+  const directoryName = () => {
+    const name = project()?.name;
+    if (!name) return t("overview.sessionFolder");
+    return workspace()?.kind === "worktree" ? t("overview.worktreeDirectory", { name }) : name;
+  };
 
   watchChanges(thread);
   const agentsExpanded = signal(false);
@@ -190,18 +203,32 @@ export function OverviewPanel(props: {
   });
 
   const scope = () => {
-    const s = writableScope(thread(), liveSession(), orchestration().activeTurns.get(thread().id));
+    const active = orchestration().activeTurns.get(thread().id);
+    const s = writableScope(thread(), liveSession(), active, providers());
     if (s === "unconfirmed") return t("overview.scopeUnconfirmed");
-    if (s === "grok") return t("overview.scopeGrok");
+    if (s === "provider_policy") {
+      const name = providerDisplayName((active ?? thread()).model.provider, providers());
+      return t("overview.scopeProviderPolicy", { name });
+    }
     if (s === "computer") return t("overview.scopeComputer");
     if (s === "none") return t("overview.scopeReadOnly");
-    return project()?.name ?? t("overview.sessionFolder");
+    return directoryName();
   };
 
   const provider = () => thread().model.provider;
   const snapshot = () => providers()?.find((p) => p.provider === provider());
   const liveSession = () => liveSessions().get(thread().id);
-  const mcpCapability = () => providerMcpStatusCapability(provider(), providers(), liveSession());
+  const mcpCapability = computed(() =>
+    providerMcpStatusCapability(provider(), providers(), liveSession(), orchestration().settings.disabledProviders),
+  );
+  const configuredMcp = computed(() => {
+    const cap = mcpCapability();
+    return cap.state === "configured" ? cap : null;
+  });
+  const mcpFallbackText = () => {
+    const cap = mcpCapability();
+    return cap.state === "unsupported" ? preventSlashBreak(cap.hint) : t("overview.loading");
+  };
   const servers = () => liveSession()?.mcpServers ?? null;
   // What the thread's last session of its provider loaded, else what the
   // provider reported.
@@ -211,6 +238,7 @@ export function OverviewPanel(props: {
   const checkMcp = async () => {
     if (untracked(mcpCapability).state !== "supported") return;
     const id = untracked(thread).id;
+    if (untracked(checkingThreadId) === id) return;
     checkingThreadId.set(id);
     try {
       await connection.request("mcp.status", { threadId: id });
@@ -327,10 +355,10 @@ export function OverviewPanel(props: {
           }}
         >
           <Line
-            icon="laptop"
-            label={t("overview.localMachine")}
-            value={project()?.name ?? t("overview.sessionFolder")}
-            tooltip={orchestration().workspaces.get(thread().workspaceId)?.path}
+            icon="folder"
+            label={t("overview.workingDirectory")}
+            value={directoryName()}
+            tooltip={workspace()?.path}
           />
         </BaseButton>
         <If when={project()}>
@@ -405,48 +433,75 @@ export function OverviewPanel(props: {
       <Section
         title={t("overview.mcpSection")}
         action={
-          <If when={mcpCapability().state === "supported" && servers() === null}>
-            <BaseButton
-              accessibilityLabel={t("overview.checkStatus")}
-              busy={mcpChecking()}
-              disabled={mcpChecking()}
-              onPress={() => void checkMcp()}
-              class="group -mr-1.5 h-6 shrink-0 flex-row items-center gap-1 rounded-md corner-squircle px-1.5 hover:bg-accent disabled:opacity-50"
-            >
-              <Icon name="refresh" size={12} class="text-muted-foreground group-hover:text-foreground" />
-              <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>
-                {t("overview.checkStatus")}
-              </Text>
-            </BaseButton>
+          <If
+            when={configuredMcp()}
+            else={
+              <If when={mcpCapability().state === "supported"}>
+                <BaseButton
+                  accessibilityLabel={t("overview.mcpRefreshA11y")}
+                  tooltip={<TooltipText text={t("overview.mcpRefreshA11y")} placement="left" />}
+                  busy={mcpChecking()}
+                  disabled={mcpChecking()}
+                  onPress={() => void checkMcp()}
+                  class={`group -mr-1.5 h-6 shrink-0 flex-row items-center justify-center rounded-md corner-squircle hover:bg-accent disabled:opacity-50 ${servers() === null ? "gap-1 px-1.5" : "w-6"}`}
+                >
+                  <Icon name="refresh" size={12} class="text-muted-foreground group-hover:text-foreground" />
+                  <If when={servers() === null}>
+                    <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>
+                      {t("overview.checkStatus")}
+                    </Text>
+                  </If>
+                </BaseButton>
+              </If>
+            }
+          >
+            {(cfg) => (
+              <View class="shrink-0 flex-row items-center gap-1">
+                <Text class={`${uiText("xs")} text-faint`}>{t("overview.mcpGlobalConfig")}</Text>
+                <If when={cfg().authGuide}>
+                  {(guide) => (
+                    <BaseButton
+                      accessibilityLabel={t("overview.mcpHowToAuth")}
+                      onPress={() => void showMcpAuthGuide(guide())}
+                      class="group -mr-1.5 h-6 shrink-0 flex-row items-center rounded-md corner-squircle px-1.5 hover:bg-accent"
+                    >
+                      <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>
+                        {t("overview.mcpHowToAuth")}
+                      </Text>
+                    </BaseButton>
+                  )}
+                </If>
+              </View>
+            )}
           </If>
         }
       >
         <If
-          when={mcpCapability().state === "supported"}
+          when={configuredMcp()}
           else={
-            <Text class={`${uiText("sm", 400, 20)} text-muted-foreground`}>
-              {(() => {
-                const cap = mcpCapability();
-                return cap.state === "unsupported" ? preventSlashBreak(cap.hint) : t("overview.loading");
-              })()}
-            </Text>
+            <If
+              when={mcpCapability().state === "supported"}
+              else={<Text class={`${uiText("sm", 400, 20)} text-muted-foreground`}>{mcpFallbackText()}</Text>}
+            >
+              <If
+                when={servers()}
+                else={<Text class={`${uiText("sm")} text-muted-foreground`}>{t("overview.mcpAfterStart")}</Text>}
+              >
+                {(list) => (
+                  <If
+                    when={list().length > 0}
+                    else={<Text class={`${uiText("sm")} text-muted-foreground`}>{t("overview.none")}</Text>}
+                  >
+                    <Each of={list()} key={(s) => s.name}>
+                      {(server) => <McpRow server={server()} threadId={thread().id} />}
+                    </Each>
+                  </If>
+                )}
+              </If>
+            </If>
           }
         >
-          <If
-            when={servers()}
-            else={<Text class={`${uiText("sm")} text-muted-foreground`}>{t("overview.mcpAfterStart")}</Text>}
-          >
-            {(list) => (
-              <If
-                when={list().length > 0}
-                else={<Text class={`${uiText("sm")} text-muted-foreground`}>{t("overview.none")}</Text>}
-              >
-                <Each of={list()} key={(s) => s.name}>
-                  {(server) => <McpRow server={server()} threadId={thread().id} />}
-                </Each>
-              </If>
-            )}
-          </If>
+          {(cfg) => <ConfiguredMcpBody threadId={thread().id} view={cfg()} />}
         </If>
       </Section>
 
@@ -459,7 +514,7 @@ export function OverviewPanel(props: {
           >
             {(list) => (
               <>
-                <Each of={pluginsExpanded() ? list() : list().slice(0, PLUGIN_PREVIEW_LIMIT)}>
+                <Each of={pluginsExpanded() ? list() : list().slice(0, LIST_PREVIEW_LIMIT)}>
                   {(plugin) => (
                     <View class="min-h-6 flex-row items-center gap-2">
                       <Text class={`line-clamp-1 flex-1 ${uiText("sm")} text-foreground`}>{plugin().name}</Text>
@@ -467,23 +522,14 @@ export function OverviewPanel(props: {
                     </View>
                   )}
                 </Each>
-                <If when={list().length > PLUGIN_PREVIEW_LIMIT}>
-                  <BaseButton
-                    accessibilityLabel={
-                      pluginsExpanded()
-                        ? t("overview.collapsePlugins")
-                        : t("overview.expandPlugins", { count: list().length })
-                    }
+                <If when={list().length > LIST_PREVIEW_LIMIT}>
+                  <ListToggleButton
                     expanded={pluginsExpanded()}
+                    count={list().length}
+                    expandLabel={t("overview.expandPlugins", { count: list().length })}
+                    collapseLabel={t("overview.collapsePlugins")}
                     onPress={() => pluginsExpanded.set(!pluginsExpanded())}
-                    class="group -ml-1.5 mt-0.5 h-6 self-start flex-row items-center rounded-md corner-squircle px-1.5 hover:bg-accent"
-                  >
-                    <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>
-                      {pluginsExpanded()
-                        ? t("overview.collapse")
-                        : t("overview.showMoreCount", { count: list().length })}
-                    </Text>
-                  </BaseButton>
+                  />
                 </If>
               </>
             )}
@@ -537,34 +583,165 @@ async function signIn(threadId: string, server: string): Promise<void> {
   }
 }
 
+async function showMcpAuthGuide(guide: McpAuthGuide): Promise<void> {
+  const { action } = await AlertDialog.show({
+    title: guide.title,
+    description: guide.description,
+    actions: [
+      { id: "copy", label: t("overview.mcpCopyCommand", { command: guide.copyCommand }) },
+      { id: "close", label: t("common.close"), role: "cancel" },
+    ],
+    closeOnEscape: true,
+    closeOnBackdropPress: true,
+  });
+  if (action !== "copy") return;
+  try {
+    const result = await Clipboard.writeText(guide.copyCommand);
+    if (result === "failed") {
+      showToast(t("common.copyFailed", { error: t("common.unknownReason") }), { tone: "error" });
+      return;
+    }
+    showToast(t("overview.mcpCopiedCommand", { command: guide.copyCommand }));
+  } catch (error) {
+    showToast(t("common.copyFailed", { error: describeFailure(error) }), { tone: "error" });
+  }
+}
+
+type ConfiguredMcpView = Extract<ProviderMcpStatusCapability, { state: "configured" }>;
+
+function configuredMcpStatusText(state: ConfiguredMcpView["config"]["state"]): string {
+  if (state === "error") return t("overview.mcpConfiguredError");
+  if (state === "loading") return t("overview.loading");
+  if (state === "unread") return t("overview.notLoadedYet");
+  return t("overview.mcpConfiguredUnavailable");
+}
+
+function ListToggleButton(props: {
+  expanded: boolean;
+  count: number;
+  expandLabel: string;
+  collapseLabel: string;
+  onPress: () => void;
+}) {
+  return (
+    <BaseButton
+      accessibilityLabel={props.expanded ? props.collapseLabel : props.expandLabel}
+      expanded={props.expanded}
+      onPress={props.onPress}
+      class="group -ml-1.5 mt-0.5 h-6 self-start flex-row items-center rounded-md corner-squircle px-1.5 hover:bg-accent"
+    >
+      <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>
+        {props.expanded ? t("overview.collapse") : t("overview.showMoreCount", { count: props.count })}
+      </Text>
+    </BaseButton>
+  );
+}
+
+function ConfiguredMcpBody(props: { threadId: string; view: ConfiguredMcpView }) {
+  const expandedFor = signal<string | null>(null);
+  const expanded = () => expandedFor() === props.threadId;
+  const okServers = computed(() => (props.view.config.state === "ok" ? props.view.config.servers : null));
+  return (
+    <>
+      <If
+        when={okServers()}
+        else={
+          <Text class={`${uiText("sm", 400, 20)} text-muted-foreground`}>
+            {configuredMcpStatusText(props.view.config.state)}
+          </Text>
+        }
+      >
+        {(list) => (
+          <If
+            when={list().length > 0}
+            else={<Text class={`${uiText("sm")} text-muted-foreground`}>{t("overview.mcpConfiguredEmpty")}</Text>}
+          >
+            <>
+              <Each of={expanded() ? list() : list().slice(0, LIST_PREVIEW_LIMIT)} key={(s) => s.name}>
+                {(server) => (
+                  <View class="min-h-6 flex-row items-center gap-2">
+                    <Text class={`line-clamp-1 min-w-0 flex-1 ${uiText("sm")} text-foreground`}>{server().name}</Text>
+                    <Text
+                      class={`shrink-0 ${uiText("xs")} ${server().enabled ? "text-muted-foreground" : "text-faint"}`}
+                    >
+                      {server().enabled ? t("overview.mcpConfiguredEnabled") : t("overview.mcpConfiguredDisabled")}
+                    </Text>
+                  </View>
+                )}
+              </Each>
+              <If when={list().length > LIST_PREVIEW_LIMIT}>
+                <ListToggleButton
+                  expanded={expanded()}
+                  count={list().length}
+                  expandLabel={t("overview.expandMcp", { count: list().length })}
+                  collapseLabel={t("overview.collapseMcp")}
+                  onPress={() => expandedFor.set(expanded() ? null : props.threadId)}
+                />
+              </If>
+            </>
+          </If>
+        )}
+      </If>
+    </>
+  );
+}
+
 function McpRow(props: { server: McpServer; threadId: string }) {
-  const tone = () => MCP_STATE_TONES[props.server.state];
-  const stateLabel = () => t(`overview.mcpState.${props.server.state}`);
+  const view = computed(() => describeMcpServer(props.server));
+  const signingInThreadId = signal<string | null>(null);
+  const signingIn = () => view().login === "pending" || signingInThreadId() === props.threadId;
+  const startSignIn = async () => {
+    const id = props.threadId;
+    if (untracked(view).login !== "sign_in" || untracked(signingInThreadId) === id) return;
+    signingInThreadId.set(id);
+    try {
+      await signIn(id, props.server.name);
+    } finally {
+      if (untracked(signingInThreadId) === id) signingInThreadId.set(null);
+    }
+  };
+  const rowTooltip = () => {
+    const tip = view().tooltip;
+    return tip ? <TooltipText text={tip.text} detail={tip.detail ?? undefined} /> : undefined;
+  };
+  const tooltipDescription = () => {
+    const tip = view().tooltip;
+    return tip ? (tip.detail ? `${tip.text} · ${tip.detail}` : tip.text) : undefined;
+  };
+  const stateTone = () =>
+    view().login === "refresh_failed" && !view().note ? "text-muted-foreground" : MCP_STATE_TONES[props.server.state];
+  const noteTone = () => (view().login === "refresh_failed" ? "text-muted-foreground" : "text-warning");
   return (
     <View class="gap-0.5">
-      <View class="min-h-6 flex-row items-center gap-2">
-        <Text class={`line-clamp-1 flex-1 ${uiText("sm")} text-foreground`}>{props.server.name}</Text>
-        <If when={props.server.toolCount !== null && props.server.state === "connected"}>
-          <Text class={`${uiText("xs")} text-faint`}>
-            {tp("overview.mcpToolCount.one", "overview.mcpToolCount.other", props.server.toolCount!)}
-          </Text>
-        </If>
-        <If
-          when={props.server.state === "needs_auth"}
-          else={<Text class={`${uiText("xs")} ${tone()}`}>{stateLabel()}</Text>}
-        >
-          <BaseButton
-            accessibilityLabel={t("overview.mcpSignInTitle", { server: props.server.name })}
-            onPress={() => void signIn(props.threadId, props.server.name)}
-            class="rounded-md corner-squircle px-1.5 py-0.5 hover:bg-accent"
-          >
-            <Text class={`${uiText("xs")} text-warning`}>{t("overview.mcpSignInButton")}</Text>
-          </BaseButton>
-        </If>
+      <View class="min-h-6 flex-row items-center gap-2" tooltip={rowTooltip()}>
+        <Text class={`line-clamp-1 min-w-0 flex-1 ${uiText("sm")} text-foreground`}>{props.server.name}</Text>
+        <View class="shrink-0 flex-row items-center gap-1.5">
+          <If when={view().stateLabel}>
+            {(label) => (
+              <Text accessibilityDescription={tooltipDescription()} class={`shrink-0 ${uiText("xs")} ${stateTone()}`}>
+                {label()}
+              </Text>
+            )}
+          </If>
+          <If when={view().login === "sign_in" || view().login === "pending"}>
+            <BaseButton
+              accessibilityLabel={t("overview.mcpSignInTitle", { server: props.server.name })}
+              accessibilityDescription={tooltipDescription()}
+              busy={signingIn()}
+              disabled={signingIn()}
+              onPress={() => void startSignIn()}
+              class="rounded-md corner-squircle bg-warning/15 px-2 py-0.5 hover:bg-warning/25 disabled:opacity-50"
+            >
+              <Text class={`${uiText("xs", 500)} text-warning`}>
+                {signingIn() ? t("overview.mcpSigningInButton") : t("overview.mcpSignInButton")}
+              </Text>
+            </BaseButton>
+          </If>
+        </View>
       </View>
-      <If when={props.server.error}>
-        {(e) => <Text class={`line-clamp-2 ${uiText("xs")} text-destructive`}>{e()}</Text>}
-      </If>
+      <If when={view().error}>{(e) => <Text class={`line-clamp-2 ${uiText("xs")} text-destructive`}>{e()}</Text>}</If>
+      <If when={view().toolsError}>{(e) => <Text class={`line-clamp-2 ${uiText("xs")} text-warning`}>{e()}</Text>}</If>
+      <If when={view().note}>{(n) => <Text class={`line-clamp-2 ${uiText("xs")} ${noteTone()}`}>{n()}</Text>}</If>
     </View>
   );
 }
@@ -591,8 +768,8 @@ function GitLine(props: { threadId: string; onNavigate?: () => void }) {
       onPress={open}
       class="-mx-1.5 min-h-7 flex-row items-center gap-2 rounded-md corner-squircle px-1.5 hover:bg-accent"
     >
-      <Icon name="branch" size={16} class="text-muted-foreground" />
-      <Text class={`line-clamp-1 min-w-0 flex-1 font-mono ${uiText("sm")} text-foreground`}>
+      <Icon name="branch" size={uiIconSize(16)} class="shrink-0 text-muted-foreground" />
+      <Text class={`line-clamp-1 min-w-0 flex-1 font-mono ${uiLabelText()} text-foreground`}>
         {(() => {
           const l = load();
           if (!l || l.status === "loading") return t("overview.loading");
@@ -605,14 +782,14 @@ function GitLine(props: { threadId: string; onNavigate?: () => void }) {
         {(g) => (
           <If
             when={g().total > 0}
-            else={<Text class={`${uiText("sm")} text-muted-foreground`}>{t("overview.noChanges")}</Text>}
+            else={<Text class={`${uiLabelText()} text-muted-foreground`}>{t("overview.noChanges")}</Text>}
           >
             <View class="flex-row gap-1.5">
               <If when={g().added !== null && g().removed !== null}>
-                <Text class={`${uiText("sm")} text-success`}>{`+${g().added}`}</Text>
-                <Text class={`${uiText("sm")} text-destructive`}>{`−${g().removed}`}</Text>
+                <Text class={`${uiLabelText()} text-success`}>{`+${g().added}`}</Text>
+                <Text class={`${uiLabelText()} text-destructive`}>{`−${g().removed}`}</Text>
               </If>
-              <Text class={`${uiText("sm")} text-muted-foreground`}>
+              <Text class={`${uiLabelText()} text-muted-foreground`}>
                 {tp("overview.changedFilesCount.one", "overview.changedFilesCount.other", g().total)}
               </Text>
             </View>
@@ -626,7 +803,7 @@ function GitLine(props: { threadId: string; onNavigate?: () => void }) {
           </Text>
         )}
       </If>
-      <Icon name="chevronRight" size={12} class="shrink-0 text-faint" />
+      <Icon name="chevronRight" size={uiIconSize(12)} class="shrink-0 text-faint" />
     </BaseButton>
   );
 }

@@ -199,6 +199,7 @@ interface PendingCodexComplete {
 export class CodexAdapter implements HarnessAdapter {
   readonly runtime;
   readonly login;
+  readonly supportsSideFork = true;
   readonly provider = "codex" as const;
   readonly displayName = "Codex";
   readonly setup = {
@@ -209,6 +210,8 @@ export class CodexAdapter implements HarnessAdapter {
   readonly capabilities: HarnessCapabilities = {
     steer: true,
     permissionModes: ["plan", "ask", "auto", "review", "full"],
+    permissionActivation: "next_turn",
+    writableScope: "workspace",
     contextBreakdown: false,
     promptSuggestions: true,
     ultracode: false,
@@ -962,6 +965,7 @@ export class CodexAdapter implements HarnessAdapter {
           {
             threadId: input.nativeThreadId,
             ephemeral: false,
+            excludeTurns: true,
             lastTurnId,
           },
           this.archiveOwnership,
@@ -1545,8 +1549,13 @@ export class CodexSession implements SessionRuntime {
   readonly #cwd: string;
   readonly #emit: (event: HarnessEvent) => void;
   readonly #pending = new Map<string, PendingRequest>();
-  /** Sign-ins this session started, by server name, with the login id when Codex returned one. */
-  readonly #logins = new Map<string, string | null>();
+  /** An in-flight start buffers completions until Codex supplies its login ID (null on older versions). */
+  readonly #logins = new Map<string, Obj[] | string | null>();
+  /** Successful sign-ins whose refreshed inventory has yet to arrive. */
+  readonly #loginRefresh = new Map<string, NonNullable<McpServer["login"]>>();
+  /** Monotonic sequence for `mcpServerStatus/list` so an older list finishing late never overwrites a newer one. */
+  #mcpListSeq = 0;
+  #mcpAppliedListSeq = 0;
   #selection: ModelSelection;
   #mode: PermissionMode;
   /** The mode of the turn handed over and not yet completed; `null` when none is. */
@@ -1603,7 +1612,12 @@ export class CodexSession implements SessionRuntime {
     this.#server = server;
     this.nativeThreadId = threadId;
     this.localServices = new CodexTerminals(server, threadId);
-    this.#mapper = new CodexThreadMapper(threadId, initialGoal, (...parts) => this.#adapter.log(...parts));
+    this.#mapper = new CodexThreadMapper(
+      threadId,
+      initialGoal,
+      (...parts) => this.#adapter.log(...parts),
+      (name) => (this.#logins.has(name) ? "pending" : this.#loginRefresh.get(name)),
+    );
     this.#cwd = input.cwd;
     this.#emit = input.onEvent;
     this.#selection = input.selection;
@@ -2483,37 +2497,77 @@ export class CodexSession implements SessionRuntime {
   }
 
   async mcpServers(): Promise<McpServer[]> {
-    // With a threadId this lists the thread's servers without starting new ones.
-    const result = obj(
-      await this.#server.request("mcpServerStatus/list", { threadId: this.nativeThreadId, detail: "toolsAndAuthOnly" }),
-    );
-    return arr(result.data).map((server) => ({
-      name: str(server.name) ?? "",
-      state:
-        server.authStatus === "notLoggedIn"
-          ? "needs_auth"
-          : server.toolsError
-            ? "failed"
-            : server.runtimeStatus === null || server.runtimeStatus === undefined
-              ? "unknown"
-              : "connected",
-      error: server.toolsError ? JSON.stringify(server.toolsError) : null,
-      source: str(server.pluginId),
-      toolCount: server.tools && typeof server.tools === "object" ? Object.keys(server.tools).length : null,
-    }));
+    return (await this.#fetchMcpServers()).servers;
+  }
+
+  async #fetchMcpServers(): Promise<{ servers: McpServer[]; applied: boolean }> {
+    const seq = ++this.#mcpListSeq;
+    const startPushSeq = this.#mapper.mcpPushSeq;
+    const seenCursors = new Set<string>();
+    const collected: Obj[] = [];
+    let cursor: string | null = null;
+    while (true) {
+      // With a threadId this lists the thread's servers without starting new ones.
+      const result = obj(
+        await this.#server.request("mcpServerStatus/list", {
+          threadId: this.nativeThreadId,
+          detail: "toolsAndAuthOnly",
+          ...(cursor !== null ? { cursor } : {}),
+        }),
+      );
+      if (this.#closed || seq <= this.#mcpAppliedListSeq) {
+        return { servers: this.#mapper.mcpServers(), applied: false };
+      }
+      if (!Array.isArray(result.data)) {
+        throw new Error("codex mcpServerStatus/list returned invalid data");
+      }
+      for (const entry of result.data) collected.push(obj(entry));
+      const nextCursor = str(result.nextCursor);
+      if (!nextCursor) break;
+      if (seenCursors.has(nextCursor)) {
+        throw new Error("codex mcpServerStatus/list returned a repeated cursor");
+      }
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+    }
+    this.#mcpAppliedListSeq = seq;
+    this.#loginRefresh.clear();
+    return { servers: this.#mapper.replaceMcpServers(collected, startPushSeq), applied: true };
+  }
+
+  #emitMcpLoginState(server?: string): void {
+    const servers = this.#mapper.mcpServers();
+    if (servers.some((s) => (server === undefined ? s.login === "refresh_failed" : s.name === server))) {
+      this.#emit({ type: "mcp.updated", servers });
+    }
   }
 
   async mcpLogin(server: string): Promise<McpLoginStart> {
     if (this.#closed) throw new Error("codex session closed");
-    const result = obj(
-      await this.#server.request("mcpServer/oauth/login", { name: server, threadId: this.nativeThreadId }),
-    );
-    if (this.#closed) throw new Error("codex session closed");
-    const authorizationUrl = str(result.authorizationUrl);
-    if (!authorizationUrl) throw new Error(`codex returned no authorization URL for ${server}`);
-    this.#logins.set(server, str(result.loginId));
-    // Codex listens for the browser's redirect itself and reports the end (mcpServer/oauthLogin/completed).
-    return { authorizationUrl, callbackExpected: false };
+    if (this.#logins.has(server) || this.#loginRefresh.get(server) === "pending") {
+      return { authorizationUrl: null, callbackExpected: false };
+    }
+    const early: Obj[] = [];
+    this.#logins.set(server, early);
+    this.#emitMcpLoginState(server);
+    try {
+      const result = obj(
+        await this.#server.request("mcpServer/oauth/login", { name: server, threadId: this.nativeThreadId }),
+      );
+      if (this.#closed) throw new Error("codex session closed");
+      const authorizationUrl = str(result.authorizationUrl);
+      if (!authorizationUrl) throw new Error(`codex returned no authorization URL for ${server}`);
+      this.#logins.set(server, str(result.loginId));
+      // readline can dispatch the response and completion in one chunk, before the await resumes.
+      for (const completion of early) this.loginCompleted(completion);
+      return { authorizationUrl: this.#logins.has(server) ? authorizationUrl : null, callbackExpected: false };
+    } catch (error) {
+      if (this.#logins.get(server) === early) {
+        this.#logins.delete(server);
+        this.#emitMcpLoginState(server);
+      }
+      throw error;
+    }
   }
 
   async mcpSubmitCallback(): Promise<void> {
@@ -2523,21 +2577,38 @@ export class CodexSession implements SessionRuntime {
   loginCompleted(params: Obj): void {
     if (this.#closed) return;
     const server = str(params.name) ?? "";
-    if (!this.#logins.has(server)) return;
     const loginId = this.#logins.get(server);
-    if (loginId && str(params.loginId) && str(params.loginId) !== loginId) return;
+    if (loginId === undefined) return;
     const threadId = str(params.threadId);
     if (threadId && threadId !== this.nativeThreadId) return;
+    if (Array.isArray(loginId)) {
+      loginId.push(params);
+      return;
+    }
+    if (loginId && str(params.loginId) && str(params.loginId) !== loginId) return;
     this.#logins.delete(server);
+    const success = params.success === true;
+    if (success) this.#loginRefresh.set(server, "pending");
+    else this.#emitMcpLoginState(server);
     this.#emit({
       type: "mcp.loginCompleted",
       server,
-      success: params.success === true,
-      error: params.success === true ? null : (str(params.error) ?? "sign-in failed"),
+      success,
+      error: success ? null : (str(params.error) ?? "sign-in failed"),
     });
-    void this.mcpServers().then(
-      (servers) => this.#emit({ type: "mcp.updated", servers }),
-      () => {},
+    // Any list started before login completed is stale; supersede it before refreshing.
+    this.#mcpAppliedListSeq = this.#mcpListSeq;
+    const refreshSeq = this.#mcpListSeq + 1;
+    void this.#fetchMcpServers().then(
+      ({ servers, applied }) => {
+        if (applied && !this.#closed) this.#emit({ type: "mcp.updated", servers });
+      },
+      () => {
+        // A later completed login supersedes this refresh for every server in the session.
+        if (this.#closed || refreshSeq <= this.#mcpAppliedListSeq || !this.#loginRefresh.size) return;
+        for (const name of this.#loginRefresh.keys()) this.#loginRefresh.set(name, "refresh_failed");
+        this.#emitMcpLoginState();
+      },
     );
   }
 
@@ -2546,6 +2617,7 @@ export class CodexSession implements SessionRuntime {
     this.#turnEpoch++;
     this.#clearGoalTimers();
     this.#logins.clear();
+    this.#loginRefresh.clear();
     this.#closed = true;
     this.#clearPendingTimers();
   }
@@ -2556,6 +2628,7 @@ export class CodexSession implements SessionRuntime {
     this.#turnEpoch++;
     this.#clearGoalTimers();
     this.#logins.clear();
+    this.#loginRefresh.clear();
     this.#clearPendingTimers();
     this.#emit({ type: "session.failed", message: reason });
     this.#closed = true;
@@ -2571,6 +2644,7 @@ export class CodexSession implements SessionRuntime {
     this.#turnEpoch++;
     this.#clearGoalTimers();
     this.#logins.clear();
+    this.#loginRefresh.clear();
     this.#closed = true;
     this.#adapter.forget(this.nativeThreadId);
     const done = this.#stop();

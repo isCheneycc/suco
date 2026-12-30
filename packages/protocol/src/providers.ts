@@ -125,12 +125,30 @@ export type NativeCommand = z.infer<typeof NativeCommand>;
 export const McpServerState = z.enum(["connected", "starting", "failed", "needs_auth", "disabled", "unknown"]);
 export const McpServer = z.object({
   name: z.string(),
+  /** Runtime connection state. A connected server may still require sign-in or fail to list tools. */
   state: McpServerState,
+  /** Provider-reported auth information. Absent before discovery or on older Hosts. */
+  auth: z.enum(["oauth", "bearer_token", "not_logged_in", "unsupported", "unknown"]).optional(),
+  /** Details for an idle server. Older clients see the compatible "unknown" state. */
+  inactiveReason: z.enum(["not_started", "cancelled"]).optional(),
+  /** OAuth is in progress, or it succeeded but the subsequent status refresh failed. */
+  login: z.enum(["pending", "refresh_failed"]).optional(),
+  toolsError: z.string().optional(),
   error: z.string().nullable(),
   source: z.string().nullable(),
   toolCount: z.number().int().nonnegative().nullable(),
 });
 export type McpServer = z.infer<typeof McpServer>;
+
+/** Global configuration only. Connection and authorization belong to the live session. */
+export const ConfiguredMcp = z.discriminatedUnion("state", [
+  z.object({
+    state: z.literal("ok"),
+    servers: z.array(z.object({ name: z.string().min(1), enabled: z.boolean() })),
+  }),
+  z.object({ state: z.literal("error") }),
+]);
+export type ConfiguredMcp = z.infer<typeof ConfiguredMcp>;
 
 export const Plugin = z.object({ id: z.string(), name: z.string(), version: z.string().nullable() });
 export type Plugin = z.infer<typeof Plugin>;
@@ -212,6 +230,10 @@ export const ProviderCapabilities = z.object({
   steer: z.boolean(),
   /** Modes the adapter can actually enforce. An empty list authorizes no turn. */
   permissionModes: z.array(PermissionMode),
+  /** When a looser permission mode change takes effect during a running turn; omitted when unknown. */
+  permissionActivation: z.enum(["immediate", "next_turn"]).optional(),
+  /** Writable scope enforced for restricted execution modes (`ask`/`auto`/`review`); omitted when unknown. */
+  writableScope: z.enum(["workspace", "provider_policy"]).optional(),
   /** Set by the registry only when the adapter can safely run a tool-free one-off completion. */
   titleGeneration: z.boolean().optional(),
   contextBreakdown: z.boolean(),
@@ -306,6 +328,8 @@ export const ProviderSnapshot = z.object({
   models: z.array(ModelInfo).nullable(),
   commands: z.array(NativeCommand).nullable(),
   plugins: z.array(Plugin).nullable(),
+  /** Omitted if the provider has no configuration listing. Null until discovery returns a result. */
+  configuredMcp: ConfiguredMcp.nullable().optional(),
   discoveryError: z.string().nullable(),
   quota: Quota.nullable(),
   /** Static capability flags the client adapts to (steering, context breakdown, prompt suggestions…). */

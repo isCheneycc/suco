@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { homedir } from "node:os";
 import {
   resolveInherentDefaultEffort,
+  type ConfiguredMcp,
   type Effort,
   type ModelInfo,
   type NativeCommand,
@@ -251,6 +252,14 @@ export class ProviderRegistry {
     resume(true);
   }
 
+  #configuredMcp(provider: ProviderId, value: ConfiguredMcp | null = null) {
+    return this.#adapters.get(provider)?.listsConfiguredMcp ? { configuredMcp: value } : {};
+  }
+
+  #emptyCatalog(provider: ProviderId) {
+    return { ...EMPTY_CATALOG, ...this.#configuredMcp(provider) };
+  }
+
   #epoch(provider: ProviderId): number {
     return this.#epochs.get(provider) ?? 0;
   }
@@ -353,11 +362,7 @@ export class ProviderRegistry {
         status: { state: "checking" },
         executable: null,
         update: null,
-        models: null,
-        commands: null,
-        plugins: null,
-        discoveryError: null,
-        quota: null,
+        ...this.#emptyCatalog(adapter.provider),
         capabilities: { ...adapter.capabilities, titleGeneration: typeof adapter.complete === "function" },
         updatedAt: this.#now(),
       });
@@ -627,7 +632,7 @@ export class ProviderRegistry {
           executable: null,
           update: null,
           setup: null,
-          ...EMPTY_CATALOG,
+          ...this.#emptyCatalog(provider),
           runtime: runtime
             ? {
                 ...runtime,
@@ -648,7 +653,10 @@ export class ProviderRegistry {
     for (const provider of newlyDisabled) {
       this.#changing.delete(provider);
       this.#lifecycle(provider).clearPending();
-      if (this.snapshot(provider)?.pendingSwitch) this.#update(provider, { pendingSwitch: undefined });
+      const snapshot = this.snapshot(provider);
+      if (snapshot?.pendingSwitch || snapshot?.configuredMcp) {
+        this.#update(provider, { pendingSwitch: undefined, ...this.#configuredMcp(provider) });
+      }
       this.#operations.get(provider)?.abort.abort("cancelled");
       this.#autoChecked.delete(provider);
     }
@@ -767,7 +775,7 @@ export class ProviderRegistry {
       this.#autoChecked.delete(provider);
       const runtime = this.snapshot(provider)?.runtime;
       this.#update(provider, {
-        ...EMPTY_CATALOG,
+        ...this.#emptyCatalog(provider),
         pendingSwitch: { reason },
         runtime: runtime && { ...runtime, externalUpdate: undefined, updateCommand: null },
         update: null,
@@ -816,7 +824,7 @@ export class ProviderRegistry {
       pendingSwitch,
       update: keepUpdate ? before.update : null,
       status: unavailable ? publicStatus(result) : before.status,
-      ...(unavailable || life.blocked ? EMPTY_CATALOG : {}),
+      ...(unavailable || life.blocked ? this.#emptyCatalog(provider) : {}),
     });
   }
 
@@ -1186,7 +1194,7 @@ export class ProviderRegistry {
             executable,
             ...(clearUpdate ? { update: null } : keepStillPendingUpdate ? { update: before.update } : {}),
             setup: adapter.setup ?? null,
-            ...EMPTY_CATALOG,
+            ...this.#emptyCatalog(provider),
           });
           if (detectedVersion !== null && !life.blocked) this.#maybeAutoCheckUpdate(provider, installChanged, options);
           finishQuotaStage(next);
@@ -1205,7 +1213,7 @@ export class ProviderRegistry {
           runtime,
           executable,
           setup: adapter.setup ?? null,
-          ...(installChanged || accountChanged ? EMPTY_CATALOG : {}),
+          ...(installChanged || accountChanged ? this.#emptyCatalog(provider) : {}),
           ...(installChanged
             ? { update: keepStillPendingUpdate ? before.update : null }
             : lastFailure && before.update?.error === lastFailure
@@ -1228,6 +1236,7 @@ export class ProviderRegistry {
               models: this.#enrichModels(provider, value.models),
               ...(pushedDuringRefresh ? {} : { commands: value.commands }),
               plugins: value.plugins,
+              ...this.#configuredMcp(provider, value.configuredMcp),
               discoveryError: null,
             });
           },
@@ -1238,6 +1247,7 @@ export class ProviderRegistry {
               models: null,
               ...(pushedDuringRefresh ? {} : { commands: null }),
               plugins: null,
+              ...this.#configuredMcp(provider),
               discoveryError: message(error),
             });
           },

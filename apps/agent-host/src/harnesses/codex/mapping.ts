@@ -486,14 +486,85 @@ function completeCodexTool(
   return { tool, status, output, images };
 }
 
-const MCP_STATES: Record<string, McpServer["state"]> = {
-  starting: "starting",
-  ready: "connected",
-  connected: "connected",
-  failed: "failed",
-  error: "failed",
-  cancelled: "failed",
-};
+const MCP_AUTH = new Map<string, NonNullable<McpServer["auth"]>>([
+  ["oAuth", "oauth"],
+  ["bearerToken", "bearer_token"],
+  ["notLoggedIn", "not_logged_in"],
+  ["unsupported", "unsupported"],
+  ["unknown", "unknown"],
+]);
+
+interface TrackedMcpServer {
+  server: McpServer;
+  pushSeq: number;
+  startingSeq: number;
+}
+
+function mcpConnection(status: string | null): Pick<McpServer, "state" | "inactiveReason"> {
+  if (status === "disabled") return { state: "disabled" };
+  if (status === "authenticationRequired") return { state: "needs_auth" };
+  if (status === "failed" || status === "error") return { state: "failed" };
+  if (status === "starting") return { state: "starting" };
+  if (status === "connected" || status === "ready") return { state: "connected" };
+  if (status === "notStarted") return { state: "unknown", inactiveReason: "not_started" };
+  if (status === "cancelled") return { state: "unknown", inactiveReason: "cancelled" };
+  return { state: "unknown" };
+}
+
+function mapCodexMcpStatus(raw: Obj): TrackedMcpServer | null {
+  const name = str(raw.name);
+  if (!name) return null;
+  const auth = MCP_AUTH.get(str(raw.authStatus) ?? "") ?? "unknown";
+  const toolsError = str(raw.toolsError) || undefined;
+  const source = str(raw.pluginId) || null;
+  const toolCount =
+    !toolsError && raw.tools && typeof raw.tools === "object" && !Array.isArray(raw.tools)
+      ? Object.keys(raw.tools).length
+      : null;
+  return {
+    server: {
+      name,
+      ...mcpConnection(str(raw.runtimeStatus)),
+      auth,
+      ...(toolsError ? { toolsError } : {}),
+      error: null,
+      source,
+      toolCount,
+    },
+    pushSeq: 0,
+    startingSeq: 0,
+  };
+}
+
+/** A restart invalidates an old discovery error. A ready notification alone says nothing about discovery. */
+function mergeMcpStartup(
+  base: TrackedMcpServer | undefined,
+  push: {
+    server: Pick<McpServer, "name" | "state" | "inactiveReason" | "error">;
+    pushSeq: number;
+    startingSeq: number;
+  },
+  since: number,
+): TrackedMcpServer {
+  if (base?.server.state === "disabled") return base;
+  const prev = base?.server;
+  const { name, state, inactiveReason, error } = push.server;
+  const toolsError = push.startingSeq > since ? undefined : prev?.toolsError;
+  return {
+    server: {
+      name,
+      state,
+      ...(prev?.auth !== undefined ? { auth: prev.auth } : {}),
+      ...(inactiveReason ? { inactiveReason } : {}),
+      ...(toolsError ? { toolsError } : {}),
+      error,
+      source: prev?.source ?? null,
+      toolCount: prev?.toolCount ?? null,
+    },
+    pushSeq: push.pushSeq,
+    startingSeq: push.startingSeq,
+  };
+}
 
 /** Codex's goal statuses (`ThreadGoalStatus`); `complete` is no goal any more. */
 const GOAL_STATUSES: Record<string, GoalStatus> = {
@@ -527,6 +598,7 @@ const CODEX_PLAN_STATUSES: Record<string, ChecklistStepStatus> = {
 export class CodexThreadMapper {
   readonly threadId: string;
   readonly #log: ((...parts: unknown[]) => void) | undefined;
+  readonly #loginStatus?: (name: string) => McpServer["login"];
   #turnId: string | null = null;
   /** Inputs sent with the turn/start in flight, reported on `turn.started`. */
   #pendingInputIds: string[] = [];
@@ -540,7 +612,8 @@ export class CodexThreadMapper {
   >();
   /** fileChange items by id: their approval request carries only the item id. */
   readonly #fileChanges = new Map<string, ToolCall>();
-  readonly #mcp = new Map<string, McpServer>();
+  readonly #mcp = new Map<string, TrackedMcpServer>();
+  #mcpPushSeq = 0;
   /** The summary part each reasoning item last streamed text for (`summaryIndex`): a new part is a new paragraph. */
   readonly #summaryParts = new Map<string, number>();
   /** Known `agentMessage` phase reported at `item/started`, attached to streaming deltas before completion. */
@@ -548,10 +621,16 @@ export class CodexThreadMapper {
   #usage: TokenUsage | null = null;
   #goal: HarnessGoal | null = null;
 
-  constructor(threadId: string, initialGoal: HarnessGoal | null = null, log?: (...parts: unknown[]) => void) {
+  constructor(
+    threadId: string,
+    initialGoal: HarnessGoal | null = null,
+    log?: (...parts: unknown[]) => void,
+    loginStatus?: (name: string) => McpServer["login"],
+  ) {
     this.threadId = threadId;
     this.#goal = initialGoal;
     this.#log = log;
+    this.#loginStatus = loginStatus;
   }
 
   get turnId(): string | null {
@@ -561,6 +640,33 @@ export class CodexThreadMapper {
   /** The thread's goal as last reported. */
   get goal(): HarnessGoal | null {
     return this.#goal;
+  }
+
+  get mcpPushSeq(): number {
+    return this.#mcpPushSeq;
+  }
+
+  mcpServers(): McpServer[] {
+    return Array.from(this.#mcp.values(), ({ server }) => {
+      const login = this.#loginStatus?.(server.name);
+      return login ? { ...server, login } : server;
+    });
+  }
+
+  /** Replaces thread MCP servers from a completed `mcpServerStatus/list`, keeping newer in-flight startup pushes. */
+  replaceMcpServers(items: readonly Obj[], sincePushSeq: number): McpServer[] {
+    const previous = new Map(this.#mcp);
+    this.#mcp.clear();
+    for (const raw of items) {
+      const entry = mapCodexMcpStatus(raw);
+      if (entry) this.#mcp.set(entry.server.name, entry);
+    }
+    for (const [name, tracked] of previous) {
+      if (tracked.pushSeq <= sincePushSeq) continue;
+      const listed = this.#mcp.get(name);
+      this.#mcp.set(name, listed ? mergeMcpStartup(listed, tracked, sincePushSeq) : tracked);
+    }
+    return this.mcpServers();
   }
 
   /**
@@ -607,9 +713,10 @@ export class CodexThreadMapper {
   /** Normalizes one notification addressed to this thread. */
   map(n: Notification): HarnessEvent[] {
     const p = n.params;
-    // The goal is the thread's, whatever turn it names.
+    // The goal and MCP startup status belong to the thread, whatever turn they name.
     if (n.method === "thread/goal/updated") return this.takeGoal(p.goal);
     if (n.method === "thread/goal/cleared") return this.takeGoal(null);
+    if (n.method === "mcpServer/startupStatus/updated") return this.#mcpStartupStatus(p);
     // A late notification for another turn (one the Host gave up on, then resumed the thread) must not touch the
     // running turn's state: its tools, steers or the turn id itself.
     // Also while a turn/start is in flight and Codex has not reported the new turn yet.
@@ -700,19 +807,6 @@ export class CodexThreadMapper {
       case "serverRequest/resolved": {
         const id = p.requestId;
         return id === undefined ? [] : [{ type: "request.resolved", requestId: this.requestId(id as string | number) }];
-      }
-      case "mcpServer/startupStatus/updated": {
-        const name = str(p.name);
-        if (!name) return [];
-        const raw = str(p.status) ?? "unknown";
-        this.#mcp.set(name, {
-          name,
-          state: MCP_STATES[raw] ?? "unknown",
-          error: str(p.error) ?? str(p.failureReason),
-          source: null,
-          toolCount: this.#mcp.get(name)?.toolCount ?? null,
-        });
-        return [{ type: "mcp.updated", servers: [...this.#mcp.values()] }];
       }
       default:
         return [];
@@ -957,6 +1051,28 @@ export class CodexThreadMapper {
         ];
       }
     }
+  }
+
+  #mcpStartupStatus(p: Obj): HarnessEvent[] {
+    const name = str(p.name);
+    if (!name) return [];
+    const failureReason = str(p.failureReason);
+    const rawStatus = failureReason === "reauthenticationRequired" ? "authenticationRequired" : str(p.status);
+    const failed = rawStatus === "failed" || rawStatus === "error";
+    const error = str(p.error) || (failed && failureReason) || null;
+    const connection = mcpConnection(rawStatus);
+    const prev = this.#mcp.get(name);
+    const nextSeq = this.#mcpPushSeq + 1;
+    const push = {
+      server: { name, ...connection, error },
+      pushSeq: nextSeq,
+      startingSeq: connection.state === "starting" ? nextSeq : (prev?.startingSeq ?? 0),
+    };
+    const next = mergeMcpStartup(prev, push, this.#mcpPushSeq);
+    if (next === prev) return [];
+    this.#mcpPushSeq = next.pushSeq;
+    this.#mcp.set(name, next);
+    return [{ type: "mcp.updated", servers: this.mcpServers() }];
   }
 
   #statusContext(): CodexToolStatusContext {

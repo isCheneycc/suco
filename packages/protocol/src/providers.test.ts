@@ -25,6 +25,17 @@ import {
   ToolCall,
 } from "./index.ts";
 
+test("mcp.status preserves independent auth and idle details alongside legacy rows", () => {
+  const legacy = { name: "local", state: "connected", error: null, source: null, toolCount: null };
+  const servers = [
+    legacy,
+    { ...legacy, name: "remote", auth: "oauth", toolsError: "Unable to list tools" },
+    { ...legacy, name: "signing-in", auth: "not_logged_in", login: "pending" },
+    { ...legacy, name: "idle", state: "unknown", inactiveReason: "not_started" },
+  ];
+  assert.deepEqual(RpcMethods["mcp.status"].result.parse(servers), servers);
+});
+
 test("ProviderId accepts open lowercase slugs and rejects invalid identifiers", () => {
   for (const ok of ["claude", "codex", "gemini", "opencode", "acp-v1", "my_agent_2", "a"]) {
     assert.equal(ProviderId.safeParse(ok).success, true, ok);
@@ -65,6 +76,8 @@ test("ProviderSnapshot and ModelSelection fill safe defaults for backward compat
   assert.equal(snapshot.capabilities.mcpStatus, true);
   assert.equal(snapshot.capabilities.mcpStatusHint, undefined);
   assert.equal(snapshot.capabilities.nativeModes, undefined);
+  assert.equal(snapshot.capabilities.permissionActivation, undefined);
+  assert.equal(snapshot.capabilities.writableScope, undefined);
 
   const withoutMcpStatus = ProviderSnapshot.parse({
     provider: "antigravity",
@@ -78,6 +91,8 @@ test("ProviderSnapshot and ModelSelection fill safe defaults for backward compat
     capabilities: {
       steer: true,
       permissionModes: ["plan", "ask", "auto", "review", "full"],
+      permissionActivation: "immediate",
+      writableScope: "workspace",
       contextBreakdown: false,
       promptSuggestions: false,
       ultracode: false,
@@ -88,6 +103,45 @@ test("ProviderSnapshot and ModelSelection fill safe defaults for backward compat
   });
   assert.equal(withoutMcpStatus.capabilities.mcpStatus, false);
   assert.equal(withoutMcpStatus.capabilities.mcpStatusHint, "暂不支持实时查询，可在终端运行 agy 后使用 /mcp 查看");
+  assert.equal(withoutMcpStatus.capabilities.permissionActivation, "immediate");
+  assert.equal(withoutMcpStatus.capabilities.writableScope, "workspace");
+  assert.equal(withoutMcpStatus.configuredMcp, undefined);
+  const withConfig = (configuredMcp: unknown) => ProviderSnapshot.parse({ ...withoutMcpStatus, configuredMcp });
+  assert.equal(withConfig(null).configuredMcp, null);
+  assert.deepEqual(withConfig({ state: "error" }).configuredMcp, { state: "error" });
+  assert.deepEqual(withConfig({ state: "ok", servers: [] }).configuredMcp, { state: "ok", servers: [] });
+  const configured = withConfig({
+    state: "ok",
+    servers: [{ name: "team docs", enabled: true, command: "local", state: "connected" }],
+  });
+  assert.deepEqual(configured.configuredMcp, { state: "ok", servers: [{ name: "team docs", enabled: true }] });
+  assert.equal(configured.capabilities.mcpStatus, false);
+
+  const nextTurnProviderPolicy = ProviderSnapshot.parse({
+    ...withoutMcpStatus,
+    provider: "grok",
+    capabilities: {
+      ...withoutMcpStatus.capabilities,
+      permissionActivation: "next_turn",
+      writableScope: "provider_policy",
+    },
+  });
+  assert.equal(nextTurnProviderPolicy.capabilities.permissionActivation, "next_turn");
+  assert.equal(nextTurnProviderPolicy.capabilities.writableScope, "provider_policy");
+  assert.equal(
+    ProviderSnapshot.safeParse({
+      ...withoutMcpStatus,
+      capabilities: { ...withoutMcpStatus.capabilities, permissionActivation: "later" },
+    }).success,
+    false,
+  );
+  assert.equal(
+    ProviderSnapshot.safeParse({
+      ...withoutMcpStatus,
+      capabilities: { ...withoutMcpStatus.capabilities, writableScope: "anywhere" },
+    }).success,
+    false,
+  );
 
   const selection = ModelSelection.parse({ provider: "gemini", model: "gemini-4-pro", effort: null, speed: null });
   assert.equal(selection.ultracode, false);

@@ -374,7 +374,7 @@ async function managedGrok(mock: ReturnType<typeof createMockGrokFactory>) {
       permissionMode: "full",
     },
   });
-  return { sessions, orchestrator };
+  return { adapter, sessions, orchestrator };
 }
 
 describe("GrokAdapter", () => {
@@ -474,6 +474,9 @@ describe("GrokAdapter", () => {
     });
     assert.equal(adapter.capabilities.steer, false);
     assert.equal(adapter.capabilities.mcpStatus, false);
+    assert.equal(adapter.capabilities.permissionActivation, "next_turn");
+    assert.equal(adapter.capabilities.writableScope, "provider_policy");
+    assert.equal(adapter.supportsSideFork, false);
     assert.equal(adapter.setup.install, "curl -fsSL https://x.ai/cli/unified/install.sh | bash");
     assert.equal(adapter.setup.login, "grok login --oauth");
     assert.equal(adapter.setup.upgrade, "grok update");
@@ -891,7 +894,7 @@ exit 1
     });
     cleanups.push(() => adapter.close());
 
-    // Side chat with mainNativeId MUST fail fast with ResumeUnavailable without spawning or resuming main!
+    // Side chat with mainNativeId MUST fail fast without spawning (contract guard, not ResumeUnavailable).
     await assert.rejects(
       () =>
         adapter.openSession({
@@ -904,7 +907,8 @@ exit 1
           side: { mainNativeId: "main-grok-id", preface: "side" },
           onEvent: () => {},
         }),
-      ResumeUnavailable,
+      (err) =>
+        err instanceof Error && !(err instanceof ResumeUnavailable) && /does not support forking/i.test(err.message),
     );
     // Side chat with resume !== null MUST fail fast without spawning!
     await assert.rejects(
@@ -1097,9 +1101,15 @@ exit 1
     assert.equal(mock.instances[beforeCount + 1]?.closed, true);
   });
 
-  test("Host side chat falls back from rejected mainNativeId fork to fresh read-only plan session with preface, anchored context, and no native binding", async () => {
+  test("Host side chat opens a fresh read-only plan session directly without attempting native fork", async () => {
     const mock = createMockGrokFactory();
-    const { sessions, orchestrator } = await managedGrok(mock);
+    const { adapter, sessions, orchestrator } = await managedGrok(mock);
+    const openSideMainIds: Array<string | null> = [];
+    const origOpen = adapter.openSession.bind(adapter);
+    adapter.openSession = async (input) => {
+      if (input.side) openSideMainIds.push(input.side.mainNativeId);
+      return origOpen(input);
+    };
 
     // 1. Run one turn in the main Grok thread so it has a bound nativeThreadId.
     orchestrator.dispatch({
@@ -1110,7 +1120,7 @@ exit 1
     const mainNativeId = orchestrator.readModel.nativeThreadId("thread", "grok");
     assert.equal(mainNativeId, "grok-1");
 
-    // 2. Open a read-only side chat anchored to the main thread and send two turns.
+    // 2. Open a read-only side chat anchored to the main thread, prewarm it, and send two turns.
     orchestrator.dispatch({
       commandId: "create-side",
       command: {
@@ -1132,6 +1142,8 @@ exit 1
         },
       },
     });
+    sessions.prewarmSide("side-1");
+    await sessions.idle();
     orchestrator.dispatch({
       commandId: "side-msg-1",
       command: { type: "thread.sendMessage", threadId: "side-1", messageId: "sm1", text: "Side question 1" },
@@ -1143,9 +1155,10 @@ exit 1
     });
     await sessions.idle();
 
-    // Only one new Grok CLI process was spawned for the side chat (the mainNativeId fork failed before spawn!).
+    // Grok declares supportsSideFork=false: SessionManager opens a fresh side session directly (never passes mainNativeId).
+    assert.deepEqual(openSideMainIds, [null]);
     const sideInst = mock.instances.at(-1)!;
-    assert.equal(mock.instances.length, 3); // discovery + main + side
+    assert.equal(mock.instances.length, 3); // discovery + main + prewarmed side
     assert.equal(sideInst.permissionMode, "plan");
     assert.equal(
       sideInst.calls.some((c) => c.method === "session/resume"),

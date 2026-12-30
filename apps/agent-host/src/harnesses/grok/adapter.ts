@@ -81,6 +81,7 @@ export class GrokAdapter implements HarnessAdapter, GrokSessionHost {
   readonly runtime;
   readonly independentAccountProbe = true;
   readonly staggerBackgroundProbes = true;
+  readonly supportsSideFork = false;
   readonly login;
   readonly provider = "grok" as const;
   readonly displayName = "Grok Build";
@@ -92,6 +93,8 @@ export class GrokAdapter implements HarnessAdapter, GrokSessionHost {
   readonly capabilities: HarnessCapabilities = {
     steer: false,
     permissionModes: GROK_PERMISSION_MODES,
+    permissionActivation: "next_turn",
+    writableScope: "provider_policy",
     contextBreakdown: false,
     promptSuggestions: false,
     ultracode: false,
@@ -315,7 +318,7 @@ export class GrokAdapter implements HarnessAdapter, GrokSessionHost {
       );
     }
     if (input.side?.mainNativeId) {
-      throw new ResumeUnavailable("Grok Build does not support forking a main conversation for side chats");
+      throw new Error("Grok Build does not support forking a main conversation for side chats");
     }
     if (input.side && input.resume !== null) {
       throw new Error("Grok Build side chats cannot resume a persisted session");

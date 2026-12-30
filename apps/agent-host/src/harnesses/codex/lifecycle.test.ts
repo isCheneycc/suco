@@ -7,6 +7,13 @@ import { openDatabase } from "../../storage/db.ts";
 import { makeTempDir } from "../../temp.ts";
 import { CodexAdapter } from "./adapter.ts";
 
+interface FakeMcpListPage {
+  data?: unknown[];
+  nextCursor?: string | null;
+  error?: string;
+  push?: Record<string, unknown>;
+}
+
 interface FakeCodexConfig {
   pluginMode?: "installed" | "fallback_local" | "fallback_invalid_params" | "installed_error";
   quotaDelayMs?: number;
@@ -18,7 +25,11 @@ interface FakeCodexConfig {
   exitDelayMs?: number;
   account?: Record<string, unknown> | null;
   oauthCompleteDelayMs?: number;
+  oauthCompleteWithReply?: boolean;
   oauthSuccess?: boolean;
+  oauthError?: string;
+  mcpPages?: Record<string, FakeMcpListPage>;
+  mcpHold?: boolean;
 }
 
 interface RecordedEvent {
@@ -68,6 +79,7 @@ const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
 record({ type: "start" });
 
 let threadSeq = 0;
+let heldMcpReply = null;
 let exiting = false;
 
 const beginExit = (trigger) => {
@@ -210,28 +222,50 @@ rl.on("line", (line) => {
     case "thread/unsubscribe":
       return reply({});
     case "mcpServer/oauth/login": {
+      if (cfg.oauthError) return fail(-32000, cfg.oauthError);
       const name = String(msg.params?.name ?? "");
       const loginId = "login-" + name;
-      reply({ authorizationUrl: "https://auth.example/" + name, loginId });
+      const result = { authorizationUrl: "https://auth.example/" + name, loginId };
+      const completed = {
+        method: "mcpServer/oauthLogin/completed",
+        params: {
+          name, loginId, threadId: msg.params?.threadId,
+          success: cfg.oauthSuccess !== false,
+          ...(cfg.oauthSuccess === false ? { error: "cancelled" } : {}),
+        },
+      };
+      if (cfg.oauthCompleteWithReply) {
+        const stale = { ...completed, params: { ...completed.params, loginId: "prior", success: true } };
+        process.stdout.write([{ id: msg.id, result }, stale, completed].map(x => JSON.stringify(x)).join("\\n") + "\\n");
+        return;
+      }
+      reply(result);
       const delay = cfg.oauthCompleteDelayMs ?? 0;
-      if (delay > 0) {
-        setTimeout(() => {
-          send({
-            method: "mcpServer/oauthLogin/completed",
-            params: {
-              name,
-              loginId,
-              threadId: msg.params?.threadId,
-              success: cfg.oauthSuccess !== false,
-              ...(cfg.oauthSuccess === false ? { error: "cancelled" } : {}),
-            },
-          });
-        }, delay);
+      if (delay > 0) setTimeout(() => send(completed), delay);
+      return;
+    }
+    case "mcpServerStatus/list": {
+      const cursor = typeof msg.params?.cursor === "string" ? msg.params.cursor : "";
+      const page = cfg.mcpPages?.[cursor] ?? { data: [], nextCursor: null };
+      if (page.push) {
+        send({ method: "mcpServer/startupStatus/updated", params: { threadId: msg.params?.threadId, ...page.push } });
+      }
+      const sendPage = () =>
+        page.error
+          ? fail(-32000, page.error)
+          : reply({ data: page.data ?? [], nextCursor: page.nextCursor ?? null });
+      if (cfg.mcpHold && !heldMcpReply) {
+        heldMcpReply = sendPage;
+        return;
+      }
+      sendPage();
+      if (heldMcpReply) {
+        const release = heldMcpReply;
+        heldMcpReply = null;
+        release();
       }
       return;
     }
-    case "mcpServerStatus/list":
-      return reply({ data: [] });
     default:
       return reply({});
   }
@@ -771,7 +805,14 @@ describe("CodexSession.busy during MCP OAuth login lifecycle (M5)", () => {
     assert.equal(session.mcpLoginPending, false);
     assert.equal(session.busy, false);
 
-    // 3. Closing a session while login is pending clears session.mcpLoginPending and session.busy immediately.
+    // The login response and completion can be delivered by the same read of stdout.
+    setConfig({ oauthCompleteWithReply: true, oauthSuccess: false });
+    await session.mcpLogin("docs");
+    await waitFor(() => busyOnCompleted.length === 3);
+    assert.equal(session.mcpLoginPending, false);
+    assert.deepEqual(busyOnCompleted[2], { server: "docs", success: false, busy: false, mcpLoginPending: false });
+
+    // Closing a session while login is pending releases it immediately.
     setConfig({ oauthCompleteDelayMs: 0 });
     await session.mcpLogin("notion");
     assert.equal(session.mcpLoginPending, true);
@@ -779,5 +820,178 @@ describe("CodexSession.busy during MCP OAuth login lifecycle (M5)", () => {
     await session.close();
     assert.equal(session.mcpLoginPending, false);
     assert.equal(session.busy, false);
+  });
+});
+
+describe("CodexSession MCP status pagination, startup push interleaving, and OAuth refresh", () => {
+  test("paginates nextCursor, preserves state on loop/error, and prevents stale list from overwriting OAuth refresh", async () => {
+    const linearUnauth = {
+      name: "linear",
+      runtimeStatus: "authenticationRequired",
+      authStatus: "notLoggedIn",
+      pluginId: "lin",
+      tools: {},
+    };
+    const linearAuthed = {
+      name: "linear",
+      runtimeStatus: "connected",
+      authStatus: "oAuth",
+      pluginId: "lin",
+      tools: { a: {}, b: {} },
+    };
+    const { adapter, readEvents, setConfig } = setupFakeCodex(
+      {
+        mcpPages: {
+          "": {
+            data: [
+              { name: "alpha", runtimeStatus: "starting", authStatus: "oAuth", pluginId: "p", tools: { s: {} } },
+              linearUnauth,
+            ],
+            nextCursor: "p2",
+          },
+          p2: {
+            push: { name: "alpha", status: "ready" },
+            data: [{ name: "off", runtimeStatus: "disabled", authStatus: "notLoggedIn" }],
+          },
+        },
+      },
+      { idleServerMs: 0 },
+    );
+    assert.equal((await adapter.detect()).state, "ready");
+    await adapter.discover();
+
+    const mcpUpdates: Array<
+      Array<{ name: string; state: string; auth?: string; login?: string; toolCount: number | null }>
+    > = [];
+    const session = await adapter.openSession({
+      threadId: "suco-mcp-flow",
+      cwd: "/tmp",
+      resume: null,
+      selection: { provider: "codex", model: "gpt-6.2-sol", effort: "high", speed: null, ultracode: false },
+      permissionMode: "auto",
+      suco: null,
+      onEvent: (event) => {
+        if (event.type === "mcp.updated") mcpUpdates.push(event.servers);
+      },
+    });
+
+    // No server rows yet -> failed/pending login never publishes an empty list.
+    setConfig({ oauthError: "no url" });
+    await assert.rejects(session.mcpLogin("linear"), /no url/);
+    assert.equal(mcpUpdates.length, 0);
+
+    // Multi-page list + mid-pagination ready push on alpha.
+    setConfig({
+      mcpPages: {
+        "": {
+          data: [
+            { name: "alpha", runtimeStatus: "starting", authStatus: "oAuth", pluginId: "p", tools: { s: {} } },
+            linearUnauth,
+          ],
+          nextCursor: "p2",
+        },
+        p2: {
+          push: { name: "alpha", status: "ready" },
+          data: [{ name: "off", runtimeStatus: "disabled", authStatus: "notLoggedIn" }],
+        },
+      },
+    });
+    const listed = await session.mcpServers();
+    assert.deepEqual(
+      listed.map((s) => [s.name, s.state, s.auth, s.toolCount]),
+      [
+        ["alpha", "connected", "oauth", 1],
+        ["linear", "needs_auth", "not_logged_in", 0],
+        ["off", "disabled", "not_logged_in", null],
+      ],
+    );
+    assert.deepEqual(
+      readEvents()
+        .filter((e) => e.type === "rpc" && e.method === "mcpServerStatus/list")
+        .map((e) => e.params),
+      [
+        { threadId: session.nativeThreadId, detail: "toolsAndAuthOnly" },
+        { threadId: session.nativeThreadId, detail: "toolsAndAuthOnly", cursor: "p2" },
+      ],
+    );
+
+    // Cursor self-loop and page-2 failure both reject without wiping the valid snapshot.
+    setConfig({ mcpPages: { "": { data: [{ name: "partial" }], nextCursor: "loop" }, loop: { nextCursor: "loop" } } });
+    await assert.rejects(session.mcpServers(), /repeated cursor/);
+    setConfig({ mcpPages: { "": { data: [{ name: "partial" }], nextCursor: "bad" }, bad: { error: "down" } } });
+    await assert.rejects(session.mcpServers(), /down/);
+    setConfig({ mcpPages: { "": { push: { name: "alpha", status: "failed", error: "lost" }, error: "stop" } } });
+    await assert.rejects(session.mcpServers(), /stop/);
+    assert.deepEqual(
+      mcpUpdates.at(-1)?.map((s) => [s.name, s.state]),
+      [
+        ["alpha", "failed"],
+        ["linear", "needs_auth"],
+        ["off", "disabled"],
+      ],
+    );
+
+    // Concurrent duplicate mcpLogin deduplicates RPC; held pre-login list finishing late cannot overwrite OAuth refresh.
+    const listCount = () => readEvents().filter((e) => e.type === "rpc" && e.method === "mcpServerStatus/list").length;
+    const loginCount = () =>
+      readEvents().filter((e) => e.type === "rpc" && e.method === "mcpServer/oauth/login").length;
+    const beforeHold = listCount();
+    setConfig({ mcpHold: true, mcpPages: { "": { data: [linearUnauth] } } });
+    const staleList = session.mcpServers();
+    await waitFor(() => listCount() > beforeHold);
+
+    setConfig({ oauthCompleteDelayMs: 10, oauthSuccess: true, mcpPages: { "": { data: [linearAuthed] } } });
+    const loginsBefore = loginCount();
+    const [firstStart, dupStart] = await Promise.all([session.mcpLogin("linear"), session.mcpLogin("linear")]);
+    assert.equal(firstStart.authorizationUrl, "https://auth.example/linear");
+    assert.deepEqual(dupStart, { authorizationUrl: null, callbackExpected: false });
+    assert.equal(loginCount(), loginsBefore + 1);
+    assert.ok(mcpUpdates.some((rows) => rows.find((s) => s.name === "linear")?.login === "pending"));
+    await waitFor(() => mcpUpdates.at(-1)?.[0]?.state === "connected" && mcpUpdates.at(-1)?.[0]?.auth === "oauth");
+    assert.deepEqual(
+      (await staleList).map((s) => [s.name, s.state, s.auth, s.login, s.toolCount]),
+      [["linear", "connected", "oauth", undefined, 2]],
+    );
+
+    // Successful login whose auto-refresh fails keeps old list and flags login="refresh_failed"; manual refresh clears it.
+    setConfig({ mcpPages: { "": { data: [linearUnauth] } } });
+    await session.mcpServers();
+    setConfig({ oauthCompleteDelayMs: 10, oauthSuccess: true, mcpPages: { "": { error: "refresh boom" } } });
+    await session.mcpLogin("linear");
+    await waitFor(() => mcpUpdates.at(-1)?.[0]?.login === "refresh_failed");
+    assert.equal(mcpUpdates.at(-1)?.[0]?.auth, "not_logged_in");
+
+    setConfig({ mcpPages: { "": { data: [linearAuthed] } } });
+    assert.equal((await session.mcpServers())[0]?.login, undefined);
+
+    // A stale failed auto-refresh settling after a newer manual refresh cannot re-flag refresh_failed.
+    const beforeStaleFail = listCount();
+    setConfig({
+      oauthCompleteDelayMs: 10,
+      oauthSuccess: true,
+      mcpHold: true,
+      mcpPages: { "": { error: "late fail" } },
+    });
+    await session.mcpLogin("linear");
+    await waitFor(() => listCount() > beforeStaleFail);
+    assert.equal(mcpUpdates.at(-1)?.[0]?.login, "pending");
+    setConfig({ mcpPages: { "": { data: [linearAuthed] } } });
+    assert.equal((await session.mcpServers())[0]?.login, undefined);
+    // A subsequent notification observes the merged state after both replies, without a timing assumption.
+    setConfig({ mcpPages: { "": { data: [linearAuthed], push: { name: "linear", status: "ready" } } } });
+    await session.mcpServers();
+    assert.equal(mcpUpdates.at(-1)?.[0]?.login, undefined);
+
+    // Pending login survives normal list + startup push; failed start cleans up pending; close clears pending.
+    setConfig({ oauthError: "oauth disabled" });
+    await assert.rejects(session.mcpLogin("linear"), /oauth disabled/);
+    assert.equal(mcpUpdates.at(-1)?.[0]?.login, undefined);
+    setConfig({
+      oauthCompleteDelayMs: 0,
+      mcpPages: { "": { data: [linearUnauth], push: { name: "linear", status: "starting" } } },
+    });
+    await session.mcpLogin("linear");
+    assert.equal((await session.mcpServers())[0]?.login, "pending");
+    await session.close();
   });
 });

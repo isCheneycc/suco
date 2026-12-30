@@ -57,6 +57,7 @@ async function setup(t: TestContext, ready = true) {
       calls.push({ method, params });
       if (overrides.has(method)) return overrides.get(method)!(params);
       if (method === "account/read") return { account: { type: "chatgpt" } };
+      if (method === "mcpServerStatus/list") return { data: [], nextCursor: null };
       if (!method.startsWith("thread/")) return {};
       const id = String(params.threadId);
       const thread = { id, status: { type: "idle" }, updatedAt: "2026-12-16T00:00:00Z" };
@@ -1856,5 +1857,27 @@ describe("F-02: pre-unarchive gates and terminal failure handling on fork and si
         h.adapter.syncArchive = origSyncArchive;
       }
     }
+  });
+});
+
+test("forkConversation sends excludeTurns: true with ephemeral: false and lastTurnId (preferring anchor)", async (t) => {
+  const h = await setup(t);
+  const direct = await h.adapter.forkConversation(fork);
+  assert.deepEqual(direct, { nativeThreadId: "copy", anchors: null });
+  assert.deepEqual(h.calls.find((c) => c.method === "thread/fork")?.params, {
+    threadId: "a",
+    ephemeral: false,
+    excludeTurns: true,
+    lastTurnId: "n",
+  });
+  assert.ok(h.calls.some((c) => c.method === "thread/unsubscribe" && c.params.threadId === "copy"));
+
+  h.calls.length = 0;
+  await h.adapter.forkConversation({ ...fork, upTo: { nativeTurnId: "n", anchor: "anchor-last" } });
+  assert.deepEqual(h.calls.find((c) => c.method === "thread/fork")?.params, {
+    threadId: "a",
+    ephemeral: false,
+    excludeTurns: true,
+    lastTurnId: "anchor-last",
   });
 });

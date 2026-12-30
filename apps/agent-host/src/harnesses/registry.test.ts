@@ -2409,3 +2409,96 @@ test("disabling, updating (drain), cancellation before slot handoff, and stop ne
   await stopping;
   assert.equal(stopCalls.waiting, 0, "queued provider never ran discover() after stop()");
 });
+
+class ConfiguredMcpAdapter extends FakeAdapter {
+  readonly listsConfiguredMcp = true;
+}
+
+const discoveryWithMcp = (configuredMcp: NonNullable<ProviderSnapshot["configuredMcp"]>) => ({
+  models: [],
+  commands: [],
+  plugins: [],
+  configuredMcp,
+});
+
+test("configuredMcp is omitted for non-listing providers, forwarded on recheck, cleared on failure/disable/switch, and never flashes stale data on keepReady re-enable", async () => {
+  const agy = new ConfiguredMcpAdapter({
+    provider: "antigravity",
+    discovery: discoveryWithMcp({ state: "ok", servers: [{ name: "a", enabled: true }] }),
+  });
+  Object.defineProperty(agy, "runtime", {
+    value: { provider: "antigravity", systemBinaryNames: ["agy"], minimumVersion: "1.5.28", distribution: null },
+  });
+  const codex = new FakeAdapter({ provider: "codex" });
+  const registry = new ProviderRegistry([agy, codex], { log: quiet, quotaIntervalMs: 0 });
+  try {
+    assert.equal(registry.snapshot("antigravity")?.configuredMcp, null);
+    assert.equal("configuredMcp" in registry.snapshot("codex")!, false);
+
+    await Promise.all([registry.refresh("antigravity"), registry.refresh("codex")]);
+    assert.deepEqual(registry.snapshot("antigravity")?.configuredMcp, {
+      state: "ok",
+      servers: [{ name: "a", enabled: true }],
+    });
+    assert.equal("configuredMcp" in registry.snapshot("codex")!, false);
+
+    agy.options.discovery = discoveryWithMcp({ state: "error" });
+    assert.deepEqual((await registry.recheck("antigravity")).configuredMcp, { state: "error" });
+
+    agy.discover = async () => {
+      throw new Error("models failed");
+    };
+    await registry.refresh("antigravity");
+    assert.equal(registry.snapshot("antigravity")?.configuredMcp, null);
+
+    agy.discover = async () => discoveryWithMcp({ state: "ok", servers: [{ name: "before", enabled: true }] });
+    await registry.refresh("antigravity");
+
+    const staleDiscover = deferred();
+    agy.discover = async () => {
+      await staleDiscover.promise;
+      return discoveryWithMcp({ state: "ok", servers: [{ name: "stale", enabled: true }] });
+    };
+    const inFlight = registry.refresh("antigravity");
+    await setImmediate();
+    const disabling = registry.setDisabledProviders(["antigravity"]);
+    assert.equal(registry.snapshot("antigravity")?.configuredMcp, null);
+    staleDiscover.resolve();
+    await Promise.all([inFlight, disabling]);
+    assert.equal(registry.snapshot("antigravity")?.configuredMcp, null, "lagging discover must not write back");
+
+    registry.start();
+    const freshDiscover = deferred();
+    agy.discover = async () => {
+      await freshDiscover.promise;
+      return discoveryWithMcp({ state: "ok", servers: [{ name: "after", enabled: false }] });
+    };
+    const seen: Array<ProviderSnapshot["configuredMcp"]> = [];
+    const unsub = registry.onChange((s) => s.provider === "antigravity" && seen.push(s.configuredMcp));
+    await registry.setDisabledProviders([]);
+    await setImmediate();
+    assert.equal(registry.snapshot("antigravity")?.status.state, "ready");
+    assert.equal(registry.snapshot("antigravity")?.configuredMcp, null);
+    assert.ok(
+      seen.every((v) => v === null),
+      "keepReady re-enable must not flash stale configuredMcp",
+    );
+    freshDiscover.resolve();
+    await setImmediate();
+    await setImmediate();
+    unsub();
+    assert.deepEqual(registry.snapshot("antigravity")?.configuredMcp, {
+      state: "ok",
+      servers: [{ name: "after", enabled: false }],
+    });
+
+    await registry.setDisabledProviders([], {
+      providerRuntimes: { antigravity: { mode: "custom", path: "/custom/agy" } },
+      refreshEnabled: false,
+    });
+    assert.equal(registry.snapshot("antigravity")?.configuredMcp, null);
+    assert.equal("configuredMcp" in registry.snapshot("codex")!, false);
+  } finally {
+    await registry.stop();
+  }
+});

@@ -1,5 +1,5 @@
 // Pieces the right panel's tabs share: a titled section and a label–value line.
-import { uiText } from "../../platform/fonts.ts";
+import { uiIconSize, uiLabelText, uiText } from "../../platform/fonts.ts";
 import { Text, View, type JSX } from "nsh";
 import { Icon, type IconName, TooltipText } from "../../components/index.ts";
 
@@ -58,13 +58,15 @@ export function Line(props: {
       class="min-h-7 flex-row items-center gap-2"
       tooltip={props.tooltip ? <TooltipText text={props.tooltip} /> : undefined}
     >
-      <If when={props.icon}>{(icon) => <Icon name={icon()} size={16} class="text-muted-foreground" />}</If>
+      <If when={props.icon}>
+        {(icon) => <Icon name={icon()} size={uiIconSize(16)} class="shrink-0 text-muted-foreground" />}
+      </If>
       {/* The label keeps its width; a long value (a path) is the one cut. */}
-      <Text class={`shrink-0 ${uiText("sm")} text-foreground`}>{props.label}</Text>
+      <Text class={`shrink-0 ${uiLabelText()} text-foreground`}>{props.label}</Text>
       <If when={props.value}>
         {(v) => (
           <Text
-            class={`line-clamp-1 min-w-0 flex-1 text-right ${uiText("sm")} ${props.valueClass ?? "text-muted-foreground"} ${props.mono ? "font-mono" : ""}`}
+            class={`line-clamp-1 min-w-0 flex-1 text-right ${uiLabelText()} ${props.valueClass ?? "text-muted-foreground"} ${props.mono ? "font-mono" : ""}`}
           >
             {v()}
           </Text>

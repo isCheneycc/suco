@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { ProviderSnapshot } from "@suco/protocol";
+import type { McpServer, ProviderSnapshot } from "@suco/protocol";
 import { withFallbackLocale } from "./i18n.ts";
 import {
   runtimeNoticeResolved,
@@ -18,6 +18,7 @@ import {
   summarizeProviderUpdateCheck,
   applyDisabledProviderOverrides,
   describeComposerPermissionIssue,
+  describeMcpServer,
   describePermissionRestriction,
   describeProviderRebindBlock,
   describeUnsupportedPermission,
@@ -50,18 +51,6 @@ import {
   providerUpdateButtonLabel,
   updatableProviders,
 } from "./providerMeta.ts";
-
-test("Full Access takes effect next turn only for a confirmed, running, turn-bound policy", () => {
-  const model = { provider: "grok", model: "auto", effort: null, speed: null, ultracode: false };
-  const turn = { status: "running", model } as const;
-  const applied = { state: "open", provider: model.provider, appliedPermissionMode: "ask" } as const;
-  assert.equal(fullAccessStartsNextTurn(turn, applied), true);
-  assert.equal(fullAccessStartsNextTurn({ ...turn, status: "pending" }, applied), false);
-  assert.equal(fullAccessStartsNextTurn(turn, { ...applied, appliedPermissionMode: "full" }), false);
-  assert.equal(fullAccessStartsNextTurn(turn, { ...applied, appliedPermissionMode: null }), false);
-  assert.equal(fullAccessStartsNextTurn(turn, { ...applied, provider: "codex" }), false);
-  assert.equal(fullAccessStartsNextTurn(undefined, applied), false);
-});
 
 const SNAPSHOTS: ProviderSnapshot[] = [
   {
@@ -140,6 +129,27 @@ const SNAPSHOTS: ProviderSnapshot[] = [
     updatedAt: 1,
   },
 ];
+
+test("Full Access follows the running provider's declared activation, including unfamiliar providers", () => {
+  const provider = "custom";
+  const model = { provider, model: "m", effort: null, speed: null, ultracode: false };
+  const turn = { status: "running", model } as const;
+  const applied = { state: "open", provider, appliedPermissionMode: "ask" } as const;
+  const legacy = { ...SNAPSHOTS[0]!, provider };
+  const withActivation = (permissionActivation: "immediate" | "next_turn") => [
+    { ...legacy, capabilities: { ...legacy.capabilities, permissionActivation } },
+  ];
+  const deferred = withActivation("next_turn");
+  assert.equal(fullAccessStartsNextTurn(turn, applied, deferred), true);
+  assert.equal(fullAccessStartsNextTurn(turn, applied, withActivation("immediate")), false);
+  assert.equal(fullAccessStartsNextTurn(turn, applied, [legacy]), false);
+  assert.equal(fullAccessStartsNextTurn(turn, applied, null), false);
+  assert.equal(fullAccessStartsNextTurn({ ...turn, status: "pending" }, applied, deferred), false);
+  assert.equal(fullAccessStartsNextTurn(turn, { ...applied, appliedPermissionMode: "full" }, deferred), false);
+  assert.equal(fullAccessStartsNextTurn(turn, { ...applied, appliedPermissionMode: null }, deferred), false);
+  assert.equal(fullAccessStartsNextTurn(turn, { ...applied, provider: "codex" }, deferred), false);
+  assert.equal(fullAccessStartsNextTurn(undefined, applied, deferred), false);
+});
 
 test("providerDisplayName reads snapshot displayName and falls back to capitalized id", () => {
   assert.equal(providerDisplayName("codex", SNAPSHOTS), "Codex");
@@ -1073,5 +1083,228 @@ test("pendingSwitch account/source pauses new work, suppresses stale updates, an
     assert.deepEqual(summarizeProviderUpdateCheck([sourceChanged], []), {
       message: "Account or CLI source change detected. Suco will reconnect when idle.",
     });
+  });
+});
+
+test("providerMcpStatusCapability resolves configured MCP, prioritizes live/guest rules, and gates authGuide by capability and availability", () => {
+  const configured: ProviderSnapshot = {
+    ...SNAPSHOTS[2]!,
+    provider: "custom-acp",
+    displayName: "Custom ACP",
+    status: readyStatus("1.7.0"),
+    capabilities: { ...SNAPSHOTS[2]!.capabilities, mcpStatus: false, mcpStatusHintCode: "antigravity_acp_unsupported" },
+    configuredMcp: {
+      state: "ok",
+      servers: [
+        { name: "github", enabled: true },
+        { name: "figma", enabled: false },
+      ],
+    },
+    discoveryError: null,
+  };
+  const liveWithConfig: ProviderSnapshot = {
+    ...SNAPSHOTS[1]!,
+    status: readyStatus("0.180.0"),
+    configuredMcp: { state: "ok", servers: [{ name: "docs", enabled: true }] },
+  };
+
+  // Live capability wins even when configuredMcp is present; open guest switches views; closed guest falls back.
+  assert.deepEqual(providerMcpStatusCapability("codex", [liveWithConfig]), { state: "supported" });
+  assert.deepEqual(
+    providerMcpStatusCapability("custom-acp", [liveWithConfig, configured], { state: "open", provider: "codex" }),
+    { state: "supported" },
+  );
+  assert.deepEqual(
+    providerMcpStatusCapability("codex", [liveWithConfig, configured], { state: "closed", provider: "custom-acp" }),
+    { state: "supported" },
+  );
+
+  withFallbackLocale("zh-CN", () => {
+    const active = providerMcpStatusCapability("codex", [liveWithConfig, configured], {
+      state: "open",
+      provider: "custom-acp",
+    });
+    assert.equal(active.state, "configured");
+    assert.deepEqual(active.config, configured.configuredMcp);
+    assert.equal(active.authGuide?.copyCommand, "/mcp");
+    assert.equal(active.authGuide?.description.includes("agy /mcp"), false);
+    assert.ok(active.authGuide?.description.includes("[Auth Needed]"));
+
+    // Empty list, all-disabled servers, and unreadable config suppress authGuide.
+    const emptyOrBad: NonNullable<ProviderSnapshot["configuredMcp"]>[] = [
+      { state: "ok", servers: [] },
+      { state: "ok", servers: [{ name: "figma", enabled: false }] },
+      { state: "error" },
+    ];
+    for (const badConfig of emptyOrBad) {
+      const res = providerMcpStatusCapability("custom-acp", [{ ...configured, configuredMcp: badConfig }]);
+      assert.equal(res.state, "configured");
+      assert.equal(res.authGuide, null);
+    }
+
+    const cases: Array<
+      [string, Partial<ProviderSnapshot>, readonly string[], "loading" | "unread" | "unavailable" | "failed" | "ok"]
+    > = [
+      ["checking + null", { status: { state: "checking" }, configuredMcp: null }, [], "loading"],
+      ["checking hides stale ok", { status: { state: "checking" } }, [], "loading"],
+      ["ready binding retained without discovery after a probe timeout", { configuredMcp: null }, [], "unread"],
+      ["disabled at boot", { status: { state: "checking" }, configuredMcp: null }, ["custom-acp"], "unavailable"],
+      ["disabled hides stale ok", {}, ["custom-acp"], "unavailable"],
+      ["rebind account hides stale ok", { pendingSwitch: { reason: "account" } }, [], "unavailable"],
+      ["rebind source + null", { pendingSwitch: { reason: "source" }, configuredMcp: null }, [], "unavailable"],
+      ["version drift keeps valid ok", { pendingSwitch: { reason: "version", detectedVersion: "1.8.0" } }, [], "ok"],
+      [
+        "version drift + null not loading",
+        { pendingSwitch: { reason: "version", detectedVersion: "1.8.0" }, configuredMcp: null },
+        [],
+        "unavailable",
+      ],
+      ["not_installed hides stale ok", { status: { state: "not_installed", message: "missing" } }, [], "unavailable"],
+      [
+        "not_logged_in + null",
+        { status: { state: "not_logged_in", version: "1.7.0", message: "login" }, configuredMcp: null },
+        [],
+        "unavailable",
+      ],
+      [
+        "version_too_old + null",
+        {
+          status: { state: "version_too_old", version: "1.0.0", minimum: "1.5.0", executable: "/bin/cli" },
+          configuredMcp: null,
+        },
+        [],
+        "unavailable",
+      ],
+      ["status error -> failed (no stale)", { status: { state: "error", message: "boom", at: 1 } }, [], "failed"],
+      ["discoveryError + null -> failed", { configuredMcp: null, discoveryError: "timed out" }, [], "failed"],
+      ["discoveryError hides stale ok", { discoveryError: "timed out" }, [], "failed"],
+    ];
+    for (const [label, patch, disabled, expected] of cases) {
+      const result = providerMcpStatusCapability("custom-acp", [{ ...configured, ...patch }], null, disabled);
+      assert.equal(result.state, "configured", label);
+      assert.equal(result.config.state, expected, label);
+      assert.equal(result.authGuide !== null, expected === "ok", label);
+    }
+  });
+
+  withFallbackLocale("en", () => {
+    const enResult = providerMcpStatusCapability("custom-acp", [configured]);
+    assert.equal(enResult.state, "configured");
+    assert.equal(enResult.authGuide?.copyCommand, "/mcp");
+    assert.equal(enResult.authGuide?.title, "Authorize MCP in Terminal");
+    assert.equal(enResult.authGuide?.description.includes("agy /mcp"), false);
+    // Driven by mcpStatusHintCode, never provider id (even if provider is named "antigravity").
+    const noCode = {
+      ...configured,
+      provider: "antigravity",
+      capabilities: { ...configured.capabilities, mcpStatusHintCode: undefined },
+    };
+    const withoutCode = providerMcpStatusCapability("antigravity", [noCode]);
+    assert.equal(withoutCode.state, "configured");
+    assert.equal(withoutCode.authGuide, null);
+  });
+});
+
+const connectedMcp: McpServer = { name: "srv", state: "connected", error: null, source: null, toolCount: null };
+
+test("MCP separates connection state from the authentication method and known tool count", () => {
+  withFallbackLocale("zh-CN", () => {
+    const oauth = describeMcpServer({ ...connectedMcp, auth: "oauth", toolCount: 5 });
+    assert.equal(oauth.stateLabel, "已连接");
+    assert.deepEqual(oauth.tooltip, { text: "通过 OAuth 授权", detail: "5 个工具" });
+    assert.deepEqual(describeMcpServer({ ...connectedMcp, auth: "bearer_token" }).tooltip, {
+      text: "使用访问令牌验证身份",
+      detail: null,
+    });
+    assert.ok(describeMcpServer(connectedMcp).tooltip?.text.includes("刷新"));
+    for (const auth of ["unsupported", "unknown"] as const) {
+      const server = describeMcpServer({ ...connectedMcp, auth, toolCount: 0 });
+      assert.ok(server.tooltip?.text.includes("未提供授权状态"));
+      assert.equal(server.tooltip?.detail, "0 个工具");
+    }
+    const failed = describeMcpServer({ ...connectedMcp, auth: "oauth", toolCount: 0, toolsError: "HTTP 403" });
+    assert.equal(failed.stateLabel, "已连接");
+    assert.equal(failed.tooltip?.detail, null);
+    assert.ok(failed.toolsError?.includes("HTTP 403"));
+  });
+  withFallbackLocale("en", () => {
+    assert.deepEqual(describeMcpServer({ ...connectedMcp, auth: "bearer_token", toolCount: 0 }).tooltip, {
+      text: "Uses an access token for authentication",
+      detail: "0 tools",
+    });
+    assert.deepEqual(describeMcpServer({ ...connectedMcp, auth: "oauth", toolCount: 1 }).tooltip, {
+      text: "Uses OAuth for authorization",
+      detail: "1 tool",
+    });
+  });
+});
+
+test("MCP offers sign-in only when actionable and directs manual authentication to settings or refresh", () => {
+  withFallbackLocale("zh-CN", () => {
+    const needsAuth: McpServer = { ...connectedMcp, state: "needs_auth" };
+    const signedOut = describeMcpServer({ ...connectedMcp, auth: "not_logged_in" });
+    assert.ok(signedOut.tooltip?.text.includes("尚未完成授权"));
+    for (const server of [
+      signedOut,
+      describeMcpServer(needsAuth),
+      describeMcpServer({ ...needsAuth, auth: "oauth" }),
+    ]) {
+      assert.equal(server.login, "sign_in");
+      assert.equal(server.stateLabel, null);
+    }
+    for (const server of [connectedMcp, needsAuth]) {
+      const pending = describeMcpServer({ ...server, auth: "not_logged_in", login: "pending" });
+      assert.equal(pending.login, "pending");
+      assert.equal(pending.stateLabel, null);
+      assert.equal(pending.tooltip, null);
+    }
+    for (const [auth, hint] of [
+      ["bearer_token", "访问令牌"],
+      ["unsupported", "认证配置"],
+      ["unknown", "刷新"],
+    ] as const) {
+      const manual = describeMcpServer({ ...needsAuth, auth });
+      assert.equal(manual.login, null);
+      assert.equal(manual.stateLabel, "需认证");
+      assert.ok(manual.note?.includes(hint));
+      assert.equal(manual.tooltip, null);
+    }
+    const stale = describeMcpServer({ ...needsAuth, auth: "not_logged_in", login: "refresh_failed" });
+    assert.equal(stale.login, "refresh_failed");
+    assert.equal(stale.stateLabel, "已登录，请刷新状态");
+    assert.equal(stale.note, null);
+  });
+});
+
+test("MCP keeps failures and cancellations visible during sign-in and drops stale details when disabled", () => {
+  withFallbackLocale("zh-CN", () => {
+    for (const [status, label] of [
+      [{ state: "failed", error: "connection reset" }, "连接失败"],
+      [{ state: "unknown", inactiveReason: "cancelled", error: null }, "已取消"],
+    ] as const) {
+      const server: McpServer = { ...connectedMcp, ...status, auth: "not_logged_in" };
+      const signIn = describeMcpServer(server);
+      assert.equal(signIn.login, "sign_in");
+      assert.equal(signIn.stateLabel, label);
+      assert.equal(signIn.error, status.error);
+      const stale = describeMcpServer({ ...server, login: "refresh_failed" });
+      assert.equal(stale.stateLabel, label);
+      assert.equal(stale.note, "已登录，请刷新状态");
+    }
+    assert.equal(
+      describeMcpServer({ ...connectedMcp, state: "unknown", inactiveReason: "not_started" }).stateLabel,
+      "未启动",
+    );
+    assert.deepEqual(
+      describeMcpServer({
+        ...connectedMcp,
+        state: "disabled",
+        auth: "not_logged_in",
+        login: "pending",
+        error: "old",
+        toolsError: "old",
+      }),
+      { stateLabel: "已停用", login: null, note: null, error: null, toolsError: null, tooltip: null },
+    );
   });
 });

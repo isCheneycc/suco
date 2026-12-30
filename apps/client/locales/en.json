@@ -374,6 +374,10 @@
     "mcpHint": {
       "antigravityAcpUnsupported": "Live status unavailable. Run agy in your terminal and use /mcp to check."
     },
+    "mcpAuthGuide": {
+      "antigravityAcpUnsupportedTitle": "Authorize MCP in Terminal",
+      "antigravityAcpUnsupportedDesc": "1. Run agy in Terminal, then enter /mcp to check connection and authorization status\n2. Select the server marked [Auth Needed], then choose Authenticate\n3. After authorizing in your browser, follow the Terminal prompt to finish signing in"
+    },
     "nativeMode": {
       "sessionAutoApprove": "%{mode} (auto-approved in session)"
     },
@@ -1247,9 +1251,9 @@
     "loading": "Loading…",
     "forbidden": "No permission to view this session's history",
     "loadFailed": "Could not load session history: %{error}",
-    "scopeComputer": "Inside and outside the project",
+    "scopeComputer": "Local machine",
     "scopeReadOnly": "Read-only",
-    "scopeGrok": "Set by Grok’s permission policy",
+    "scopeProviderPolicy": "Set by %{name}’s permission policy",
     "scopeUnconfirmed": "Permissions not confirmed",
     "sessionFolder": "Session folder",
     "mcpCheckFailed": "Failed to check MCP status: %{error}",
@@ -1267,12 +1271,25 @@
     "contextUsed": "Used",
     "environmentSection": "Environment",
     "browseFiles": "Browse Files",
-    "localMachine": "Local",
+    "workingDirectory": "Working Directory",
+    "worktreeDirectory": "%{name} · Worktree",
     "writableScope": "Writable Scope",
     "subAgentsSection": "Subagents",
     "mcpSection": "MCP",
+    "mcpGlobalConfig": "Global config",
+    "mcpHowToAuth": "How to authorize",
+    "mcpCopyCommand": "Copy %{command}",
+    "mcpCopiedCommand": "Copied %{command}",
     "checkStatus": "Check Status",
+    "mcpRefreshA11y": "Check connection and authorization status",
     "mcpAfterStart": "Shown once the session starts",
+    "mcpConfiguredEnabled": "Enabled",
+    "mcpConfiguredDisabled": "Disabled",
+    "mcpConfiguredEmpty": "No global MCP servers configured",
+    "mcpConfiguredError": "Could not read global MCP configuration",
+    "mcpConfiguredUnavailable": "Global config unavailable",
+    "collapseMcp": "Collapse MCP list",
+    "expandMcp": "Show more MCP servers (%{count} total)",
     "none": "None",
     "pluginsSection": "Plugins",
     "notLoadedYet": "Not loaded yet",
@@ -1292,6 +1309,28 @@
       "disabled": "Disabled",
       "unknown": "Unknown"
     },
+    "mcpAuthTooltip": {
+      "oauth": "Uses OAuth for authorization",
+      "bearer_token": "Uses an access token for authentication"
+    },
+    "mcpInactive": {
+      "not_started": "Not started",
+      "cancelled": "Cancelled"
+    },
+    "mcpConnectedTooltip": {
+      "unchecked": "Refresh the server list to check authorization",
+      "unreported": "The server connection is active. Authorization status is unavailable.",
+      "not_logged_in": "The server connection is active. Sign-in is still required."
+    },
+    "mcpNeedsAuthManual": "Auth required",
+    "mcpNeedsAuthTooltip": {
+      "oauth": "Sign in with OAuth in your browser",
+      "bearer_token": "Check the bearer token in your MCP server settings",
+      "unsupported": "Check the authentication settings for this MCP server.",
+      "unknown": "Refresh the server list to check how to sign in."
+    },
+    "mcpLoginRefreshFailed": "Signed in. Refresh status",
+    "mcpToolsError": "Couldn't load tools (%{error})",
     "mcpSignInFailed": "Failed to sign in to %{server}: %{error}",
     "mcpOpenLoginFailed": "Could not open sign-in page: %{error}",
     "mcpOpenLoginNoApp": "Could not open sign-in page: no app available",
@@ -1303,6 +1342,7 @@
       "other": "%{count} tools"
     },
     "mcpSignInButton": "Sign In",
+    "mcpSigningInButton": "Signing in…",
     "viewChanges": "View Changes",
     "gitForbidden": "No permission to view changes for this session",
     "gitUnavailable": "Could not read Git status",
@@ -1399,7 +1439,7 @@
       "restore_unknown": "Unattributed file changes were detected.",
       "restore_limit": "Too many affected files to verify safely.",
       "restore_stale": "Workspace files changed. Reopen the confirmation dialog.",
-      "rollback_scope_changed": "The conversation changed. The rollback scope was updated—please confirm again."
+      "rollback_scope_changed": "The conversation changed. Please review the rollback scope again."
     },
     "fileRemove": "Delete %{name}",
     "fileRestore": "Restore %{name}",
@@ -2282,6 +2322,14 @@
     },
     "restoreFilesHint": "These files will be restored to their state before this turn. If edited externally or by another session since, file restoration will be cancelled.",
     "unansweredRetryHint": "No response received. Clicking \"%{action}\" again will retry with the same settings.",
+    "checkingFiles": "Checking restorable files…",
+    "checkFilesFailed": "Failed to check restorable files",
+    "checkFilesIncomplete": "File check did not complete. Please retry.",
+    "retryFileCheck": "Retry Check",
+    "rollingBack": "Rolling back…",
+    "hide": "Hide",
+    "rollbackNotCompleted": "Rollback did not run. The session and files were kept.",
+    "rollbackScopeChangedHidden": "The conversation changed, so this rollback did not run. Please start it again.",
     "rollbackAndEdit": "Roll Back & Edit",
     "rollbackAction": "Roll Back",
     "forkAsChild": "As Child Session",
@@ -2294,7 +2342,8 @@
     "forkTitleOptional": "Title (optional)",
     "forkRunningWarning": "Current turn is still running; only history through the last completed turn will be copied.",
     "forkUnansweredHint": "No response received. Clicking \"Fork\" again will retry with the same settings.",
-    "forkAction": "Fork"
+    "forkAction": "Fork",
+    "forking": "Forking…"
   },
   "dock": {
     "shortcutTooltip": "%{label} (%{shortcut})",
@@ -2446,6 +2495,7 @@
     "findInSessionA11y": "Find in session",
     "findPlaceholder": "Find",
     "olderLoadFailed": "Failed to load older messages: %{error}",
+    "newerLoadFailed": "Failed to load newer messages: %{error}",
     "remoteSearchFailed": "Failed to search earlier history: %{error}",
     "findQueryTooLong": "Query exceeds %{max} characters; searching loaded messages only",
     "searching": "Searching…",
@@ -2458,9 +2508,7 @@
     "backToBottomFresh": "Jump to bottom — new messages",
     "backToBottom": "Jump to bottom",
     "loadingOlder": "Loading older messages…",
-    "loadOlder": "Continue loading earlier messages",
-    "historyMemoryHint": "Low memory. Use ⌘F to find a message.",
-    "historyStart": "Beginning of session",
+    "loadingNewer": "Loading newer messages…",
     "stalledHistory": "Could not retrieve earlier records"
   },
   "message": {

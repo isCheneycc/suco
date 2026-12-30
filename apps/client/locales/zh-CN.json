@@ -374,6 +374,10 @@
     "mcpHint": {
       "antigravityAcpUnsupported": "暂不支持实时查询，可在终端运行 agy 后使用 /mcp 查看"
     },
+    "mcpAuthGuide": {
+      "antigravityAcpUnsupportedTitle": "在终端中授权 MCP",
+      "antigravityAcpUnsupportedDesc": "1. 在终端运行 agy，再输入 /mcp 查看连接和授权状态\n2. 选择带 [Auth Needed] 的服务，再选 Authenticate\n3. 在浏览器授权后，按终端提示完成登录"
+    },
     "nativeMode": {
       "sessionAutoApprove": "%{mode} (会话内自动批准)"
     },
@@ -1247,9 +1251,9 @@
     "loading": "读取中…",
     "forbidden": "无权查看这个会话的记录",
     "loadFailed": "读不到会话记录：%{error}",
-    "scopeComputer": "项目内外",
+    "scopeComputer": "本机",
     "scopeReadOnly": "只读",
-    "scopeGrok": "由 Grok 权限策略决定",
+    "scopeProviderPolicy": "由 %{name} 权限策略决定",
     "scopeUnconfirmed": "权限尚未确认",
     "sessionFolder": "会话文件夹",
     "mcpCheckFailed": "读取 MCP 状态失败：%{error}",
@@ -1267,12 +1271,25 @@
     "contextUsed": "已用",
     "environmentSection": "环境",
     "browseFiles": "浏览文件",
-    "localMachine": "本机",
+    "workingDirectory": "工作目录",
+    "worktreeDirectory": "%{name} · Worktree",
     "writableScope": "可写范围",
     "subAgentsSection": "子 Agent",
     "mcpSection": "MCP",
+    "mcpGlobalConfig": "全局配置",
+    "mcpHowToAuth": "如何授权",
+    "mcpCopyCommand": "复制 %{command}",
+    "mcpCopiedCommand": "已复制 %{command}",
     "checkStatus": "检查状态",
+    "mcpRefreshA11y": "检查连接和授权状态",
     "mcpAfterStart": "会话开始运行后显示",
+    "mcpConfiguredEnabled": "已启用",
+    "mcpConfiguredDisabled": "已停用",
+    "mcpConfiguredEmpty": "未配置全局 MCP 服务",
+    "mcpConfiguredError": "无法读取全局 MCP 配置",
+    "mcpConfiguredUnavailable": "全局配置暂不可用",
+    "collapseMcp": "收起 MCP 列表",
+    "expandMcp": "查看更多 MCP（共 %{count} 个）",
     "none": "暂无",
     "pluginsSection": "插件",
     "notLoadedYet": "暂未读取",
@@ -1292,6 +1309,28 @@
       "disabled": "已停用",
       "unknown": "状态未知"
     },
+    "mcpAuthTooltip": {
+      "oauth": "通过 OAuth 授权",
+      "bearer_token": "使用访问令牌验证身份"
+    },
+    "mcpInactive": {
+      "not_started": "未启动",
+      "cancelled": "已取消"
+    },
+    "mcpConnectedTooltip": {
+      "unchecked": "服务已连接，点右上角刷新可检查授权状态",
+      "unreported": "服务已连接，未提供授权状态",
+      "not_logged_in": "服务已连接，尚未完成授权"
+    },
+    "mcpNeedsAuthManual": "需认证",
+    "mcpNeedsAuthTooltip": {
+      "oauth": "在浏览器中完成 OAuth 登录",
+      "bearer_token": "请检查 MCP 服务配置中的访问令牌",
+      "unsupported": "请检查 MCP 服务的认证配置",
+      "unknown": "点右上角刷新，查看认证方式"
+    },
+    "mcpLoginRefreshFailed": "已登录，请刷新状态",
+    "mcpToolsError": "工具列表读取失败（%{error}）",
     "mcpSignInFailed": "登录 %{server} 失败：%{error}",
     "mcpOpenLoginFailed": "打不开登录页：%{error}",
     "mcpOpenLoginNoApp": "打不开登录页：没有可以打开它的应用",
@@ -1303,6 +1342,7 @@
       "other": "%{count} 个工具"
     },
     "mcpSignInButton": "登录",
+    "mcpSigningInButton": "登录中…",
     "viewChanges": "查看改动",
     "gitForbidden": "无权查看这个会话的改动",
     "gitUnavailable": "读不到 Git 状态",
@@ -1399,7 +1439,7 @@
       "restore_unknown": "存在无法确认归属的文件改动",
       "restore_limit": "受影响文件过多，无法完整核对",
       "restore_stale": "工作区文件已变化，请重新打开确认",
-      "rollback_scope_changed": "对话有了新内容，已更新回滚范围，请再确认一次"
+      "rollback_scope_changed": "对话有了新内容，请重新确认回滚范围"
     },
     "fileRemove": "删除 %{name}",
     "fileRestore": "恢复 %{name}",
@@ -2282,6 +2322,14 @@
     },
     "restoreFilesHint": "这些文件会还原到该回合开始前；若其间被其他会话或外部改动，将取消文件恢复。",
     "unansweredRetryHint": "未收到结果，再点「%{action}」会按原设置重试",
+    "checkingFiles": "正在检查可恢复的文件…",
+    "checkFilesFailed": "检查可恢复文件失败",
+    "checkFilesIncomplete": "检查可恢复文件未完成，请重试",
+    "retryFileCheck": "重试检查",
+    "rollingBack": "正在回滚…",
+    "hide": "隐藏",
+    "rollbackNotCompleted": "回滚未执行，原对话和文件均已保留",
+    "rollbackScopeChangedHidden": "对话有了新内容，本次未回滚，请重新发起",
     "rollbackAndEdit": "回滚并编辑",
     "rollbackAction": "回滚",
     "forkAsChild": "作为子会话",
@@ -2294,7 +2342,8 @@
     "forkTitleOptional": "标题（可选）",
     "forkRunningWarning": "当前回合还在运行，只复制到上一个完成的回合",
     "forkUnansweredHint": "未收到结果，再点「分叉」会按原设置重试",
-    "forkAction": "分叉"
+    "forkAction": "分叉",
+    "forking": "正在分叉…"
   },
   "dock": {
     "shortcutTooltip": "%{label}（%{shortcut}）",
@@ -2446,6 +2495,7 @@
     "findInSessionA11y": "在会话中查找",
     "findPlaceholder": "查找",
     "olderLoadFailed": "更早的消息加载失败：%{error}",
+    "newerLoadFailed": "更新的消息加载失败：%{error}",
     "remoteSearchFailed": "更早的历史检索失败：%{error}",
     "findQueryTooLong": "搜索词超过 %{max} 字符，仅搜索已加载消息",
     "searching": "查找中…",
@@ -2458,9 +2508,7 @@
     "backToBottomFresh": "回到底部，有新消息",
     "backToBottom": "回到底部",
     "loadingOlder": "正在加载更早的消息…",
-    "loadOlder": "继续加载更早的消息",
-    "historyMemoryHint": "内存紧张，可用 ⌘F 查找消息",
-    "historyStart": "已到会话开头",
+    "loadingNewer": "正在加载更新的消息…",
     "stalledHistory": "未能取得更早的记录"
   },
   "message": {

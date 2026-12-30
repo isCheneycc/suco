@@ -6,6 +6,7 @@ import { AntigravityInputCompiler, AntigravitySkillDiscovery, type AntigravitySk
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import { realpath } from "node:fs/promises";
+import { homedir } from "node:os";
 import type { InputPart } from "../../skills/contract.ts";
 import { toNativeCommand } from "../../skills/contract.ts";
 import { resolveMentionsWithDiscovery } from "../../skills/resolver.ts";
@@ -61,6 +62,7 @@ import {
   cleanAntigravityEnv,
 } from "./acpClient.ts";
 import { detectAntigravity, discoverAntigravity, probeAntigravityVersion, readAntigravityQuota } from "./cli.ts";
+import { readAntigravityConfiguredMcp } from "./scanner.ts";
 import {
   acpModeForPermission,
   AntigravitySessionMapper,
@@ -156,6 +158,8 @@ export class AntigravityAdapter implements HarnessAdapter {
   readonly runtime;
   readonly independentAccountProbe = true;
   readonly staggerBackgroundProbes = true;
+  readonly supportsSideFork = true;
+  readonly listsConfiguredMcp = true;
   readonly login;
   readonly provider = "antigravity" as const;
   readonly displayName = "Antigravity";
@@ -167,6 +171,8 @@ export class AntigravityAdapter implements HarnessAdapter {
   readonly capabilities: HarnessCapabilities = {
     steer: true,
     permissionModes: ["plan", "ask", "auto", "review", "full"],
+    permissionActivation: "immediate",
+    writableScope: "workspace",
     contextBreakdown: false,
     promptSuggestions: false,
     ultracode: false,
@@ -324,6 +330,7 @@ export class AntigravityAdapter implements HarnessAdapter {
     const executable = this.#executable;
     if (!executable) throw new Error("antigravity is not available (run detect first)");
     const epoch = ++this.discoverEpoch;
+    const home = this.#launch?.env?.HOME ?? this.#options.home ?? homedir();
     // Publish passive global user skills immediately without waiting for slow `agy models` / `agy plugin list`.
     const passivePromise = this.skillDiscovery
       .discover({ cwd: null })
@@ -351,8 +358,9 @@ export class AntigravityAdapter implements HarnessAdapter {
       ),
       passivePromise,
     ]);
+    const configuredMcp = readAntigravityConfiguredMcp(home);
     if (this.discoverEpoch === epoch) this.#models = discovery.models;
-    return { ...discovery, commands: passiveCommands };
+    return { ...discovery, commands: passiveCommands, configuredMcp };
   }
 
   /**
@@ -400,61 +408,40 @@ export class AntigravityAdapter implements HarnessAdapter {
   }
 
   async openSession(input: OpenSessionInput): Promise<SessionRuntime> {
-    if (input.resume) await this.#closing.get(input.resume);
-    if (input.side?.mainNativeId) await this.#closing.get(input.side.mainNativeId);
+    const sourceId = input.side ? input.side.mainNativeId : input.resume;
+    if (sourceId) await this.#closing.get(sourceId);
     await this.#restarting?.catch(() => {});
     input.authorizeNative?.();
 
     const client = await this.#ensureClient();
     input.authorizeNative?.();
-    const mcpServers: AcpMcpServerHttp[] = input.suco
+    // Temporary side sessions never receive the main session's delegation tools.
+    const suco = input.side ? null : input.suco;
+    const mcpServers: AcpMcpServerHttp[] = suco
       ? [
           {
             type: "http",
             name: "suco",
-            url: input.suco.url,
-            headers: [{ name: "Authorization", value: `Bearer ${input.suco.token}` }],
+            url: suco.url,
+            headers: [{ name: "Authorization", value: `Bearer ${suco.token}` }],
           },
         ]
       : [];
-    const meta: AntigravitySessionMeta | undefined = input.suco
+    const meta: AntigravitySessionMeta | undefined = suco
       ? {
           antigravity: {
             eagerMcpServers: ["suco"],
-            ...(input.suco.instructions ? { systemPrompt: { append: input.suco.instructions } } : {}),
+            ...(suco.instructions ? { systemPrompt: { append: suco.instructions } } : {}),
           },
         }
       : undefined;
 
+    const params = { cwd: input.cwd, mcpServers, ...(meta ? { _meta: meta } : {}) };
     let openResult: SessionOpenResult;
-    if (input.side) {
-      if (input.side.mainNativeId) {
-        try {
-          openResult = await client.request<SessionOpenResult>("session/fork", {
-            sessionId: input.side.mainNativeId,
-            cwd: input.cwd,
-            mcpServers: [],
-          });
-        } catch (error) {
-          if (error instanceof AcpRpcError) {
-            throw new ResumeUnavailable(errorMessage(error), { cause: error });
-          }
-          throw error;
-        }
-      } else {
-        openResult = await client.request<SessionOpenResult>("session/new", {
-          cwd: input.cwd,
-          mcpServers: [],
-        });
-      }
-    } else if (input.resume) {
+    if (sourceId) {
+      const method = input.side ? "session/fork" : "session/resume";
       try {
-        openResult = await client.request<SessionOpenResult>("session/resume", {
-          sessionId: input.resume,
-          cwd: input.cwd,
-          mcpServers,
-          ...(meta ? { _meta: meta } : {}),
-        });
+        openResult = await client.request<SessionOpenResult>(method, { sessionId: sourceId, ...params });
       } catch (error) {
         if (error instanceof AcpRpcError && isResumeUnavailableError(error.code, error.rpcMessage)) {
           throw new ResumeUnavailable(errorMessage(error), { cause: error });
@@ -462,14 +449,10 @@ export class AntigravityAdapter implements HarnessAdapter {
         throw error;
       }
     } else {
-      openResult = await client.request<SessionOpenResult>("session/new", {
-        cwd: input.cwd,
-        mcpServers,
-        ...(meta ? { _meta: meta } : {}),
-      });
+      openResult = await client.request<SessionOpenResult>("session/new", params);
     }
 
-    const sessionId = openResult?.sessionId ?? input.resume;
+    const sessionId = openResult?.sessionId ?? (input.side ? null : input.resume);
     if (!sessionId) throw new Error("antigravity did not return a session id");
 
     const session = new AntigravitySession(this, client, sessionId, input, openResult);

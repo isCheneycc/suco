@@ -928,6 +928,9 @@ describe("Codex MCP tool_call auto-approval in full mode", () => {
 
   test("read-only side chat forked from a full-mode main thread does not auto-approve mcp_tool_call", async () => {
     const h = setupFakeCodexForMcp("side_fork");
+    assert.equal(h.adapter.supportsSideFork, true);
+    assert.equal(h.adapter.capabilities.permissionActivation, "next_turn");
+    assert.equal(h.adapter.capabilities.writableScope, "workspace");
     assert.equal((await h.adapter.detect()).state, "ready");
     await h.adapter.discover();
 

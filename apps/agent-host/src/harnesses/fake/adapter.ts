@@ -81,6 +81,8 @@ export interface FakeAdapterOptions {
    * Otherwise the anchors stay unchanged. `forkError`: the copy fails. `gate`: the copy waits for it.
    */
   fork?: { renumber?: boolean; forkError?: Error; gate?: () => Promise<void> };
+  /** Whether the adapter supports natively forking a main conversation for side chats (defaults to `true`). */
+  supportsSideFork?: boolean;
   /** A side chat's temporary fork of the main conversation fails (`OpenSessionInput.side.mainNativeId`). */
   sideForkError?: Error;
 }
@@ -103,6 +105,7 @@ export class FakeAdapter implements HarnessAdapter {
   readonly provider: ProviderId;
   readonly displayName: string;
   readonly setup?: ProviderSetup;
+  readonly supportsSideFork: boolean;
   readonly capabilities: HarnessCapabilities;
   readonly ruleFiles?: (input: RuleFileInput) => Promise<RuleFile[]>;
   readonly sessions: FakeSession[] = [];
@@ -122,6 +125,8 @@ export class FakeAdapter implements HarnessAdapter {
     this.#options = options;
     if (options.sharedProcess) this.restart = () => this.#restart();
     if (options.ruleFiles) this.ruleFiles = options.ruleFiles;
+    if (options.fork) this.forkConversation = (input) => this.#forkConversation(input);
+    this.supportsSideFork = options.supportsSideFork ?? true;
     this.provider = options.provider ?? "claude";
     this.displayName = options.displayName ?? `${this.provider[0]!.toUpperCase()}${this.provider.slice(1)}`;
     if (options.setup) this.setup = options.setup;
@@ -180,6 +185,9 @@ export class FakeAdapter implements HarnessAdapter {
     if (input.resume && this.#options.unresumable?.includes(input.resume)) {
       throw new ResumeUnavailable(`fake: no conversation ${input.resume}`);
     }
+    if (input.side?.mainNativeId && !this.supportsSideFork) {
+      throw new Error(`fake: ${this.provider} does not support native side fork`);
+    }
     if (input.side?.mainNativeId && this.#options.sideForkError) throw this.#options.sideForkError;
     const session = new FakeSession(input, this.capabilities.steer, this.#options.onTurn, () => ++this.#turns);
     session.anchors = this.anchorsSeen;
@@ -219,7 +227,9 @@ export class FakeAdapter implements HarnessAdapter {
 
   readonly forks: FakeFork[] = [];
 
-  async forkConversation(input: {
+  forkConversation?: HarnessAdapter["forkConversation"];
+
+  async #forkConversation(input: {
     nativeThreadId: string;
     cwd: string;
     upTo: { nativeTurnId: string | null; anchor: string | null };
@@ -229,7 +239,7 @@ export class FakeAdapter implements HarnessAdapter {
     if (fork.forkError) throw fork.forkError;
     await fork.gate?.();
     const cut = fork.renumber ? input.upTo.anchor : input.upTo.nativeTurnId;
-    if (cut === null) throw new Error("fake: nothing to cut at");
+    if (cut === null) throw new ResumeUnavailable("fake: nothing to cut at");
     const to = `${input.nativeThreadId}~fork${this.forks.length + 1}`;
     this.forks.push({ from: input.nativeThreadId, to, upTo: input.upTo });
     // Renumbered: every anchor `a` becomes `a'` (the fake's turns end with anchors `anchor-<native turn>`).

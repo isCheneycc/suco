@@ -5,6 +5,7 @@ import type {
   AssistantMessagePhase,
   RpcResult,
   ChecklistStep,
+  ConfiguredMcp,
   ContentBlockEnvelope,
   Effort,
   EffortSource,
@@ -44,6 +45,8 @@ export interface ProviderDiscovery {
   commands: NativeCommand[] | null;
   /** `null` when the provider could not list them. */
   plugins: Plugin[] | null;
+  /** Global static MCP server configuration, when the adapter lists it. */
+  configuredMcp?: ConfiguredMcp;
 }
 
 export interface RuleFileInput {
@@ -99,6 +102,14 @@ export interface HarnessAdapter {
   readonly independentAccountProbe?: boolean;
   /** Discovery and quota spawn standalone CLIs. Stagger background probes across such adapters. */
   readonly staggerBackgroundProbes?: boolean;
+  /**
+   * Whether `openSession` can natively fork a main conversation for a side chat (`side.mainNativeId`).
+   * Distinct from persistent history cuts (`forkConversation`). Absent or `false`: the Host opens a fresh
+   * temporary side session with anchored main context directly.
+   */
+  readonly supportsSideFork?: boolean;
+  /** Discovery reads a global static MCP server configuration list for `ProviderSnapshot.configuredMcp`. */
+  readonly listsConfiguredMcp?: boolean;
   login?(input: { executable: string; signal: AbortSignal; authorize: () => void }): Promise<void>;
   readonly provider: ProviderId;
   /** Human-readable provider name shown in the UI (e.g. `"Codex"`, `"Antigravity"`). */
@@ -143,10 +154,9 @@ export interface HarnessAdapter {
    */
   acceptsHandoff?(text: string): boolean;
   /**
-   * A copy of the provider conversation `nativeThreadId` as a new one, cut after a turn (`upTo`), leaving the original as it was (rollback and fork). The adapter cuts at what its provider
-   * keeps: the turn's own id (Codex) or the id of the last entry it left (`anchor`); it throws when the one it
-   * needs is missing. `anchors`: the copy's ids for the original's entries when the copy renumbers them, `null` when
-   * they stay the same. Absent: the provider cannot copy a conversation, which a cut then lets go.
+   * Make a persistent copy through `upTo` for rollback or fork, leaving the original unchanged.
+   * Throw `ResumeUnavailable` if the provider lacks the conversation or its required turn id or anchor.
+   * Return an anchor mapping only when the copy renumbers entries. Omit this method if copying is unsupported.
    */
   forkConversation?(
     input: ForkConversationInput,
@@ -221,9 +231,10 @@ export interface OpenSessionInput {
 
 export interface SideSessionInput {
   /**
-   * The main conversation to fork as it is right now, a running turn included (the provider's own temporary fork);
-   * `null`: a new temporary conversation, which the Host hands what it needs to know. One that cannot be forked fails
-   * the open (`ResumeUnavailable` when the provider says it has no such conversation).
+   * The main conversation to fork as it is right now, a running turn included (the provider's own temporary fork,
+   * only passed when the adapter declares `supportsSideFork: true`); `null`: a new temporary conversation, which the
+   * Host hands what it needs to know. When the provider says the conversation cannot be forked, `openSession` throws
+   * `ResumeUnavailable`.
    */
   mainNativeId: string | null;
   /** Goes before the first message (what the side chat is, the main turn still running), once. */
@@ -372,8 +383,8 @@ export class SteerRejected extends Error {
 }
 
 /**
- * `openSession` could not resume the native conversation (gone, or the provider refused it): the Host opens a new
- * one and hands it the whole thread instead.
+ * The adapter knows the native conversation or cut point is unavailable for resume or fork.
+ * The Host may reconstruct context from local history. Auth, transport and other failures must propagate.
  */
 export class ResumeUnavailable extends Error {
   constructor(message: string, options?: ErrorOptions) {

@@ -3,7 +3,9 @@
 import {
   resolvePermissionMode,
   SelectablePermissionMode,
+  type ConfiguredMcp,
   type LiveSession,
+  type McpServer,
   type PermissionMode,
   type ProviderId,
   type ProviderSnapshot,
@@ -275,45 +277,146 @@ export function providerPermissionChoiceModes(
   return items;
 }
 
-/** Grok binds permissions at launch and Codex binds them per turn. A selection cannot change a running turn. */
+/**
+ * Whether selecting Full Access takes effect only on the next turn because the running provider declares
+ * `permissionActivation: "next_turn"`. Unknown or legacy snapshots return `false` to avoid false deferral notices.
+ */
 export function fullAccessStartsNextTurn(
   turn: Pick<Turn, "status" | "model"> | undefined,
   session: Pick<LiveSession, "provider" | "state" | "appliedPermissionMode"> | undefined,
+  snapshots?: readonly ProviderSnapshot[] | null,
 ): boolean {
   if (turn?.status !== "running" || session?.state !== "open" || turn.model.provider !== session.provider) return false;
-  return (
-    (session.provider === "grok" || session.provider === "codex") &&
-    session.appliedPermissionMode !== null &&
-    session.appliedPermissionMode !== "full"
-  );
+  if (session.appliedPermissionMode === null || session.appliedPermissionMode === "full") return false;
+  return findProvider(snapshots, session.provider)?.capabilities.permissionActivation === "next_turn";
+}
+
+type OverviewMcpConfig = ConfiguredMcp | { state: "loading" | "unread" | "unavailable" | "failed" };
+
+export interface McpAuthGuide {
+  title: string;
+  description: string;
+  copyCommand: string;
 }
 
 export type ProviderMcpStatusCapability =
   | { state: "loading" }
   | { state: "supported" }
-  | { state: "unsupported"; hint: string };
+  | { state: "unsupported"; hint: string }
+  | { state: "configured"; config: OverviewMcpConfig; authGuide: McpAuthGuide | null };
+
+function configuredMcpState(
+  snapshot: ProviderSnapshot,
+  disabledProviders?: readonly ProviderId[] | null,
+): OverviewMcpConfig {
+  if (isProviderDisabled(snapshot.provider, disabledProviders)) return { state: "unavailable" };
+  if (snapshot.status.state === "error" || snapshot.discoveryError !== null) return { state: "failed" };
+  if (snapshot.status.state === "checking" && !snapshot.pendingSwitch) return { state: "loading" };
+  if (!isProviderReadyForWork(snapshot)) return { state: "unavailable" };
+  // A probe timeout may preserve a ready binding without starting discovery.
+  return snapshot.configuredMcp ?? { state: snapshot.pendingSwitch ? "unavailable" : "unread" };
+}
+
+function mcpAuthGuideFor(caps: ProviderCapabilities, config: OverviewMcpConfig): McpAuthGuide | null {
+  if (caps.mcpStatusHintCode !== "antigravity_acp_unsupported") return null;
+  if (config.state !== "ok" || !config.servers.some((s) => s.enabled)) return null;
+  return {
+    title: tr("provider.mcpAuthGuide.antigravityAcpUnsupportedTitle"),
+    description: tr("provider.mcpAuthGuide.antigravityAcpUnsupportedDesc"),
+    copyCommand: "/mcp",
+  };
+}
 
 /**
- * Whether `provider` supports live MCP status queries. Distinguishes "provider snapshots not loaded yet"
- * (`loading`) from known support (`supported` / `unsupported`) so the overview never flashes an invalid button
- * before the first providers frame arrives; legacy snapshots lacking `mcpStatus` still default to `supported`.
+ * Resolves the overview MCP state from the active provider snapshot (open guest session first, else current
+ * provider). Distinguishes loading snapshots from live support, static global config (`configuredMcp`), and
+ * unsupported providers while suppressing stale entries and endless loading across disable, rebind, or failure.
  */
 export function providerMcpStatusCapability(
   provider: ProviderId | null | undefined,
   snapshots?: readonly ProviderSnapshot[] | null,
   session?: Pick<LiveSession, "provider" | "state"> | null,
+  disabledProviders?: readonly ProviderId[] | null,
 ): ProviderMcpStatusCapability {
   if (!snapshots) return { state: "loading" };
   // The Host queries an open guest runtime in preference to the main session's next model.
-  const caps = providerCapabilities(session?.state === "open" ? (session.provider ?? provider) : provider, snapshots);
-  if (caps.mcpStatus === false) {
-    if (caps.mcpStatusHintCode === "antigravity_acp_unsupported") {
-      return { state: "unsupported", hint: tr("provider.mcpHint.antigravityAcpUnsupported") };
-    }
-    const hint = caps.mcpStatusHint?.trim();
-    return { state: "unsupported", hint: hint || tr("provider.mcpUnsupportedDefault") };
+  const snapshot = findProvider(snapshots, session?.state === "open" ? (session.provider ?? provider) : provider);
+  const caps = snapshot?.capabilities ?? DEFAULT_CAPABILITIES;
+  if (caps.mcpStatus !== false) return { state: "supported" };
+  if (snapshot && snapshot.configuredMcp !== undefined) {
+    const config = configuredMcpState(snapshot, disabledProviders);
+    return { state: "configured", config, authGuide: mcpAuthGuideFor(caps, config) };
   }
-  return { state: "supported" };
+  if (caps.mcpStatusHintCode === "antigravity_acp_unsupported") {
+    return { state: "unsupported", hint: tr("provider.mcpHint.antigravityAcpUnsupported") };
+  }
+  const hint = caps.mcpStatusHint?.trim();
+  return { state: "unsupported", hint: hint || tr("provider.mcpUnsupportedDefault") };
+}
+
+interface McpServerPresentation {
+  /** The login action replaces the label unless a failure or cancellation also needs attention. */
+  stateLabel: string | null;
+  login: "sign_in" | NonNullable<McpServer["login"]> | null;
+  note: string | null;
+  error: string | null;
+  toolsError: string | null;
+  tooltip: { text: string; detail: string | null } | null;
+}
+
+export function describeMcpServer(server: McpServer): McpServerPresentation {
+  const { state, auth, inactiveReason, toolCount } = server;
+  if (state === "disabled") {
+    return {
+      stateLabel: tr("overview.mcpState.disabled"),
+      login: null,
+      note: null,
+      error: null,
+      toolsError: null,
+      tooltip: null,
+    };
+  }
+  // Older Hosts report needs_auth without a method. An explicit "unknown" supplies no OAuth action.
+  const canSignIn = auth === "not_logged_in" || (state === "needs_auth" && (auth === "oauth" || auth === undefined));
+  const login = server.login ?? (canSignIn ? "sign_in" : null);
+  const fault = state === "failed" || (state === "unknown" && inactiveReason === "cancelled");
+  let stateLabel: string | null =
+    state === "unknown" && inactiveReason
+      ? tr(`overview.mcpInactive.${inactiveReason}`)
+      : tr(`overview.mcpState.${state}`);
+  let note: string | null = null;
+  let tooltipText: string | null = null;
+  if (login === "refresh_failed") {
+    const prompt = tr("overview.mcpLoginRefreshFailed");
+    if (fault) note = prompt;
+    else stateLabel = prompt;
+  } else if (login) {
+    if (!fault) stateLabel = null;
+    // Pending includes the refresh after a successful login. The previous auth status is stale.
+    if (login === "sign_in") {
+      tooltipText =
+        state === "connected"
+          ? tr("overview.mcpConnectedTooltip.not_logged_in")
+          : tr("overview.mcpNeedsAuthTooltip.oauth");
+    }
+  } else if (state === "needs_auth") {
+    stateLabel = tr("overview.mcpNeedsAuthManual");
+    const method = auth === "bearer_token" || auth === "unsupported" ? auth : "unknown";
+    note = tr(`overview.mcpNeedsAuthTooltip.${method}`);
+  } else if (auth === "oauth" || auth === "bearer_token") {
+    tooltipText = tr(`overview.mcpAuthTooltip.${auth}`);
+  } else if (state === "connected") {
+    tooltipText =
+      auth === undefined ? tr("overview.mcpConnectedTooltip.unchecked") : tr("overview.mcpConnectedTooltip.unreported");
+  }
+
+  const toolsError = server.toolsError ? tr("overview.mcpToolsError", { error: server.toolsError }) : null;
+  const detail =
+    tooltipText && state === "connected" && toolCount !== null && !toolsError
+      ? trPlural("overview.mcpToolCount.one", "overview.mcpToolCount.other", toolCount)
+      : null;
+  const tooltip = tooltipText ? { text: tooltipText, detail } : null;
+  return { stateLabel, login, note, error: server.error, toolsError, tooltip };
 }
 
 /** Whether `provider` is turned off in Settings › 提供方. */

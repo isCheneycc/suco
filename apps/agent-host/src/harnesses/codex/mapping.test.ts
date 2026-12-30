@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { McpServer } from "@suco/protocol";
 import type { HarnessEvent } from "../contract.ts";
 import { CODEX_TOOL_CODECS, CodexThreadMapper, collabInput } from "./mapping.ts";
 import type { CodexToolItem, CodexToolItemType, Notification, ServerRequest } from "./protocol.ts";
@@ -137,17 +138,133 @@ test("MCP tool approvals and other elicitations are told apart", () => {
   assert.equal(mapper.requestId(3), "t:3");
 });
 
-test("MCP startup status becomes a server list", () => {
+test("MCP status mapping and startupStatus/updated keep connection, auth, and toolsError independent", () => {
   const mapper = new CodexThreadMapper("t");
-  mapper.map({ method: "mcpServer/startupStatus/updated", params: { threadId: "t", name: "a", status: "starting" } });
-  const [event] = mapper.map({
-    method: "mcpServer/startupStatus/updated",
-    params: { threadId: "t", name: "a", status: "failed", error: "spawn ENOENT" },
+  const push = (params: Record<string, unknown>) =>
+    mapper.map({ method: "mcpServer/startupStatus/updated", params: { threadId: "t", ...params } });
+  const row = (name: string) => mapper.mcpServers().find((s) => s.name === name);
+
+  // Table-driven coverage: connection state is not rewritten by auth or toolsError; missing/unknown auth -> unknown.
+  const listed = mapper.replaceMcpServers(
+    [
+      {
+        name: "off",
+        runtimeStatus: "disabled",
+        authStatus: "notLoggedIn",
+        toolsError: "ignored",
+        pluginId: "p",
+        url: "https://secret",
+        httpHeaders: { Authorization: "Bearer x" },
+      },
+      { name: "unauth", runtimeStatus: "connected", authStatus: "notLoggedIn", tools: {} },
+      { name: "cancelUnauth", runtimeStatus: "cancelled", authStatus: "notLoggedIn" },
+      { name: "bearer", runtimeStatus: "authenticationRequired", authStatus: "bearerToken", pluginId: "corp" },
+      {
+        name: "toolsErr",
+        runtimeStatus: "connected",
+        authStatus: "oAuth",
+        toolsError: "list_tools timed out",
+        tools: { a: {} },
+      },
+      { name: "failed", runtimeStatus: "failed", authStatus: "unknown" },
+      { name: "boot", runtimeStatus: "starting", authStatus: "oAuth", pluginId: "p", tools: { a: {}, b: {} } },
+      { name: "idle", runtimeStatus: "notStarted", authStatus: "unsupported" },
+      { name: "noAuth", runtimeStatus: "connected", tools: { ping: {} } },
+      { name: "proto", runtimeStatus: "constructor", authStatus: "toString" },
+      { name: "", runtimeStatus: "connected" },
+    ],
+    0,
+  );
+  for (const s of listed) McpServer.parse(s);
+  const expected: Record<string, Partial<McpServer>> = {
+    off: { state: "disabled", auth: "not_logged_in", toolsError: "ignored", error: null, source: "p", toolCount: null },
+    unauth: { state: "connected", auth: "not_logged_in", error: null, toolCount: 0 },
+    cancelUnauth: { state: "unknown", inactiveReason: "cancelled", auth: "not_logged_in", error: null },
+    bearer: { state: "needs_auth", auth: "bearer_token", source: "corp", error: null },
+    toolsErr: { state: "connected", auth: "oauth", toolsError: "list_tools timed out", error: null, toolCount: null },
+    failed: { state: "failed", auth: "unknown", error: null },
+    boot: { state: "starting", auth: "oauth", source: "p", toolCount: 2 },
+    idle: { state: "unknown", auth: "unsupported", inactiveReason: "not_started" },
+    noAuth: { state: "connected", auth: "unknown", toolCount: 1 },
+    proto: { state: "unknown", auth: "unknown", inactiveReason: undefined },
+  };
+  assert.deepEqual(
+    listed.map((s) => s.name),
+    Object.keys(expected),
+  );
+  for (const [name, patch] of Object.entries(expected)) {
+    for (const [k, v] of Object.entries(patch)) {
+      assert.equal((row(name) as Record<string, unknown>)[k], v, `${name}.${k}`);
+    }
+  }
+  assert.equal("url" in row("off")!, false);
+  assert.equal("httpHeaders" in row("off")!, false);
+
+  // Disabled stays disabled on startup push; bare ready keeps toolsError; starting -> ready clears toolsError.
+  assert.deepEqual(push({ name: "off", status: "ready" }), []);
+  push({ name: "toolsErr", status: "ready" });
+  assert.equal(row("toolsErr")?.toolsError, "list_tools timed out");
+  push({ name: "toolsErr", status: "starting" });
+  assert.equal(row("toolsErr")?.toolsError, undefined);
+  push({ name: "toolsErr", status: "ready" });
+  assert.equal(row("toolsErr")?.state, "connected");
+  assert.equal(row("toolsErr")?.toolsError, undefined);
+
+  // reauthenticationRequired works even when old auth=oauth; cancelled clears error; fresh ready omits auth.
+  push({ name: "boot", status: "failed", failureReason: "reauthenticationRequired", error: "token expired" });
+  assert.deepEqual(row("boot"), {
+    name: "boot",
+    state: "needs_auth",
+    auth: "oauth",
+    error: "token expired",
+    source: "p",
+    toolCount: 2,
   });
-  assert.ok(event?.type === "mcp.updated");
-  assert.deepEqual(event.servers, [
-    { name: "a", state: "failed", error: "spawn ENOENT", source: null, toolCount: null },
-  ]);
+  push({ name: "boot", status: "cancelled", error: null });
+  assert.equal(row("boot")?.state, "unknown");
+  assert.equal(row("boot")?.inactiveReason, "cancelled");
+  assert.equal(row("boot")?.error, null);
+  push({ name: "fresh", status: "ready" });
+  assert.equal(row("fresh")?.state, "connected");
+  assert.equal("auth" in row("fresh")!, false);
+
+  // In-flight pushes during list:
+  // - old authenticationRequired+notLoggedIn -> starting -> ready -> list(starting+oAuth) resolves to connected+oauth
+  // - bare ready does not clear toolsError, but starting -> ready prevents stale list from resurrecting toolsError
+  // - startup failure while OAuth refreshes keeps new auth=oauth and failed state
+  mapper.replaceMcpServers(
+    [
+      { name: "relogin", runtimeStatus: "authenticationRequired", authStatus: "notLoggedIn" },
+      { name: "bareTools", runtimeStatus: "connected", authStatus: "oAuth", toolsError: "old" },
+      { name: "restartedTools", runtimeStatus: "connected", authStatus: "oAuth", toolsError: "old" },
+      { name: "unauth", runtimeStatus: "connected", authStatus: "notLoggedIn" },
+    ],
+    mapper.mcpPushSeq,
+  );
+  const before = mapper.mcpPushSeq;
+  push({ name: "relogin", status: "starting" });
+  push({ name: "relogin", status: "ready" });
+  push({ name: "bareTools", status: "ready" });
+  push({ name: "restartedTools", status: "starting" });
+  push({ name: "restartedTools", status: "ready" });
+  push({ name: "unauth", status: "failed", error: "connection lost" });
+  mapper.replaceMcpServers(
+    [
+      { name: "relogin", runtimeStatus: "starting", authStatus: "oAuth" },
+      { name: "bareTools", runtimeStatus: "connected", authStatus: "oAuth", toolsError: "still broken" },
+      { name: "restartedTools", runtimeStatus: "connected", authStatus: "oAuth", toolsError: "stale err" },
+      { name: "unauth", runtimeStatus: "connected", authStatus: "oAuth" },
+    ],
+    before,
+  );
+  assert.equal(row("relogin")?.state, "connected");
+  assert.equal(row("relogin")?.auth, "oauth");
+  assert.equal(row("bareTools")?.toolsError, "still broken");
+  assert.equal(row("restartedTools")?.state, "connected");
+  assert.equal(row("restartedTools")?.toolsError, undefined);
+  assert.equal(row("unauth")?.auth, "oauth");
+  assert.equal(row("unauth")?.state, "failed");
+  assert.equal(row("unauth")?.error, "connection lost");
 });
 
 test("a late notification for another turn (abandoned, then the thread resumed) leaves the running turn alone", () => {

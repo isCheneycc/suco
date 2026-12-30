@@ -1,8 +1,8 @@
-import { readSync, realpathSync } from "node:fs";
+import { lstatSync, readSync, realpathSync } from "node:fs";
 import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { cutText, SKILL_DESCRIPTION_MAX_LENGTH, SKILL_SOURCE_MAX_LENGTH } from "@suco/protocol";
+import { cutText, SKILL_DESCRIPTION_MAX_LENGTH, SKILL_SOURCE_MAX_LENGTH, type ConfiguredMcp } from "@suco/protocol";
 import { parse } from "yaml";
 import { inspectRegular } from "../../resources/files.ts";
 import { contains, inWorkspaceCheckout } from "../../workspaces/checkoutIdentity.ts";
@@ -97,6 +97,32 @@ function readBoundedJsonFile<T>(filePath: string, label: string): { data: T; rea
       throw new Error(`${label}: invalid JSON syntax`);
     }
   });
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Reads global `~/.gemini/config/mcp_config.json`, projecting only `{ name, enabled }`. Never throws or leaks details. */
+export function readAntigravityConfiguredMcp(home: string): ConfiguredMcp {
+  if (!home) return { state: "error" };
+  const filePath = join(home, ".gemini", "config", "mcp_config.json");
+  try {
+    if (!lstatSync(filePath, { throwIfNoEntry: false })) return { state: "ok", servers: [] };
+    const { data } = readBoundedJsonFile<unknown>(filePath, "mcp_config.json");
+    if (!isPlainObject(data)) return { state: "error" };
+    if (!Object.hasOwn(data, "mcpServers")) return { state: "ok", servers: [] };
+    if (!isPlainObject(data.mcpServers)) return { state: "error" };
+    const servers: Array<{ name: string; enabled: boolean }> = [];
+    for (const [name, entry] of Object.entries(data.mcpServers)) {
+      if (!name.trim() || !isPlainObject(entry)) return { state: "error" };
+      if (Object.hasOwn(entry, "disabled") && typeof entry.disabled !== "boolean") return { state: "error" };
+      servers.push({ name, enabled: entry.disabled !== true });
+    }
+    return { state: "ok", servers };
+  } catch {
+    return { state: "error" };
+  }
 }
 
 /** Internal safe workspace-relative POSIX `SKILL.md` path check (kept out of public protocol). */

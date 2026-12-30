@@ -15,7 +15,7 @@ import { SessionManager } from "../../sessions/manager.ts";
 import { openDatabase } from "../../storage/db.ts";
 import { type HarnessEvent, ResumeUnavailable, SteerRejected } from "../contract.ts";
 import { ProviderRegistry } from "../registry.ts";
-import type { AcpClientOptions, AcpTransport } from "./acpClient.ts";
+import { type AcpClientOptions, AcpRpcError, type AcpTransport } from "./acpClient.ts";
 import { AntigravityAdapter } from "./adapter.ts";
 
 interface FakeAcpState {
@@ -802,45 +802,43 @@ describe("AntigravityAdapter integration with mock ACP", () => {
     assert.equal(closedTool?.type === "tool.completed" && closedTool.status, "interrupted");
   });
 
-  test("resume -32603 and -32002 translate to ResumeUnavailable", async () => {
-    const { adapter } = createAdapter({
-      onResume(params) {
-        if (params.sessionId === "missing-32603") {
-          return {
-            error: {
-              code: -32603,
-              message: "Failed to read session missing-32603; retry, or load it with session/load",
-            },
-          };
-        }
-        return { error: { code: -32002, message: "Session not found: missing-32002" } };
-      },
-    });
-
-    for (const id of ["missing-32603", "missing-32002"]) {
-      await assert.rejects(
-        () =>
+  test("resume and side fork only translate unavailable conversations to ResumeUnavailable", async () => {
+    const behavior: FakeAcpBehavior = {};
+    const { adapter } = createAdapter(behavior);
+    for (const [code, message, expected] of [
+      [-32603, "Failed to read session gone; retry, or load it with session/load", ResumeUnavailable],
+      [-32002, "Session not found: gone", ResumeUnavailable],
+      [-32603, "Backend temporarily unavailable", AcpRpcError],
+      [-32000, "Authentication required", AcpRpcError],
+      [-32602, "Invalid cwd", AcpRpcError],
+      [-32601, "Method not found", AcpRpcError],
+    ] as const) {
+      behavior.onResume = () => ({ error: { code, message } });
+      behavior.onFork = behavior.onResume;
+      for (const source of [{ resume: "gone" }, { resume: null, side: { mainNativeId: "gone", preface: null } }]) {
+        await assert.rejects(
           adapter.openSession({
             threadId: "t-res",
             cwd: "/tmp",
-            resume: id,
+            ...source,
             selection: HYDROGEN_LOW,
-            permissionMode: "ask",
+            permissionMode: "plan",
             suco: null,
             onEvent: () => {},
           }),
-        ResumeUnavailable,
-      );
+          expected,
+          message,
+        );
+      }
     }
   });
 
-  test("side chat uses live session/fork, passes preface once, and translates fork error to ResumeUnavailable", async () => {
-    const { adapter, fake } = createAdapter({
-      onFork(params) {
-        if (params.sessionId === "gone") return { error: { code: -32603, message: "Failed to read session gone" } };
-        return { result: { sessionId: "forked-99" } };
-      },
-    });
+  test("side chat uses live session/fork and passes its preface", async () => {
+    const { adapter, fake } = createAdapter({ onFork: () => ({ result: { sessionId: "forked-99" } }) });
+    assert.equal(adapter.supportsSideFork, true);
+    assert.equal("forkConversation" in adapter, false);
+    assert.equal(adapter.capabilities.permissionActivation, "immediate");
+    assert.equal(adapter.capabilities.writableScope, "workspace");
 
     const events: HarnessEvent[] = [];
     const sideSession = await adapter.openSession({
@@ -858,21 +856,6 @@ describe("AntigravityAdapter integration with mock ACP", () => {
     await waitFor(() => events.find((e) => e.type === "turn.completed"));
     const prompt1 = fake.instances[0]!.calls.find((c) => c.method === "session/prompt");
     assert.match(JSON.stringify(prompt1?.params.prompt), /Side chat preface\./);
-
-    await assert.rejects(
-      () =>
-        adapter.openSession({
-          threadId: "side-2",
-          cwd: "/tmp",
-          resume: null,
-          selection: HYDROGEN_LOW,
-          permissionMode: "plan",
-          suco: null,
-          side: { mainNativeId: "gone", preface: null },
-          onEvent: () => {},
-        }),
-      ResumeUnavailable,
-    );
   });
 
   test("encodes image attachments as base64 image blocks and recovers after process crash", async () => {
@@ -1534,8 +1517,18 @@ exit 0
   });
 
   test("detect() reuses probedVersion, gates mutations behind beforeCommit (including non-ready), and injects AGY_CLI_DISABLE_AUTO_UPDATE for ACP", async () => {
+    const { mkdirSync } = await import("node:fs");
     const dir = makeTempDir("suco-agy-before-commit-");
     dirs.push(dir);
+    const optionHome = join(dir, "option-home");
+    const launchHome = join(dir, "launch-home");
+    mkdirSync(join(optionHome, ".gemini", "config"), { recursive: true });
+    writeFileSync(
+      join(optionHome, ".gemini", "config", "mcp_config.json"),
+      JSON.stringify({
+        mcpServers: { docs: { command: "node", env: { KEY: "opt-secret" } }, off: { disabled: true } },
+      }),
+    );
     const callsLog = join(dir, "calls.log");
     const loginFile = join(dir, "login.txt");
     writeFileSync(loginFile, "Signed in as alice@example.com (Google OAuth).");
@@ -1558,12 +1551,14 @@ esac
     const db = openDatabase(join(dir, "state.sqlite"));
     const processes = new ProcessSupervisor(db, () => {});
     const acpEnvs: NodeJS.ProcessEnv[] = [];
+    const logs: unknown[][] = [];
     const fakeAcp = createFakeAcp();
     const adapter = new AntigravityAdapter({
       processes,
-      log: () => {},
+      log: (...args) => logs.push(args),
       path: async () => dir,
       clientVersion: "0.2.0-test",
+      home: optionHome,
       transportFactory: (opts) => {
         acpEnvs.push(opts.env);
         return fakeAcp.factory(opts);
@@ -1592,8 +1587,18 @@ esac
     });
     assert.equal(first.state, "ready");
     assert.deepEqual(seen.at(-1), { state: "ready", accountKey: "email:alice@example.com" });
-    await adapter.discover();
+    const discovered = await adapter.discover();
     assert.ok(adapter.modelInfo("gemini-4-hydrogen"));
+    assert.equal(adapter.listsConfiguredMcp, true);
+    assert.equal(adapter.capabilities.mcpStatus, false);
+    assert.deepEqual(discovered.configuredMcp, {
+      state: "ok",
+      servers: [
+        { name: "docs", enabled: true },
+        { name: "off", enabled: false },
+      ],
+    });
+    assert.doesNotMatch(JSON.stringify(discovered), /opt-secret/);
 
     // Verify ACP process env receives AGY_CLI_DISABLE_AUTO_UPDATE=true.
     const session = await adapter.openSession({
@@ -1651,9 +1656,14 @@ esac
     assert.ok(adapter.modelInfo("gemini-4-hydrogen"), "stale installation must keep previous binding and catalog");
 
     // Account switch where beforeCommit closes the adapter and allows commit.
+    mkdirSync(join(launchHome, ".gemini", "config"), { recursive: true });
+    writeFileSync(
+      join(launchHome, ".gemini", "config", "mcp_config.json"),
+      '{"mcpServers":{"bad":{"command":"launch-secret","disabled":"yes"}}}',
+    );
     writeFileSync(loginFile, "Signed in as bob@example.com (Google OAuth).");
     const switched = await adapter.detect({
-      launch,
+      launch: { ...launch, env: { HOME: launchHome } },
       probedVersion: "1.6.5",
       beforeCommit: async (observed, accountKey) => {
         seen.push({ state: observed.state, accountKey });
@@ -1666,8 +1676,16 @@ esac
     assert.equal(adapter.executable(), fakeBin);
     assert.equal(adapter.modelInfo("gemini-4-hydrogen"), undefined);
 
+    logs.length = 0;
+    const afterSwitch = await adapter.discover();
+    assert.deepEqual(afterSwitch.configuredMcp, { state: "error" });
+    assert.equal(afterSwitch.models.length, 1);
+    assert.doesNotMatch(JSON.stringify({ afterSwitch, logs }), /launch-secret|mcp_config\.json/);
+
     const logged = readFileSync(callsLog, "utf8").trim().split("\n");
-    assert.ok(!logged.some((line) => line.startsWith("--version|") || line.startsWith("acp --help|")));
+    assert.ok(
+      !logged.some((line) => line.startsWith("--version|") || line.startsWith("acp --help|") || line.startsWith("mcp")),
+    );
     assert.ok(logged.every((line) => line.endsWith("|DISABLE=true")));
   });
 
