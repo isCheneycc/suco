@@ -374,15 +374,25 @@ export const rpcResultFactories = {
   "turn.undoPreview": () => getUndoPreviewSchema(),
   "turn.undo": () => getUndoFilesSchema(),
   "thread.rollbackPreview": () =>
-    z.object({
-      scope: z.string().max(200),
-      turns: z.number().int().positive(),
-      messages: z.number().int().nonnegative(),
-      files: getUndoPreviewSchema().nullable(),
-      filesUnavailable: z.string().nullable(),
-      filesUnavailableReason: z.string().nullable().optional(),
-      frozenRestore: getFrozenRestoreSchema().nullable(),
-    }),
+    z
+      .object({
+        scope: z.string().max(200),
+        turns: z.number().int().positive(),
+        messages: z.number().int().nonnegative(),
+        filesPending: z.literal(true).optional(),
+        files: getUndoPreviewSchema().nullable(),
+        filesUnavailable: z.string().nullable(),
+        filesUnavailableReason: z.string().nullable().optional(),
+        frozenRestore: getFrozenRestoreSchema().nullable(),
+      })
+      .refine(
+        (p) =>
+          !p.filesPending ||
+          (p.files === null &&
+            p.filesUnavailable === null &&
+            p.filesUnavailableReason == null &&
+            p.frozenRestore === null),
+      ),
   "thread.rollback": () => z.object({ files: getUndoFilesSchema().nullable() }),
   "thread.rollbackStatus": () =>
     z.object({

@@ -6,6 +6,7 @@ import {
   type ArtifactRef,
   type Command,
   FRESH_ENVIRONMENT_SETTINGS,
+  type PermissionMode,
   type ProviderId,
   Settings,
   type SettingsPatch,
@@ -31,6 +32,26 @@ export interface ActiveTaskGeneration {
   readonly originSince: number;
 }
 
+/**
+ * Synchronous Host admission checks consulted by real decision branches before committing external commands.
+ * Pure domain deciders report the concrete target/permission they are about to act on; the Host enforces
+ * provider availability, identity epochs, capability support, and live session deliverability without
+ * duplicating domain branching or leaking Registry/RPC concerns into orchestration.
+ */
+export interface CommandAdmission {
+  /** Rejects if `provider` cannot accept new work or cannot enforce `permissionMode`. */
+  checkExecution(provider: ProviderId, permissionMode: PermissionMode): void;
+  /** Rejects if `provider` is blocked on an account/runtime identity change since the request began. */
+  checkIdentity(provider: ProviderId): void;
+  /** Rejects if a live message-question reply cannot be delivered on `provider` under `permissionMode`. */
+  checkQuestionReply(
+    provider: ProviderId,
+    permissionMode: PermissionMode,
+    threadId: string,
+    sourceItemId: string,
+  ): void;
+}
+
 export interface DecideContext {
   environmentId: string;
   scratchRoot: string;
@@ -49,6 +70,8 @@ export interface DecideContext {
   providerIdentityChangedSince?: (provider: ProviderId, since: number) => boolean;
   /** In-memory start record for an active task's current generation (unaffected by updatedAt/startedAt churn). */
   taskGenerationStart?: (taskId: string, generation: number) => ActiveTaskGeneration | undefined;
+  /** Synchronous Host admission checks supplied for external RPC commands. */
+  admission?: CommandAdmission;
 }
 
 /**

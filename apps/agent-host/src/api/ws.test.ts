@@ -603,6 +603,57 @@ describe("conversation over the wire", () => {
     second.close();
   });
 
+  test("a reconnect streams six complete unfinished replies across bounded live frames", async (t) => {
+    const key = newSecret();
+    const scratchRoot = makeTempDir("suco-live-resume-");
+    const adapter = new FakeAdapter();
+    const server = await startHost({
+      secret: key,
+      databasePath: ":memory:",
+      portBase: randomBase(),
+      log: quiet,
+      adapters: () => [adapter],
+      quotaIntervalMs: 0,
+      scratchRoot,
+    });
+    t.after(async () => {
+      await server.close();
+      rmSync(scratchRoot, { recursive: true, force: true });
+    });
+    await server.providers.refresh("claude");
+    const client = await TestSocket.open(server.port, key);
+    t.after(() => client.close());
+    const expected = new Map<string, string>();
+    for (let i = 0; i < 6; i++) {
+      const threadId = `live-${i}`;
+      await newThread(client, threadId);
+      await dispatch(client, { type: "thread.sendMessage", threadId, messageId: `m-${i}`, text: "hi" });
+      await server.sessions.idle();
+      const session = adapter.sessions[i]!;
+      const text = threadId + "字".repeat(500_000);
+      expected.set(threadId, text);
+      session.emit({ type: "message.delta", turnId: session.turnId!, itemId: "reply", text });
+    }
+    const subscriber = await TestSocket.open(server.port, key);
+    t.after(() => subscriber.close());
+    subscriber.send({ type: "subscribe", stream: "live" });
+    let parts = 0;
+    for (;;) {
+      const frame = await subscriber.next(5000);
+      assert.ok(frame.type === "live");
+      assert.ok(Buffer.byteLength(JSON.stringify(frame)) < MAX_FRAME_BYTES);
+      parts++;
+      for (const item of frame.items) {
+        assert.equal(item.truncated, false);
+        assert.equal(item.text, expected.get(item.threadId));
+        expected.delete(item.threadId);
+      }
+      if (frame.final) break;
+    }
+    assert.ok(parts >= 2);
+    assert.equal(expected.size, 0);
+  });
+
   test("live deltas stream to watchers, history pages come back by RPC, unknown providers are refused", async () => {
     const secret = newSecret();
     const scratchRoot = makeTempDir("suco-ws-scratch-");

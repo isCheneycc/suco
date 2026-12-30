@@ -909,6 +909,7 @@ export function answerDelegation(ctx: DecideContext, request: DelegationRequest,
           ),
         ];
       }
+      ctx.admission?.checkExecution((task.followupModel ?? child.model).provider, child.permissionMode);
       // A request from before references were kept: as of when it was asked (the task changed last then).
       const references =
         request.followup.references ?? passedReferences(ctx, requester, request.followup.message, task.updatedAt);
@@ -942,6 +943,7 @@ export function answerDelegation(ctx: DecideContext, request: DelegationRequest,
   }
   // The settings may have tightened while the user decided: the child gets what they allow now.
   const permissionMode = delegatedMode(task.permissionMode, readModel.settings());
+  ctx.admission?.checkExecution(task.target.provider, permissionMode);
   const pauseTargetForProvider = shouldPauseForProviderChange(
     ctx,
     task.target.provider,

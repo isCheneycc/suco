@@ -19,7 +19,6 @@ import {
 import { makeTempDir } from "../temp.ts";
 import { openDatabase, transaction } from "../storage/db.ts";
 import { confirm, THREAD_DEFAULTS } from "../testing/fixtures.ts";
-import { buildRestoredQueue } from "./conversationDecider.ts";
 import { Orchestrator, type OrchestratorOptions } from "./orchestrator.ts";
 import { forkedId, project } from "./projector.ts";
 import { sideVersion } from "./sideDecider.ts";
@@ -767,13 +766,43 @@ describe("Generative UI uiAction retirement, persistence, and deduplication", ()
         );
       }
 
-      // 4. Restoring with exact payloads across multiple restore commands succeeds.
+      // 4. Restoring with exact payloads (including reordered nested keys and shifted position) succeeds.
       // Duplicate messageId in command.entries keeps the first occurrence consistently with buildRestoredQueue.
+      assert.equal(resource.kind, "user_input");
+      const reorderedFenceRestore: QueueRestoreEntry = {
+        ...exactFenceRestore,
+        position: 99,
+        resources: [
+          {
+            name: resource.name,
+            mediaKind: resource.mediaKind,
+            size: resource.size,
+            mime: resource.mime,
+            blobDigest: resource.blobDigest,
+            inputId: resource.inputId,
+            environmentId: resource.environmentId,
+            kind: resource.kind,
+          },
+        ],
+        modelOverride: {
+          ultracode: guestModel.ultracode,
+          speed: guestModel.speed,
+          effort: guestModel.effort,
+          model: guestModel.model,
+          provider: guestModel.provider,
+        },
+        uiAction: {
+          actionId: fenceAction.actionId,
+          blockIndex: fenceAction.blockIndex,
+          source: fenceAction.source,
+          sourceItemId: fenceAction.sourceItemId,
+        },
+      };
       const restoreAck = h.run(
         {
           type: "queue.restore",
           threadId: "t1",
-          entries: [exactFenceRestore, { ...exactFenceRestore, text: "ignored duplicate id" }],
+          entries: [reorderedFenceRestore, { ...exactFenceRestore, text: "ignored duplicate id" }],
         },
         "restore-fence-1",
       );
@@ -803,7 +832,7 @@ describe("Generative UI uiAction retirement, persistence, and deduplication", ()
           {
             type: "queue.restore",
             threadId: "t1",
-            entries: [exactFenceRestore, { ...exactFenceRestore, text: "ignored duplicate id" }],
+            entries: [reorderedFenceRestore, { ...exactFenceRestore, text: "ignored duplicate id" }],
           },
           "restore-fence-1",
         ).duplicate,
@@ -975,7 +1004,7 @@ describe("Generative UI uiAction retirement, persistence, and deduplication", ()
     assert.deepEqual(failed, ["m-legacy-expired"]);
   });
 
-  test("buildRestoredQueue and restoreQueued classify legacy session_unavailable as ui_action_invalid, preserve ordinary/OpenUI errors, and select duplicate IDs once", () => {
+  test("restoreQueued classifies legacy session_unavailable as ui_action_invalid, preserves ordinary/OpenUI errors, and selects duplicate IDs once", () => {
     const h = setup();
     h.createThreadWithAssistantItem("t1", "a1", {
       text: [
@@ -988,10 +1017,8 @@ describe("Generative UI uiAction retirement, persistence, and deduplication", ()
     h.createThreadWithAssistantItem("t-del", "a-del");
 
     // 1. Idle thread counterexample: mixed batch [ordinary, legacy block with sessionIds: ["gone"]]
-    // must classify as ui_action_invalid on BOTH buildRestoredQueue (RPC pre-check path) and dispatch,
-    // enabling per-entry isolation so the ordinary entry restores cleanly.
+    // must classify as ui_action_invalid on dispatch, enabling per-entry isolation so the ordinary entry restores cleanly.
     assert.equal(h.read.activeTurn("t1"), undefined);
-    const t1 = h.read.thread("t1")!;
     const idleMixedCmd: Extract<Command, { type: "queue.restore" }> = {
       type: "queue.restore",
       threadId: "t1",
@@ -1017,10 +1044,6 @@ describe("Generative UI uiAction retirement, persistence, and deduplication", ()
       ],
     };
     assert.throws(
-      () => buildRestoredQueue(idleMixedCmd, h.read, t1, 5_000),
-      (err: unknown) => err instanceof CommandRejected && err.code === "ui_action_invalid",
-    );
-    assert.throws(
       () => h.run(idleMixedCmd),
       (err: unknown) => err instanceof CommandRejected && err.code === "ui_action_invalid",
     );
@@ -1034,7 +1057,7 @@ describe("Generative UI uiAction retirement, persistence, and deduplication", ()
     h.run({ type: "queue.remove", threadId: "t1", messageId: "ordinary" });
 
     // 2. Real withdrawn legacy fence entry whose linked thread t-del is later deleted:
-    // both buildRestoredQueue and dispatch return ui_action_invalid (never swallowing/stripping links).
+    // dispatch returns ui_action_invalid (never swallowing/stripping links).
     h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m-busy-links", text: "Busy" });
     const busyTurn = h.read.activeTurn("t1")!;
     const withdrawnLegacy = h.seedHistoricalQueuedLegacyUiAction("t1", {
@@ -1071,10 +1094,6 @@ describe("Generative UI uiAction retirement, persistence, and deduplication", ()
       ],
     };
     assert.throws(
-      () => buildRestoredQueue(lostLinkMixedCmd, h.read, h.read.thread("t1")!, 6_000),
-      (err: unknown) => err instanceof CommandRejected && err.code === "ui_action_invalid",
-    );
-    assert.throws(
       () => h.run(lostLinkMixedCmd),
       (err: unknown) => err instanceof CommandRejected && err.code === "ui_action_invalid",
     );
@@ -1110,10 +1129,6 @@ describe("Generative UI uiAction retirement, persistence, and deduplication", ()
       ],
     };
     assert.throws(
-      () => buildRestoredQueue(ordBadLinkCmd, h.read, h.read.thread("t1")!, 6_000),
-      (err: unknown) => err instanceof CommandRejected && err.code === "session_unavailable",
-    );
-    assert.throws(
       () => h.run(ordBadLinkCmd),
       (err: unknown) => err instanceof CommandRejected && err.code === "session_unavailable",
     );
@@ -1134,15 +1149,11 @@ describe("Generative UI uiAction retirement, persistence, and deduplication", ()
       ],
     };
     assert.throws(
-      () => buildRestoredQueue(openUiBadLinkCmd, h.read, h.read.thread("t1")!, 6_000),
-      (err: unknown) => err instanceof CommandRejected && err.code === "session_unavailable",
-    );
-    assert.throws(
       () => h.run(openUiBadLinkCmd),
       (err: unknown) => err instanceof CommandRejected && err.code === "session_unavailable",
     );
 
-    // 4. Duplicate messageId & already-taken messageId are filtered once in buildRestoredQueue:
+    // 4. Duplicate messageId & already-taken messageId are filtered once:
     // a trailing duplicate entry with broken sessionIds does not taint the selected first entry,
     // and an already-taken legacy entry with broken sessionIds is skipped cleanly.
     const validLiveLegacy = h.seedHistoricalQueuedLegacyUiAction("t1", {
@@ -1167,10 +1178,6 @@ describe("Generative UI uiAction retirement, persistence, and deduplication", ()
         },
       ],
     };
-    const built = buildRestoredQueue(dupIdCmd, h.read, h.read.thread("t1")!, 6_000);
-    assert.equal(built.entries.length, 1);
-    assert.equal(built.selected.length, 1);
-    assert.equal(built.entries[0]!.id, "m-dup-first");
     h.run(dupIdCmd);
     assert.equal(h.read.queueEntry("m-dup-first")?.text, "Use [suco-thread:t-live]");
 
@@ -1191,7 +1198,6 @@ describe("Generative UI uiAction retirement, persistence, and deduplication", ()
         },
       ],
     };
-    assert.equal(buildRestoredQueue(takenSiblingCmd, h.read, h.read.thread("t1")!, 6_000).entries.length, 1);
     h.run(takenSiblingCmd);
     assert.ok(h.read.queueEntry("m-ord-alongside-taken"));
   });
@@ -1253,15 +1259,40 @@ describe("Generative UI uiAction retirement, persistence, and deduplication", ()
     );
     assert.equal(h.read.queueEntry("m-tx-1"), undefined);
 
-    // Retry succeeds after both rolled-back transactions!
+    assert.throws(
+      () =>
+        h.orchestrator.dispatch({
+          commandId: "tx-res-admission-denied",
+          command: { type: "queue.restore", threadId: "t1", entries: [restore] },
+          admission: {
+            checkExecution: () => {
+              throw new CommandRejected("permission_mode_unsupported", "blocked by admission");
+            },
+            checkIdentity: () => {
+              throw new CommandRejected("permission_mode_unsupported", "blocked by admission");
+            },
+            checkQuestionReply: () => {},
+          },
+        }),
+      (err: unknown) => err instanceof CommandRejected && err.code === "permission_mode_unsupported",
+    );
+
+    // Retry succeeds after rolled-back transactions and admission rejection!
     h.run({ type: "queue.restore", threadId: "t1", entries: [restore] });
     assert.deepEqual(h.read.queueEntry("m-tx-1")?.uiAction, action);
 
-    // 3. Same dispatchAll([queue.remove, queue.restore]) succeeds cleanly and consumes the staged record.
+    // 3. Same dispatchAll([queue.edit, queue.remove, queue.restore]) snapshots the post-edit entry before projection
+    // and consumes the staged record when restored.
+    const editedRestore: QueueRestoreEntry = { ...restore, text: "Proceed transactionally v2" };
     h.orchestrator.dispatchAll([
+      {
+        commandId: "same-tx-edit",
+        command: { type: "queue.edit", threadId: "t1", messageId: "m-tx-1", text: editedRestore.text },
+      },
       { commandId: "same-tx-rem", command: { type: "queue.remove", threadId: "t1", messageId: "m-tx-1" } },
-      { commandId: "same-tx-res", command: { type: "queue.restore", threadId: "t1", entries: [restore] } },
+      { commandId: "same-tx-res", command: { type: "queue.restore", threadId: "t1", entries: [editedRestore] } },
     ]);
+    assert.equal(h.read.queueEntry("m-tx-1")?.text, editedRestore.text);
     assert.deepEqual(h.read.queueEntry("m-tx-1")?.uiAction, action);
 
     // 4. Same dispatchAll cannot double-restore once consumed (restore -> complete -> rollback -> second restore fails).
@@ -1280,7 +1311,7 @@ describe("Generative UI uiAction retirement, persistence, and deduplication", ()
       () =>
         h.orchestrator.dispatchAll([
           // Idle thread: restore immediately creates pending turn `predictedTurnId` with item m-tx-1 and consumes undo record.
-          { commandId: "dbl-res-1", command: { type: "queue.restore", threadId: "t1", entries: [restore] } },
+          { commandId: "dbl-res-1", command: { type: "queue.restore", threadId: "t1", entries: [editedRestore] } },
           // Complete & roll back that turn in the same transaction so m-tx-1 is no longer taken or submitted.
           {
             commandId: "dbl-complete",
@@ -1304,12 +1335,12 @@ describe("Generative UI uiAction retirement, persistence, and deduplication", ()
             },
           },
           // Second restore in the same dispatchAll must see the staged consumption and reject with ui_action_invalid!
-          { commandId: "dbl-res-2", command: { type: "queue.restore", threadId: "t1", entries: [restore] } },
+          { commandId: "dbl-res-2", command: { type: "queue.restore", threadId: "t1", entries: [editedRestore] } },
         ]),
       (err: unknown) => err instanceof CommandRejected && err.code === "ui_action_invalid",
     );
     // Because the 4-command batch rolled back atomically, m-tx-1's undo record was NOT consumed and a single restore succeeds.
-    h.run({ type: "queue.restore", threadId: "t1", entries: [restore] });
+    h.run({ type: "queue.restore", threadId: "t1", entries: [editedRestore] });
     const restoredTurn = h.read.activeTurn("t1")!;
     h.run({
       type: "turn.markCompleted",
@@ -1328,7 +1359,7 @@ describe("Generative UI uiAction retirement, persistence, and deduplication", ()
     });
     // Now that the single restore committed & consumed the record, restoring again is permanently rejected.
     assert.throws(
-      () => h.run({ type: "queue.restore", threadId: "t1", entries: [restore] }),
+      () => h.run({ type: "queue.restore", threadId: "t1", entries: [editedRestore] }),
       (err: unknown) => err instanceof CommandRejected && err.code === "ui_action_invalid",
     );
   });
@@ -1420,6 +1451,48 @@ describe("Generative UI uiAction retirement, persistence, and deduplication", ()
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("Orchestrator legacyUiUndo enforces maxBytes FIFO eviction and rejects oversized records", () => {
+    // Each compact record (~207 bytes) fits twice within 430 bytes; a 3rd evicts the 1st, while an oversized record (~443 bytes) is skipped without evicting live ones.
+    const h = setup(":memory:", { legacyUiUndo: { ttlMs: 60_000, maxEntries: 10, maxBytes: 430 } });
+    h.createThreadWithAssistantItem("t1", "a1");
+    h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m-busy", text: "Busy" });
+
+    const q1 = h.seedHistoricalQueuedLegacyUiAction("t1", {
+      messageId: "m-b1",
+      text: "First",
+      uiAction: { sourceItemId: "a1", source: "fence", blockIndex: 0, actionId: "b1" },
+    });
+    const q2 = h.seedHistoricalQueuedLegacyUiAction("t1", {
+      messageId: "m-b2",
+      text: "Second",
+      uiAction: { sourceItemId: "a1", source: "fence", blockIndex: 0, actionId: "b2" },
+    });
+    const q3 = h.seedHistoricalQueuedLegacyUiAction("t1", {
+      messageId: "m-b3",
+      text: "Third",
+      uiAction: { sourceItemId: "a1", source: "fence", blockIndex: 0, actionId: "b3" },
+    });
+    const oversized = h.seedHistoricalQueuedLegacyUiAction("t1", {
+      messageId: `m-${"x".repeat(120)}`,
+      text: "Oversized",
+      uiAction: { sourceItemId: "a1", source: "fence", blockIndex: 0, actionId: "b4" },
+    });
+
+    for (const id of [q1.id, q2.id, q3.id, oversized.id]) {
+      h.run({ type: "queue.remove", threadId: "t1", messageId: id });
+    }
+
+    for (const rejected of [q1, oversized]) {
+      assert.throws(
+        () => h.run({ type: "queue.restore", threadId: "t1", entries: [toRestoreEntry(rejected)] }),
+        (err: unknown) => err instanceof CommandRejected && err.code === "ui_action_invalid",
+      );
+    }
+    h.run({ type: "queue.restore", threadId: "t1", entries: [toRestoreEntry(q2), toRestoreEntry(q3)] });
+    assert.ok(h.read.queueEntry(q2.id));
+    assert.ok(h.read.queueEntry(q3.id));
   });
 
   test("permission change pauses restored legacy entry as permission_changed and rejects tampered expectedPermissionMode", () => {
@@ -1643,6 +1716,21 @@ describe("Generative UI uiAction retirement, persistence, and deduplication", ()
     // Even against main thread, no undo record exists for m-side-legacy.
     assert.throws(
       () => h.run({ type: "queue.restore", threadId: "t1", entries: [toRestoreEntry(sideQueued)] }),
+      (err: unknown) => err instanceof CommandRejected && err.code === "ui_action_invalid",
+    );
+
+    // Deleting a thread clears its legacy undo evidence even if a fresh thread reuses the same ids.
+    const onA1 = h.seedHistoricalQueuedLegacyUiAction("t1", {
+      messageId: "m-del-t1",
+      text: "Proceed",
+      pauseReason: "stopped",
+      uiAction: { sourceItemId: "a1", source: "fence", blockIndex: 0, actionId: "confirm_storage" },
+    });
+    h.run({ type: "queue.remove", threadId: "t1", messageId: onA1.id });
+    h.run({ type: "thread.delete", threadId: "t1", confirmed: confirm(["t1"]) });
+    h.createThreadWithAssistantItem("t1", "a1");
+    assert.throws(
+      () => h.run({ type: "queue.restore", threadId: "t1", entries: [toRestoreEntry(onA1)] }),
       (err: unknown) => err instanceof CommandRejected && err.code === "ui_action_invalid",
     );
   });

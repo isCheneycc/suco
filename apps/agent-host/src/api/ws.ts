@@ -548,7 +548,7 @@ export class WsGateway {
 
   /**
    * Sends `lists` in as many frames as the frame budget needs, each built by `frame`; the last has `final`.
-   * One element always fits (the largest are queued messages, at most a few hundred KiB).
+   * A live reply has at most 1,000,000 UTF-16 units, at most 6 MB even fully JSON escaped.
    */
   #sendInFrames<L extends Record<string, unknown[]>>(
     connection: Connection,

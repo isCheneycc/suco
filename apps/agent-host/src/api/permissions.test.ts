@@ -304,6 +304,9 @@ describe("RPC permission capability checks", () => {
     });
     h.run({ type: "thread.setPermissionMode", threadId: "child-grok", permissionMode: "full" });
     assert.equal(h.read.activeTurn("child-grok")?.taskId, "task-1");
+    // Changing the next turn's model cannot redirect a steer away from the running Grok turn.
+    await h.dispatch({ type: "thread.setModel", threadId: "child-grok", model: modelOf("codex") });
+    assert.equal(h.read.activeTurn("child-grok")?.model.provider, "grok");
     await assert.rejects(
       h.dispatch({
         type: "thread.sendMessage",
@@ -313,6 +316,18 @@ describe("RPC permission capability checks", () => {
         steer: true,
       }),
       rejectedWith("permission_mode_unsupported"),
+    );
+
+    // Queued sendNow steering into the same capped turn also checks turnPermission, while slash keeps steer_unsupported.
+    await h.dispatch({ type: "thread.sendMessage", threadId: "child-grok", messageId: "m-sn-normal", text: "steer" });
+    await h.dispatch({ type: "thread.sendMessage", threadId: "child-grok", messageId: "m-sn-slash", text: "/status" });
+    await assert.rejects(
+      h.dispatch({ type: "queue.sendNow", threadId: "child-grok", messageId: "m-sn-normal" }),
+      rejectedWith("permission_mode_unsupported"),
+    );
+    await assert.rejects(
+      h.dispatch({ type: "queue.sendNow", threadId: "child-grok", messageId: "m-sn-slash" }),
+      rejectedWith("steer_unsupported"),
     );
   });
 
@@ -434,7 +449,8 @@ describe("RPC permission capability checks", () => {
       rejectedWith("permission_mode_unsupported"),
     );
 
-    // User can still deny the pending approval cleanly.
+    // User can still deny the pending approval cleanly even when requester's provider is disabled (wake must not roll back denial).
+    await h.providers.setDisabledProviders(["codex"]);
     await h.dispatch({
       type: "request.respond",
       threadId: "req",
@@ -590,5 +606,158 @@ describe("RPC permission capability checks", () => {
     assert.equal(h.read.nativeThreadId("t-codex", "codex"), undefined);
     grok.sessions[0]!.reply("done");
     await h.sessions.idle();
+  });
+
+  test("followup delegation approval re-requests on loosened child even when target is disabled and rejects unsupported tightened mode", async () => {
+    const grok = new FakeAdapter({
+      provider: "grok",
+      displayName: "Grok",
+      capabilities: { permissionModes: ["full"] },
+    });
+    const codex = new FakeAdapter({ provider: "codex", displayName: "Codex" });
+    const h = await setup([grok, codex]);
+
+    h.run({
+      type: "thread.create",
+      threadId: "req-fu",
+      projectId: null,
+      title: "",
+      model: modelOf("codex"),
+      permissionMode: "ask",
+    });
+    h.run({
+      type: "task.delegate",
+      taskId: "task-fu",
+      threadId: "req-fu",
+      childThreadId: "child-fu",
+      title: "fu",
+      task: "work",
+      summary: null,
+      contextMode: "task_only",
+      target: modelOf("grok"),
+      permissionMode: "full",
+      projectId: null,
+    });
+    const initAppr = h.read.pendingRequests("req-fu").find((r) => r.request.kind === "delegation_approval")!;
+    h.run({
+      type: "request.respond",
+      threadId: "req-fu",
+      requestId: initAppr.id,
+      ...requestTarget(initAppr),
+      answer: { kind: "approve", scope: "once" },
+    });
+    h.run({
+      type: "turn.markCompleted",
+      threadId: "child-fu",
+      turnId: h.read.activeTurn("child-fu")!.id,
+      status: "completed",
+      error: null,
+      usage: null,
+    });
+
+    h.run({ type: "thread.setPermissionMode", threadId: "child-fu", permissionMode: "auto" });
+    h.run({ type: "task.followup", taskId: "task-fu", messageId: "fu-1", message: "more work" });
+    const fuAppr1 = h.read.pendingRequests("req-fu").find((r) => r.request.kind === "delegation_approval")!;
+
+    // Loosened again while user decided -> opens re-approval cleanly even while grok is disabled.
+    h.run({ type: "thread.setPermissionMode", threadId: "child-fu", permissionMode: "full" });
+    await h.providers.setDisabledProviders(["grok"]);
+    await h.dispatch({
+      type: "request.respond",
+      threadId: "req-fu",
+      requestId: fuAppr1.id,
+      ...requestTarget(fuAppr1),
+      answer: { kind: "approve", scope: "once" },
+    });
+    const fuAppr2 = h.read.pendingRequests("req-fu").find((r) => r.request.kind === "delegation_approval")!;
+    assert.ok(fuAppr2 && fuAppr2.id !== fuAppr1.id);
+    assert.equal(h.read.task("task-fu")?.status, "pending_approval");
+
+    // Re-enable grok, tighten child to unsupported "ask" -> approval rejects with 0 events.
+    await h.providers.setDisabledProviders([]);
+    h.run({ type: "thread.setPermissionMode", threadId: "child-fu", permissionMode: "ask" });
+    const seqBefore = h.orchestrator.events.headSequence();
+    await assert.rejects(
+      h.dispatch({
+        type: "request.respond",
+        threadId: "req-fu",
+        requestId: fuAppr2.id,
+        ...requestTarget(fuAppr2),
+        answer: { kind: "approve", scope: "once" },
+      }),
+      rejectedWith("permission_mode_unsupported"),
+    );
+    assert.equal(h.orchestrator.events.headSequence(), seqBefore);
+  });
+
+  test("thread.retryCodex checks codex admission after domain checks and turn.markCompleted never rolls back on disabled next entry", async () => {
+    const grok = new FakeAdapter({
+      provider: "grok",
+      displayName: "Grok",
+      capabilities: { permissionModes: ["full"] },
+    });
+    const codex = new FakeAdapter({ provider: "codex", displayName: "Codex" });
+    const h = await setup([grok, codex]);
+
+    h.run({
+      type: "thread.create",
+      threadId: "t-retry",
+      projectId: null,
+      title: "",
+      model: modelOf("codex"),
+      permissionMode: "full",
+    });
+    h.run({ type: "thread.sendMessage", threadId: "t-retry", messageId: "r1", text: "retryable" });
+    const failedTurn = h.read.activeTurn("t-retry")!;
+    h.run({
+      type: "turn.markCompleted",
+      threadId: "t-retry",
+      turnId: failedTurn.id,
+      status: "failed",
+      error: "thread/resume failed (-32600): thread th_1 already has an active writer",
+      usage: null,
+    });
+    await h.providers.setDisabledProviders(["codex"]);
+    await assert.rejects(
+      h.dispatch({
+        type: "thread.retryCodex",
+        threadId: "t-retry",
+        turnId: "wrong-turn",
+        mode: "fresh",
+        expectedPermissionMode: "full",
+      }),
+      rejectedWith("turn_stale"),
+    );
+    await assert.rejects(
+      h.dispatch({
+        type: "thread.retryCodex",
+        threadId: "t-retry",
+        turnId: failedTurn.id,
+        mode: "fresh",
+        expectedPermissionMode: "full",
+      }),
+      (err: unknown) => err instanceof InvalidRequest && err.reason === "provider_disabled",
+    );
+
+    // Completing a turn whose queued successor targets a disabled provider still commits turn.completed.
+    await h.providers.setDisabledProviders(["grok"]);
+    h.run({ type: "thread.sendMessage", threadId: "t-retry", messageId: "m-1", text: "first" });
+    const firstTurn = h.read.activeTurn("t-retry")!;
+    h.run({
+      type: "thread.sendMessage",
+      threadId: "t-retry",
+      messageId: "m-2",
+      text: "next on grok",
+      modelOverride: modelOf("grok"),
+    });
+    h.run({
+      type: "turn.markCompleted",
+      threadId: "t-retry",
+      turnId: firstTurn.id,
+      status: "completed",
+      error: null,
+      usage: null,
+    });
+    assert.equal(h.read.turn(firstTurn.id)?.status, "completed");
   });
 });

@@ -3,7 +3,6 @@ import { basename, dirname, extname, join, relative, sep } from "node:path";
 import { projectRelativePath, FILE_PREVIEW_BYTES, ResourcePath, type RpcResult, type Workspace } from "@suco/protocol";
 import { checkoutRoot } from "../git/checkout.ts";
 import {
-  inside,
   digestOf,
   inspectRegular,
   readRegular,
@@ -136,34 +135,58 @@ export class WorkspaceFileAccess {
       }
       return true;
     }
-    // Check each component before and after I/O. ctime detects a move/restore with the same inode.
-    function checked<T>(dir: string, read: (absolute: string) => T, retries = 2): T {
-      const chain = new Map<string, string>();
-      // A rename of a parent above the workspace leaves the workspace inode unchanged.
-      for (let parent = dirname(root.realpath); parent !== dirname(parent); parent = dirname(parent)) {
-        const info = lstatSync(parent, { bigint: true });
-        if (!info.isDirectory()) refuse();
-        chain.set(parent, metadata(parent, info).revision);
+    // Track every component from `/` to target. Adjacent ctime changes detect a
+    // move/restore with the same inode while ignoring single-level sibling churn.
+    function pathGuard(dir: string) {
+      const paths: string[] = [];
+      for (let p = dirname(root.realpath); p !== root.realpath; p = dirname(p)) {
+        paths.push(p);
+        if (dirname(p) === p) break;
       }
+      paths.reverse();
       let absolute = root.realpath;
       for (const part of ["", ...(dir ? dir.split("/") : [])]) {
         absolute = join(absolute, part);
-        const info = lstatSync(absolute, { bigint: true });
-        if (!info.isDirectory() || (!part && (String(info.dev) !== root.dev || String(info.ino) !== root.ino)))
+        paths.push(absolute);
+      }
+      const rootIdx = paths.indexOf(root.realpath);
+      const before = paths.map((path, i) => {
+        const info = lstatSync(path, { bigint: true });
+        if (
+          !info.isDirectory() ||
+          (i === rootIdx && (String(info.dev) !== root.dev || String(info.ino) !== root.ino))
+        ) {
           refuse();
-        if (part && !visible(absolute, true)) refuse();
-        chain.set(absolute, metadata(absolute, info).revision);
-      }
+        }
+        if (i > rootIdx && !visible(path, true)) refuse();
+        return { path, dev: info.dev, ino: info.ino, ctimeNs: info.ctimeNs };
+      });
       if (realpathSync.native(absolute) !== absolute) refuse();
-      const result = read(absolute);
-      for (const [path, revision] of chain) {
-        if (metadata(path, lstatSync(path, { bigint: true })).revision === revision) continue;
-        // A sibling in a shared temporary directory may have changed. Discard the
-        // result and start again from the pinned root, never accept a stale read.
-        if (retries && !inside(root.realpath, path)) return checked(dir, read, retries - 1);
-        refuse();
-      }
-      if (realpathSync.native(absolute) !== absolute) refuse();
+      return {
+        target: absolute,
+        unchanged() {
+          let prevChanged = false;
+          for (let i = 0; i < before.length; i++) {
+            const prev = before[i]!;
+            const info = lstatSync(prev.path, { bigint: true, throwIfNoEntry: false });
+            if (!info || !info.isDirectory() || info.dev !== prev.dev || info.ino !== prev.ino) return false;
+            if (i > rootIdx && !visible(prev.path, true)) return false;
+            const changed = info.ctimeNs !== prev.ctimeNs;
+            if (prevChanged && changed) return false;
+            prevChanged = changed;
+          }
+          try {
+            return realpathSync.native(absolute) === absolute;
+          } catch {
+            return false;
+          }
+        },
+      };
+    }
+    function checked<T>(dir: string, read: (absolute: string) => T): T {
+      const guard = pathGuard(dir);
+      const result = read(guard.target);
+      if (!guard.unchanged()) refuse();
       return result;
     }
     function leaf<T>(path: string, read: (absolute: string, info: BigIntStats) => T) {
@@ -185,6 +208,10 @@ export class WorkspaceFileAccess {
     }
     return {
       checkout,
+      guardRoot: () => pathGuard(""),
+      // File listing cache freshness: reflects binding, checkout, and root directory entries
+      // without letting unrelated sibling churn in ancestor directories bust the cache.
+      listingVersion: () => digestOf(JSON.stringify([key, identity, checkout.checkoutId, fileVersion(root.realpath)])),
       allowed,
       resolveRegular(candidatePath: string): { repoPath: string; absolutePath: string } | null {
         const normalized = candidatePath.normalize("NFC");
@@ -223,11 +250,6 @@ export class WorkspaceFileAccess {
           if (code === "ENOENT" || code === "ENOTDIR") return null;
           throw error;
         }
-      },
-      searchVersion() {
-        const versions = [];
-        for (let dir = root.realpath; dir !== dirname(dir); dir = dirname(dir)) versions.push(fileVersion(dir));
-        return digestOf(JSON.stringify([key, identity, checkout.checkoutId, versions]));
       },
       context: () =>
         checked("", () => ({

@@ -88,16 +88,24 @@ export class SkillCatalog {
     this.#listeners.clear();
   }
 
-  async list<H = unknown>(provider: ProviderId, ctx: SkillDiscoveryContext): Promise<SkillCatalogListResult<H>> {
+  async list<H = unknown>(
+    provider: ProviderId,
+    ctx: SkillDiscoveryContext,
+    validateListing?: () => void,
+  ): Promise<SkillCatalogListResult<H>> {
     const discovery = this.#discoveries.get(provider) as SkillDiscovery<H> | undefined;
     if (!discovery) {
       throw new Error(`skill discovery is unavailable for ${provider}`);
     }
-    const result = (await this.#query(discovery, ctx)) as SkillDiscoveryResult<H>;
+    const result = (await this.#query(discovery, ctx, validateListing)) as SkillDiscoveryResult<H>;
     return { ...result, commands: result.skills.map(toNativeCommand) };
   }
 
-  async #query(discovery: SkillDiscovery, ctx: SkillDiscoveryContext): Promise<SkillDiscoveryResult> {
+  async #query(
+    discovery: SkillDiscovery,
+    ctx: SkillDiscoveryContext,
+    validateListing?: () => void,
+  ): Promise<SkillDiscoveryResult> {
     const { provider } = discovery;
     const { cwd, nativeThreadId } = ctx;
     const key = JSON.stringify([provider, cwd, !!ctx.scratch, nativeThreadId, ctx.runtimeInstanceId, ctx.home]);
@@ -107,7 +115,11 @@ export class SkillCatalog {
     if (!ctx.fresh && slot.cached && slot.cached.expires > now) return slot.cached.result;
     for (const [k, v] of this.#slots) if (!v.pending && (!v.cached || v.cached.expires <= now)) this.#slots.delete(k);
     // A newer refresh replaces this slot. Late completions never populate a replacement.
-    const request = this.#discover(discovery, ctx);
+    // Every waiter must see the original scan's workspace check before it can use the result.
+    const request = this.#discover(discovery, ctx).then((result) => {
+      validateListing?.();
+      return result;
+    });
     delete slot.cached;
     slot.pending = { fresh: !!ctx.fresh, request };
     this.#slots.set(key, slot);

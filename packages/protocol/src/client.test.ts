@@ -55,6 +55,26 @@ describe("@suco/protocol/client equivalence & lazy contract", () => {
     }
   });
 
+  test("rollback previews keep full requests compatible and distinguish pending from no files", () => {
+    const method = "thread.rollbackPreview";
+    const { params } = RpcMethods[method];
+    const target = { threadId: "thread", fromTurnId: "turn" };
+    const scope = "1:turn:9";
+    assert.deepEqual(params.parse(target), target);
+    for (const fileCheck of ["defer", { expectedScope: scope }]) {
+      assert.deepEqual(params.parse({ ...target, fileCheck }), { ...target, fileCheck });
+    }
+    assert.throws(() => params.parse({ ...target, fileCheck: {} }));
+    const empty = { scope, turns: 1, messages: 1, files: null, filesUnavailable: null, frozenRestore: null };
+    const pending = { ...empty, filesPending: true };
+    assert.deepEqual(parseRpcResult(method, empty), empty);
+    assert.deepEqual(parseRpcResult(method, pending), pending);
+    assert.throws(() => parseRpcResult(method, { ...pending, filesUnavailableReason: "restore_busy" }));
+    assert.throws(() =>
+      parseRpcResult(method, { ...pending, files: { files: [], total: 0, planId: "plan", expiresAt: 100 } }),
+    );
+  });
+
   test("parseRpcResult matches RpcMethods[method].result.parse on valid and invalid payloads", () => {
     assert.deepEqual(parseRpcResult("host.ping", {}), RpcMethods["host.ping"].result.parse({}));
     assert.deepEqual(

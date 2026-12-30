@@ -27,21 +27,19 @@ import {
   rebaseSkillMentions,
   shownText,
   threadReference,
-  UI_BLOCK_TYPE,
-  UI_BLOCK_VERSION,
   validateMessageSkillMentions,
 } from "@suco/protocol";
 import { submittedLinks } from "./sessionAccess.ts";
 import { defaultThreadTitle } from "@suco/shared";
 import type { DecideContext } from "./decider.ts";
-import { isLegacyUiActionSource, type LegacyUiUndoLookup } from "./legacyUiUndo.ts";
+import { isLegacyUiActionSource, mapLegacyUiRestoreLinkError, validateLegacyUiRestore } from "./legacyUiUndo.ts";
 import {
   formatMessageQuestionDisplayText,
   isQuestionReplyEntry,
   resolveMessageQuestionAnswers,
 } from "./messageQuestions.ts";
 import type { ReadModel } from "./readModel.ts";
-import { capPermission } from "./turnPermissions.ts";
+import { capPermission, turnPermission } from "./turnPermissions.ts";
 import {
   queueAdded,
   queueNow,
@@ -102,6 +100,7 @@ export function retryCodex(command: Of<"thread.retryCodex">, ctx: DecideContext)
   ) {
     throw new CommandRejected("permission_mode_changed", "permission mode changed before retry");
   }
+  ctx.admission?.checkExecution(turn.model.provider, thread.permissionMode);
   return requestTurn(
     ctx,
     thread,
@@ -120,6 +119,20 @@ export function retryCodex(command: Of<"thread.retryCodex">, ctx: DecideContext)
     ctx.newId(),
     turn.model,
   );
+}
+
+/** A steer goes to the running turn even when the next turn's model has changed. */
+function checkUserMessage(ctx: DecideContext, thread: Thread, message: Pick<TurnMessage, "guest">, steerInto?: Turn) {
+  if (!ctx.admission) return;
+  const queued = entryTargetModel(thread, message).provider;
+  const provider = steerInto?.model.provider ?? queued;
+  const mode = turnPermission(ctx.readModel, thread.permissionMode, steerInto);
+  // A rejected steer returns to the queue. Retain the consent check for that destination too.
+  if (queued !== provider) ctx.admission.checkIdentity(queued);
+  if (thread.origin === "side" && message.guest && mode !== "plan") {
+    ctx.admission.checkExecution(provider, "plan");
+  }
+  ctx.admission.checkExecution(provider, mode);
 }
 
 export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContext): EventDraft[] {
@@ -175,7 +188,9 @@ export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContex
     ...(command.expectedPermissionMode !== undefined ? { expectedPermissionMode: command.expectedPermissionMode } : {}),
     ...(command.uiAction !== undefined ? { uiAction: command.uiAction } : {}),
   };
-  if (!busy(ctx, thread.id, queue) && !firstRunnable(queue)) {
+  const isBusy = busy(ctx, thread.id, queue);
+  if (!isBusy && !queue.some(isRunnable)) {
+    checkUserMessage(ctx, thread, message);
     return [...named, ...requestTurn(ctx, thread, message, "user")];
   }
   const entry: QueueEntry = {
@@ -194,21 +209,18 @@ export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContex
   const events: EventDraft[] = [...named, { type: "queue.added", payload: { entry } }];
   // A message for another speaker than the running turn's waits for it to end instead (never sent to the wrong model).
   const activeTurn = readModel.activeTurn(thread.id);
-  if (
-    command.steer &&
-    busy(ctx, thread.id, queue) &&
-    !command.text.trimStart().startsWith("/") &&
-    canSteerInto(activeTurn, guest)
-  ) {
+  if (command.steer && isBusy && !command.text.trimStart().startsWith("/") && canSteerInto(activeTurn, guest)) {
+    checkUserMessage(ctx, thread, message, activeTurn);
     events.push({ type: "queue.steerRequested", payload: { threadId: thread.id, entryId: entry.id } });
     return events;
   }
+  checkUserMessage(ctx, thread, message);
   // Idle with runnable entries should not happen (a finished turn starts the next), but never leave them stuck.
   events.push(...startNext(ctx, thread, [...queue, entry]));
   return events;
 }
 
-export interface ValidatedMessageQuestionSource {
+interface ValidatedMessageQuestionSource {
   thread: Thread;
   sourceItem: Extract<Item, { kind: "assistant_message" }> & {
     questions: NonNullable<Extract<Item, { kind: "assistant_message" }>["questions"]>;
@@ -217,12 +229,7 @@ export interface ValidatedMessageQuestionSource {
   activeTurn: Turn;
 }
 
-/**
- * Validates the persisted ownership, permission, messageId uniqueness, and active-turn eligibility
- * of `thread.replyMessageQuestion`. Shared by the decider and RPC commit boundary so both enforce
- * identical conditions and rejection-code precedence.
- */
-export function validateMessageQuestionSource(
+function validateMessageQuestionSource(
   readModel: ReadModel,
   command: Of<"thread.replyMessageQuestion">,
 ): ValidatedMessageQuestionSource {
@@ -279,6 +286,12 @@ export function validateMessageQuestionSource(
 export function replyMessageQuestion(command: Of<"thread.replyMessageQuestion">, ctx: DecideContext): EventDraft[] {
   const { readModel, now } = ctx;
   const { thread, sourceItem, sourceTurn } = validateMessageQuestionSource(readModel, command);
+  ctx.admission?.checkQuestionReply(
+    sourceTurn.model.provider,
+    turnPermission(readModel, thread.permissionMode, sourceTurn),
+    thread.id,
+    sourceItem.id,
+  );
   const { resolved, questionIndices } = resolveMessageQuestionAnswers(sourceItem.questions, command.answers);
   const states = readModel.messageQuestionStates(thread.id, sourceItem.id);
   for (const questionIndex of questionIndices) {
@@ -391,12 +404,7 @@ export function editQueued(command: Of<"queue.edit">, ctx: DecideContext): Event
   if (entry.text === command.text && isDeepStrictEqual(entry.skills, nextSkills)) return [];
   requireBody(command.text, entry.resources);
   if (entry.uiAction !== undefined) {
-    if (command.text.trim().length === 0) {
-      throw new CommandRejected("empty_message", "a UI action submission requires visible non-empty text");
-    }
-    if (isUiActionSlashCommand(command.text)) {
-      throw new CommandRejected("ui_action_invalid", "a UI action submission cannot start with a slash command");
-    }
+    validateUiActionText(command.text);
     if (entry.uiAction.source === "openuiFence") {
       assertOpenUiSubmissionContextClean({
         resources: entry.resources,
@@ -477,6 +485,7 @@ export function sendNow(command: Of<"queue.sendNow">, ctx: DecideContext): Event
     );
   }
   if (!busy(ctx, thread.id, readModel.queue(thread.id))) {
+    checkUserMessage(ctx, thread, entry);
     return requestTurn(ctx, thread, entry, "user");
   }
   if (entry.text.trimStart().startsWith("/")) {
@@ -489,21 +498,12 @@ export function sendNow(command: Of<"queue.sendNow">, ctx: DecideContext): Event
       "a message for another model than the one running waits for its turn to end",
     );
   }
+  checkUserMessage(ctx, thread, entry, active);
   return [{ type: "queue.steerRequested", payload: { threadId: thread.id, entryId: entry.id } }];
 }
 
-interface ResumeQueuePlan {
-  thread: Thread;
-  pausedIds: string[];
-  confirmedPermissionMode: PermissionMode | undefined;
-  nextQueue: QueueEntry[];
-}
-
-/**
- * Validates `queue.resume` permission/scope constraints and builds the post-resume queue.
- * Shared by `resumeQueue` and `nextQueuedTurnTarget` so RPC commit-boundary checks stay single-source.
- */
-function planResumeQueue(command: Of<"queue.resume">, readModel: ReadModel): ResumeQueuePlan {
+export function resumeQueue(command: Of<"queue.resume">, ctx: DecideContext): EventDraft[] {
+  const { readModel } = ctx;
   const thread = requireLiveThread(readModel, command.threadId);
   if (command.expectedPermissionMode !== undefined && command.expectedPermissionMode !== thread.permissionMode) {
     throw new CommandRejected(
@@ -575,58 +575,6 @@ function planResumeQueue(command: Of<"queue.resume">, readModel: ReadModel): Res
       ...(e.expectedPermissionMode != null ? { expectedPermissionMode: thread.permissionMode } : {}),
     };
   });
-  return { thread, pausedIds, confirmedPermissionMode, nextQueue };
-}
-
-/**
- * Providers of every valid queued entry that `queue.resume` unpauses or `queue.restore` inserts as runnable
- * (regardless of prior pause reason, excluding stale task entries and entries that remain paused).
- * Leaves canonical command rejections to the decider so RPC availability checks never mask them.
- */
-export function resumedIdentityProviders(
-  command: Of<"queue.resume" | "queue.restore">,
-  readModel: ReadModel,
-  now = Date.now(),
-): Set<ProviderId> {
-  const providers = new Set<ProviderId>();
-  const ctx: DecideContext = { environmentId: "", scratchRoot: "", readModel, now, newId: () => "" };
-  if (command.type === "queue.resume") {
-    let plan: ResumeQueuePlan;
-    try {
-      plan = planResumeQueue(command, readModel);
-    } catch (error) {
-      // Leave canonical rejections to the decider.
-      if (error instanceof CommandRejected) return providers;
-      throw error;
-    }
-    for (const id of plan.pausedIds) {
-      const entry = readModel.queueEntry(id);
-      if (!entry) continue;
-      const provider = queuedEntryProvider(ctx, plan.thread, entry);
-      if (provider) providers.add(provider);
-    }
-    return providers;
-  }
-  const thread = readModel.thread(command.threadId);
-  if (!thread || thread.archivedAt !== null) return providers;
-  let entries: QueueEntry[];
-  try {
-    entries = buildRestoredQueue(command, readModel, thread, now).entries;
-  } catch (error) {
-    // Leave canonical rejections to the decider.
-    if (error instanceof CommandRejected) return providers;
-    throw error;
-  }
-  for (const entry of entries) {
-    if (entry.pausedAt !== null) continue;
-    const provider = queuedEntryProvider(ctx, thread, entry);
-    if (provider) providers.add(provider);
-  }
-  return providers;
-}
-
-export function resumeQueue(command: Of<"queue.resume">, ctx: DecideContext): EventDraft[] {
-  const { thread, pausedIds, confirmedPermissionMode, nextQueue } = planResumeQueue(command, ctx.readModel);
   const events: EventDraft[] = [];
   if (pausedIds.length > 0) {
     events.push({
@@ -638,50 +586,18 @@ export function resumeQueue(command: Of<"queue.resume">, ctx: DecideContext): Ev
       },
     });
   }
-  events.push(...startNext(ctx, thread, nextQueue));
+  events.push(...startNext(ctx, thread, nextQueue, { newlyRunnable: pausedEntries }));
   return events;
 }
 
-/** Use exactly the same queue, owner generation and follow-up authorization as startNext.
- * The capability check and the turn must always target the same provider and grant. */
-export function nextQueuedTurnTarget(
-  command: Of<"queue.resume" | "queue.restore">,
-  readModel: ReadModel,
-  now = Date.now(),
-): { provider: ProviderId; mode: PermissionMode } | undefined {
-  const thread = readModel.thread(command.threadId);
-  if (!thread || readModel.activeTurn(thread.id)) return undefined;
-  let queue: readonly QueueEntry[];
-  if (command.type === "queue.resume") {
-    try {
-      queue = planResumeQueue(command, readModel).nextQueue;
-    } catch (error) {
-      // Leave canonical rejections to the decider.
-      if (error instanceof CommandRejected) return undefined;
-      throw error;
-    }
-  } else {
-    const { entries, ordered } = buildRestoredQueue(command, readModel, thread, now);
-    if (!entries.length) return undefined;
-    queue = ordered;
-  }
-  const ctx: DecideContext = { environmentId: "", scratchRoot: "", readModel, now, newId: () => "" };
-  const { next, delegated } = selectNextTurn(ctx, thread, queue);
-  if (!next) return undefined;
-  return {
-    provider: (delegated?.followupModel ?? next.guest?.model ?? thread.model).provider,
-    mode: delegated ? capPermission(thread.permissionMode, delegated.permissionMode) : thread.permissionMode,
-  };
-}
-
 /**
- * Computes the restored queue entries and their merged, position-ordered queue using the exact same
- * deduplication and `messageIdTaken` rules as `restoreQueued` (also used by RPC commit-boundary checks).
- * For retired legacy UI entries (`fence` / `block`), `session_unavailable` from `submittedLinks` is
- * classified as `ui_action_invalid` so mixed-batch restore can isolate the legacy entry instead of
- * blocking ordinary entries; ordinary entries, OpenUI entries, and all other errors stay unchanged.
+ * Computes the restored queue entries and their merged, position-ordered queue using deduplication
+ * and `messageIdTaken` rules. For retired legacy UI entries (`fence` / `block`), `session_unavailable`
+ * from `submittedLinks` is classified as `ui_action_invalid` so mixed-batch restore can isolate the
+ * legacy entry instead of blocking ordinary entries; ordinary entries, OpenUI entries, and all other
+ * errors stay unchanged.
  */
-export function buildRestoredQueue(
+function buildRestoredQueue(
   command: Of<"queue.restore">,
   readModel: DecideContext["readModel"],
   thread: Thread,
@@ -705,18 +621,7 @@ export function buildRestoredQueue(
     try {
       links = submittedLinks(readModel, thread.id, e);
     } catch (error) {
-      if (
-        e.uiAction !== undefined &&
-        isLegacyUiActionSource(e.uiAction.source) &&
-        error instanceof CommandRejected &&
-        error.code === "session_unavailable"
-      ) {
-        throw new CommandRejected(
-          "ui_action_invalid",
-          `legacy UI action ${e.uiAction.source}:${e.uiAction.blockIndex}:${e.uiAction.actionId} on item ${e.uiAction.sourceItemId} references an unavailable session link`,
-        );
-      }
-      throw error;
+      throw mapLegacyUiRestoreLinkError(e.uiAction, error);
     }
     const guest = userGuest(e.modelOverride ?? null);
     const expected = e.expectedPermissionMode ?? null;
@@ -759,17 +664,7 @@ export function restoreQueued(command: Of<"queue.restore">, ctx: DecideContext):
     const raw = selected[i]!;
     requireBody(e.text, e.resources);
     if (e.uiAction !== undefined) {
-      if (isLegacyUiActionSource(e.uiAction.source)) {
-        validateLegacyUiActionRestore(readModel, thread.id, raw, e.uiAction, ctx.legacyUiUndo, now);
-      } else {
-        validateUiActionSubmission(readModel, thread.id, e.text, e.uiAction, {
-          resources: e.resources,
-          references: e.references,
-          skills: e.skills ?? [],
-          sessionIds: raw.sessionIds ?? [],
-          session: e.session,
-        });
-      }
+      validateUiActionRestore(ctx, raw, e);
       const key = `${e.uiAction.sourceItemId}\0${e.uiAction.source}\0${e.uiAction.blockIndex}\0${e.uiAction.actionId}`;
       if (seenUiActions.has(key)) {
         throw new CommandRejected(
@@ -786,7 +681,7 @@ export function restoreQueued(command: Of<"queue.restore">, ctx: DecideContext):
   }
   return [
     ...entries.map((entry): EventDraft => ({ type: "queue.added", payload: { entry } })),
-    ...startNext(ctx, thread, ordered),
+    ...startNext(ctx, thread, ordered, { newlyRunnable: entries.filter(isRunnable) }),
   ];
 }
 
@@ -1188,7 +1083,7 @@ export function markCompleted(command: Of<"turn.markCompleted">, ctx: DecideCont
   const thread = readModel.thread(turn.threadId);
   // `ending`: this command ends the turn, but the projection still shows it running until the events apply.
   if (thread && thread.archivedAt === null) {
-    events.push(...startNext(ctx, thread, queueNow(ctx, thread.id), turn.id));
+    events.push(...startNext(ctx, thread, queueNow(ctx, thread.id), { ending: turn.id }));
   }
   return events;
 }
@@ -1328,14 +1223,22 @@ export function pauseQueueForPermissionChange(ctx: DecideContext, nextThread: Th
   return events;
 }
 
+function entryTargetModel(
+  thread: Thread,
+  message: Pick<TurnMessage, "guest">,
+  delegated?: Task | null,
+): ModelSelection {
+  return delegated?.followupModel ?? message.guest?.model ?? thread.model;
+}
+
 /**
- * Resolves the provider a queued entry will actually execute on (matching `selectNextTurn` / `requestTurn`),
+ * Resolves the provider a queued entry will actually execute on (matching `startNext` / `requestTurn`),
  * or `null` for stale task entries that will be dropped without running a turn.
  */
 function queuedEntryProvider(ctx: DecideContext, thread: Thread, entry: QueueEntry): ProviderId | null {
   const delegated = queuedTask(ctx, entry);
   if (delegated === "stale") return null;
-  return (delegated?.followupModel ?? entry.guest?.model ?? thread.model).provider;
+  return entryTargetModel(thread, entry, delegated).provider;
 }
 
 /**
@@ -1616,9 +1519,8 @@ export function markRequestDelivery(command: Of<"request.markDelivery">, { readM
 
 // ---------- helpers ----------
 
-/** First queued entry that may start a turn: not paused, not being steered, not already preparing, not a targeted question reply. */
-export function firstRunnable(queue: readonly QueueEntry[]): QueueEntry | undefined {
-  return queue.find((e) => e.pausedAt === null && !e.steering && !e.preparing && !isQuestionReplyEntry(e));
+function isRunnable(entry: QueueEntry): boolean {
+  return entry.pausedAt === null && !entry.steering && !entry.preparing && !isQuestionReplyEntry(entry);
 }
 
 /**
@@ -1636,32 +1538,37 @@ function busy(ctx: DecideContext, threadId: string, queue: readonly QueueEntry[]
 }
 
 /**
- * Selects the next entry of `queue` (in run order) that `startNext` would pass to `requestTurn`,
- * collecting any cleanup or hold events for skipped entries. Returns `next: undefined` when busy or nothing is startable.
+ * Only explicit resume/restore commands supply `newlyRunnable`. Check their consent even while busy.
+ * Automatic advancement must never roll back the event that ended the previous turn.
  */
-function selectNextTurn(
+export function startNext(
   ctx: DecideContext,
   thread: Thread,
   queue: readonly QueueEntry[],
-  ending?: string,
-): { events: EventDraft[]; next: QueueEntry | undefined; delegated?: Task | null } {
-  if (busy(ctx, thread.id, queue, ending)) return { events: [], next: undefined };
+  { ending, newlyRunnable }: { ending?: string; newlyRunnable?: readonly QueueEntry[] } = {},
+): EventDraft[] {
+  if (newlyRunnable && ctx.admission) {
+    const checked = new Set<ProviderId>();
+    for (const entry of newlyRunnable) {
+      const provider = queuedEntryProvider(ctx, thread, entry);
+      if (!provider || checked.has(provider)) continue;
+      checked.add(provider);
+      ctx.admission.checkIdentity(provider);
+    }
+  }
+  if (busy(ctx, thread.id, queue, ending)) return [];
   const events: EventDraft[] = [];
-  let rest = queue;
-  for (;;) {
-    const next = firstRunnable(rest);
-    if (!next) return { events, next: undefined };
+  for (const next of queue) {
+    if (!isRunnable(next)) continue;
     let delegated = queuedTask(ctx, next);
     if (delegated === "stale") {
       events.push(queueRemoved(ctx, next));
-      rest = rest.filter((e) => e.id !== next.id);
       continue;
     }
     if (delegated && next.origin === "agent") {
       const decision = authorizeFollowup(ctx, next, delegated, thread);
       if (Array.isArray(decision)) {
         events.push(...decision);
-        rest = rest.filter((e) => e.id !== next.id);
         continue;
       }
       delegated = decision;
@@ -1672,26 +1579,17 @@ function selectNextTurn(
         type: "queue.paused",
         payload: { threadId: thread.id, entryIds: [next.id], pausedAt: ctx.now, reason: "permission_changed" },
       });
-      rest = rest.filter((e) => e.id !== next.id);
       continue;
     }
-    return { events, next, delegated };
+    const model = entryTargetModel(thread, next, delegated);
+    if (newlyRunnable && ctx.admission) {
+      const mode = delegated ? capPermission(thread.permissionMode, delegated.permissionMode) : thread.permissionMode;
+      ctx.admission.checkExecution(model.provider, mode);
+    }
+    events.push(...requestTurn(ctx, thread, { ...next, delegated }, "user", ctx.newId(), model));
+    break;
   }
-}
-
-/**
- * Starts a turn with the first runnable
- * entry of `queue` (in run order), if the thread is not busy.
- */
-export function startNext(
-  ctx: DecideContext,
-  thread: Thread,
-  queue: readonly QueueEntry[],
-  ending?: string,
-): EventDraft[] {
-  const { events, next, delegated } = selectNextTurn(ctx, thread, queue, ending);
-  if (!next) return events;
-  return [...events, ...requestTurn(ctx, thread, { ...next, delegated }, "user")];
+  return events;
 }
 
 /**
@@ -1719,7 +1617,7 @@ function sameSpeaker(a: Pick<ModelSelection, "provider" | "model">, b: Pick<Mode
 }
 
 /** Keep a deliberate one-turn pick even if the main picker still matches it at enqueue time. */
-export function userGuest(override: ModelSelection | null): GuestTurn | null {
+function userGuest(override: ModelSelection | null): GuestTurn | null {
   if (override === null) return null;
   return { model: override, invitedBy: "user", inviter: null, fromTurnId: null, chain: 0, requestId: null, asOf: 0 };
 }
@@ -1763,27 +1661,21 @@ function assertOpenUiSubmissionContextClean(context?: OpenUiSubmissionContextChe
   }
 }
 
-/** Validates an active Generative UI card action submission: rejects retired legacy sources (`fence` / `block`), enforces visible non-empty non-slash text, same-thread interactive assistant source, strict OpenUI AST verification, clean submission context, and single-use dedup. */
-function validateUiActionSubmission(
-  readModel: ReadModel,
-  threadId: string,
-  text: string,
-  uiAction: UiSubmittedActionRef,
-  extra?: OpenUiSubmissionContextCheck,
-): void {
+function validateUiActionText(text: string): void {
   if (text.trim().length === 0) {
     throw new CommandRejected("empty_message", "a UI action submission requires visible non-empty text");
   }
   if (isUiActionSlashCommand(text)) {
     throw new CommandRejected("ui_action_invalid", "a UI action submission cannot start with a slash command");
   }
-  if (isLegacyUiActionSource(uiAction.source)) {
-    throw new CommandRejected(
-      "ui_action_invalid",
-      `legacy UI action source ${uiAction.source} no longer accepts new submissions`,
-    );
-  }
-  const sourceItem = readModel.item(uiAction.sourceItemId);
+}
+
+function requireInteractiveUiSource(
+  readModel: ReadModel,
+  threadId: string,
+  sourceItemId: string,
+): Extract<Item, { kind: "assistant_message" }> {
+  const sourceItem = readModel.item(sourceItemId);
   if (
     !sourceItem ||
     sourceItem.threadId !== threadId ||
@@ -1792,9 +1684,17 @@ function validateUiActionSubmission(
   ) {
     throw new CommandRejected(
       "ui_action_invalid",
-      `UI action source item ${uiAction.sourceItemId} is not an interactive assistant message in thread ${threadId}`,
+      `UI action source item ${sourceItemId} is not an interactive assistant message in thread ${threadId}`,
     );
   }
+  return sourceItem;
+}
+
+function validateOpenUiAction(
+  sourceItem: Extract<Item, { kind: "assistant_message" }>,
+  uiAction: UiSubmittedActionRef,
+  extra?: OpenUiSubmissionContextCheck,
+): void {
   assertOpenUiSubmissionContextClean(extra);
   const checked = validateOpenUiFenceSubmitAction(sourceItem.text, uiAction.blockIndex, uiAction.actionId);
   if (!checked.ok) {
@@ -1803,6 +1703,9 @@ function validateUiActionSubmission(
       `OpenUI submit action ${uiAction.blockIndex}:${uiAction.actionId} on item ${uiAction.sourceItemId} rejected (${checked.reason})`,
     );
   }
+}
+
+function assertUiActionNotSubmitted(readModel: ReadModel, threadId: string, uiAction: UiSubmittedActionRef): void {
   if (readModel.hasSubmittedUiAction(threadId, uiAction)) {
     throw new CommandRejected(
       "ui_action_already_submitted",
@@ -1811,61 +1714,48 @@ function validateUiActionSubmission(
   }
 }
 
-/** Validates restoring an actively withdrawn historical legacy UI queue entry against live Host-local undo evidence, current source validity, and single-use deduplication. Pure: never mutates undo state. */
-function validateLegacyUiActionRestore(
+/** Validates an active Generative UI card action submission (`openuiFence` only; retired legacy sources are rejected). */
+function validateUiActionSubmission(
   readModel: ReadModel,
   threadId: string,
-  raw: Of<"queue.restore">["entries"][number],
+  text: string,
   uiAction: UiSubmittedActionRef,
-  legacyUiUndo: LegacyUiUndoLookup | undefined,
-  now: number,
+  extra?: OpenUiSubmissionContextCheck,
 ): void {
-  if (raw.text.trim().length === 0) {
-    throw new CommandRejected("empty_message", "a UI action submission requires visible non-empty text");
-  }
-  if (isUiActionSlashCommand(raw.text)) {
-    throw new CommandRejected("ui_action_invalid", "a UI action submission cannot start with a slash command");
-  }
-  const sourceItem = readModel.item(uiAction.sourceItemId);
-  if (
-    !sourceItem ||
-    sourceItem.threadId !== threadId ||
-    sourceItem.kind !== "assistant_message" ||
-    sourceItem.partialSnapshot === true
-  ) {
+  validateUiActionText(text);
+  if (isLegacyUiActionSource(uiAction.source)) {
     throw new CommandRejected(
       "ui_action_invalid",
-      `UI action source item ${uiAction.sourceItemId} is not an interactive assistant message in thread ${threadId}`,
+      `legacy UI action source ${uiAction.source} no longer accepts new submissions`,
     );
   }
-  if (uiAction.source === "fence") {
-    if (sourceItem.text.trim().length === 0) {
-      throw new CommandRejected(
-        "ui_action_invalid",
-        `UI action source item ${uiAction.sourceItemId} has no fence text`,
-      );
-    }
+  const sourceItem = requireInteractiveUiSource(readModel, threadId, uiAction.sourceItemId);
+  validateOpenUiAction(sourceItem, uiAction, extra);
+  assertUiActionNotSubmitted(readModel, threadId, uiAction);
+}
+
+/** Validates a queued UI action restore: OpenUI uses active submission rules; legacy entries delegate to `legacyUiUndo`. */
+function validateUiActionRestore(
+  ctx: DecideContext,
+  raw: Of<"queue.restore">["entries"][number],
+  entry: QueueEntry,
+): void {
+  const { uiAction } = entry;
+  if (!uiAction) return;
+  validateUiActionText(entry.text);
+  const sourceItem = requireInteractiveUiSource(ctx.readModel, entry.threadId, uiAction.sourceItemId);
+  if (isLegacyUiActionSource(uiAction.source)) {
+    validateLegacyUiRestore(sourceItem, entry.threadId, raw, ctx.legacyUiUndo, ctx.now);
   } else {
-    const block = Array.isArray(sourceItem.blocks) ? sourceItem.blocks[uiAction.blockIndex] : undefined;
-    if (!block || block.type !== UI_BLOCK_TYPE || block.version !== UI_BLOCK_VERSION) {
-      throw new CommandRejected(
-        "ui_action_invalid",
-        `UI action source item ${uiAction.sourceItemId} has no ${UI_BLOCK_TYPE} v${UI_BLOCK_VERSION} block at index ${uiAction.blockIndex}`,
-      );
-    }
+    validateOpenUiAction(sourceItem, uiAction, {
+      resources: entry.resources,
+      references: entry.references,
+      skills: entry.skills ?? [],
+      sessionIds: raw.sessionIds ?? [],
+      session: entry.session,
+    });
   }
-  if (!legacyUiUndo?.matches(threadId, raw, now)) {
-    throw new CommandRejected(
-      "ui_action_invalid",
-      `legacy UI action ${uiAction.source}:${uiAction.blockIndex}:${uiAction.actionId} on item ${uiAction.sourceItemId} cannot be restored without matching live undo evidence`,
-    );
-  }
-  if (readModel.hasSubmittedUiAction(threadId, uiAction)) {
-    throw new CommandRejected(
-      "ui_action_already_submitted",
-      `UI action ${uiAction.source}:${uiAction.blockIndex}:${uiAction.actionId} on item ${uiAction.sourceItemId} was already submitted`,
-    );
-  }
+  assertUiActionNotSubmitted(ctx.readModel, entry.threadId, uiAction);
 }
 
 /** A message that starts a turn: the user's, or one carrying a delegated task (`agent`) or a wake-up (`system`). */
@@ -1895,17 +1785,16 @@ export function requestTurn(
   message: TurnMessage,
   requestedBy: TurnRequester,
   turnId: string = ctx.newId(),
-  model: ModelSelection = message.guest?.model ?? thread.model,
+  model: ModelSelection = entryTargetModel(thread, message, message.delegated),
   workspaceVersion = ctx.readModel.requireWorkspace(thread.workspaceId).version,
 ): EventDraft[] {
   const { now } = ctx;
   const origin = message.origin ?? "user";
+  const task = message.delegated;
   // A user can override just the effort via @. Keep it queued with its selection, then use the
   // conversation's native session when the speaker is unchanged.
   const ownPick = message.guest?.invitedBy === "user" && sameSpeaker(model, thread.model);
   const guest = ownPick ? null : (message.guest ?? null);
-  const task = message.delegated;
-  if (task?.followupModel) model = task.followupModel;
   queueTaken(ctx, message.id);
   const turn: Turn = {
     workspaceId: thread.workspaceId,

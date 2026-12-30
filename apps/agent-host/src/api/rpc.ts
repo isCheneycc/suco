@@ -1,3 +1,4 @@
+import { historyPosition } from "../orchestration/historyWindow.ts";
 import { imageTarget } from "../resources/assets.ts";
 import { HISTORY_PAGE_BYTES } from "./historyPage.ts";
 import { fitHistoryPageWithOpenUiSearch } from "../ui/openuiSearch.ts";
@@ -20,10 +21,9 @@ import { isAbsolute, join } from "node:path";
 import {
   ACTIVE_TURN_STATUSES,
   ATTACHMENT_FOLDER_REASON,
-  canSteerInto,
   type CommandAck,
   INTERNAL_COMMAND_ID_PREFIX,
-  CommandEnvelope,
+  type CommandEnvelope,
   type PermissionMode,
   type ProviderId,
   RpcMethods,
@@ -39,7 +39,6 @@ import { StructuredHostError } from "../errors.ts";
 import type { LocalAuth } from "./auth.ts";
 import { Forbidden, viewTurn, type ViewAuthorizer } from "./view.ts";
 import { RequestDeliveryError } from "../harnesses/contract.ts";
-import { atLeastAsStrict, delegatedMode } from "../harnesses/permissions.ts";
 import { checkProviderPermission, describeUnsupportedPermission } from "../harnesses/permissionSupport.ts";
 import type { ProviderRegistry } from "../harnesses/registry.ts";
 import type { SkillDiscoveryContext } from "../skills/index.ts";
@@ -50,14 +49,8 @@ import {
   type Orchestrator,
 } from "../orchestration/orchestrator.ts";
 import {
-  nextQueuedTurnTarget,
-  resumedIdentityProviders,
-  userGuest,
-  validateMessageQuestionSource,
-} from "../orchestration/conversationDecider.ts";
-import { turnPermission } from "../orchestration/turnPermissions.ts";
-import {
   checkConfirmed,
+  type CommandAdmission,
   type DeleteCommand,
   type DeletionScope,
   deletionDigest,
@@ -179,6 +172,9 @@ export async function finishClear(orchestrator: Orchestrator, resources: Resourc
 const rollbackCommandId = (threadId: string, operationId: string) =>
   `${INTERNAL_COMMAND_ID_PREFIX}rollback:${createHash("sha256").update(`${threadId}\0${operationId}`).digest("hex").slice(0, 32)}`;
 
+/** Log local rollback preview/confirm timings only when slow, without any paths, IDs, or user data. */
+const SLOW_ROLLBACK_LOG_MS = 150;
+
 /** A history page above this many bytes is cut to fewer entries, well under the frame limit. */
 // Soft cap lives in `historyPage.ts` (`HISTORY_PAGE_BYTES = 1 MiB`).
 
@@ -229,24 +225,32 @@ export function createRpcHandlers(
   } = {},
 ): RpcHandlers {
   const { resources } = orchestrator;
+  const isLocalDesktop = (ctx?: RpcCallContext): ctx is RpcCallContext & { view: ViewAuthorizer } =>
+    Boolean(ctx?.localDesktop && ctx.view && extras.auth?.isBootstrap(ctx.view));
+  const requireLocalDesktop = (
+    ctx?: RpcCallContext,
+    scopes?: readonly Scope[],
+  ): RpcCallContext & { view: ViewAuthorizer } => {
+    if (!isLocalDesktop(ctx)) throw new Forbidden("local desktop required");
+    if (scopes) ctx.authorize?.(scopes);
+    return ctx;
+  };
   const runtimeOperation =
     (action: "install" | "update" | "rollback" | "cancel" | "login") =>
     async ({ provider, requestId, targetId }: RpcParams<"providers.updateRuntime">, ctx?: RpcCallContext) => {
-      if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view))
-        throw new Forbidden("local desktop required");
-      ctx.authorize?.(["read", "admin"]);
+      const local = requireLocalDesktop(ctx, ["read", "admin"]);
       if (!providers.adapter(provider)) throw new InvalidRequest("Provider not configured");
       try {
         return await providers.updateProvider(
           provider,
           {
-            authorize: () => ctx.authorize?.(["read", "admin"]),
+            authorize: () => local.authorize?.(["read", "admin"]),
             targetId,
             activeTurns: () => sessions.activeTurnsForProvider(provider),
             closeIdleSessions: () => sessions.closeIdleProviderSessions(provider),
           },
           action,
-          ctx.connectionId,
+          local.connectionId,
           requestId,
         );
       } catch (error) {
@@ -281,7 +285,7 @@ export function createRpcHandlers(
   async function withSkillTarget<T>(
     target: RpcParams<"providers.workspaceCommands">,
     ctx: RpcCallContext | undefined,
-    read: (context: SkillDiscoveryContext) => Promise<T>,
+    read: (context: SkillDiscoveryContext, validateListing?: () => void) => Promise<T>,
   ) {
     const { provider, fresh } = target;
     const check = () => {
@@ -307,16 +311,26 @@ export function createRpcHandlers(
     const binding = () =>
       sessions.skillTarget(ws, threadId, threadId ? sessions.commandSessionId(threadId, provider) : undefined);
     const initial = binding();
-    const query = (retry: boolean) => read({ ...initial, fresh: fresh || retry });
     let result: T;
     if (ws.kind === "scratch") {
-      result = await query(false);
+      result = await read({ ...initial, fresh });
       ctx?.authorize?.();
       const current = get();
       if (current.id !== ws.id || current.version !== ws.version || current.path !== ws.path)
         throw new InvalidRequest("workspace binding changed");
     } else {
-      ({ result } = await searchWorkspace(ws, get, ctx, "skill discovery", (_version, retry) => query(retry)));
+      ({ result } = await searchWorkspace(
+        ws,
+        get,
+        ctx,
+        "skill discovery",
+        (_before, validateListing) => read({ ...initial, fresh }, validateListing),
+        () => {
+          if (initial.cwd !== null && providers.skills.has(provider)) {
+            providers.skills.invalidate(provider, { cwd: initial.cwd });
+          }
+        },
+      ));
     }
     const current = binding();
     if (initial.nativeThreadId !== current.nativeThreadId || initial.runtimeInstanceId !== current.runtimeInstanceId)
@@ -329,32 +343,37 @@ export function createRpcHandlers(
     get: () => ReturnType<typeof composerWorkspace>,
     ctx: RpcCallContext | undefined,
     operation: "file search" | "skill discovery",
-    read: (version: string, retry: boolean) => Promise<T>,
+    read: (before: ReturnType<WorkspaceFileAccess["bind"]>, validateListing: () => void) => Promise<T>,
+    invalidate: () => void,
   ) {
     const before = workspaceFiles.bind(workspace);
-    const initialRoot = fileVersion(workspace.path);
-    const deadline = Date.now() + 500;
-    for (let attempt = 0; ; attempt++) {
-      const version = before.searchVersion();
-      const result = await read(version, attempt > 0);
-      ctx?.authorize?.();
+    const guard = before.guardRoot();
+    // Shared across concurrent waiters of a newly started scan: check only path
+    // consistency, never per-request authorization, session, or binding state.
+    const validateListing = () => {
+      if (!guard.unchanged()) {
+        throw new InvalidRequest(`workspace checkout changed during ${operation}`);
+      }
+    };
+    const result = await read(before, validateListing);
+    ctx?.authorize?.();
+    try {
       const current = get();
       const after = workspaceFiles.bind(current);
-      if (version === after.searchVersion()) return { result, after };
-      // Sibling churn can change an ancestor. Discard that listing and use a
-      // fresh cache key. Never retry against a different binding or checkout.
-      // A slow provider can consume the entire retry window on the first read.
-      // Allow one fresh skill lookup in that case without extending the deadline.
-      const firstSkillRead = operation === "skill discovery" && attempt === 0;
       if (
         current.id !== workspace.id ||
         current.version !== workspace.version ||
+        current.path !== workspace.path ||
         before.checkout.checkoutId !== after.checkout.checkoutId ||
-        fileVersion(workspace.path) !== initialRoot ||
-        attempt >= 4 ||
-        (!firstSkillRead && Date.now() >= deadline)
-      )
+        !guard.unchanged()
+      ) {
         throw new InvalidRequest(`workspace checkout changed during ${operation}`);
+      }
+      return { result, after };
+    } catch (error) {
+      // Clear cached listings if checkout/binding changed after scan validation passed.
+      invalidate();
+      throw error;
     }
   }
   async function readWorkspace<T>(
@@ -668,128 +687,223 @@ export function createRpcHandlers(
           .catch(unavailable);
       }),
     ),
-    "thread.rollbackPreview": async ({ threadId, fromTurnId }, ctx) => {
-      const read = orchestrator.readModel;
-      const scope = rollbackScope(read, threadId, fromTurnId);
-      const messages = read.messagesFrom(threadId, scope.turns[0]!.ordinal);
-      const key = rollbackScopeKey(read, threadId, scope.turns);
-      let filePlan = null;
-      let filesUnavailable: string | null = null;
-      let filesUnavailableReason: string | null = null;
-      if (scope.thread.projectId !== null) {
+    "thread.rollbackPreview": async ({ threadId, fromTurnId, fileCheck }, ctx) => {
+      const startedAt = performance.now();
+      const mode = fileCheck === "defer" ? "defer" : fileCheck ? "file_check" : "full";
+      let outcome = "error";
+      let filesMs = 0;
+      try {
+        ctx?.authorize?.();
+        const read = orchestrator.readModel;
+        const scope = rollbackScope(read, threadId, fromTurnId);
+        const messages = read.messagesFrom(threadId, scope.turns[0]!.ordinal);
+        const key = rollbackScopeKey(read, threadId, scope.turns);
+        const expectedScope = typeof fileCheck === "object" ? fileCheck.expectedScope : null;
+        if (expectedScope !== null && key !== expectedScope) {
+          outcome = "scope_changed";
+          throw new CommandRejected("rollback_scope_changed", "the conversation changed during preview");
+        }
+        const confirmScope = () => {
+          ctx?.authorize?.();
+          const now = rollbackScope(read, threadId, fromTurnId);
+          if (rollbackScopeKey(read, threadId, now.turns) !== key) {
+            throw new CommandRejected("rollback_scope_changed", "the conversation changed during preview");
+          }
+        };
+        const base = { scope: key, turns: scope.turns.length, messages };
+        const reply = (
+          nextOutcome: string,
+          rest: Omit<RpcResult<"thread.rollbackPreview">, "scope" | "turns" | "messages">,
+        ): RpcResult<"thread.rollbackPreview"> => {
+          outcome = nextOutcome;
+          return { ...base, ...rest };
+        };
+        const workspace = read.requireWorkspace(scope.thread.workspaceId);
+        const frozen = () => journal.frozen(workspace, (owner) => canResolveFrozen(ctx, owner));
+        if (scope.thread.projectId === null) {
+          const frozenRestore = frozen();
+          return reply(frozenRestore ? "frozen" : "no_project", {
+            files: null,
+            filesUnavailable: frozenRestore ? new RestoreRefused("restore_frozen").message : null,
+            ...(frozenRestore ? { filesUnavailableReason: "restore_frozen" } : {}),
+            frozenRestore,
+          });
+        }
+        if (journal.conflict(workspace)) {
+          return reply("frozen", {
+            files: null,
+            filesUnavailable: new RestoreRefused("restore_frozen").message,
+            filesUnavailableReason: "restore_frozen",
+            frozenRestore: frozen(),
+          });
+        }
+        const target = {
+          kind: "thread_rollback" as const,
+          workspace,
+          scope: key,
+          turns: scope.turns,
+          confirm: confirmScope,
+        };
+        if (fileCheck === "defer") {
+          const checkStart = performance.now();
+          const zeroFiles = Boolean(safety?.canSkipRollbackPreview(target));
+          filesMs = performance.now() - checkStart;
+          return reply(zeroFiles ? "zero_files" : "pending", {
+            ...(zeroFiles ? {} : { filesPending: true as const }),
+            files: null,
+            filesUnavailable: null,
+            frozenRestore: null,
+          });
+        }
+        let filePlan = null;
+        let filesUnavailable: string | null = null;
+        let filesUnavailableReason: string | null = null;
+        const filesStart = performance.now();
         try {
           if (!safety) throw new RestoreRefused("restore_snapshot");
-          filePlan = await safety.preview(
-            {
-              kind: "thread_rollback",
-              workspace: read.requireWorkspace(scope.thread.workspaceId),
-              scope: key,
-              turns: scope.turns,
-              confirm: () => {
-                ctx?.authorize?.();
-                const now = rollbackScope(read, threadId, fromTurnId);
-                if (rollbackScopeKey(read, threadId, now.turns) !== key) {
-                  throw new CommandRejected("rollback_scope_changed", "the conversation changed during preview");
-                }
-              },
-            },
-            planOwner(ctx),
-          );
+          filePlan = await safety.previewRollback(target, planOwner(ctx));
         } catch (error) {
           if (!(error instanceof RestoreRefused)) throw error;
+          confirmScope();
           if (error.cause) log("file restore preview unavailable", error);
           filesUnavailable = error.message;
           filesUnavailableReason = error.reason;
+        } finally {
+          filesMs = performance.now() - filesStart;
+        }
+        const frozenRestore = journal.frozen(read.requireWorkspace(scope.thread.workspaceId), (owner) =>
+          canResolveFrozen(ctx, owner),
+        );
+        return reply(frozenRestore ? "frozen" : filesUnavailable ? "unavailable" : filePlan ? "ready" : "zero_files", {
+          files: frozenRestore ? null : filePlan,
+          filesUnavailable: frozenRestore ? new RestoreRefused("restore_frozen").message : filesUnavailable,
+          ...(frozenRestore
+            ? { filesUnavailableReason: "restore_frozen" }
+            : filesUnavailableReason
+              ? { filesUnavailableReason }
+              : {}),
+          frozenRestore,
+        });
+      } finally {
+        const totalMs = Math.round(performance.now() - startedAt);
+        if (totalMs >= SLOW_ROLLBACK_LOG_MS) {
+          log(
+            `slow rollback preview mode=${mode} outcome=${outcome} totalMs=${totalMs} filesMs=${Math.round(filesMs)}`,
+          );
         }
       }
-      const frozenRestore = journal.frozen(read.requireWorkspace(scope.thread.workspaceId), (owner) =>
-        canResolveFrozen(ctx, owner),
-      );
-      return {
-        scope: key,
-        turns: scope.turns.length,
-        messages,
-        files: frozenRestore ? null : filePlan,
-        filesUnavailable: frozenRestore ? new RestoreRefused("restore_frozen").message : filesUnavailable,
-        ...(frozenRestore
-          ? { filesUnavailableReason: "restore_frozen" }
-          : filesUnavailableReason
-            ? { filesUnavailableReason }
-            : {}),
-        frozenRestore,
-      };
     },
     // In the thread's chain: no turn of it starts while its conversations are cut and its files put back. The provider
     // conversations are copied first (nothing changes there), then the files, then the rollback commits, checked again.
-    "thread.rollback": ({ threadId, fromTurnId, scope: confirmed, operationId, planId }, ctx) =>
-      sessions.exclusive(threadId, async () => {
-        const commandId = rollbackCommandId(threadId, operationId);
-        // Made by an earlier try whose answer was lost: done (what it put back was said then, or never reached).
-        ctx?.authorize?.();
-        const identity = orchestrator.identity(actor(ctx), {
-          type: "thread.rollback",
-          threadId,
-          fromTurnId,
-          scope: confirmed,
-          planId,
-        });
-        const previous = orchestrator.rpcResult(commandId, identity);
-        if (previous !== undefined) return RpcMethods["thread.rollback"].result.parse(previous);
-        checkCommand(commandId);
-        const read = orchestrator.readModel;
-        // What the user confirmed, still just that: checked now, before the files, and as the rollback commits.
-        const confirmedScope = () => {
+    "thread.rollback": ({ threadId, fromTurnId, scope: confirmed, operationId, planId }, ctx) => {
+      const requestedAt = performance.now();
+      let queueMs = 0;
+      let nativeMs = 0;
+      let applyMs = 0;
+      let outcome = "error";
+      const withFiles = planId !== null;
+      return sessions
+        .exclusive(threadId, async () => {
+          queueMs = performance.now() - requestedAt;
+          const commandId = rollbackCommandId(threadId, operationId);
+          // Made by an earlier try whose answer was lost: done (what it put back was said then, or never reached).
           ctx?.authorize?.();
-          const now = rollbackScope(read, threadId, fromTurnId);
-          if (rollbackScopeKey(read, threadId, now.turns) !== confirmed) {
-            throw new CommandRejected(
-              "rollback_scope_changed",
-              "the conversation recorded more since the rollback was previewed; preview it again",
-            );
+          const identity = orchestrator.identity(actor(ctx), {
+            type: "thread.rollback",
+            threadId,
+            fromTurnId,
+            scope: confirmed,
+            planId,
+          });
+          const previous = orchestrator.rpcResult(commandId, identity);
+          if (previous !== undefined) {
+            outcome = "duplicate";
+            return RpcMethods["thread.rollback"].result.parse(previous);
           }
-          return now;
-        };
-        const scope = confirmedScope();
-        const workspace = read.requireWorkspace(scope.thread.workspaceId);
-        if (planId !== null) {
-          if (journal.conflict(workspace)) return unavailable(new RestoreRefused("restore_frozen"));
+          checkCommand(commandId);
+          const read = orchestrator.readModel;
+          // What the user confirmed, still just that: checked now, before the files, and as the rollback commits.
+          const confirmedScope = () => {
+            ctx?.authorize?.();
+            const now = rollbackScope(read, threadId, fromTurnId);
+            if (rollbackScopeKey(read, threadId, now.turns) !== confirmed) {
+              throw new CommandRejected(
+                "rollback_scope_changed",
+                "the conversation recorded more since the rollback was previewed; preview it again",
+              );
+            }
+            return now;
+          };
+          const scope = confirmedScope();
+          const workspace = read.requireWorkspace(scope.thread.workspaceId);
+          if (planId !== null) {
+            if (journal.conflict(workspace)) return unavailable(new RestoreRefused("restore_frozen"));
+            if (!safety) return unavailable(new RestoreRefused("restore_snapshot"));
+            if (scope.thread.projectId === null) {
+              throw new InvalidRequest("a conversation without a project has no checkpoints");
+            }
+          }
+          const nativeStart = performance.now();
+          let conversations;
+          try {
+            const cwd = await sessions.workingDirectory(scope.thread);
+            const plans = conversationPlans(read, threadId, scope.turns[0]!.ordinal - 1);
+            conversations = await cutConversations(providers, plans, cwd, "rollback", log, ctx?.authorize);
+          } finally {
+            nativeMs = performance.now() - nativeStart;
+          }
+          // A turn may have come and been stopped while the conversations were copied.
+          confirmedScope();
+          const command = (restored: RpcResult<"thread.rollback">["files"]): Envelope => ({
+            commandId,
+            identity,
+            rpcResult: { files: restored },
+            command: { type: "thread.rollBack", threadId, fromTurnId, scope: confirmed, conversations },
+          });
+          if (planId === null) {
+            const commitStart = performance.now();
+            try {
+              orchestrator.dispatch(command(null));
+            } finally {
+              applyMs = performance.now() - commitStart;
+            }
+            outcome = "ok";
+            return { files: null };
+          }
           if (!safety) return unavailable(new RestoreRefused("restore_snapshot"));
-          if (scope.thread.projectId === null) {
-            throw new InvalidRequest("a conversation without a project has no checkpoints");
+          const restoreStart = performance.now();
+          try {
+            const result = await sessions.restoreGate
+              .run(workspace, async () => {
+                const restored = await safety.restore(
+                  { kind: "thread_rollback", workspace, scope: confirmed, turns: scope.turns, confirm: confirmedScope },
+                  {
+                    planId,
+                    operationId,
+                    commandId,
+                    owner: planOwner(ctx),
+                    command: (changes) => command(undoFiles(changes)),
+                  },
+                );
+                return { files: undoFiles(restored) };
+              })
+              .catch(unavailable);
+            outcome = "ok";
+            return result;
+          } finally {
+            applyMs = performance.now() - restoreStart;
           }
-        }
-        const cwd = await sessions.workingDirectory(scope.thread);
-        const plans = conversationPlans(read, threadId, scope.turns[0]!.ordinal - 1);
-        const conversations = await cutConversations(providers, plans, cwd, "rollback", log, ctx?.authorize);
-        // A turn may have come and been stopped while the conversations were copied.
-        confirmedScope();
-        const command = (restored: RpcResult<"thread.rollback">["files"]): Envelope => ({
-          commandId,
-          identity,
-          rpcResult: { files: restored },
-          command: { type: "thread.rollBack", threadId, fromTurnId, scope: confirmed, conversations },
-        });
-        if (planId === null) {
-          orchestrator.dispatch(command(null));
-          return { files: null };
-        }
-        if (!safety) return unavailable(new RestoreRefused("restore_snapshot"));
-        return sessions.restoreGate
-          .run(workspace, async () => {
-            const restored = await safety.restore(
-              { kind: "thread_rollback", workspace, scope: confirmed, turns: scope.turns, confirm: confirmedScope },
-              {
-                planId,
-                operationId,
-                commandId,
-                owner: planOwner(ctx),
-                command: (changes) => command(undoFiles(changes)),
-              },
+        })
+        .finally(() => {
+          const totalMs = Math.round(performance.now() - requestedAt);
+          if (totalMs >= SLOW_ROLLBACK_LOG_MS) {
+            const applyLabel = withFiles ? "restoreMs" : "commitMs";
+            log(
+              `slow rollback confirm outcome=${outcome} withFiles=${withFiles} totalMs=${totalMs} queueMs=${Math.round(queueMs)} nativeMs=${Math.round(nativeMs)} ${applyLabel}=${Math.round(applyMs)}`,
             );
-            return { files: undoFiles(restored) };
-          })
-          .catch(unavailable);
-      }),
+          }
+        });
+    },
     "thread.rollbackStatus": ({ threadId, operationId }, ctx) =>
       sessions.exclusive(threadId, async (): Promise<RpcResult<"thread.rollbackStatus">> => {
         ctx?.authorize?.();
@@ -1067,7 +1181,7 @@ export function createRpcHandlers(
       const auth = extras.auth;
       if (!ctx?.view || !auth) throw new Forbidden("missing device grant");
       auth.authorize(ctx.view, ["read"]);
-      if (!ctx.localDesktop || !auth.isBootstrap(ctx.view)) return { ok: false, reason: "remote_environment" };
+      if (!isLocalDesktop(ctx)) return { ok: false, reason: "remote_environment" };
       const result = resources.resolveLocal(ref, (error) => log("resolveLocal", ref.kind, error));
       auth.authorize(ctx.view, ["read"]);
       return result;
@@ -1149,8 +1263,7 @@ export function createRpcHandlers(
         };
         return previews.openFile({ ...file, valid }, threadId, view, connectionId);
       }
-      if (!ctx?.localDesktop || !auth.isBootstrap(view) || !extras.pickPreviewFile)
-        throw new Forbidden("local desktop required");
+      if (!isLocalDesktop(ctx) || !extras.pickPreviewFile) throw new Forbidden("local desktop required");
       if (source.kind === "external")
         return previews.reopenExternal(source.previewSessionId, threadId, view, connectionId);
       const selected = await extras.pickPreviewFile(source.title);
@@ -1195,10 +1308,7 @@ export function createRpcHandlers(
       if (!isAbsolute(path)) throw new InvalidRequest("the path must be absolute");
       try {
         const authorize = ctx?.authorize;
-        const authorizeReuse =
-          ctx?.localDesktop && ctx.view && authorize && extras.auth?.isBootstrap(ctx.view)
-            ? () => authorize(["read"])
-            : undefined;
+        const authorizeReuse = isLocalDesktop(ctx) && authorize ? () => authorize(["read"]) : undefined;
         return await resources.importFile(path, ctx?.authorize, actor(ctx), authorizeReuse);
       } catch (error) {
         if (error instanceof Forbidden) throw error;
@@ -1214,7 +1324,7 @@ export function createRpcHandlers(
     "files.read": async ({ threadId, path, ifRevision }, ctx) =>
       readWorkspace(threadId, ctx, (f) => f.read(path, ifRevision)),
     "files.resolve": async ({ threadId, path }, ctx) => {
-      const allowOutsideWorkspace = Boolean(ctx?.localDesktop && ctx.view && extras.auth?.isBootstrap(ctx.view));
+      const allowOutsideWorkspace = isLocalDesktop(ctx);
       return readWorkspace(threadId, ctx, (bound) =>
         resolveWorkspaceFile({
           bound,
@@ -1233,8 +1343,22 @@ export function createRpcHandlers(
       const workspace = get();
       if (threadId !== null && workspace.kind === "scratch") await sessions.workingDirectory(model.thread(threadId)!);
       ctx?.authorize?.();
-      const { result, after } = await searchWorkspace(workspace, get, ctx, "file search", (version, retry) =>
-        files.search(workspace.path, query, limit, workspace.kind === "scratch", version, Boolean(fresh) || retry),
+      const { result, after } = await searchWorkspace(
+        workspace,
+        get,
+        ctx,
+        "file search",
+        (before, validateListing) =>
+          files.search(
+            workspace.path,
+            query,
+            limit,
+            workspace.kind === "scratch",
+            before.listingVersion(),
+            Boolean(fresh),
+            validateListing,
+          ),
+        () => files.invalidate(workspace.path),
       );
       return { ...result, paths: result.paths.filter((path) => after.allowed(path)) };
     },
@@ -1242,13 +1366,13 @@ export function createRpcHandlers(
       if (!providers.adapter(target.provider)) throw new InvalidRequest(`${target.provider} skills are unavailable`);
       assertProviderAvailable(providers, target.provider);
       const list = () =>
-        withSkillTarget(target, ctx, async (context) => {
+        withSkillTarget(target, ctx, async (context, validateListing) => {
           const { provider } = target;
           if (!providers.skills.has(provider)) {
             const snap = providers.snapshot(provider);
             return { commands: snap?.commands ?? [], error: snap?.discoveryError ?? null };
           }
-          const { commands, error, pendingSession } = await providers.skills.list(provider, context);
+          const { commands, error, pendingSession } = await providers.skills.list(provider, context, validateListing);
           return { commands, error, ...(pendingSession ? { pendingSession } : {}) };
         });
       // Rendering a restored message may read legacy skill names. Only an explicit refresh
@@ -1270,9 +1394,7 @@ export function createRpcHandlers(
     },
     "providers.redeemCodexReset": async ({ key, requestId }, ctx) => {
       const authorize = () => {
-        if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view))
-          throw new Forbidden("local desktop required");
-        ctx.authorize?.(["read", "admin"]);
+        requireLocalDesktop(ctx, ["read", "admin"]);
         assertProviderAvailable(providers, "codex");
         if (providers.snapshot("codex")?.status.state !== "ready") throw new InvalidRequest("Codex is not ready");
       };
@@ -1303,9 +1425,8 @@ export function createRpcHandlers(
     "providers.rollbackRuntime": runtimeOperation("rollback"),
     "providers.cancelRuntime": runtimeOperation("cancel"),
     "providers.login": runtimeOperation("login"),
-    "orchestration.dispatch": async (input, ctx) => {
+    "orchestration.dispatch": async (envelope, ctx) => {
       ctx?.authorize?.();
-      const envelope = CommandEnvelope.parse(input);
       const identity = orchestrator.identity(actor(ctx), envelope.command);
       // Check in-flight FIRST so concurrent retries with the same commandId join the live promise
       // (including awaiting provider delivery for `request.respond`) instead of short-circuiting on the receipt.
@@ -1350,6 +1471,7 @@ export function createRpcHandlers(
       }
       checkCommand(envelope.commandId);
       const identities = new Map(providers.registeredProviders().map((id) => [id, providers.identityEpoch(id)]));
+      const admission = createCommandAdmission(providers, sessions, identities);
       const work = (async () => {
         const budget = { stopRounds: MAX_STOP_ROUNDS, deadline: Date.now() + DELETE_DEADLINE_MS };
         for (;;) {
@@ -1372,12 +1494,11 @@ export function createRpcHandlers(
           if (deleting && Date.now() >= budget.deadline) throw tooLong();
           let vaultStored: { requestId: string; commandId: string } | null = null;
           try {
-            // Synchronous provider availability check right at the commit boundary (zero awaits before dispatch) (R1-2).
-            assertCommandProvidersAvailable(prepared.command, orchestrator, providers, identities);
+            // Declarative provider/permission checks right at the commit boundary (zero awaits before dispatch);
+            // branch-dependent commands consult `admission` from their real decision point inside `decide`.
+            assertDeclaredCommandProviders(prepared.command, orchestrator, providers, identities);
             if (prepared.command.type === "settings.update" && prepared.command.patch.providerRuntimes) {
-              if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view))
-                throw new Forbidden("local desktop required");
-              ctx.authorize?.(["read", "admin"]);
+              const local = requireLocalDesktop(ctx, ["read", "admin"]);
               const changes = Object.entries(prepared.command.patch.providerRuntimes);
               const validate = (provider: string, pref: (typeof changes)[number][1], drained: boolean) => {
                 const name = providers.providerName(provider);
@@ -1398,24 +1519,8 @@ export function createRpcHandlers(
               };
               for (const [provider, pref] of changes) validate(provider, pref, false);
               await Promise.all(changes.map(([provider]) => sessions.closeIdleProviderSessions(provider)));
-              ctx.authorize?.(["read", "admin"]);
+              local.authorize?.(["read", "admin"]);
               for (const [provider, pref] of changes) validate(provider, pref, true);
-            }
-            if (prepared.command.type === "thread.replyMessageQuestion") {
-              const cmd = prepared.command;
-              const { thread, sourceTurn } = validateMessageQuestionSource(orchestrator.readModel, cmd);
-              assertRpcPermissionSupported(
-                providers,
-                sourceTurn.model.provider,
-                turnPermission(orchestrator.readModel, thread.permissionMode, sourceTurn),
-                { allowUnknown: false },
-              );
-              if (!sessions.hasDeliverableQuestion(cmd.threadId, cmd.sourceItemId)) {
-                throw new CommandRejected(
-                  "question_expired",
-                  `question group ${cmd.sourceItemId} is no longer deliverable in the active session`,
-                );
-              }
             }
             if (prepared.command.type === "request.respond") {
               const cmd = prepared.command;
@@ -1423,14 +1528,6 @@ export function createRpcHandlers(
                 throw new CommandRejected("answer_invalid", "redacted answers cannot be supplied by clients");
               }
               const req = orchestrator.readModel.request(cmd.requestId);
-              if (
-                req?.status === "pending" &&
-                req.threadId === cmd.threadId &&
-                req.request.kind === "delegation_approval" &&
-                cmd.answer.kind === "approve"
-              ) {
-                assertDelegationApprovalSupported(orchestrator.readModel, providers, req.request, identities);
-              }
               if (
                 req?.status === "pending" &&
                 req.threadId === cmd.threadId &&
@@ -1458,7 +1555,7 @@ export function createRpcHandlers(
               }
             }
             if (prepared.command.type !== "data.clear") {
-              const ack = orchestrator.dispatch({ ...prepared, identity }, ctx?.authorize);
+              const ack = orchestrator.dispatch({ ...prepared, identity, admission }, ctx?.authorize);
               if (ack.duplicate && vaultStored) {
                 sessions.secretVault.delete(vaultStored.requestId, vaultStored.commandId);
               }
@@ -1507,13 +1604,19 @@ export function createRpcHandlers(
         restart: sessions.restartNeeded(threads.map((t) => t.id)),
       };
     },
-    "thread.history": async ({ threadId, beforeOrdinal, limit }) => {
+    "thread.history": async ({ threadId, beforeOrdinal, aroundOrdinal, afterOrdinal, toolOutput, limit }) => {
       const read = orchestrator.readModel;
       if (!read.thread(threadId)) throw new InvalidRequest(`thread ${threadId} not found`);
       const nativeIds = read.knownNativeThreadIds(threadId);
-      const { sequence: _sequence, ...rawPage } = read.history(threadId, beforeOrdinal, limit);
+      const { sequence: _sequence, ...rawPage } = read.history(threadId, beforeOrdinal, limit, {
+        aroundOrdinal,
+        afterOrdinal,
+        maxBytes: HISTORY_PAGE_BYTES,
+        toolOutput,
+      });
       rawPage.turns = rawPage.turns.map((turn) => viewTurn(turn, nativeIds));
-      const page = fitHistoryPageWithOpenUiSearch(rawPage, HISTORY_PAGE_BYTES);
+      const fit = historyPosition(aroundOrdinal, afterOrdinal);
+      const page = fitHistoryPageWithOpenUiSearch(rawPage, HISTORY_PAGE_BYTES, { fit });
       resources.validate(page.items);
       return page;
     },
@@ -1526,8 +1629,7 @@ export function createRpcHandlers(
       forceStop(requireThread(orchestrator, threadId), turnId, restartInterrupting, orchestrator, sessions, ctx),
     ),
     "localServices.list": async ({ threadId }, ctx) => {
-      if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view))
-        throw new Forbidden("local desktop required");
+      requireLocalDesktop(ctx);
       return (
         sessions.localServices(requireThread(orchestrator, threadId))?.services.list() ?? {
           supported: false,
@@ -1537,13 +1639,12 @@ export function createRpcHandlers(
       );
     },
     "localServices.stop": async ({ threadId, serviceId }, ctx) => {
-      if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view))
-        throw new Forbidden("local desktop required");
+      const local = requireLocalDesktop(ctx);
       const owner = sessions.localServices(requireThread(orchestrator, threadId));
       if (!owner) throw new InvalidRequest("Local services unavailable");
       const { services, provider } = owner;
       await services.stop(serviceId, () => {
-        ctx.authorize?.(["read", "exec"]);
+        local.authorize?.(["read", "exec"]);
         if (sessions.localServices(requireThread(orchestrator, threadId))?.services !== services)
           throw new InvalidRequest("Session changed");
       });
@@ -1668,42 +1769,38 @@ function assertRpcPermissionSupported(
   }
 }
 
-function assertDelegationApprovalSupported(
-  read: ReadModel,
+function createCommandAdmission(
   providers: ProviderRegistry,
-  request: Extract<NonNullable<ReturnType<ReadModel["request"]>>["request"], { kind: "delegation_approval" }>,
+  sessions: SessionManager,
   identities: ReadonlyMap<string, number>,
-): void {
-  const task = read.task(request.taskId);
-  if (!task || task.status !== "pending_approval") return;
-  if (request.followup) {
-    const child = read.thread(task.childThreadId);
-    if (
-      !child ||
-      child.archivedAt !== null ||
-      read.messageIdTaken(request.followup.messageId) ||
-      !atLeastAsStrict(child.permissionMode, request.permissionMode)
-    ) {
-      return;
-    }
-    const provider = (task.followupModel ?? child.model).provider;
-    assertProviderAvailable(providers, provider, identities.get(provider));
-    assertRpcPermissionSupported(providers, provider, child.permissionMode, { allowUnknown: false });
-    return;
-  }
-  if (task.projectId !== null && !read.project(task.projectId)) return;
-  const effectiveMode = delegatedMode(task.permissionMode, read.settings());
-  const provider = task.target.provider;
-  assertProviderAvailable(providers, provider, identities.get(provider));
-  assertRpcPermissionSupported(providers, provider, effectiveMode, { allowUnknown: false });
+): CommandAdmission {
+  return {
+    checkExecution(provider, permissionMode) {
+      assertProviderAvailable(providers, provider, identities.get(provider));
+      assertRpcPermissionSupported(providers, provider, permissionMode, { allowUnknown: false });
+    },
+    checkIdentity(provider) {
+      assertProviderAvailable(providers, provider, identities.get(provider), "identity");
+    },
+    checkQuestionReply(provider, permissionMode, threadId, sourceItemId) {
+      assertMaintenanceAllowed(providers, provider);
+      assertRpcPermissionSupported(providers, provider, permissionMode, { allowUnknown: false });
+      if (!sessions.hasDeliverableQuestion(threadId, sourceItemId)) {
+        throw new CommandRejected(
+          "question_expired",
+          `question group ${sourceItemId} is no longer deliverable in the active session`,
+        );
+      }
+    },
+  };
 }
 
 /**
- * Synchronous commit-boundary provider and permission check executed immediately before `orchestrator.dispatch`
- * with zero awaits in between, ensuring neither disabled/updating providers nor unsupported permission modes
- * can be accepted or dispatched (R1-2).
+ * Simple declarative provider and permission checks right at the commit boundary for configuration/creation
+ * commands without business-branch pre-simulation. Execution-path commands consult `CommandAdmission` from
+ * their single real decision branch inside `decide`.
  */
-function assertCommandProvidersAvailable(
+function assertDeclaredCommandProviders(
   command: CommandEnvelope["command"],
   orchestrator: Orchestrator,
   providers: ProviderRegistry,
@@ -1743,76 +1840,6 @@ function assertCommandProvidersAvailable(
         assertRpcPermissionSupported(providers, provider, mode, { allowUnknown: true });
       }
     }
-    return;
-  }
-  if (command.type === "thread.retryCodex") {
-    check("codex");
-    const thread = read.thread(command.threadId);
-    const turn = thread ? read.latestTurn(thread.id) : undefined;
-    if (thread && turn && turn.id === command.turnId && thread.permissionMode === command.expectedPermissionMode) {
-      const provider = turn.model.provider;
-      check(provider);
-      assertRpcPermissionSupported(providers, provider, thread.permissionMode, { allowUnknown: false });
-    }
-    return;
-  }
-  if (command.type === "thread.sendMessage") {
-    const thread = read.thread(command.threadId);
-    const provider = command.modelOverride?.provider ?? thread?.model.provider;
-    if (provider && !providers.adapter(provider)) {
-      throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
-    }
-    if (provider) check(provider);
-    if (!thread || !provider) return;
-    if (command.expectedPermissionMode !== undefined && thread.permissionMode !== command.expectedPermissionMode)
-      return;
-    if (thread.origin === "side" && command.modelOverride) {
-      assertRpcPermissionSupported(providers, provider, "plan", { allowUnknown: false });
-    }
-    const activeTurn = read.activeTurn(thread.id);
-    const guest = userGuest(command.modelOverride ?? null);
-    const willSteer = Boolean(
-      command.steer && activeTurn && !command.text.trimStart().startsWith("/") && canSteerInto(activeTurn, guest),
-    );
-    const mode = willSteer ? turnPermission(read, thread.permissionMode, activeTurn) : thread.permissionMode;
-    assertRpcPermissionSupported(providers, provider, mode, { allowUnknown: false });
-    return;
-  }
-  if (command.type === "thread.replyMessageQuestion") {
-    const item = read.item(command.sourceItemId);
-    const turn = item?.threadId === command.threadId ? read.turn(item.turnId) : undefined;
-    const provider = turn?.model.provider ?? read.thread(command.threadId)?.model.provider;
-    if (provider) assertMaintenanceAllowed(providers, provider);
-    return;
-  }
-  if (command.type === "queue.sendNow") {
-    const thread = read.thread(command.threadId);
-    const entry = read.queueEntry(command.messageId);
-    const provider = entry?.guest?.model.provider ?? thread?.model.provider;
-    if (provider) check(provider);
-    if (!thread || !entry || entry.threadId !== thread.id) return;
-    if (entry.steering || entry.preparing || entry.origin !== "user" || entry.questionReply) return;
-    if (entry.expectedPermissionMode != null && entry.expectedPermissionMode !== thread.permissionMode) return;
-    const targetProvider = entry.guest?.model.provider ?? thread.model.provider;
-    const active = read.activeTurn(thread.id);
-    if (active) {
-      if (entry.text.trimStart().startsWith("/") || !canSteerInto(active, entry.guest)) return;
-      assertRpcPermissionSupported(providers, targetProvider, turnPermission(read, thread.permissionMode, active), {
-        allowUnknown: false,
-      });
-      return;
-    }
-    assertRpcPermissionSupported(providers, targetProvider, thread.permissionMode, { allowUnknown: false });
-    return;
-  }
-  if (command.type === "queue.resume" || command.type === "queue.restore") {
-    for (const provider of resumedIdentityProviders(command, read)) {
-      assertProviderAvailable(providers, provider, identities.get(provider), "identity");
-    }
-    const target = nextQueuedTurnTarget(command, read);
-    if (!target) return;
-    check(target.provider);
-    assertRpcPermissionSupported(providers, target.provider, target.mode, { allowUnknown: false });
   }
 }
 

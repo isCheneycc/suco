@@ -804,10 +804,14 @@ describe("non-turn native work lifecycle guards (titles, nativeCuts, codexArchiv
     assert.equal(cuts.length, 1);
     assert.ok(cuts[0]?.to);
 
-    // When identity is blocked, non-codex fork logs and omits copy without invoking forkConversation.
+    // When identity is blocked, cutConversations rejects without invoking forkConversation.
+    const forksBefore = h.adapter.forks.length;
     h.ctl.invalidateIdentity("account", h.now());
-    const blockedCuts = await cutConversations(h.providers, [plan], "/tmp", "fork", () => {});
-    assert.deepEqual(blockedCuts, []);
+    await assert.rejects(
+      cutConversations(h.providers, [plan], "/tmp", "fork", () => {}),
+      /account/i,
+    );
+    assert.equal(h.adapter.forks.length, forksBefore);
   });
 
   test("queuePrepareHandler rejects legacy entries when identity changed or admission is blocked", async () => {

@@ -20,7 +20,8 @@ export type CutMode =
  * The cuts of `plans` (`conversationPlans`) for `mode`: copies made through each provider's `forkConversation`, at
  * the cut point of the conversation's last kept turn. A conversation is let go
  * (`to: null`, rollback) or left out (fork) when nothing of it is kept, it took a package it never confirmed, its
- * provider cannot copy, the cut point is not known (a turn from before they were kept) or the copy failed (logged).
+ * provider cannot copy, or the adapter explicitly reports `ResumeUnavailable` (e.g. missing cut point or gone
+ * conversation, logged). Transport, auth, admission, and unknown errors propagate.
  */
 export async function cutConversations(
   providers: ProviderRegistry,
@@ -85,7 +86,7 @@ export async function cutConversations(
               })),
       });
     } catch (error) {
-      if (plan.provider === "codex" && !(error instanceof ResumeUnavailable)) throw error;
+      if (!(error instanceof ResumeUnavailable)) throw error;
       log(
         `${plan.provider} conversation ${plan.conversation}: could not copy it up to turn ${last.turn.id}; ${
           mode === "rollback" ? "letting it go" : "the fork starts it anew"

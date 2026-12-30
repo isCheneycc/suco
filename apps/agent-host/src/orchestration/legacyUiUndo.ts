@@ -1,21 +1,93 @@
+/**
+ * Host-local compatibility support for retired legacy Generative UI (`suco-ui` `fence` / `block`) queue entries.
+ *
+ * Scope:
+ * - New `fence` / `block` submissions are permanently rejected.
+ * - Already-queued historical entries may still be explicitly withdrawn (`queue.remove`) and restored once
+ *   (`queue.restore`) within a bounded in-memory window (5 min, 256 entries, 256 KiB).
+ *
+ * Retirement condition: once no supported historical SQLite databases can still hold live `queue_entries` with
+ * `uiAction.source` of `"fence"` or `"block"`, this module and its minimal hooks in `Orchestrator` and
+ * `conversationDecider` can be removed while keeping persisted read-only `items.uiAction` records intact.
+ */
 import {
   ModelSelection,
-  type MessageSkillMention,
-  type PauseReason,
-  type PermissionMode,
+  UI_BLOCK_TYPE,
+  UI_BLOCK_VERSION,
+  type Command,
+  type Item,
+  type OrchestrationEvent,
   type QueueEntry,
   type QueueRestoreEntry,
-  type ResourceRef,
   type UiSubmittedActionRef,
 } from "@suco/protocol";
 import { intentDigest } from "./intentDigest.ts";
 import { isQuestionReplyEntry } from "./messageQuestions.ts";
+import type { ReadModel } from "./readModel.ts";
+import { CommandRejected } from "./types.ts";
 
-/** Legacy Generative UI action sources that no longer accept new submissions. */
-export type LegacyUiActionSource = "fence" | "block";
+type LegacyUiActionSource = "fence" | "block";
 
+/** True for retired legacy Generative UI sources that no longer accept new submissions. */
 export function isLegacyUiActionSource(source: UiSubmittedActionRef["source"]): source is LegacyUiActionSource {
   return source === "fence" || source === "block";
+}
+
+/**
+ * Classifies `session_unavailable` on retired legacy UI restore entries as `ui_action_invalid` so mixed-batch
+ * restore can isolate the legacy entry instead of blocking ordinary entries. Ordinary and OpenUI errors pass through.
+ */
+export function mapLegacyUiRestoreLinkError(uiAction: UiSubmittedActionRef | undefined, error: unknown): unknown {
+  if (
+    uiAction !== undefined &&
+    isLegacyUiActionSource(uiAction.source) &&
+    error instanceof CommandRejected &&
+    error.code === "session_unavailable"
+  ) {
+    return new CommandRejected(
+      "ui_action_invalid",
+      `legacy UI action ${uiAction.source}:${uiAction.blockIndex}:${uiAction.actionId} on item ${uiAction.sourceItemId} references an unavailable session link`,
+    );
+  }
+  return error;
+}
+
+/**
+ * Validates restoring an actively withdrawn historical legacy (`fence` / `block`) UI queue entry against its
+ * interactive assistant source item and live Host-local undo evidence. Pure: never mutates undo state.
+ */
+export function validateLegacyUiRestore(
+  sourceItem: Extract<Item, { kind: "assistant_message" }>,
+  threadId: string,
+  entry: QueueRestoreEntry,
+  legacyUiUndo: LegacyUiUndoLookup | undefined,
+  now: number,
+): void {
+  const { uiAction } = entry;
+  if (uiAction?.source === "fence") {
+    if (sourceItem.text.trim().length === 0) {
+      throw new CommandRejected(
+        "ui_action_invalid",
+        `UI action source item ${uiAction.sourceItemId} has no fence text`,
+      );
+    }
+  } else if (uiAction?.source === "block") {
+    const block = Array.isArray(sourceItem.blocks) ? sourceItem.blocks[uiAction.blockIndex] : undefined;
+    if (!block || block.type !== UI_BLOCK_TYPE || block.version !== UI_BLOCK_VERSION) {
+      throw new CommandRejected(
+        "ui_action_invalid",
+        `UI action source item ${uiAction.sourceItemId} has no ${UI_BLOCK_TYPE} v${UI_BLOCK_VERSION} block at index ${uiAction.blockIndex}`,
+      );
+    }
+  } else {
+    throw new CommandRejected("ui_action_invalid", `unsupported legacy UI action source ${uiAction?.source ?? "none"}`);
+  }
+  if (!legacyUiUndo?.matches(threadId, entry, now)) {
+    throw new CommandRejected(
+      "ui_action_invalid",
+      `legacy UI action ${uiAction.source}:${uiAction.blockIndex}:${uiAction.actionId} on item ${uiAction.sourceItemId} cannot be restored without matching live undo evidence`,
+    );
+  }
 }
 
 /**
@@ -24,10 +96,9 @@ export function isLegacyUiActionSource(source: UiSubmittedActionRef["source"]): 
  * - `maxEntries`: 256 — covers multiple full `QUEUE_RESTORE_MAX` (50) restore batches across sessions.
  * - `maxBytes`: 256 KiB — estimated capacity budget for retained undo metadata and SHA-256 digests (approximate byte accounting, not exact JS heap measurement).
  */
-export const DEFAULT_LEGACY_UI_UNDO_TTL_MS = 5 * 60 * 1000;
-export const DEFAULT_LEGACY_UI_UNDO_MAX_ENTRIES = 256;
-export const DEFAULT_LEGACY_UI_UNDO_MAX_BYTES = 256 * 1024;
-
+const DEFAULT_TTL_MS = 5 * 60 * 1000;
+const DEFAULT_MAX_ENTRIES = 256;
+const DEFAULT_MAX_BYTES = 256 * 1024;
 const RECORD_OVERHEAD_BYTES = 128;
 
 export interface LegacyUiUndoOptions {
@@ -41,8 +112,7 @@ export interface LegacyUiUndoLookup {
   matches(threadId: string, entry: QueueRestoreEntry, now: number): boolean;
 }
 
-/** True when a queued entry being actively removed via `queue.remove` is eligible for legacy UI undo tracking. */
-export function isEligibleLegacyUiUndoEntry(
+function isEligibleLegacyUiUndoEntry(
   entry: QueueEntry,
 ): entry is QueueEntry & { readonly uiAction: UiSubmittedActionRef & { readonly source: LegacyUiActionSource } } {
   return (
@@ -54,18 +124,13 @@ export function isEligibleLegacyUiUndoEntry(
   );
 }
 
-interface CanonicalLegacyUiUndoPayload {
-  readonly threadId: string;
-  readonly messageId: string;
-  readonly text: string;
-  readonly resources: readonly ResourceRef[];
-  readonly references: readonly string[];
-  readonly sessionIds: readonly string[];
-  readonly skills: readonly MessageSkillMention[] | null;
-  readonly pauseReason: PauseReason | null;
-  readonly modelOverride: ModelSelection | null;
-  readonly expectedPermissionMode: PermissionMode | null;
-  readonly uiAction: UiSubmittedActionRef;
+function isInteractiveAssistantSource(item: Item | undefined, threadId: string): boolean {
+  return (
+    item !== undefined &&
+    item.threadId === threadId &&
+    item.kind === "assistant_message" &&
+    item.partialSnapshot !== true
+  );
 }
 
 function normalizeModelOverride(model: ModelSelection | null | undefined): ModelSelection | null {
@@ -74,44 +139,23 @@ function normalizeModelOverride(model: ModelSelection | null | undefined): Model
   return parsed.success ? parsed.data : { ...model, ultracode: model.ultracode ?? false };
 }
 
-function digestPayload(payload: CanonicalLegacyUiUndoPayload): string {
-  return intentDigest(payload);
-}
-
-/** Canonical digest of a removed `QueueEntry`, aligned with client `queueRestoreBatches` payload fields. */
-export function legacyUiUndoDigestFromQueueEntry(
-  entry: QueueEntry & { readonly uiAction: UiSubmittedActionRef },
-): string {
-  return digestPayload({
-    threadId: entry.threadId,
-    messageId: entry.id,
-    text: entry.text,
-    resources: entry.resources,
-    references: entry.references,
-    sessionIds: entry.session?.kind === "links" ? entry.session.ids : [],
-    skills: entry.skills === undefined ? null : entry.skills,
-    pauseReason: entry.pauseReason,
-    modelOverride: normalizeModelOverride(entry.guest?.invitedBy === "user" ? entry.guest.model : null),
-    expectedPermissionMode: entry.expectedPermissionMode ?? null,
-    uiAction: entry.uiAction,
-  });
-}
-
-/** Canonical digest of an incoming `queue.restore` entry for exact comparison against the withdrawn original. */
-export function legacyUiUndoDigestFromRestoreEntry(
+function canonicalUndoDigest(
   threadId: string,
-  entry: QueueRestoreEntry & { readonly uiAction: UiSubmittedActionRef },
+  entry: (QueueEntry | QueueRestoreEntry) & { readonly uiAction: UiSubmittedActionRef },
 ): string {
-  return digestPayload({
+  const isRestore = "messageId" in entry;
+  return intentDigest({
     threadId,
-    messageId: entry.messageId,
+    messageId: isRestore ? entry.messageId : entry.id,
     text: entry.text,
     resources: entry.resources,
     references: entry.references,
-    sessionIds: entry.sessionIds ?? [],
-    skills: entry.skills === undefined ? null : entry.skills,
+    sessionIds: isRestore ? (entry.sessionIds ?? []) : entry.session?.kind === "links" ? entry.session.ids : [],
+    skills: entry.skills ?? null,
     pauseReason: entry.pauseReason,
-    modelOverride: normalizeModelOverride(entry.modelOverride),
+    modelOverride: normalizeModelOverride(
+      isRestore ? entry.modelOverride : entry.guest?.invitedBy === "user" ? entry.guest.model : null,
+    ),
     expectedPermissionMode: entry.expectedPermissionMode ?? null,
     uiAction: entry.uiAction,
   });
@@ -185,7 +229,7 @@ function putRecord(
     threadId: entry.threadId,
     messageId: entry.id,
     sourceItemId: entry.uiAction.sourceItemId,
-    payloadDigest: legacyUiUndoDigestFromQueueEntry(entry),
+    payloadDigest: canonicalUndoDigest(entry.threadId, entry),
     expiresAt: now + limits.ttlMs,
   };
   const record: LegacyUiUndoRecord = { ...base, bytes: estimateRecordBytes(base) };
@@ -205,10 +249,7 @@ function matchesInState(state: Readonly<StoreState>, threadId: string, entry: Qu
   if (!record || record.expiresAt <= now) return false;
   return (
     record.payloadDigest ===
-    legacyUiUndoDigestFromRestoreEntry(
-      threadId,
-      entry as QueueRestoreEntry & { readonly uiAction: UiSubmittedActionRef },
-    )
+    canonicalUndoDigest(threadId, entry as QueueRestoreEntry & { readonly uiAction: UiSubmittedActionRef })
   );
 }
 
@@ -249,44 +290,51 @@ export class LegacyUiUndoTransaction implements LegacyUiUndoLookup {
     return matchesInState(this.#current(), threadId, entry, now);
   }
 
-  stageRecord(entry: QueueEntry, now: number): void {
-    if (!isEligibleLegacyUiUndoEntry(entry)) return;
-    putRecord(this.#ensureWorking(), entry, now, this.#limits);
-  }
-
-  stageConsume(threadId: string, messageId: string): void {
-    const key = undoKey(threadId, messageId);
-    if (!this.#current().records.has(key)) return;
-    deleteKey(this.#ensureWorking(), key);
-  }
-
-  stageDeleteThread(threadId: string): void {
-    const current = this.#current();
-    let hasMatch = false;
-    for (const record of current.records.values()) {
-      if (record.threadId === threadId) {
-        hasMatch = true;
-        break;
+  /** Observes an event right before `project()` so explicit `queue.remove` can snapshot the departing entry. */
+  beforeProject(command: Command, event: OrchestrationEvent, readModel: ReadModel): void {
+    if (
+      command.type === "queue.remove" &&
+      event.type === "queue.removed" &&
+      event.payload.threadId === command.threadId &&
+      event.payload.entryId === command.messageId
+    ) {
+      const entry = readModel.queueEntry(event.payload.entryId);
+      if (entry && entry.threadId === command.threadId && isEligibleLegacyUiUndoEntry(entry)) {
+        putRecord(this.#ensureWorking(), entry, event.occurredAt, this.#limits);
       }
     }
-    if (!hasMatch) return;
-    const state = this.#ensureWorking();
-    for (const [key, record] of state.records) {
-      if (record.threadId === threadId) deleteKey(state, key);
+  }
+
+  /** Observes an event right after `project()` to consume restored entries and prune deleted/rolled-back evidence. */
+  afterProject(command: Command, event: OrchestrationEvent, readModel: ReadModel): void {
+    if (command.type === "queue.restore" && event.type === "queue.added") {
+      const { entry } = event.payload;
+      if (entry.uiAction !== undefined && isLegacyUiActionSource(entry.uiAction.source)) {
+        const key = undoKey(entry.threadId, entry.id);
+        if (this.#current().records.has(key)) deleteKey(this.#ensureWorking(), key);
+      }
+      return;
+    }
+    if (event.type === "thread.deleted") {
+      this.#deleteWhere((record) => record.threadId === event.payload.threadId);
+      return;
+    }
+    if (event.type === "thread.rolledBack") {
+      const { threadId } = event.payload;
+      this.#deleteWhere(
+        (record) =>
+          record.threadId === threadId && !isInteractiveAssistantSource(readModel.item(record.sourceItemId), threadId),
+      );
     }
   }
 
-  stagePruneMissingSources(threadId: string, hasSourceItem: (sourceItemId: string) => boolean): void {
-    const current = this.#current();
-    let staleKeys: string[] | null = null;
-    for (const [key, record] of current.records) {
-      if (record.threadId === threadId && !hasSourceItem(record.sourceItemId)) {
-        (staleKeys ??= []).push(key);
-      }
+  #deleteWhere(predicate: (record: LegacyUiUndoRecord) => boolean): void {
+    let working = this.#working;
+    for (const [key, record] of this.#current().records) {
+      if (!predicate(record)) continue;
+      working ??= this.#ensureWorking();
+      deleteKey(working, key);
     }
-    if (!staleKeys) return;
-    const state = this.#ensureWorking();
-    for (const key of staleKeys) deleteKey(state, key);
   }
 
   stageClear(): void {
@@ -308,28 +356,16 @@ export class LegacyUiUndoTransaction implements LegacyUiUndoLookup {
  * Host-local in-memory undo evidence store for retired legacy Generative UI (`fence` / `block`) queue entries.
  * Never persisted to SQLite; cleared automatically on Host restart, `data.clear`, thread deletion, or expiry.
  */
-export class LegacyUiUndoStore implements LegacyUiUndoLookup {
+export class LegacyUiUndoStore {
   readonly #limits: Limits;
   #state: StoreState = { records: new Map(), totalBytes: 0 };
 
   constructor(options: LegacyUiUndoOptions = {}) {
     this.#limits = {
-      ttlMs: Math.max(0, Math.floor(options.ttlMs ?? DEFAULT_LEGACY_UI_UNDO_TTL_MS)),
-      maxEntries: Math.max(0, Math.floor(options.maxEntries ?? DEFAULT_LEGACY_UI_UNDO_MAX_ENTRIES)),
-      maxBytes: Math.max(0, Math.floor(options.maxBytes ?? DEFAULT_LEGACY_UI_UNDO_MAX_BYTES)),
+      ttlMs: Math.max(0, Math.floor(options.ttlMs ?? DEFAULT_TTL_MS)),
+      maxEntries: Math.max(0, Math.floor(options.maxEntries ?? DEFAULT_MAX_ENTRIES)),
+      maxBytes: Math.max(0, Math.floor(options.maxBytes ?? DEFAULT_MAX_BYTES)),
     };
-  }
-
-  get size(): number {
-    return this.#state.records.size;
-  }
-
-  get totalBytes(): number {
-    return this.#state.totalBytes;
-  }
-
-  matches(threadId: string, entry: QueueRestoreEntry, now: number): boolean {
-    return matchesInState(this.#state, threadId, entry, now);
   }
 
   beginTransaction(): LegacyUiUndoTransaction {

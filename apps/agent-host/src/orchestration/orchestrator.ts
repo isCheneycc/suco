@@ -14,21 +14,17 @@ import {
   type OrchestrationEvent,
   type ProviderId,
   type RequestDeliveryStatus,
+  type ResourceRef,
   type Workspace,
 } from "@suco/protocol";
 import { type Database, environmentId, transaction } from "../storage/db.ts";
 import { defaultScratchRoot } from "../storage/workspaces.ts";
 import { archiveSnapshot, archiveReactor, CODEX_ARCHIVE, CodexArchives } from "./codexArchives.ts";
 import { deliveryParties } from "./communicationDecider.ts";
-import { type ActiveTaskGeneration, decide } from "./decider.ts";
+import { type ActiveTaskGeneration, type CommandAdmission, decide } from "./decider.ts";
 import { EventStore } from "./eventStore.ts";
 import { intentDigest } from "./intentDigest.ts";
-import {
-  isLegacyUiActionSource,
-  LegacyUiUndoStore,
-  type LegacyUiUndoOptions,
-  type LegacyUiUndoTransaction,
-} from "./legacyUiUndo.ts";
+import { LegacyUiUndoStore, type LegacyUiUndoOptions, type LegacyUiUndoTransaction } from "./legacyUiUndo.ts";
 import type { ResolvedMessageQuestionAnswer } from "./messageQuestions.ts";
 import { project } from "./projector.ts";
 import { ReadModel } from "./readModel.ts";
@@ -54,12 +50,14 @@ export interface OrchestratorOptions {
   onListenerError?: (error: unknown) => void;
 }
 
-/** A command with its id: a client's (validated as `CommandEnvelope` by the RPC layer) or an internal one. */
+/** A command with its id: a client's (validated as `CommandEnvelope` by the WS gateway) or an internal one. */
 export interface Envelope {
   commandId: string;
   command: Command;
   /** Bound by the Host before path resolution or secret redaction. Never read from the wire. */
   identity?: CommandIdentity;
+  /** Synchronous Host-side admission checks for external RPC commands. Never read from the wire. */
+  admission?: CommandAdmission;
   rpcResult?: unknown;
 }
 
@@ -311,13 +309,6 @@ export class Orchestrator {
         this.resources.commit(ref, `agent:${source.id}`, source.workspaceId, source.id);
       }
     }
-    if (command.type === "thread.sendMessage" && command.resources?.length) {
-      const thread = this.readModel.thread(command.threadId);
-      if (thread)
-        command.resources = command.resources.map((ref) =>
-          this.resources.commit(ref, identity.actorId, thread.workspaceId, thread.id),
-        );
-    }
     if (command.type === "stash.create" && command.resources?.length) {
       const sourceThread = command.source.threadId ? this.readModel.thread(command.source.threadId) : undefined;
       command.resources = command.resources.map((ref) =>
@@ -327,8 +318,6 @@ export class Orchestrator {
     if (command.type === "stash.restore" && command.stash.resources.length) {
       for (const ref of command.stash.resources) this.resources.read(ref);
     }
-    const removingQueueEntry =
-      command.type === "queue.remove" ? this.readModel.queueEntry(command.messageId) : undefined;
     const deliveryRefs =
       command.type === "thread.deliver"
         ? deliveryArtifacts(this.resources, deliveryParties(this.readModel, command).sender.id, command.text)
@@ -343,7 +332,10 @@ export class Orchestrator {
       deliveryArtifacts: deliveryRefs,
       providerIdentityChangedSince: this.#providerIdentityChangedSince,
       taskGenerationStart: (taskId, generation) => taskGenTx.generationStart(taskId, generation),
+      ...(envelope.admission ? { admission: envelope.admission } : {}),
     });
+    // A send can both enqueue and start the same message. Pin its attachments once, after admission.
+    let sentResources: ResourceRef[] | undefined;
     let sequence: number | null = null;
     for (const draft of drafts) {
       // Restoring history can only reuse existing pins. Ignore duplicates exactly as the decider does.
@@ -415,22 +407,29 @@ export class Orchestrator {
         this.resources.validateFork(draft.payload.sourceThreadId, draft.payload.throughTurnOrdinal);
       if (draft.type === "thread.sidePromoted")
         this.resources.validatePromotion(draft.payload.sideThreadId, draft.payload.running);
+      if (command.type === "thread.sendMessage" && command.resources?.length) {
+        const message =
+          draft.type === "queue.added"
+            ? draft.payload.entry
+            : draft.type === "turn.requested" && draft.payload.message.kind === "user_message"
+              ? draft.payload.message
+              : undefined;
+        if (message?.id === command.messageId) {
+          if (!sentResources) {
+            const thread = this.readModel.thread(command.threadId)!;
+            sentResources = command.resources.map((ref) =>
+              this.resources.commit(ref, identity.actorId, thread.workspaceId, thread.id),
+            );
+          }
+          message.resources = sentResources;
+        }
+      }
       const event = this.events.append(draft, now, commandId);
       const snapshot = command.type === "data.clear" ? undefined : archiveSnapshot(this.readModel, event);
+      legacyUiUndoTx.beforeProject(command, event, this.readModel);
       project(this.#db, event);
       taskGenTx.observe(event, this.readModel);
-      if (event.type === "thread.deleted") {
-        legacyUiUndoTx.stageDeleteThread(event.payload.threadId);
-      } else if (event.type === "thread.rolledBack") {
-        legacyUiUndoTx.stagePruneMissingSources(event.payload.threadId, (sourceItemId) => {
-          const item = this.readModel.item(sourceItemId);
-          return (
-            item?.threadId === event.payload.threadId &&
-            item.kind === "assistant_message" &&
-            item.partialSnapshot !== true
-          );
-        });
-      }
+      legacyUiUndoTx.afterProject(command, event, this.readModel);
       const archives = archiveReactor(event, snapshot);
       for (const effect of archives) this.codexArchives.supersede(effect.payload);
       for (const effect of [...this.#reactor(event), ...archives]) {
@@ -450,28 +449,6 @@ export class Orchestrator {
     if (command.type === "data.clear") {
       legacyUiUndoTx.stageClear();
       taskGenTx.stageClear();
-    } else if (
-      command.type === "queue.remove" &&
-      removingQueueEntry !== undefined &&
-      removingQueueEntry.threadId === command.threadId &&
-      drafts.some(
-        (d) =>
-          d.type === "queue.removed" &&
-          d.payload.threadId === command.threadId &&
-          d.payload.entryId === command.messageId,
-      )
-    ) {
-      legacyUiUndoTx.stageRecord(removingQueueEntry, now);
-    } else if (command.type === "queue.restore") {
-      for (const draft of drafts) {
-        if (
-          draft.type === "queue.added" &&
-          draft.payload.entry.uiAction !== undefined &&
-          isLegacyUiActionSource(draft.payload.entry.uiAction.source)
-        ) {
-          legacyUiUndoTx.stageConsume(draft.payload.entry.threadId, draft.payload.entry.id);
-        }
-      }
     }
     if (command.type === "host.recover") {
       this.#db

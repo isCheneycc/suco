@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { Command, CommandEnvelope } from "@suco/protocol";
@@ -212,3 +214,79 @@ for (const timing of ["blocked", "reconnected"] as const) {
     await sessions.idle();
   });
 }
+
+test("cross-await identity epoch change during prepare rejects sendMessage even after rebind completes", async (t) => {
+  const adapter = new Accounts();
+  const host = await startHost({
+    secret: newSecret(),
+    databasePath: ":memory:",
+    log: () => {},
+    quotaIntervalMs: 0,
+    adapters: () => [adapter],
+  });
+  t.after(() => host.close());
+  const { providers, sessions, orchestrator, resources } = host;
+  await providers.refresh(adapter.provider);
+  const dispatch = createRpcHandlers(orchestrator, providers, sessions)["orchestration.dispatch"];
+  await dispatch({
+    commandId: "create-t",
+    command: { type: "thread.create", threadId: "t-epoch", projectId: null, title: "", ...THREAD_DEFAULTS },
+  });
+  const attachment = await resources.save("note.txt", "text/plain", new TextEncoder().encode("secret"));
+  const stagedPath = resources.stagingPath(attachment);
+  const blobPath = join(resources.root, "blobs", host.environmentId, attachment.blobDigest);
+  assert.equal(existsSync(stagedPath), true);
+  assert.equal(existsSync(blobPath), false);
+
+  // While prepare() awaits resources.verify, the provider switches accounts and finishes rebinding
+  // (no active turns, so pendingSwitch clears immediately, leaving only identityEpoch advanced).
+  const origVerify = resources.verify.bind(resources);
+  let switched = false;
+  resources.verify = async (...args) => {
+    const ok = await origVerify(...args);
+    if (!switched) {
+      switched = true;
+      adapter.key = "replacement";
+      await providers.refresh(adapter.provider);
+      assert.equal(providers.snapshot(adapter.provider)?.pendingSwitch, undefined);
+    }
+    return ok;
+  };
+
+  const seqBefore = orchestrator.events.headSequence();
+  await assert.rejects(
+    dispatch({
+      commandId: "send-across-rebind",
+      command: {
+        type: "thread.sendMessage",
+        threadId: "t-epoch",
+        messageId: "m-across",
+        text: "with attachment",
+        resources: [attachment],
+      },
+    }),
+    { reason: "provider_rebind_required" },
+  );
+  assert.equal(switched, true);
+  assert.equal(orchestrator.events.headSequence(), seqBefore, "must commit 0 events on epoch mismatch");
+  assert.equal(orchestrator.readModel.activeTurn("t-epoch"), undefined);
+  assert.equal(existsSync(stagedPath), true, "rejected send must keep upload staged");
+  assert.equal(existsSync(blobPath), false, "rejected send must not publish formal blob on disk");
+
+  // Retrying with the same staged attachment after rebind succeeds and pins the blob once.
+  await dispatch({
+    commandId: "send-after-rebind",
+    command: {
+      type: "thread.sendMessage",
+      threadId: "t-epoch",
+      messageId: "m-across",
+      text: "with attachment",
+      resources: [attachment],
+    },
+  });
+  assert.equal(existsSync(blobPath), true);
+  assert.equal(resources.read(attachment).toString(), "secret");
+  await sessions.idle();
+  adapter.sessions.at(-1)!.reply("done");
+  await sessions.idle();
+});

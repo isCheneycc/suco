@@ -281,16 +281,30 @@ export const RpcMethods = {
     result: getRpcResultSchema("threads.deletionPreview"),
   },
   /**
-   * Items and requests before ordinal `beforeOrdinal` (`null`: the latest), at most `limit` of them together
-   * (fewer when the page would be too large), with the turns they belong to.
+   * Items and requests of a thread, oldest first within the page, with the turns they belong to:
+   * - default: before ordinal `beforeOrdinal` (`null`: the latest);
+   * - `aroundOrdinal`: centered around this positive ordinal (requires `beforeOrdinal: null`);
+   * - `afterOrdinal`: strictly after this positive ordinal (requires `beforeOrdinal: null`).
+   * At most `limit` items and requests together (fewer when the page would exceed the byte budget).
    */
   "thread.history": {
     scope: "read",
-    params: z.object({
-      threadId: Id,
-      beforeOrdinal: z.number().int().positive().nullable(),
-      limit: z.number().int().positive().max(THREAD_HISTORY_MAX_ITEMS),
-    }),
+    params: z
+      .object({
+        threadId: Id,
+        beforeOrdinal: z.number().int().positive().nullable(),
+        aroundOrdinal: z.number().int().positive().optional(),
+        afterOrdinal: z.number().int().positive().optional(),
+        /** Omit eligible completed tool output only on explicit request. Older clients receive full items. */
+        toolOutput: z.enum(["full", "defer"]).optional(),
+        limit: z.number().int().positive().max(THREAD_HISTORY_MAX_ITEMS),
+      })
+      .refine((p) => !(p.aroundOrdinal !== undefined && p.afterOrdinal !== undefined), {
+        message: "aroundOrdinal and afterOrdinal are mutually exclusive",
+      })
+      .refine((p) => (p.aroundOrdinal === undefined && p.afterOrdinal === undefined) || p.beforeOrdinal === null, {
+        message: "beforeOrdinal must be null when aroundOrdinal or afterOrdinal is set",
+      }),
     result: getRpcResultSchema("thread.history"),
   },
   /**
@@ -439,12 +453,17 @@ export const RpcMethods = {
    * What rolling the thread back to before `fromTurnId` would discard, for its confirmation: the turns and
    * messages that go, and what putting the files back as they were before that turn would change (`files`, with the
    * plan ID `thread.rollback` takes), or why that is not offered (`filesUnavailable`: not a git repository, no
-   * checkpoint; neither for a conversation without a project, which has no files of its own). Refused like the rollback itself (`thread_busy`, `turn_locked`, `tasks_running`, …). `scope`
-   * names what it counted, for the rollback to check it still holds.
+   * checkpoint). Both are null when there is nothing to restore. Refused like the rollback itself.
+   * Omit `fileCheck` for a complete preview. With "defer", the Host can return the scope immediately:
+   * only `filesPending: true` requires a second preview with that exact `expectedScope` before confirmation.
    */
   "thread.rollbackPreview": {
     scope: "read",
-    params: z.object({ threadId: Id, fromTurnId: Id }),
+    params: z.object({
+      threadId: Id,
+      fromTurnId: Id,
+      fileCheck: z.union([z.literal("defer"), z.object({ expectedScope: z.string().min(1).max(200) })]).optional(),
+    }),
     result: getRpcResultSchema("thread.rollbackPreview"),
   },
   /**

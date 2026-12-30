@@ -362,6 +362,149 @@ describe("Standalone Host OpenUI search projection, cache, and transport paginat
     );
   });
 
+  test("fitHistoryPageWithOpenUiSearch supports after and around fit directions and protects oversized anchors", () => {
+    const cache = createOpenUiSearchCache();
+    const openUiAnchor = makeAssistantItem(
+      "i-openui-anchor",
+      3,
+      `说明：\n\`\`\`openui\nroot = Col([Title("锚点排班", "md"), Text("${"排班明细".repeat(60)}")])\n\`\`\``,
+    );
+    const items = [
+      makeAssistantItem("i-1", 1, "P".repeat(350_000)),
+      makeAssistantItem("i-2", 2, "P".repeat(350_000)),
+      openUiAnchor,
+      makeAssistantItem("i-4", 4, "P".repeat(350_000)),
+      makeAssistantItem("i-5", 5, "P".repeat(350_000)),
+    ];
+    const turns = [1, 2, 3, 4, 5].map((n) => makeTurn(`turn-${n}`, n));
+    const rawPage: HistoryPagePayload = {
+      threadId: "t-openui-search",
+      turns,
+      items,
+      requests: [],
+      hasMore: false,
+      hasNewer: false,
+    };
+
+    const around = fitHistoryPageWithOpenUiSearch(rawPage, HISTORY_PAGE_BYTES, {
+      cache,
+      fit: { mode: "around", aroundOrdinal: 3 },
+    });
+    assert.ok(Buffer.byteLength(JSON.stringify(around)) <= HISTORY_PAGE_BYTES);
+    assert.equal(around.hasMore, true);
+    assert.equal(around.hasNewer, true);
+    const anchorItem = around.items.find((it) => it.id === "i-openui-anchor");
+    assert.ok(anchorItem && anchorItem.kind === "assistant_message");
+    assert.equal(anchorItem.openUiSearch?.length, 1);
+    assert.ok(anchorItem.openUiSearch![0]!.text.includes("锚点排班"));
+
+    const after = fitHistoryPageWithOpenUiSearch({ ...rawPage, hasMore: true }, HISTORY_PAGE_BYTES, {
+      cache,
+      fit: { mode: "after" },
+    });
+    assert.ok(Buffer.byteLength(JSON.stringify(after)) <= HISTORY_PAGE_BYTES);
+    assert.equal(after.items[0]!.id, "i-1");
+    assert.equal(after.hasMore, true);
+    assert.equal(after.hasNewer, true);
+
+    // Oversized single OpenUI anchor strips openUiSearch instead of inflating past 1 MiB.
+    const bigAnchorText =
+      "Z".repeat(1_045_000) +
+      `\n\`\`\`openui\nroot = Col([Title("超大锚点", "md"), Text("${"细节内容".repeat(200)}")])\n\`\`\``;
+    const bigAnchorPage: HistoryPagePayload = {
+      threadId: "t-openui-search",
+      turns: [makeTurn("turn-1", 1), makeTurn("turn-2", 2), makeTurn("turn-3", 3)],
+      items: [
+        makeAssistantItem("i-prev", 1, "prev"),
+        makeAssistantItem("i-big-anchor", 2, bigAnchorText),
+        makeAssistantItem("i-next", 3, "next"),
+      ],
+      requests: [],
+      hasMore: false,
+      hasNewer: false,
+    };
+    const singleRawAnchor: HistoryPagePayload = {
+      ...bigAnchorPage,
+      turns: [bigAnchorPage.turns[1]!],
+      items: [bigAnchorPage.items[1]!],
+    };
+    assert.ok(Buffer.byteLength(JSON.stringify(singleRawAnchor)) < HISTORY_PAGE_BYTES);
+    const fittedBig = fitHistoryPageWithOpenUiSearch(bigAnchorPage, HISTORY_PAGE_BYTES, {
+      cache,
+      fit: { mode: "around", aroundOrdinal: 2 },
+    });
+    assert.deepEqual(
+      fittedBig.items.map((i) => i.id),
+      ["i-big-anchor"],
+    );
+    assert.equal(fittedBig.hasMore, true);
+    assert.equal(fittedBig.hasNewer, true);
+    assert.equal(fittedBig.items[0]!.kind === "assistant_message" && fittedBig.items[0]!.openUiSearch, undefined);
+    assert.ok(Buffer.byteLength(JSON.stringify(fittedBig)) <= HISTORY_PAGE_BYTES);
+  });
+
+  test("fitHistoryPageWithOpenUiSearch projects OpenUI lazily and skips discarded or already-oversized items", () => {
+    const cache = createOpenUiSearchCache({ maxEntries: 64 });
+    const halfMiB = "M".repeat(520 * 1024);
+    const items = Array.from({ length: 10 }, (_, idx) =>
+      makeAssistantItem(
+        `i-lazy-${idx + 1}`,
+        idx + 1,
+        `${halfMiB}\n\`\`\`openui\nroot = Text("延迟投影 ${idx + 1}")\n\`\`\``,
+      ),
+    );
+    const turns = Array.from({ length: 10 }, (_, idx) => makeTurn(`turn-${idx + 1}`, idx + 1));
+    const rawPage: HistoryPagePayload = {
+      threadId: "t-openui-search",
+      turns,
+      items,
+      requests: [],
+      hasMore: false,
+      hasNewer: false,
+    };
+
+    const fitted = fitHistoryPageWithOpenUiSearch(rawPage, HISTORY_PAGE_BYTES, {
+      cache,
+      fit: { mode: "around", aroundOrdinal: 5 },
+    });
+    assert.deepEqual(
+      fitted.items.map((i) => i.ordinal),
+      [5],
+    );
+    assert.equal(fitted.hasMore, true);
+    assert.equal(fitted.hasNewer, true);
+    assert.equal(fitted.items[0]!.kind === "assistant_message" && fitted.items[0]!.openUiSearch?.length, 1);
+    // Only the kept anchor should have been projected/cached; discarded 520 KiB neighbors must not pollute the cache.
+    assert.equal(cache.size(), 1);
+
+    // A raw item already exceeding 1 MiB should not be projected or cached at all.
+    cache.clear();
+    const oversizedPage: HistoryPagePayload = {
+      threadId: "t-openui-search",
+      turns: [makeTurn("turn-raw-big", 1)],
+      items: [
+        makeAssistantItem(
+          "i-raw-big",
+          1,
+          `${"R".repeat(HISTORY_PAGE_BYTES + 2048)}\n\`\`\`openui\nroot = Text("无需投影")\n\`\`\``,
+        ),
+      ],
+      requests: [],
+      hasMore: false,
+      hasNewer: false,
+    };
+    const fittedOversized = fitHistoryPageWithOpenUiSearch(oversizedPage, HISTORY_PAGE_BYTES, {
+      cache,
+      fit: { mode: "before" },
+    });
+    assert.equal(fittedOversized.items.length, 1);
+    assert.equal(
+      fittedOversized.items[0]!.kind === "assistant_message" && fittedOversized.items[0]!.openUiSearch,
+      undefined,
+    );
+    assert.equal(cache.size(), 0);
+  });
+
   test("live WS item.recorded and thread.history carry openUiSearch without persisting it in SQLite", async () => {
     const OPENUI_BODY = [
       'root = Card([Title("市集排班总览", "md"), Text("晴天外摆主会场"), SubmitButton("确认排班", "confirm", "HIDDEN_SUBMIT_MSG")])',

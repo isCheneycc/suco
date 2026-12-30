@@ -1,3 +1,4 @@
+import { fitHistoryRange, historyPosition, type HistoryPosition } from "./historyWindow.ts";
 import { displayReferences, shownText } from "@suco/protocol";
 import { legacyWorkspaceId } from "../workspaces/binding.ts";
 import type {
@@ -50,6 +51,7 @@ import {
   ComposerStash as ComposerStashSchema,
   ResourceRef as RefSchema,
   TurnCapture,
+  TurnChangeSet,
   cutText,
   DEFAULT_KNOWN_PROVIDERS,
   FILE_CONFLICT_SHOW_MS,
@@ -571,6 +573,12 @@ const toRequest = (r: RequestRow): RuntimeRequestRecord => ({
 
 const workspaceColumns = `SELECT checkout_id AS checkoutId, managed, delivery_state AS deliveryState,id, environment_id AS environmentId, project_id AS projectId, kind, path, version,
   source_workspace_id AS sourceWorkspaceId, base_ref AS baseRef, branch, created_at AS createdAt, updated_at AS updatedAt FROM workspaces`;
+
+const TURN_CHANGE_SET_COLUMNS = `s.id, s.environment_id AS environmentId, s.workspace_id AS workspaceId,
+  s.workspace_version AS workspaceVersion, s.checkout_id AS checkoutId, s.turn_id AS turnId,
+  s.capture_version AS captureVersion, s.before_ref AS beforeRef, s.after_ref AS afterRef,
+  s.before_tree AS beforeTree, s.after_tree AS afterTree, s.scope_prefix AS scopePrefix,
+  s.status, s.complete, s.failure_reason AS failureReason, s.created_at AS createdAt, s.updated_at AS updatedAt`;
 
 /** Reads the projections. Synchronous: inside a dispatch it sees the transaction's own writes. */
 export class ReadModel {
@@ -1441,37 +1449,169 @@ export class ReadModel {
     return this.latestTurnUserMessage(active.id)?.ordinal ?? active.guest.asOf;
   }
 
+  // Keep candidate bodies in SQLite until the range fits. Metadata costs
+  // approximate the stored payload; the gateway measures the final wire form.
+  #historyPayloadRange(
+    threadId: string,
+    low: number,
+    high: number,
+    position: HistoryPosition,
+    maxBytes: number,
+    deferToolOutput: boolean,
+  ) {
+    const itemBytesSql = deferToolOutput ? `octet_length(${DEFERRED_ITEM_CONTENT_SQL})` : "octet_length(content)";
+    const entries = this.#db
+      .prepare(
+        `SELECT ordinal, turn_id AS turnId, ${itemBytesSql} AS bytes
+         FROM items WHERE thread_id = ? AND ordinal BETWEEN ? AND ?
+       UNION ALL
+       SELECT ordinal, turn_id AS turnId, octet_length(request) + coalesce(octet_length(answer), 0) AS bytes
+         FROM runtime_requests WHERE thread_id = ? AND ordinal BETWEEN ? AND ?
+       ORDER BY ordinal`,
+      )
+      .all(threadId, low, high, threadId, low, high) as { ordinal: number; turnId: string | null; bytes: number }[];
+    if (!entries.length) return null;
+    const ids = [...new Set(entries.flatMap((entry) => (entry.turnId ? [entry.turnId] : [])))];
+    const turnSizes = new Map<string, number>();
+    if (ids.length) {
+      const sizes = this.#db
+        .prepare(
+          `SELECT id, thread_id, octet_length(model)
+          + coalesce(octet_length(handoff), 0)
+          + coalesce(octet_length(checklist), 0)
+          + coalesce(octet_length(guest), 0)
+          + coalesce(octet_length(usage), 0)
+          + coalesce(octet_length(error), 0)
+          + coalesce(octet_length(native_turn_id), 0) AS bytes
+         FROM turns WHERE id IN (${placeholders(ids)})`,
+        )
+        .all(...ids) as { id: string; thread_id: string; bytes: number }[];
+      for (const row of sizes) {
+        if (row.thread_id === threadId) turnSizes.set(row.id, row.bytes);
+      }
+    }
+    const { first, last } = fitHistoryRange(entries, position, {
+      threadId,
+      maxBytes,
+      entryBytes: (entry) => entry.bytes,
+      turnBytes: (id) => turnSizes.get(id) ?? 0,
+    });
+    return { low: entries[first]!.ordinal, high: entries[last]!.ordinal };
+  }
+
   /**
-   * Up to `limit` items and requests together before ordinal `beforeOrdinal` (`null`: from the latest), oldest
-   * first, with the turns they belong to.
+   * Up to `limit` items and requests together, oldest first, with the turns they belong to:
+   * - default: before ordinal `beforeOrdinal` (`null`: from the latest), omitting `hasNewer`;
+   * - `aroundOrdinal`: centered around this positive ordinal (filling both sides up to `limit`, always setting `hasNewer`);
+   * - `afterOrdinal`: strictly greater than this positive ordinal (closest `limit` entries, always setting `hasNewer`).
    */
-  history(threadId: string, beforeOrdinal: number | null, limit: number): ThreadHistory {
-    const before = beforeOrdinal ?? Number.MAX_SAFE_INTEGER;
-    const itemRows = this.#db
-      .prepare("SELECT * FROM items WHERE thread_id = ? AND ordinal < ? ORDER BY ordinal DESC LIMIT ?")
-      .all(threadId, before, limit + 1) as unknown as ItemRow[];
-    const requestRows = this.#db
-      .prepare("SELECT * FROM runtime_requests WHERE thread_id = ? AND ordinal < ? ORDER BY ordinal DESC LIMIT ?")
-      .all(threadId, before, limit + 1) as unknown as RequestRow[];
-    const entries = [
-      ...itemRows.map((row) => ({ ordinal: row.ordinal, item: row })),
-      ...requestRows.map((row) => ({ ordinal: row.ordinal, request: row })),
-    ].toSorted((a, b) => b.ordinal - a.ordinal);
-    const page = entries.slice(0, limit).toReversed();
-    const items = page.flatMap((e) => ("item" in e ? [toItem(e.item)] : []));
-    const requests = page.flatMap((e) => ("request" in e ? [toRequest(e.request)] : []));
+  history(
+    threadId: string,
+    beforeOrdinal: number | null,
+    limit: number,
+    options?: {
+      readonly aroundOrdinal?: number;
+      readonly afterOrdinal?: number;
+      readonly maxBytes?: number;
+      readonly toolOutput?: "full" | "defer";
+    },
+  ): ThreadHistory {
+    const aroundOrdinal = options?.aroundOrdinal;
+    const afterOrdinal = options?.afterOrdinal;
+    const deferToolOutput = options?.toolOutput === "defer";
+    if (aroundOrdinal !== undefined && afterOrdinal !== undefined) {
+      throw new Error("aroundOrdinal and afterOrdinal are mutually exclusive");
+    }
+    if ((aroundOrdinal !== undefined || afterOrdinal !== undefined) && beforeOrdinal !== null) {
+      throw new Error("beforeOrdinal must be null when aroundOrdinal or afterOrdinal is set");
+    }
+
+    // Requests and messages share an ordinal space. Merge the two covering indexes first,
+    // so a centered read never loads both sides' discarded text or tool output.
+    const pivot = aroundOrdinal ?? afterOrdinal ?? beforeOrdinal ?? Number.MAX_SAFE_INTEGER;
+    const ordinals = (op: "<" | "<=" | ">", count: number) =>
+      this.#db
+        .prepare(
+          `SELECT ordinal FROM items WHERE thread_id = ? AND ordinal ${op} ?
+           UNION ALL
+           SELECT ordinal FROM runtime_requests WHERE thread_id = ? AND ordinal ${op} ?
+           ORDER BY ordinal ${op === ">" ? "ASC" : "DESC"} LIMIT ?`,
+        )
+        .all(threadId, pivot, threadId, pivot, count) as { ordinal: number }[];
+
+    const backward = aroundOrdinal === undefined && afterOrdinal === undefined;
+    const left = ordinals(backward ? "<" : "<=", afterOrdinal === undefined ? limit + 1 : 1);
+    const right = backward ? [] : ordinals(">", limit + 1);
+    let takeLeft = afterOrdinal === undefined ? Math.min(left.length, limit) : 0;
+    if (aroundOrdinal !== undefined) {
+      // A rollback may have removed the anchor. Give the odd slot to its nearest
+      // surviving neighbor, then fill any shortage from the opposite side.
+      const nearestLeft = left[0] && (!right[0] || pivot - left[0].ordinal <= right[0].ordinal - pivot);
+      const wanted = nearestLeft ? Math.ceil(limit / 2) : Math.floor(limit / 2);
+      takeLeft = Math.min(left.length, Math.max(wanted, limit - right.length));
+    }
+    const takeRight = Math.min(right.length, limit - takeLeft);
+    let hasMore = left.length > takeLeft;
+    let hasNewer = right.length > takeRight;
+    const first = takeLeft ? left[takeLeft - 1] : right[0];
+    const last = takeRight ? right[takeRight - 1] : left[0];
+    let items: ItemRow[] = [];
+    let requests: RequestRow[] = [];
+    if (first && last) {
+      let fetchFirst = first.ordinal;
+      let fetchLast = last.ordinal;
+      const maxBytes = options?.maxBytes;
+      if (maxBytes !== undefined && Number.isFinite(maxBytes) && fetchFirst < fetchLast) {
+        const range = this.#historyPayloadRange(
+          threadId,
+          fetchFirst,
+          fetchLast,
+          historyPosition(aroundOrdinal, afterOrdinal),
+          maxBytes,
+          deferToolOutput,
+        );
+        if (range) {
+          hasMore ||= range.low > fetchFirst;
+          hasNewer ||= range.high < fetchLast;
+          fetchFirst = range.low;
+          fetchLast = range.high;
+        }
+      }
+      const bounds = [threadId, fetchFirst, fetchLast] as const;
+      const itemsSql = deferToolOutput
+        ? `SELECT id, thread_id, turn_id, ordinal, ${DEFERRED_ITEM_CONTENT_SQL} AS content, created_at, updated_at FROM items WHERE thread_id = ? AND ordinal BETWEEN ? AND ? ORDER BY ordinal`
+        : "SELECT * FROM items WHERE thread_id = ? AND ordinal BETWEEN ? AND ? ORDER BY ordinal";
+      items = this.#db.prepare(itemsSql).all(...bounds) as unknown as ItemRow[];
+      requests = this.#db
+        .prepare("SELECT * FROM runtime_requests WHERE thread_id = ? AND ordinal BETWEEN ? AND ? ORDER BY ordinal")
+        .all(...bounds) as unknown as RequestRow[];
+    }
     const turnIds = [
-      ...new Set([...items.map((i) => i.turnId), ...requests.flatMap((r) => (r.turnId ? [r.turnId] : []))]),
+      ...new Set([...items.map((i) => i.turn_id), ...requests.flatMap((r) => (r.turn_id ? [r.turn_id] : []))]),
     ];
+    // Restrict by primary key. Including thread_id in this query lets SQLite scan
+    // every turn in the thread just to produce an ordered page.
     const turns =
       turnIds.length === 0
         ? []
         : (
             this.#db
-              .prepare(`SELECT * FROM turns WHERE id IN (${turnIds.map(() => "?").join(", ")}) ORDER BY ordinal`)
+              .prepare(`SELECT * FROM turns WHERE id IN (${placeholders(turnIds)})`)
               .all(...turnIds) as unknown as TurnRow[]
-          ).map(toTurn);
-    return { sequence: this.headSequence(), threadId, turns, items, requests, hasMore: entries.length > limit };
+          )
+            .filter((turn) => turn.thread_id === threadId)
+            .toSorted((a, b) => a.ordinal - b.ordinal)
+            .map(toTurn);
+
+    return {
+      sequence: this.headSequence(),
+      threadId,
+      turns,
+      items: items.map(toItem),
+      requests: requests.map(toRequest),
+      hasMore,
+      ...(backward ? {} : { hasNewer }),
+    };
   }
 
   /** Every conversation's messages matching `query`, as the conversations show them (`search/messages.ts`). */
@@ -1491,11 +1631,10 @@ export class ReadModel {
   /** The newest immutable capture. Missing history must remain distinguishable from an empty diff. */
   turnCapture(turnId: string): TurnCapture | undefined {
     const set = this.#db
-      .prepare(`SELECT id, environment_id AS environmentId,workspace_id AS workspaceId,
-      workspace_version AS workspaceVersion,checkout_id AS checkoutId,turn_id AS turnId,capture_version AS captureVersion,
-      before_ref AS beforeRef,after_ref AS afterRef,before_tree AS beforeTree,after_tree AS afterTree,scope_prefix AS scopePrefix,
-      status,complete,failure_reason AS failureReason,created_at AS createdAt,updated_at AS updatedAt
-      FROM turn_change_sets WHERE turn_id=? ORDER BY capture_version DESC LIMIT 1`)
+      .prepare(
+        `SELECT ${TURN_CHANGE_SET_COLUMNS}
+         FROM turn_change_sets s WHERE s.turn_id = ? ORDER BY s.capture_version DESC LIMIT 1`,
+      )
       .get(turnId);
     if (!set) return;
     const files = this.#db
@@ -1516,6 +1655,38 @@ export class ReadModel {
     return TurnCapture.parse({ set: { ...set, complete: !!set.complete }, files });
   }
 
+  /**
+   * Lightweight capture header + whether any file changes exist + whether its originating capture
+   * outbox row is `done`. Avoids loading and parsing `turn_file_changes` rows when checking for zero diff.
+   */
+  turnCaptureSummary(turnId: string): { set: TurnChangeSet; hasFiles: boolean; effectDone: boolean } | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT ${TURN_CHANGE_SET_COLUMNS},
+          EXISTS (SELECT 1 FROM turn_file_changes f WHERE f.change_set_id = s.id) AS hasFiles,
+          EXISTS (
+            SELECT 1 FROM outbox o
+            WHERE o.id = s.capture_version
+              AND o.kind = 'files.turnTouches'
+              AND o.status = 'done'
+              AND json_extract(o.payload, '$.turnId') = s.turn_id
+              AND json_extract(o.payload, '$.capture') = 1
+          ) AS effectDone
+        FROM turn_change_sets s
+        WHERE s.turn_id = ?
+        ORDER BY s.capture_version DESC
+        LIMIT 1`,
+      )
+      .get(turnId);
+    if (!row) return undefined;
+    const { hasFiles, effectDone, ...set } = row;
+    return {
+      set: TurnChangeSet.parse({ ...set, complete: !!set.complete }),
+      hasFiles: !!hasFiles,
+      effectDone: !!effectDone,
+    };
+  }
+
   /** A deleted peer's evidence still matters for restoration. It no longer keeps any refs alive. */
   peerCapture(turnId: string): TurnCapture | undefined {
     if (this.turn(turnId)) return this.turnCapture(turnId);
@@ -1531,6 +1702,21 @@ export class ReadModel {
       .prepare(`SELECT 1 FROM outbox WHERE kind='files.turnTouches' AND status='pending'
         AND json_extract(payload,'$.turnId')=? AND json_extract(payload,'$.capture')=1`)
       .get(turnId);
+  }
+
+  pendingCaptureEffectIds(turnIds: readonly string[]): number[] {
+    if (turnIds.length === 0) return [];
+    return (
+      this.#db
+        .prepare(
+          `SELECT id FROM outbox
+           WHERE status = 'pending' AND kind = 'files.turnTouches'
+             AND json_extract(payload, '$.capture') = 1
+             AND json_extract(payload, '$.turnId') IN (SELECT value FROM json_each(?))
+           ORDER BY id`,
+        )
+        .all(JSON.stringify(turnIds)) as { id: number }[]
+    ).map((row) => row.id);
   }
 
   checkpointRoots() {
@@ -2003,6 +2189,37 @@ export class ReadModel {
 
 /** An item that is not the thread's agent handing another model the floor (`invite_reply`). */
 const NOT_INVITATION = "coalesce(json_extract(content, '$.guest.invitedBy'), '') <> 'agent'";
+
+/** All ECMAScript WhiteSpace + LineTerminator code points (`String.prototype.trim()`). */
+const JS_WHITESPACE_SQL =
+  "char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279)";
+
+/**
+ * SQLite SELECT-side projection for `thread.history` with `toolOutput: "defer"`.
+ * Short-circuits non-tool rows on `kind`, preserves semantic tool outputs (Suco MCP and provider-native
+ * sub-agent/collab tools), non-completed statuses, null, and JS-whitespace-only outputs, and omits eligible
+ * completed tool outputs in SQLite before bytes enter V8.
+ */
+const DEFERRED_ITEM_CONTENT_SQL = `CASE
+  WHEN kind = 'tool_call'
+    AND json_extract(content, '$.status') = 'completed'
+    AND NOT (
+      json_extract(content, '$.tool.kind') IS 'mcp'
+      AND json_extract(content, '$.tool.server') IS 'suco'
+    )
+    AND NOT (
+      json_extract(content, '$.tool.kind') IS 'other'
+      AND (
+        coalesce(json_extract(content, '$.tool.name'), '') IN ('spawn_agent', 'invoke_subagent', 'Task', 'Agent')
+        OR json_extract(content, '$.tool.category') IS 'agent'
+        OR substr(coalesce(json_extract(content, '$.tool.name'), ''), 1, 7) = 'collab_'
+      )
+    )
+    AND json_type(content, '$.output') = 'text'
+    AND ltrim(json_extract(content, '$.output'), ${JS_WHITESPACE_SQL}) <> ''
+  THEN json_set(content, '$.output', NULL, '$.outputDeferred', json('true'))
+  ELSE content
+END`;
 
 /** SQL placeholders for an `IN (…)` list; `NULL` matches nothing when the list is empty. */
 function placeholders(values: readonly unknown[]): string {

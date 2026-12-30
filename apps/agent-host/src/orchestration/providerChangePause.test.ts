@@ -8,7 +8,7 @@ import {
   type ProviderId,
 } from "@suco/protocol";
 import { openDatabase } from "../storage/db.ts";
-import { nextQueuedTurnTarget, resumedIdentityProviders } from "./conversationDecider.ts";
+import type { CommandAdmission } from "./decider.ts";
 import { Orchestrator, type OrchestratorOptions } from "./orchestrator.ts";
 import { CommandRejected } from "./types.ts";
 
@@ -318,6 +318,41 @@ describe("queue.pauseForProviderChange", () => {
     const parentWake = h.read.queue("t-parent").find((e) => e.origin === "system");
     assert.equal(parentWake?.pauseReason, null);
     assert.ok(parentTurn);
+
+    // Resuming child-followup while busy checks pinned followupModel (antigravity), not child's switched codex picker.
+    const blockedAgy = recordingAdmission(["antigravity"]);
+    assert.throws(
+      () =>
+        h.orchestrator.dispatch({
+          commandId: "resume-followup-busy-blocked",
+          command: { type: "queue.resume", threadId: "t-child", entryIds: ["child-followup"] },
+          admission: blockedAgy.admission,
+        }),
+      /provider_rebind_required:antigravity/,
+    );
+    assert.equal(h.read.queueEntry("child-followup")?.pauseReason, "provider_changed");
+
+    // Once child is idle under tightened "plan" permission, resuming child-followup checks execution target
+    // against pinned followupModel (antigravity) and capped grant ("plan"), matching the actually started turn.
+    h.run({
+      type: "turn.markCompleted",
+      threadId: "t-child",
+      turnId: h.read.activeTurn("t-child")!.id,
+      status: "completed",
+      error: null,
+      usage: null,
+    });
+    h.run({ type: "thread.setPermissionMode", threadId: "t-child", permissionMode: "plan" });
+    const idleResume = recordingAdmission(["codex"]);
+    h.orchestrator.dispatch({
+      commandId: "resume-followup-idle",
+      command: { type: "queue.resume", threadId: "t-child", entryIds: ["child-followup"] },
+      admission: idleResume.admission,
+    });
+    const startedFollowup = h.read.activeTurn("t-child")!;
+    assert.equal(startedFollowup.model.provider, "antigravity");
+    assert.equal(startedFollowup.taskId, "task-1");
+    assert.deepEqual(idleResume.executionChecks, [{ provider: "antigravity", permissionMode: "plan" }]);
   });
 
   test("preserves stricter existing pause reasons, in-flight steers, question replies, and permission-change guards", (t) => {
@@ -1228,134 +1263,116 @@ describe("M1: automatic delegation wake-ups and same-origin delivery identity gu
   });
 });
 
-describe("S2: resumedIdentityProviders across queue.resume and queue.restore", () => {
-  test("queue.resume returns real targets of all resumed entries regardless of pauseReason, excluding stale/remaining-paused entries and leaving canonical rejections to decider", (t) => {
+function recordingAdmission(blockedIdentities: readonly ProviderId[] = []) {
+  const blocked = new Set(blockedIdentities);
+  const executionChecks: Array<{ provider: ProviderId; permissionMode: string }> = [];
+  const admission: CommandAdmission = {
+    checkExecution(provider, permissionMode) {
+      executionChecks.push({ provider, permissionMode });
+    },
+    checkIdentity(provider) {
+      if (blocked.has(provider)) {
+        throw new Error(`provider_rebind_required:${provider}`);
+      }
+    },
+    checkQuestionReply() {},
+  };
+  return { admission, executionChecks };
+}
+
+function setupS2BusyThread(h: ReturnType<typeof setup>) {
+  const turn = createBusyThread(h, "t-s2", CODEX_MODEL, "ask");
+
+  // Seed an assistant question + live questionReply (must never be resumed or checked).
+  h.run({
+    type: "item.record",
+    threadId: "t-s2",
+    turnId: turn.id,
+    itemId: "s2-q",
+    content: { kind: "assistant_message", text: "Choose", questions: [{ title: "Choose", options: ["A"] }] },
+  });
+  h.run({
+    type: "thread.replyMessageQuestion",
+    threadId: "t-s2",
+    sourceItemId: "s2-q",
+    messageId: "s2-qreply",
+    expectedPermissionMode: "ask",
+    answers: [{ questionIndex: 0, kind: "option", optionIndex: 0 }],
+  });
+
+  // Stopped entry targeting antigravity guest
+  h.run({
+    type: "thread.sendMessage",
+    threadId: "t-s2",
+    messageId: "e-stopped-agy",
+    text: "stopped agy",
+    modelOverride: AGY_MODEL,
+  });
+  h.db.prepare("UPDATE queue_entries SET paused_at = 5000, pause_reason = 'stopped' WHERE id = 'e-stopped-agy'").run();
+
+  // Permission-changed entry targeting grok guest (expectedPermissionMode: plan != ask)
+  h.run({
+    type: "thread.sendMessage",
+    threadId: "t-s2",
+    messageId: "e-perm-grok",
+    text: "perm grok",
+    modelOverride: GROK_MODEL,
+    expectedPermissionMode: "ask",
+  });
+  h.db
+    .prepare(
+      "UPDATE queue_entries SET paused_at = 5000, pause_reason = 'permission_changed', expected_permission_mode = 'plan' WHERE id = 'e-perm-grok'",
+    )
+    .run();
+
+  // Incoming awaiting_release entry targeting thread model (codex)
+  h.run({ type: "thread.sendMessage", threadId: "t-s2", messageId: "e-release", text: "incoming" });
+  h.db
+    .prepare(
+      `UPDATE queue_entries
+       SET paused_at = 5000, pause_reason = 'awaiting_release', origin = 'agent',
+           session_context = '{"kind":"incoming","fromId":"other","fromTitle":"Other","fromTurnId":"u0"}'
+       WHERE id = 'e-release'`,
+    )
+    .run();
+
+  // Stale delegated task entry paused as stopped (task does not exist -> queuedTask returns "stale")
+  h.run({
+    type: "thread.sendMessage",
+    threadId: "t-s2",
+    messageId: "e-stale-task",
+    text: "stale",
+    modelOverride: AGY_MODEL,
+  });
+  h.db
+    .prepare(
+      "UPDATE queue_entries SET paused_at = 5000, pause_reason = 'stopped', origin = 'agent', task_id = 'gone-task', generation = 1 WHERE id = 'e-stale-task'",
+    )
+    .run();
+  return turn;
+}
+
+describe("S2: commit-time admission checks across queue.resume and queue.restore", () => {
+  test("queue.resume checks real identity targets of all resumed entries regardless of pauseReason, excludes stale/remaining-paused entries, and preserves canonical rejections", (t) => {
     const h = setup();
     t.after(() => h.db.close());
+    setupS2BusyThread(h);
 
-    // Thread running codex turn -> nextQueuedTurnTarget returns undefined, so RPC relies on resumedIdentityProviders!
-    const turn = createBusyThread(h, "t-s2", CODEX_MODEL, "ask");
-    assert.equal(nextQueuedTurnTarget({ type: "queue.resume", threadId: "t-s2" }, h.read), undefined);
+    let seq = 0;
+    const runAdmitted = (command: Command, blocked: readonly ProviderId[] = []) => {
+      const rec = recordingAdmission(blocked);
+      h.orchestrator.dispatch({ commandId: `s2-resume-${++seq}`, command, admission: rec.admission });
+      return rec;
+    };
 
-    // Seed an assistant question + live questionReply (must never be resumed or returned).
-    h.run({
-      type: "item.record",
-      threadId: "t-s2",
-      turnId: turn.id,
-      itemId: "s2-q",
-      content: { kind: "assistant_message", text: "Choose", questions: [{ title: "Choose", options: ["A"] }] },
-    });
-    h.run({
-      type: "thread.replyMessageQuestion",
-      threadId: "t-s2",
-      sourceItemId: "s2-q",
-      messageId: "s2-qreply",
-      expectedPermissionMode: "ask",
-      answers: [{ questionIndex: 0, kind: "option", optionIndex: 0 }],
-    });
-
-    // Stopped entry targeting antigravity guest
-    h.run({
-      type: "thread.sendMessage",
-      threadId: "t-s2",
-      messageId: "e-stopped-agy",
-      text: "stopped agy",
-      modelOverride: AGY_MODEL,
-    });
-    h.db
-      .prepare("UPDATE queue_entries SET paused_at = 5000, pause_reason = 'stopped' WHERE id = 'e-stopped-agy'")
-      .run();
-
-    // Permission-changed entry targeting grok guest (expectedPermissionMode: plan != ask)
-    h.run({
-      type: "thread.sendMessage",
-      threadId: "t-s2",
-      messageId: "e-perm-grok",
-      text: "perm grok",
-      modelOverride: GROK_MODEL,
-      expectedPermissionMode: "ask",
-    });
-    h.db
-      .prepare(
-        "UPDATE queue_entries SET paused_at = 5000, pause_reason = 'permission_changed', expected_permission_mode = 'plan' WHERE id = 'e-perm-grok'",
-      )
-      .run();
-
-    // Incoming awaiting_release entry targeting antigravity (via thread model? Here thread is codex, so awaiting_release targets codex)
-    h.run({ type: "thread.sendMessage", threadId: "t-s2", messageId: "e-release", text: "incoming" });
-    h.db
-      .prepare(
-        `UPDATE queue_entries
-         SET paused_at = 5000, pause_reason = 'awaiting_release', origin = 'agent',
-             session_context = '{"kind":"incoming","fromId":"other","fromTitle":"Other","fromTurnId":"u0"}'
-         WHERE id = 'e-release'`,
-      )
-      .run();
-
-    // Stale delegated task entry paused as stopped (task does not exist -> queuedTask returns "stale")
-    h.run({
-      type: "thread.sendMessage",
-      threadId: "t-s2",
-      messageId: "e-stale-task",
-      text: "stale",
-      modelOverride: AGY_MODEL,
-    });
-    h.db
-      .prepare(
-        "UPDATE queue_entries SET paused_at = 5000, pause_reason = 'stopped', origin = 'agent', task_id = 'gone-task', generation = 1 WHERE id = 'e-stale-task'",
-      )
-      .run();
-
-    // 1. Unscoped resume has cross-mode mismatch (e-perm-grok) -> returns empty set so decider throws permission_mode_changed.
-    assert.deepEqual([...resumedIdentityProviders({ type: "queue.resume", threadId: "t-s2" }, h.read)], []);
-
-    // 2. Scoped resume of e-stopped-agy (stopped, NOT provider_changed!) returns antigravity even while codex turn runs.
-    assert.deepEqual(
-      [...resumedIdentityProviders({ type: "queue.resume", threadId: "t-s2", entryIds: ["e-stopped-agy"] }, h.read)],
-      ["antigravity"],
+    // 1. Canonical rejections (cross-mode mismatch, invalid release, question reply) win before provider identity checks.
+    assert.throws(
+      () => runAdmitted({ type: "queue.resume", threadId: "t-s2" }, ["antigravity", "grok", "codex"]),
+      (err) => err instanceof CommandRejected && err.code === "permission_mode_changed",
     );
-
-    // 3. Scoped resume of both stopped agy + permission_changed grok (with confirmed mode) returns BOTH providers.
-    assert.deepEqual(
-      [
-        ...resumedIdentityProviders(
-          {
-            type: "queue.resume",
-            threadId: "t-s2",
-            entryIds: ["e-stopped-agy", "e-perm-grok"],
-            expectedPermissionMode: "ask",
-          },
-          h.read,
-        ),
-      ].toSorted(),
-      ["antigravity", "grok"],
-    );
-
-    // 4. Stale task entry is excluded.
-    assert.deepEqual(
-      [...resumedIdentityProviders({ type: "queue.resume", threadId: "t-s2", entryIds: ["e-stale-task"] }, h.read)],
-      [],
-    );
-
-    // 5. Releasing awaiting_release returns its real target provider (codex); invalid release leaves rejection to decider.
-    assert.deepEqual(
-      [
-        ...resumedIdentityProviders(
-          {
-            type: "queue.resume",
-            threadId: "t-s2",
-            releaseMessageId: "e-release",
-            entryIds: ["e-release"],
-            expectedPermissionMode: "ask",
-          },
-          h.read,
-        ),
-      ],
-      ["codex"],
-    );
-    assert.deepEqual(
-      [
-        ...resumedIdentityProviders(
+    assert.throws(
+      () =>
+        runAdmitted(
           {
             type: "queue.resume",
             threadId: "t-s2",
@@ -1363,132 +1380,202 @@ describe("S2: resumedIdentityProviders across queue.resume and queue.restore", (
             entryIds: ["e-release", "e-stopped-agy"],
             expectedPermissionMode: "ask",
           },
-          h.read,
+          ["codex", "antigravity"],
         ),
-      ],
-      [],
+      (err) => err instanceof CommandRejected && err.code === "message_locked",
+    );
+    assert.throws(
+      () => runAdmitted({ type: "queue.resume", threadId: "t-s2", entryIds: ["s2-qreply"] }, ["codex"]),
+      (err) => err instanceof CommandRejected && err.code === "message_locked",
     );
 
-    // 6. Question reply in entryIds leaves canonical message_locked to decider.
-    assert.deepEqual(
-      [...resumedIdentityProviders({ type: "queue.resume", threadId: "t-s2", entryIds: ["s2-qreply"] }, h.read)],
-      [],
+    // 2. Scoped resume checks stopped and non-head entries while busy and rolls back atomically on blocked identity.
+    const seqBefore = h.orchestrator.events.headSequence();
+    assert.throws(
+      () => runAdmitted({ type: "queue.resume", threadId: "t-s2", entryIds: ["e-stopped-agy"] }, ["antigravity"]),
+      /provider_rebind_required:antigravity/,
     );
+    assert.throws(
+      () =>
+        runAdmitted(
+          {
+            type: "queue.resume",
+            threadId: "t-s2",
+            entryIds: ["e-stopped-agy", "e-perm-grok"],
+            expectedPermissionMode: "ask",
+          },
+          ["grok"],
+        ),
+      /provider_rebind_required:grok/,
+    );
+    assert.equal(h.orchestrator.events.headSequence(), seqBefore);
+    assert.equal(h.read.queueEntry("e-stopped-agy")?.pauseReason, "stopped");
+    assert.equal(h.read.queueEntry("e-perm-grok")?.pauseReason, "permission_changed");
+
+    // Unblocked providers resume cleanly without firing execution checks while busy.
+    runAdmitted(
+      {
+        type: "queue.resume",
+        threadId: "t-s2",
+        entryIds: ["e-stopped-agy", "e-perm-grok"],
+        expectedPermissionMode: "ask",
+      },
+      ["codex"],
+    );
+    assert.equal(h.read.queueEntry("e-stopped-agy")?.pausedAt, null);
+    assert.equal(h.read.queueEntry("e-perm-grok")?.pausedAt, null);
+
+    // 3. Stale task entry is excluded from identity checks even if its provider is blocked.
+    runAdmitted({ type: "queue.resume", threadId: "t-s2", entryIds: ["e-stale-task"] }, ["antigravity"]);
+
+    // 4. Releasing awaiting_release checks its real target provider (codex).
+    assert.throws(
+      () =>
+        runAdmitted(
+          {
+            type: "queue.resume",
+            threadId: "t-s2",
+            releaseMessageId: "e-release",
+            entryIds: ["e-release"],
+            expectedPermissionMode: "ask",
+          },
+          ["codex"],
+        ),
+      /provider_rebind_required:codex/,
+    );
+    runAdmitted(
+      {
+        type: "queue.resume",
+        threadId: "t-s2",
+        releaseMessageId: "e-release",
+        entryIds: ["e-release"],
+        expectedPermissionMode: "ask",
+      },
+      ["antigravity", "grok"],
+    );
+    assert.equal(h.read.queueEntry("e-release")?.pausedAt, null);
   });
 
-  test("queue.restore returns only targets of newly created unpaused entries and excludes paused, permission-mismatched, duplicate, or archived restores", (t) => {
+  test("queue.restore checks only newly created unpaused entries and excludes paused, permission-mismatched, duplicate, or archived restores", (t) => {
     const h = setup();
     t.after(() => h.db.close());
 
     createBusyThread(h, "t-rest", AGY_MODEL, "ask");
     h.run({ type: "thread.sendMessage", threadId: "t-rest", messageId: "already-taken", text: "exists" });
 
-    const providers = resumedIdentityProviders(
-      {
-        type: "queue.restore",
-        threadId: "t-rest",
-        entries: [
-          // Unpaused main-thread entry -> antigravity INCLUDED
-          {
-            messageId: "r-runnable-main",
-            text: "main runnable",
-            resources: [],
-            references: [],
-            position: 2,
-            pauseReason: null,
-          },
-          // Unpaused guest entry -> grok INCLUDED (even while thread is busy!)
-          {
-            messageId: "r-runnable-grok",
-            text: "grok runnable",
-            resources: [],
-            references: [],
-            position: 3,
-            pauseReason: null,
-            modelOverride: GROK_MODEL,
-          },
-          // Explicitly paused entry -> codex EXCLUDED
-          {
-            messageId: "r-still-paused",
-            text: "paused codex",
-            resources: [],
-            references: [],
-            position: 4,
-            pauseReason: "provider_changed",
-            modelOverride: CODEX_MODEL,
-          },
-          // Permission-mismatched entry (buildRestoredQueue pauses as permission_changed) -> codex EXCLUDED
-          {
-            messageId: "r-perm-paused",
-            text: "mismatched codex",
-            resources: [],
-            references: [],
-            position: 5,
-            pauseReason: null,
-            expectedPermissionMode: "plan",
-            modelOverride: CODEX_MODEL,
-          },
-          // Already taken messageId -> codex EXCLUDED
-          {
-            messageId: "already-taken",
-            text: "dup",
-            resources: [],
-            references: [],
-            position: 6,
-            pauseReason: null,
-            modelOverride: CODEX_MODEL,
-          },
-        ],
-      },
-      h.read,
-    );
-    assert.deepEqual([...providers].toSorted(), ["antigravity", "grok"]);
+    const restoreCmd: Command = {
+      type: "queue.restore",
+      threadId: "t-rest",
+      entries: [
+        // Unpaused main-thread entry -> antigravity INCLUDED
+        {
+          messageId: "r-runnable-main",
+          text: "main runnable",
+          resources: [],
+          references: [],
+          position: 2,
+          pauseReason: null,
+        },
+        // Unpaused guest entry -> grok INCLUDED (even while thread is busy!)
+        {
+          messageId: "r-runnable-grok",
+          text: "grok runnable",
+          resources: [],
+          references: [],
+          position: 3,
+          pauseReason: null,
+          modelOverride: GROK_MODEL,
+        },
+        // Explicitly paused entry -> codex EXCLUDED
+        {
+          messageId: "r-still-paused",
+          text: "paused codex",
+          resources: [],
+          references: [],
+          position: 4,
+          pauseReason: "provider_changed",
+          modelOverride: CODEX_MODEL,
+        },
+        // Permission-mismatched entry (paused as permission_changed) -> codex EXCLUDED
+        {
+          messageId: "r-perm-paused",
+          text: "mismatched codex",
+          resources: [],
+          references: [],
+          position: 5,
+          pauseReason: null,
+          expectedPermissionMode: "plan",
+          modelOverride: CODEX_MODEL,
+        },
+        // Already taken messageId -> codex EXCLUDED
+        {
+          messageId: "already-taken",
+          text: "dup",
+          resources: [],
+          references: [],
+          position: 6,
+          pauseReason: null,
+          modelOverride: CODEX_MODEL,
+        },
+      ],
+    };
 
-    // Archived or missing thread returns empty set so decider throws canonical thread_archived / thread_not_found.
+    // Blocked non-head runnable guest (grok) rejects the restore with 0 committed events even while busy.
+    const seqBefore = h.orchestrator.events.headSequence();
+    assert.throws(
+      () =>
+        h.orchestrator.dispatch({
+          commandId: "s2-restore-blocked",
+          command: restoreCmd,
+          admission: recordingAdmission(["grok"]).admission,
+        }),
+      /provider_rebind_required:grok/,
+    );
+    assert.equal(h.orchestrator.events.headSequence(), seqBefore);
+    assert.equal(h.read.queueEntry("r-runnable-main"), undefined);
+
+    // Blocked codex (present only in paused / permission-mismatched / duplicate entries) does NOT block restore.
+    h.orchestrator.dispatch({
+      commandId: "s2-restore-ok",
+      command: restoreCmd,
+      admission: recordingAdmission(["codex"]).admission,
+    });
+    assert.equal(h.read.queueEntry("r-runnable-main")?.pausedAt, null);
+    assert.equal(h.read.queueEntry("r-runnable-grok")?.pausedAt, null);
+    assert.equal(h.read.queueEntry("r-still-paused")?.pauseReason, "provider_changed");
+    assert.equal(h.read.queueEntry("r-perm-paused")?.pauseReason, "permission_changed");
+
+    // Archived or missing thread throws canonical thread_archived / thread_not_found before any identity check.
     h.run({ type: "thread.archive", threadId: "t-rest", includeChildren: false });
-    assert.deepEqual(
-      [
-        ...resumedIdentityProviders(
-          {
+    assert.throws(
+      () =>
+        h.orchestrator.dispatch({
+          commandId: "s2-restore-arch",
+          command: {
             type: "queue.restore",
             threadId: "t-rest",
             entries: [
-              {
-                messageId: "r-arch",
-                text: "x",
-                resources: [],
-                references: [],
-                position: 1,
-                pauseReason: null,
-              },
+              { messageId: "r-arch", text: "x", resources: [], references: [], position: 1, pauseReason: null },
             ],
           },
-          h.read,
-        ),
-      ],
-      [],
+          admission: recordingAdmission(["antigravity"]).admission,
+        }),
+      (err) => err instanceof CommandRejected && err.code === "thread_archived",
     );
-    assert.deepEqual(
-      [
-        ...resumedIdentityProviders(
-          {
+    assert.throws(
+      () =>
+        h.orchestrator.dispatch({
+          commandId: "s2-restore-miss",
+          command: {
             type: "queue.restore",
             threadId: "missing-thread",
             entries: [
-              {
-                messageId: "r-miss",
-                text: "x",
-                resources: [],
-                references: [],
-                position: 1,
-                pauseReason: null,
-              },
+              { messageId: "r-miss", text: "x", resources: [], references: [], position: 1, pauseReason: null },
             ],
           },
-          h.read,
-        ),
-      ],
-      [],
+          admission: recordingAdmission(["antigravity"]).admission,
+        }),
+      (err) => err instanceof CommandRejected && err.code === "thread_not_found",
     );
   });
 });

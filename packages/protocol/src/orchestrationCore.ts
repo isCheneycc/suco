@@ -613,6 +613,8 @@ const historyBaseFields = () => ({
   requests: z.array(RuntimeRequestRecord),
   /** Older items or requests exist before this page. */
   hasMore: z.boolean(),
+  /** Newer items or requests exist after this page (always present for `aroundOrdinal` / `afterOrdinal` queries). */
+  hasNewer: z.boolean().optional(),
 });
 
 const buildThreadHistorySchema = () =>

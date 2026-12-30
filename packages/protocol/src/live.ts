@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { AssistantMessagePhase, MESSAGE_QUESTIONS_MAX, MessageQuestions } from "./conversation.ts";
+import {
+  AssistantMessagePhase,
+  ITEM_TEXT_MAX_LENGTH,
+  MESSAGE_QUESTIONS_MAX,
+  MessageQuestions,
+} from "./conversation.ts";
 import { RuntimeInstanceId } from "./runtime.ts";
 import { Id } from "./ids.ts";
 import { McpServer, PermissionMode, Plugin, ProviderId } from "./providers.ts";
@@ -11,8 +16,8 @@ import { McpServer, PermissionMode, Plugin, ProviderId } from "./providers.ts";
 export const LiveItemKind = z.enum(["assistant_message", "reasoning", "tool_output"]);
 export type LiveItemKind = z.infer<typeof LiveItemKind>;
 
-/** UTF-8 bytes a live item keeps for a late subscriber; longer text keeps its tail and sets `truncated`. */
-export const LIVE_ITEM_SNAPSHOT_BYTES = 64 * 1024;
+/** Streaming tool preview retained on both ends, in UTF-16 code units. */
+export const LIVE_TOOL_OUTPUT_LIMIT = 8000;
 
 export const LiveItem = z.object({
   threadId: Id,
@@ -23,10 +28,25 @@ export const LiveItem = z.object({
   text: z.string(),
   /** Optional provider-reported message phase while streaming (`commentary` vs `final`). */
   phase: AssistantMessagePhase.optional(),
-  /** The start was dropped (see `LIVE_ITEM_SNAPSHOT_BYTES`). */
+  /** Only the per-kind limit was exceeded, or the snapshot came from an older Host. */
   truncated: z.boolean(),
 });
 export type LiveItem = z.infer<typeof LiveItem>;
+
+/** Keep the same tail on both sides of the stream. A delta can exceed the window by itself. */
+export function appendLiveText(
+  kind: LiveItemKind,
+  previous: Pick<LiveItem, "text" | "truncated"> | undefined,
+  delta: string,
+): Pick<LiveItem, "text" | "truncated"> {
+  const limit = kind === "tool_output" ? LIVE_TOOL_OUTPUT_LIMIT : ITEM_TEXT_MAX_LENGTH;
+  const prefix = previous?.text ?? "";
+  const excess = prefix.length + delta.length - limit;
+  if (excess <= 0) return { text: prefix + delta, truncated: previous?.truncated ?? false };
+  const suffix = delta.length >= limit ? delta.slice(-limit) : prefix.slice(excess) + delta;
+  const first = suffix.charCodeAt(0);
+  return { text: first >= 0xdc00 && first <= 0xdfff ? suffix.slice(1) : suffix, truncated: true };
+}
 
 /**
  * What a goal (`/goal`) is doing: `active` (the agent keeps working towards it), or Codex's own pauses:

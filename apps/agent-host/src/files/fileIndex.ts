@@ -90,9 +90,20 @@ export class FileIndex {
   }
 
   /** All indexed relative paths under `dir`, reusing the short-lived listing cache when valid. */
-  async list(dir: string, scratch = false, version = "", fresh = false): Promise<Listing> {
+  async list(
+    dir: string,
+    scratch = false,
+    version = "",
+    fresh = false,
+    validateListing?: () => void,
+  ): Promise<Listing> {
     // Do not let git discover an enclosing repository in the Host data directory.
-    return scratch ? walk(dir) : this.#listing(dir, version, fresh);
+    if (scratch) {
+      const listing = await walk(dir);
+      validateListing?.();
+      return listing;
+    }
+    return this.#listing(dir, version, fresh, validateListing);
   }
 
   /** The best `limit` files of `dir` for `query`; an empty query gives the first files listed. */
@@ -103,18 +114,23 @@ export class FileIndex {
     scratch = false,
     version = "",
     fresh = false,
+    validateListing?: () => void,
   ): Promise<Listing> {
-    const listing = await this.list(dir, scratch, version, fresh);
+    const listing = await this.list(dir, scratch, version, fresh, validateListing);
     return { paths: fuzzyFilter(listing.paths, query, (p) => p, limit), truncated: listing.truncated };
   }
 
-  #listing(dir: string, version: string, fresh: boolean): Promise<Listing> {
+  #listing(dir: string, version: string, fresh: boolean, validateListing?: () => void): Promise<Listing> {
     const cached = this.#cache.get(dir);
     if (!fresh && cached && cached.version === version && this.#now() - cached.at < this.#ttlMs) {
       return cached.listing;
     }
     const startEpoch = this.#epoch;
-    const listing = this.#list(dir);
+    // Every waiter must see the original scan's workspace check before it can use the result.
+    const listing = this.#list(dir).then((result) => {
+      validateListing?.();
+      return result;
+    });
     const entry: CacheEntry = { at: this.#now(), version, realDir: tryRealpath(dir), listing };
     this.#cache.set(dir, entry);
     // Evict on failure, or if an invalidation arrived while this listing was in flight.

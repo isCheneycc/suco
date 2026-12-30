@@ -8,6 +8,7 @@ import { dirname, resolve as resolvePath } from "node:path";
 import { fileKeys, fileVersion, resolveCheckout } from "../workspaces/checkoutIdentity.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
+  appendLiveText,
   canSteerInto,
   type AssistantMessagePhase,
   CONTENT_BLOCKS_MAX_PER_MESSAGE,
@@ -25,7 +26,6 @@ import {
   type FileConflict,
   INTERNAL_COMMAND_ID_PREFIX,
   ITEM_TEXT_MAX_LENGTH,
-  LIVE_ITEM_SNAPSHOT_BYTES,
   type LiveDelta,
   type LiveItem,
   type LiveItemKind,
@@ -64,7 +64,6 @@ import {
   type TurnAttachment,
   SteerRejected,
   TurnDeliveryUnknown,
-  TOOL_OUTPUT_LIMIT,
   type ToolImage,
   tail,
 } from "../harnesses/contract.ts";
@@ -204,13 +203,13 @@ const PATH_LIMIT = 4096;
 const FILE_CHANGES_KEPT = 500;
 /** Encoded size of a stored file list's entries (the array syntax and the "… N more" entry come on top). */
 const FILE_LIST_BYTES = 512 * 1024;
-/** Tool output a live item keeps while the command runs. */
-const LIVE_TOOL_OUTPUT_LIMIT = 4 * TOOL_OUTPUT_LIMIT;
 /** A turn the provider did not confirm stopping in time, which the Host then stopped by force. */
 /** Maximum permission-driven session reopens during one open or turn-preparation cycle. */
 const MAX_PERMISSION_REOPENS = 3;
 /** A conversation to resume whose context would pass this share of its window with the handoff starts anew. */
 const CONTEXT_FILL_LIMIT = 0.85;
+/** Log local pre-turn and rollback close timings only when an operation is noticeably slow. */
+const SLOW_OPERATION_MS = 150;
 
 export const FORCE_STOPPED = HOST_STOP_REASONS.forceStopped;
 /** A turn ended because its provider's shared process was restarted to force another turn's stop. */
@@ -396,11 +395,6 @@ interface ThreadState {
    * can take a package takes it). `null`: nothing, or not a side chat.
    */
   sideContext: SummaryDue | null;
-  /**
-   * A side chat's fork of its main conversation: the open session is one (`open`), or one failed after it opened
-   * (`failed`), so the next session starts a new temporary conversation instead.
-   */
-  sideFork: "open" | "failed" | null;
 }
 
 export class SessionManager {
@@ -913,12 +907,9 @@ export class SessionManager {
     const states = [...this.#threads.values()];
     return {
       sessions: states.map((s) => this.#session(s)),
-      items: states.flatMap((s) =>
-        [...s.live.values()].map((item) => {
-          const text = tailBytes(item.text, LIVE_ITEM_SNAPSHOT_BYTES);
-          return text === item.text ? item : { ...item, text, truncated: true };
-        }),
-      ),
+      // The gateway splits between items. One complete reply is bounded by
+      // ITEM_TEXT_MAX_LENGTH, including in the worst case of JSON escaping.
+      items: states.flatMap((s) => [...s.live.values()]),
     };
   }
 
@@ -1480,6 +1471,10 @@ export class SessionManager {
         } catch (error) {
           if (isRebindRequiredError(error)) rejectedAtRequest = error;
         }
+        const enqueueStart = (rejected?: unknown) => {
+          const queuedAt = performance.now();
+          this.#enqueue(state, () => this.#start(state, turn.id, queuedAt, grant, expectedIdentity, rejected));
+        };
         if (!rejectedAtRequest && this.#providers.snapshot(turn.model.provider)?.status.state === "checking") {
           // Wait for initial detection outside this thread's chain so an in-flight refresh can never deadlock with it.
           this.#now(state, async () => {
@@ -1487,10 +1482,10 @@ export class SessionManager {
               this.#providers.refresh(turn.model.provider).catch(() => {}),
               ...(this.#stopPromise ? [this.#stopPromise] : []),
             ]);
-            if (!this.#stopped) this.#enqueue(state, () => this.#start(state, turn.id, grant, expectedIdentity));
+            if (!this.#stopped) enqueueStart();
           });
         } else {
-          this.#enqueue(state, () => this.#start(state, turn.id, grant, expectedIdentity, rejectedAtRequest));
+          enqueueStart(rejectedAtRequest);
         }
         return;
       }
@@ -1707,7 +1702,18 @@ export class SessionManager {
         const { runtime, provider } = this.#detach(state);
         if (runtime) {
           this.#scheduleClose(provider, (finish) => {
-            if (!this.#enqueue(state, () => this.#close(state, runtime, false, finish))) finish();
+            if (
+              !this.#enqueue(state, async () => {
+                const closeStartedAt = performance.now();
+                await this.#close(state, runtime, false, finish);
+                const closeMs = Math.round(Math.max(0, performance.now() - closeStartedAt));
+                if (!this.#stopped && closeMs >= SLOW_OPERATION_MS) {
+                  this.#log(`slow rollback close: close=${closeMs}ms`);
+                }
+              })
+            ) {
+              finish();
+            }
           });
         }
         return;
@@ -1734,12 +1740,13 @@ export class SessionManager {
   async #start(
     state: ThreadState,
     turnId: string,
+    queuedAt: number,
     authorize?: () => void,
     expectedIdentity?: number,
     rejectedAtRequest?: unknown,
   ): Promise<void> {
     try {
-      await this.#startTurn(state, turnId, authorize, expectedIdentity, rejectedAtRequest);
+      await this.#startTurn(state, turnId, queuedAt, authorize, expectedIdentity, rejectedAtRequest);
     } finally {
       // A turn that ended without starting (stopped, failed) leaves an open session idle.
       if (!this.#stopped && !this.#orchestrator.readModel.activeTurn(state.threadId)) this.#armIdle(state);
@@ -1756,10 +1763,15 @@ export class SessionManager {
   async #startTurn(
     state: ThreadState,
     turnId: string,
+    queuedAt: number,
     authorize?: () => void,
     expectedIdentity?: number,
     rejectedAtRequest?: unknown,
   ): Promise<void> {
+    const queueMs = Math.max(0, performance.now() - queuedAt);
+    let sessionMs = 0;
+    let checkpointMs = 0;
+    let handoffMs = 0;
     const read = this.#orchestrator.readModel;
     /** Still the turn to start now? Re-checked after every await: stop, delete or a dropped session win. */
     const stillWanted = (generation?: number): boolean => {
@@ -1825,8 +1837,12 @@ export class SessionManager {
       // The retry sends the original input itself. Do not inject it and its refusal again as history.
       const retry = message.codexRetry;
       const beforeInput = retry?.before ?? message.ordinal;
-      const fresh =
-        retry?.mode === "fresh" || (carries && this.#outgrowsContext(state, thread, turn, beforeInput, text, cwd));
+      let fresh = retry?.mode === "fresh";
+      if (!fresh && carries) {
+        const handoffStart = performance.now();
+        fresh = this.#outgrowsContext(state, thread, turn, beforeInput, text, cwd);
+        handoffMs += Math.max(0, performance.now() - handoffStart);
+      }
       const openOptions = {
         authorize,
         expectedIdentity,
@@ -1838,7 +1854,9 @@ export class SessionManager {
         guest,
         fresh,
       };
+      const sessionStart = performance.now();
       let runtime = await this.#ensureSession(state, thread, turn.model, openOptions);
+      sessionMs += Math.max(0, performance.now() - sessionStart);
       let generation = state.generation;
       authorize?.();
       this.#providers.assertAdmission(turn.model.provider, expectedIdentity);
@@ -1846,12 +1864,14 @@ export class SessionManager {
       // undoing it is then unavailable (and says why).
       // Only a project's folder: a scratch folder may sit inside some repository that is not the user's work.
       if (this.#checkpoints && thread.projectId !== null) {
+        const checkpointStart = performance.now();
         // The files at the end of the thread's turns before are saved first: this turn's changes are never theirs.
         const before = [...this.#endSaves].filter(([id]) => read.turn(id)?.threadId === thread.id).map(([, s]) => s);
         await Promise.all(before);
         await this.#checkpoints
           .save(await this.#cwd(thread), turnId)
           .catch((error: unknown) => this.#log(`thread ${thread.id}: checkpoint before turn ${turnId} failed`, error));
+        checkpointMs += Math.max(0, performance.now() - checkpointStart);
       }
       // What the conversation has not seen of the thread goes with the message. Only this turn
       // runs on the thread, so what it is picked from cannot change before the message goes.
@@ -1862,6 +1882,7 @@ export class SessionManager {
       // Recomputed whenever the start loop reopens the runtime (e.g. clearing an effort override mid-start)
       // so the handoff package and target conversation always match the live native session.
       const computeHandoff = (activeRuntime: SessionRuntime) => {
+        const handoffStart = performance.now();
         const latestThread = read.thread(thread.id) ?? thread;
         const nextSideDue = latestThread.origin === "side" ? state.sideContext : null;
         const nextDue = carries
@@ -1880,11 +1901,13 @@ export class SessionManager {
               nextDue ? budget / 2 : budget,
             )
           : null;
-        return {
+        const result = {
           sideDue: nextSideDue,
           handoff: nextDue ? this.#withParentSummary(nextDue, own, budget) : own,
           conversation: activeRuntime.nativeThreadId,
         };
+        handoffMs += Math.max(0, performance.now() - handoffStart);
+        return result;
       };
       let { sideDue, handoff, conversation: handoffConversation } = computeHandoff(runtime);
       const markHandoff = (step: "pending" | "confirmed" | "cleared"): boolean => {
@@ -1929,12 +1952,14 @@ export class SessionManager {
           }
           permissionReopens++;
           const prevConversation = handoffConversation;
+          const reopenStart = performance.now();
           runtime = await this.#ensureSession(
             state,
             thread,
             turn.model,
             handedOver ? { ...openOptions, fresh: false } : openOptions,
           );
+          sessionMs += Math.max(0, performance.now() - reopenStart);
           generation = state.generation;
           resolvedSkillKey = null;
           if (handedOver) {
@@ -1956,12 +1981,14 @@ export class SessionManager {
         ) {
           resetForClearEffort = true;
           const prevConversation = handoffConversation;
+          const reopenStart = performance.now();
           runtime = await this.#ensureSession(
             state,
             thread,
             turn.model,
             handedOver ? { ...openOptions, fresh: false } : openOptions,
           );
+          sessionMs += Math.max(0, performance.now() - reopenStart);
           generation = state.generation;
           resolvedSkillKey = null;
           if (handedOver) {
@@ -2031,6 +2058,7 @@ export class SessionManager {
           this.#providers.assertAdmission(turn.model.provider, expectedIdentity);
           checkExpectedPermission();
           if (!markHandoff("pending")) throw new Error("could not record the handoff package before handing it over");
+          const prepareStart = performance.now();
           try {
             await runtime.prepareHandoff(handoff.package);
           } catch (error) {
@@ -2039,6 +2067,7 @@ export class SessionManager {
             } else markHandoff("cleared");
             throw error;
           }
+          handoffMs += Math.max(0, performance.now() - prepareStart);
           handedOver = true;
           if (sideDue && state.sideContext === sideDue) state.sideContext = null;
           if (!markHandoff("confirmed")) {
@@ -2100,6 +2129,12 @@ export class SessionManager {
           threadCwd(read, thread);
         };
         checkDelivery();
+        const totalMs = Math.round(Math.max(0, performance.now() - queuedAt));
+        if (totalMs >= SLOW_OPERATION_MS) {
+          this.#log(
+            `slow turn start: total=${totalMs}ms queue=${Math.round(queueMs)}ms session=${Math.round(sessionMs)}ms checkpoint=${Math.round(checkpointMs)}ms handoff=${Math.round(handoffMs)}ms`,
+          );
+        }
         await runtime.startTurn(
           {
             inputId: message.id,
@@ -2343,8 +2378,11 @@ export class SessionManager {
     const guestModel = options.guest === true ? selection.model : null;
     // A conversation that may hold a package twice is never used again, whichever way it would be.
     const fresh = options.fresh === true || this.#untrusted(thread.id, selection.provider, guestModel);
-    const readOnlyCodex = options.readOnly && selection.provider === "codex";
-    if (readOnlyCodex && fresh) throw new Error("cannot inspect MCP status after an unconfirmed Codex handoff");
+    if (options.readOnly && fresh) {
+      throw new Error(
+        `cannot inspect MCP status after an unconfirmed ${this.#providers.providerName(selection.provider)} handoff`,
+      );
+    }
     let mustReopenForMode = false;
     if (state.runtime && state.provider === selection.provider && state.guestModel === guestModel) {
       const currentIdentity = this.#providers.identityEpoch(selection.provider);
@@ -2391,12 +2429,14 @@ export class SessionManager {
     // Re-resolve after admission settles so `openSession` receives freshly discovered defaults.
     const resolved = this.#resolveSelection(selection);
     const generation = ++state.generation;
-    let sideForkFailed = state.sideFork === "failed";
+    let sideForkUnavailable = false;
     let resumeUnavailable = false;
     // A side chat is never resumed: each session is a temporary fork (or a new temporary conversation).
     const computeSide = () => {
       const latestThread = this.#orchestrator.readModel.thread(thread.id) ?? thread;
-      return latestThread.origin === "side" ? this.#sideSession(latestThread, selection, sideForkFailed) : null;
+      return latestThread.origin === "side"
+        ? this.#sideSession(latestThread, selection, adapter.supportsSideFork === true && !sideForkUnavailable)
+        : null;
     };
     let side = computeSide();
     const computeResume = () =>
@@ -2404,8 +2444,11 @@ export class SessionManager {
         ? null
         : (this.#orchestrator.readModel.nativeThreadId(thread.id, selection.provider, guestModel) ?? null);
     let resume = computeResume();
-    if (readOnlyCodex && !side && !resume && this.#orchestrator.readModel.thread(thread.id)?.archivedAt !== null)
-      throw new Error("cannot open a new Codex conversation for an archived session");
+    if (options.readOnly && !side && !resume && this.#orchestrator.readModel.thread(thread.id)?.archivedAt !== null) {
+      throw new Error(
+        `cannot open a new ${this.#providers.providerName(selection.provider)} conversation for an archived session`,
+      );
+    }
     state.opening = true;
     state.provider = selection.provider;
     state.guestModel = guestModel;
@@ -2516,25 +2559,26 @@ export class SessionManager {
         let runtime: SessionRuntime;
         try {
           runtime = await open(resume).catch((error: unknown) => {
-            if (error instanceof LaunchPermissionChanged) throw error;
-            // A transport or archive recovery failure must not silently replace the native history.
-            if (readOnlyCodex || (selection.provider === "codex" && !(error instanceof ResumeUnavailable))) throw error;
+            // Read-only status queries must never replace a conversation, and only explicit
+            // `ResumeUnavailable` may fall back to a fresh session (LaunchPermissionChanged and
+            // transport/auth/unknown errors always propagate).
+            if (options.readOnly || !(error instanceof ResumeUnavailable) || state.generation !== generation) {
+              throw error;
+            }
             // A side chat's fork failed (the main conversation gone, the provider refused): a new temporary conversation,
             // handed the main conversation as it was when the side chat opened.
-            if (side?.input.mainNativeId && side.fallback && state.generation === generation) {
+            if (side?.input.mainNativeId && side.fallback) {
               this.#log(
                 `side chat ${thread.id}: cannot fork the ${selection.provider} conversation, starting a new one`,
                 error,
               );
               const { context, preface } = side.fallback;
               side.context = context;
-              side.forked = false;
-              sideForkFailed = true;
+              sideForkUnavailable = true;
               return open(null, { mainNativeId: null, preface });
             }
             // The old conversation is gone: a new one, which the turn's handoff then gives the whole thread.
-            if (!(error instanceof ResumeUnavailable) || resume === null || state.generation !== generation)
-              throw error;
+            if (resume === null) throw error;
             resumeUnavailable = true;
             this.#log(
               `thread ${thread.id}: cannot resume ${selection.provider} conversation ${resume}, starting a new one`,
@@ -2559,13 +2603,14 @@ export class SessionManager {
         }
         // A status read cannot replace a binding that changed during the open, or bind a new thread
         // to an archived session (which would immediately schedule a native archive).
-        if (readOnlyCodex && !side) {
+        if (options.readOnly && !side) {
           const read = this.#orchestrator.readModel;
           const bound = read.nativeThreadId(thread.id, selection.provider, guestModel) ?? null;
           const canBind = resume ? runtime.nativeThreadId === resume : read.thread(thread.id)?.archivedAt === null;
           if (bound !== resume || !canBind) {
-            await discardOpeningRuntime(runtime, "closing a mismatched read-only Codex session failed");
-            throw new Error("cannot replace the Codex conversation while inspecting MCP status");
+            const name = this.#providers.providerName(selection.provider);
+            await discardOpeningRuntime(runtime, `closing a mismatched read-only ${name} session failed`);
+            throw new Error(`cannot replace the ${name} conversation while inspecting MCP status`);
           }
         }
         if (state.generation !== generation || this.#stopped) {
@@ -2637,7 +2682,6 @@ export class SessionManager {
           state.goal = state.goalsByNative.get(runtime.nativeThreadId) ?? null;
         }
         state.sideContext = side?.context ?? null;
-        if (side) state.sideFork = side.forked ? "open" : state.sideFork === "failed" ? "failed" : null;
         // A side chat's temporary conversation cannot be resumed after its session: never bound.
         if (!side) {
           this.#dispatch({
@@ -2668,22 +2712,21 @@ export class SessionManager {
   }
 
   /**
-   * How a side chat's next session opens: a temporary fork of its main conversation as it is now, when
-   * the main conversation runs on this provider with a conversation of its own, the side chat has no record that fork
-   * lacks and no fork of it failed (`noFork`); else a new temporary conversation, handed the main conversation as it was
-   * when the side chat opened (`fallback`, also when the fork fails: its preface tells of the main turn running then)
-   * and, as for any turn, the side chat's own records. `context`: what of the main conversation the session is handed
-   * (a fork only what its conversation has not seen, usually nothing).
+   * How a side chat's next session opens: a temporary fork of its main conversation as it is now, when `allowFork` is
+   * true, the main conversation runs on this provider with a conversation of its own, the side chat has no record that
+   * fork lacks, and the main conversation has not moved past the anchor; else a new temporary conversation, handed the
+   * main conversation as it was when the side chat opened (`fallback`, also when the fork reports `ResumeUnavailable`:
+   * its preface tells of the main turn running then) and, as for any turn, the side chat's own records. `context`: what
+   * of the main conversation the session is handed (a fork only what its conversation has not seen, usually nothing).
    */
   #sideSession(
     thread: Thread,
     selection: ModelSelection,
-    noFork: boolean,
+    allowFork: boolean,
   ): {
     input: SideSessionInput;
     context: SummaryDue | null;
     fallback: { context: SummaryDue; preface: string } | null;
-    forked: boolean;
   } {
     const read = this.#orchestrator.readModel;
     const main = thread.parentThreadId === null ? undefined : read.thread(thread.parentThreadId);
@@ -2701,7 +2744,6 @@ export class SessionManager {
         input: { mainNativeId: null, preface: anchored },
         context: null,
         fallback: null,
-        forked: false,
       };
     }
     const now = read.nextItemOrdinal(main.id) - 1;
@@ -2727,7 +2769,7 @@ export class SessionManager {
     // A fork has the main conversation as it is now: only while that is still what the side chat branched from.
     const moved = anchor !== null && sideAnchorMoved(read, main.id, anchor, currentRunningReply);
     const mainNativeId =
-      main.model.provider === selection.provider && !ownBefore && !main.contextClearPending && !noFork && !moved
+      allowFork && main.model.provider === selection.provider && !ownBefore && !main.contextClearPending && !moved
         ? (read.nativeThreadId(main.id, selection.provider) ?? null)
         : null;
     if (mainNativeId === null) {
@@ -2735,7 +2777,6 @@ export class SessionManager {
         input: { mainNativeId: null, preface: anchored },
         context: fallback.context,
         fallback: null,
-        forked: false,
       };
     }
     const input = active ? read.turnInput(active.id) : undefined;
@@ -2758,7 +2799,6 @@ export class SessionManager {
         header: sideHeader(main),
       },
       fallback,
-      forked: true,
     };
   }
 
@@ -3788,7 +3828,6 @@ export class SessionManager {
       }
       case "session.failed": {
         this.#log(`thread ${threadId}: session failed: ${event.message}`);
-        if (state.sideFork === "open") state.sideFork = "failed";
         const turnId = state.current ?? state.expecting?.turnId ?? state.starting;
         if (event.requiresForceStop) {
           const provider = state.provider;
@@ -3911,16 +3950,13 @@ export class SessionManager {
             : { kind, text: "" },
       });
     }
-    const combined = (existing?.text ?? "") + clean;
-    const limit = kind === "tool_output" ? LIVE_TOOL_OUTPUT_LIMIT : ITEM_TEXT_MAX_LENGTH;
     state.live.set(itemId, {
       threadId: state.threadId,
       turnId,
       itemId,
       kind,
-      text: combined.length > limit ? combined.slice(-limit) : combined,
+      ...appendLiveText(kind, existing, clean),
       ...(resolvedPhase ? { phase: resolvedPhase } : {}),
-      truncated: (existing?.truncated ?? false) || combined.length > limit,
     });
     this.#emit({
       type: "live.delta",
@@ -4354,7 +4390,6 @@ export class SessionManager {
         nextMode: null,
         modeFor: null,
         sideContext: null,
-        sideFork: null,
       };
       this.#threads.set(threadId, state);
     }
@@ -4629,19 +4664,6 @@ export function segmentItemId(turnId: string, first: string, index: number): str
 export function itemIdFor(turnId: string, nativeItemId: string): string {
   const id = `${turnId}:${nativeItemId}`;
   return id.length <= 128 ? id : `${turnId}:${createHash("sha256").update(nativeItemId).digest("hex").slice(0, 32)}`;
-}
-
-/** The end of `text` within `maxBytes` of UTF-8, starting on a whole character. */
-export function tailBytes(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text) <= maxBytes) return text;
-  // At most 4 bytes per code point and at least 1: start from a slice that surely fits, then grow it.
-  let start = Math.max(0, text.length - maxBytes);
-  while (start > 0 && Buffer.byteLength(text.slice(start - 1)) <= maxBytes) start--;
-  while (Buffer.byteLength(text.slice(start)) > maxBytes) start++;
-  // Never start on the second half of a surrogate pair.
-  const code = text.charCodeAt(start);
-  if (code >= 0xdc00 && code <= 0xdfff) start++;
-  return text.slice(start);
 }
 
 /** Keeps every stored request small enough to travel in one frame whole. */

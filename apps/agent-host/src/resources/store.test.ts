@@ -27,6 +27,7 @@ import { createRpcHandlers } from "../api/rpc.ts";
 import { exportConversations } from "../export/markdown.ts";
 import { ProviderRegistry } from "../harnesses/registry.ts";
 import { Orchestrator } from "../orchestration/orchestrator.ts";
+import { project } from "../orchestration/projector.ts";
 import { SessionManager } from "../sessions/manager.ts";
 import { openDatabase } from "../storage/db.ts";
 import { makeTempDir } from "../temp.ts";
@@ -199,6 +200,58 @@ test("a repeated workspace snapshot reuses the original MIME and mode without we
     assert.equal(s.read(refs[1]!).toString(), "abc");
     assert.throws(() => s.read({ ...refs[1]!, mime: "text/markdown" }), /unknown workspace snapshot/);
   }
+});
+
+test("a send that queues and starts the same message pins its workspace attachment in both events", (t) => {
+  const { db, o, s, run, send } = setup(t);
+  const workspace = o.readModel.requireWorkspace(o.readModel.thread("t")!.workspaceId);
+  mkdirSync(workspace.path, { recursive: true });
+  writeFileSync(join(workspace.path, "a.txt"), "hello");
+
+  // Replay a legacy resume without permission confirmation. The next send will re-pause it and start immediately.
+  run({
+    type: "queue.restore",
+    threadId: "t",
+    entries: [
+      {
+        messageId: "old",
+        text: "old",
+        resources: [],
+        references: [],
+        position: 1,
+        pauseReason: null,
+        expectedPermissionMode: "plan",
+      },
+    ],
+  });
+  project(db, {
+    sequence: o.events.headSequence() + 1,
+    eventId: "legacy-resume",
+    occurredAt: Date.now(),
+    commandId: null,
+    type: "queue.resumed",
+    payload: { threadId: "t", entryIds: ["old"] },
+  });
+  const before = o.events.headSequence();
+  send([
+    {
+      kind: "workspace_file",
+      workspaceId: workspace.id,
+      environmentId: o.environmentId,
+      name: "a.txt",
+      repoPath: "a.txt",
+      size: 5,
+      mime: "text/plain",
+    },
+  ]);
+
+  const queued = o.events.readAfter(before, 10).find((event) => event.type === "queue.added");
+  const sent = o.readModel.item("m");
+  assert.ok(queued && sent?.kind === "user_message");
+  assert.deepEqual(queued.payload.entry.resources, sent.resources);
+  assert.deepEqual(o.readModel.queueEntry("old")?.resources, []);
+  writeFileSync(join(workspace.path, "a.txt"), "later");
+  assert.equal(s.read(sent.resources[0]!).toString(), "hello");
 });
 
 test("workspace snapshot is scoped to its thread's workspace, survives edits, never reads a replacement", (t) => {

@@ -5,7 +5,13 @@
 
 import { createHash } from "node:crypto";
 import type { Item, OpenUiSearchEntry } from "@suco/protocol";
-import { fitHistoryPageToBudget, HISTORY_PAGE_BYTES, type HistoryPagePayload } from "../api/historyPage.ts";
+import {
+  fitHistoryPageToBudget,
+  HISTORY_PAGE_BYTES,
+  HISTORY_PAGE_MAX_FRAME_BYTES,
+  type HistoryPageFitOptions,
+  type HistoryPagePayload,
+} from "../api/historyPage.ts";
 import { projectAssistantOpenUiSearchEntries } from "./openuiProjector.ts";
 
 export const OPENUI_SEARCH_CACHE_MAX_ENTRIES = 128;
@@ -278,15 +284,28 @@ export function attachHistoryOpenUiSearch<T extends HistoryPagePayload>(history:
 export function fitHistoryPageWithOpenUiSearch<T extends HistoryPagePayload>(
   rawPage: T,
   pageByteBudget: number = HISTORY_PAGE_BYTES,
-  options?: OpenUiSearchOptions,
+  options?: OpenUiSearchOptions & { readonly fit?: HistoryPageFitOptions },
 ): T {
-  const withSearch = attachHistoryOpenUiSearch(rawPage, options);
-  const fitted = fitHistoryPageToBudget(withSearch, pageByteBudget) as T;
+  const effectiveBudget = Math.min(pageByteBudget, HISTORY_PAGE_MAX_FRAME_BYTES);
+  const cache = options?.cache ?? defaultOpenUiSearchCache;
+  const prepareItem = (item: Item): Item => {
+    if (item.kind !== "assistant_message" || item.openUiSearch !== undefined || !mayContainOpenUiFences(item.text)) {
+      return item;
+    }
+    const batch = cache.getOrProject(item.text);
+    if (batch.entries.length === 0 || batch.wireBytes > OPENUI_SEARCH_MAX_MESSAGE_WIRE_BYTES) {
+      return item;
+    }
+    return { ...item, openUiSearch: [...batch.entries] };
+  };
+  const fit: HistoryPageFitOptions = options?.fit ? { ...options.fit, prepareItem } : { mode: "before", prepareItem };
+  const fitted = fitHistoryPageToBudget(rawPage, effectiveBudget, fit) as T;
   if (
     fitted.items.length === 1 &&
+    fitted.requests.length === 0 &&
     fitted.items[0]!.kind === "assistant_message" &&
     fitted.items[0]!.openUiSearch !== undefined &&
-    Buffer.byteLength(JSON.stringify(fitted)) > pageByteBudget
+    Buffer.byteLength(JSON.stringify(fitted)) > effectiveBudget
   ) {
     const { openUiSearch: _dropped, ...withoutSearch } = fitted.items[0]!;
     return { ...fitted, items: [withoutSearch] };

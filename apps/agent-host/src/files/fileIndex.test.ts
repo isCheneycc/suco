@@ -145,6 +145,34 @@ test("P2-04: invalidate during an in-flight listing prevents stale results from 
   assert.equal(calls, 2);
 });
 
+test("validateListing rejection fails coalesced concurrent waiters and evicts the cached entry", async () => {
+  const dir = folder({ "src/a.ts": "1" });
+  const supervisor = new ProcessSupervisor(openDatabase(":memory:"), () => {});
+  const gate = deferred();
+  let calls = 0;
+  supervisor.run = async (spec) => {
+    if (spec.args?.includes("--deleted")) {
+      return { code: 0, stdout: "", stderr: "", timedOut: false, signal: null };
+    }
+    calls++;
+    if (calls === 1) {
+      await gate.promise;
+      return { code: 0, stdout: "temporary.txt\0", stderr: "", timedOut: false, signal: null };
+    }
+    return { code: 0, stdout: "real.txt\0", stderr: "", timedOut: false, signal: null };
+  };
+  const files = new FileIndex({ supervisor });
+  const first = files.search(dir, "", 10, false, "v1", false, () => {
+    throw new Error("workspace changed");
+  });
+  const second = files.search(dir, "", 10, false, "v1", false, () => {});
+  gate.resolve();
+  await assert.rejects(first, /workspace changed/);
+  await assert.rejects(second, /workspace changed/);
+  assert.deepEqual((await files.search(dir, "", 10, false, "v1")).paths, ["real.txt"]);
+  assert.equal(calls, 2);
+});
+
 test("R1-9: unstaged deletion and rename of committed tracked files vanish immediately on invalidate / fresh", async () => {
   let clock = 1_000;
   const files = index(() => clock);

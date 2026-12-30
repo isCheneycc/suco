@@ -681,7 +681,7 @@ const ReasoningContent = z.object({ kind: z.literal("reasoning"), text: text() }
 /** At most this many images of a tool's result are kept (the rest are left out). */
 export const TOOL_IMAGES_MAX = 8;
 
-const ToolCallContent = z.object({
+const PersistedToolCallContent = z.object({
   kind: z.literal("tool_call"),
   tool: ToolCall,
   status: ToolItemStatus,
@@ -689,6 +689,11 @@ const ToolCallContent = z.object({
   output: text().nullable(),
   /** Images the tool gave the agent (a screenshot, an image file it looked at), kept as resources to show. */
   resources: z.array(ArtifactRef).max(TOOL_IMAGES_MAX).optional(),
+});
+
+const ToolCallContent = PersistedToolCallContent.extend({
+  /** History projection only. A nonempty stored output was omitted and can be read with toolOutput: "full". */
+  outputDeferred: z.literal(true).optional(),
 });
 
 export const ContextCompactionContent = z.object({
@@ -706,11 +711,11 @@ export const ItemContent = z.discriminatedUnion("kind", [
   ContextCompactionContent,
 ]);
 export type ItemContent = z.infer<typeof ItemContent>;
-/** Content a provider reports for a turn (persisted via `item.record`, never carries transient `openUiSearch`). */
+/** Content a provider reports for a turn. Neither search projections nor deferred markers are persisted. */
 export const ProviderItemContent = z.discriminatedUnion("kind", [
   PersistedAssistantMessageContent,
   ReasoningContent,
-  ToolCallContent,
+  PersistedToolCallContent,
   ContextCompactionContent,
 ]);
 export type ProviderItemContent = z.infer<typeof ProviderItemContent>;

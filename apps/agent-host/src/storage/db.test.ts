@@ -707,13 +707,24 @@ test("migration 30 adds isolated device grants to a fresh or v29 database withou
   }
 });
 
-test("migration 31 preserves v30 bytes, unowned legacy receipts and pending history on upgrade", async () => {
-  const source = readFileSync(new URL("./migrations.ts", import.meta.url), "utf8");
-  const v30 = source.slice(0, source.indexOf("  // 31:")) + "];\n";
-  assert.equal(
-    createHash("sha256").update(v30).digest("hex"),
-    "4d662fc5a9939e6b2a64e10c1d7831914ba26806527ce81da9bfba0a50704631",
+const FROZEN_MIGRATION_COUNT = 54;
+const FROZEN_MIGRATIONS_SHA256 = "edc7fbe26c62edf9c41850c6683b6099eb1a6e06dacf51c0dee9ff95b96a10af";
+
+test("frozen migrations 1–54 remain append-only and unmodified", () => {
+  assert.ok(
+    MIGRATIONS.length >= FROZEN_MIGRATION_COUNT,
+    `MIGRATIONS must remain append-only (expected >= ${FROZEN_MIGRATION_COUNT}, got ${MIGRATIONS.length})`,
   );
+  assert.equal(
+    createHash("sha256")
+      .update(JSON.stringify(MIGRATIONS.slice(0, FROZEN_MIGRATION_COUNT).map(String)))
+      .digest("hex"),
+    FROZEN_MIGRATIONS_SHA256,
+    `Frozen migrations 1–${FROZEN_MIGRATION_COUNT} must not be edited; append a new migration instead.`,
+  );
+});
+
+test("migration 31 preserves unowned legacy receipts and pending history on upgrade", async () => {
   for (const upgrading of [false, true]) {
     const db = new DatabaseSync(":memory:");
     try {
@@ -741,15 +752,7 @@ test("migration 31 preserves v30 bytes, unowned legacy receipts and pending hist
   }
 });
 
-test("migration 33 adds strict capture tables without changing migrations 1–32 or inventing history", () => {
-  const previous = readFileSync(new URL("./migrations.ts", import.meta.url), "utf8").replace(
-    /  \/\/ 33:[\s\S]*?(?=^\];)/m,
-    "",
-  );
-  assert.equal(
-    createHash("sha256").update(previous).digest("hex"),
-    "5f57b5d5f7c060bd40862bdec2cf05eb93b348c01f7f074567847c6a7139a74e",
-  );
+test("migration 33 adds strict capture tables without inventing history", () => {
   for (const version of [0, 32]) {
     const db = new DatabaseSync(":memory:");
     try {
@@ -767,15 +770,7 @@ test("migration 33 adds strict capture tables without changing migrations 1–32
   }
 });
 
-test("migration 34 preserves v33 bytes and creates strict restore evidence on fresh and upgraded databases", () => {
-  const previous = readFileSync(new URL("./migrations.ts", import.meta.url), "utf8").replace(
-    /  \/\/ 34:[\s\S]*?(?=^\];)/m,
-    "",
-  );
-  assert.equal(
-    createHash("sha256").update(previous).digest("hex"),
-    "5777828efcc62d7019dbe8f317fb5939e43548dd1ad3d375ffee2368cc3748ab",
-  );
+test("migration 34 creates strict restore evidence on fresh and upgraded databases", () => {
   for (const version of [0, 33]) {
     const db = new DatabaseSync(":memory:");
     try {
@@ -793,15 +788,7 @@ test("migration 34 preserves v33 bytes and creates strict restore evidence on fr
   }
 });
 
-test("migration 35 freezes 1–34 byte for byte and builds strict resource tables on empty and v34 databases", () => {
-  const previous = readFileSync(new URL("./migrations.ts", import.meta.url), "utf8").replace(
-    /  \/\/ 35:[\s\S]*?(?=^\];)/m,
-    "",
-  );
-  assert.equal(
-    createHash("sha256").update(previous).digest("hex"),
-    "d6f0d21263d71d6296dc445a29d4d7c67cc92cb8ca9043b20ccfe3f47295d872",
-  );
+test("migration 35 builds strict resource tables on empty and v34 databases", () => {
   for (const version of [0, 34]) {
     const db = new DatabaseSync(":memory:");
     try {
@@ -850,15 +837,7 @@ test("the runtime never upgrades a v34 environment, even before its first messag
   }
 });
 
-test("migration 36 preserves 1–35 byte for byte and adds strict worktree operations on fresh and upgraded databases", () => {
-  const previous = readFileSync(new URL("./migrations.ts", import.meta.url), "utf8").replace(
-    /  \/\/ 36:[\s\S]*?(?=^\];)/m,
-    "",
-  );
-  assert.equal(
-    createHash("sha256").update(previous).digest("hex"),
-    "a393ea9c2e1533719cd6e49bfabbfebc6f848e94f5046892ff72d11230d90b21",
-  );
+test("migration 36 adds strict worktree operations on fresh and upgraded databases", () => {
   for (const version of [0, 35]) {
     const db = new DatabaseSync(":memory:");
     try {

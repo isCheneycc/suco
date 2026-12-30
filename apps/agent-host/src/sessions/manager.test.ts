@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { requestTarget } from "@suco/protocol";
+import { ITEM_TEXT_MAX_LENGTH, requestTarget } from "@suco/protocol";
+import { LiveItem } from "@suco/protocol/client";
 import assert from "node:assert/strict";
 import { existsSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
@@ -20,7 +21,7 @@ import { migrate, openDatabase, transaction } from "../storage/db.ts";
 import { MIGRATIONS } from "../storage/migrations.ts";
 import { confirm, confirmCurrent, TEST_MODEL, THREAD_DEFAULTS } from "../testing/fixtures.ts";
 import { HandoffDeliveryUnknown, TurnDeliveryUnknown } from "../harnesses/contract.ts";
-import { FORCE_STOPPED, type LiveMessage, PROVIDER_RESTARTED, SessionManager, tailBytes } from "./manager.ts";
+import { FORCE_STOPPED, type LiveMessage, PROVIDER_RESTARTED, SessionManager } from "./manager.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -1295,13 +1296,25 @@ describe("session manager", () => {
     assert.deepEqual(h.session().turnModes, ["ask", "plan"]);
   });
 
-  test("live text is cut by UTF-8 bytes on a whole character", () => {
-    const text = `${"a".repeat(10)}${"😀".repeat(10)}`;
-    const cut = tailBytes(text, 21);
-    assert.ok(Buffer.byteLength(cut) <= 21);
-    assert.equal(cut, "😀".repeat(5));
-    assert.equal(tailBytes("short", 100), "short");
-    assert.equal(tailBytes("中文中文", 7), "中文");
+  test("new subscribers recover an entire live reply even after more than 64 KiB of missed deltas", async () => {
+    const h = await setup();
+    await h.send("m1");
+    const turnId = h.session().turnId!;
+    const emit = (text: string) => h.session().emit({ type: "message.delta", turnId, itemId: "c1", text });
+    const snapshot = () => LiveItem.parse(h.sessions.liveState().items[0]);
+    const prefix = "x".repeat(10_000);
+    emit(prefix);
+    const before = snapshot();
+    const delta = "x".repeat(70_000) + "结束🎬";
+    emit(delta);
+    const after = snapshot();
+    assert.equal(before.text, prefix);
+    assert.equal(after.truncated, false);
+    assert.equal(after.text, prefix + delta);
+    emit("y".repeat(ITEM_TEXT_MAX_LENGTH));
+    const limited = snapshot();
+    assert.ok(limited.truncated);
+    assert.equal(limited.text, "y".repeat(ITEM_TEXT_MAX_LENGTH));
   });
 
   test("send now on an idle thread starts the message; slash commands are never steered", async () => {
@@ -2647,6 +2660,43 @@ describe("cross-provider handoff", () => {
     assert.ok(h.logs.some((l) => l.includes("cannot resume")));
   });
 
+  test("read-only MCP status never replaces a non-Codex conversation on ResumeUnavailable, and real open failures never fall back", async () => {
+    const h = await setup();
+    await h.send("m1", "remember PELICAN");
+    const original = h.session(0).nativeThreadId;
+    h.session(0).reply("ok");
+    await h.sessions.idle();
+    await h.sessions.closeIdleProviderSessions("claude");
+    await h.sessions.idle();
+
+    // 1. Read-only MCP status must not fall back to a fresh session on ResumeUnavailable.
+    h.adapter.options.unresumable = [original];
+    await assert.rejects(h.sessions.mcpStatus("t1"), /no conversation/);
+    assert.equal(h.read.nativeThreadId("t1", "claude"), original, "read-only query kept existing binding");
+    assert.equal(h.adapter.sessions.length, 1);
+
+    // 2. Non-ResumeUnavailable open error (e.g. transport/auth) fails the turn instead of falling back to fresh.
+    h.adapter.options.unresumable = undefined;
+    h.adapter.options.openError = new Error("auth expired");
+    await h.send("m2", "continue");
+    assert.equal(h.adapter.sessions.length, 1);
+    assert.equal(
+      h.read.nativeThreadId("t1", "claude"),
+      original,
+      "binding preserved across non-ResumeUnavailable failure",
+    );
+    const failed = h.read.turnsFrom("t1").at(-1)!;
+    assert.equal(failed.status, "failed");
+    assert.match(failed.error ?? "", /auth expired/);
+
+    // 3. Clearing the real error resumes the original native conversation (not mis-downgraded).
+    h.adapter.options.openError = undefined;
+    await h.send("m3", "retry");
+    assert.equal(h.session(1).input.resume, original);
+    h.session(1).reply("resumed");
+    await h.sessions.idle();
+  });
+
   test("a slash command that cannot carry the package leaves it for the next message", async () => {
     const h = await setup({ inlineHandoff: true, codex: {} });
     await h.send("m1", "start");
@@ -3917,4 +3967,92 @@ describe("next prompt suggestions", () => {
       [nativeGenRef.revisionId],
     );
   });
+});
+
+test("logs slow rollback close and pre-turn breakdown at >=150ms, keeps /clear and fast paths quiet, and omits sensitive fields", async (t) => {
+  let clock = 1_000;
+  t.mock.method(performance, "now", () => clock);
+
+  let openDelayMs = 0;
+  let handoffDelayMs = 0;
+  let startTurnDelayMs = 0;
+  const h = await setup({
+    injectHandoff: true,
+    beforeOpen: async () => {
+      clock += openDelayMs;
+    },
+    prepareGate: async () => {
+      clock += handoffDelayMs;
+    },
+    startTurnGate: async () => {
+      clock += startTurnDelayMs;
+    },
+  });
+
+  await h.send("m1", "first secret");
+  h.session(0).reply("r1");
+  await h.sessions.idle();
+  await h.send("m2", "second secret");
+  const secondTurnId = h.read.activeTurn("t1")!.id;
+  h.session(0).reply("r2");
+  await h.sessions.idle();
+  assert.equal(h.logs.length, 0);
+
+  // Slow rollback close blocks a quick resend on the same thread chain.
+  let closeEntered!: () => void;
+  const onCloseEntered = new Promise<void>((resolve) => (closeEntered = resolve));
+  let releaseClose!: () => void;
+  const closeGate = new Promise<void>((resolve) => (releaseClose = resolve));
+  const firstSession = h.session(0);
+  const origClose = firstSession.close.bind(firstSession);
+  firstSession.close = async () => {
+    closeEntered();
+    await closeGate;
+    await origClose();
+  };
+
+  const nativeId = firstSession.nativeThreadId;
+  h.run({
+    type: "thread.rollBack",
+    threadId: "t1",
+    fromTurnId: secondTurnId,
+    scope: null,
+    conversations: [{ provider: "claude", guestModel: null, from: nativeId, to: null, anchors: [] }],
+  });
+  await onCloseEntered;
+
+  clock += 20;
+  openDelayMs = 90;
+  handoffDelayMs = 40;
+  startTurnDelayMs = 500; // Model / startTurn wait must not count toward pre-turn total.
+  h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m3", text: "top-secret-resend" });
+  clock += 180;
+  releaseClose();
+  await h.sessions.idle();
+
+  assert.equal(h.logs.length, 2);
+  assert.match(h.logs[0]!, /\bclose=200ms\b/);
+  assert.match(h.logs[1]!, /\btotal=310ms\b.*\bqueue=180ms\b.*\bsession=90ms\b.*\bcheckpoint=0ms\b.*\bhandoff=40ms\b/);
+  const joined = h.logs.join("\n");
+  for (const forbidden of ["t1", secondTurnId, nativeId, h.scratchRoot, "top-secret-resend", "claude"]) {
+    assert.equal(joined.includes(forbidden), false, `slow log must not contain ${forbidden}`);
+  }
+
+  // Slow /clear close must not emit a rollback close log, and fast pre-turn stays silent even with slow startTurn.
+  h.session(1).reply("r3");
+  await h.sessions.idle();
+  const logsBeforeClear = h.logs.length;
+  const secondSession = h.session(1);
+  const origClose2 = secondSession.close.bind(secondSession);
+  secondSession.close = async () => {
+    clock += 220;
+    await origClose2();
+  };
+  h.run({ type: "thread.clearContext", threadId: "t1" });
+  await h.sessions.idle();
+  openDelayMs = 40;
+  handoffDelayMs = 20;
+  startTurnDelayMs = 500;
+  await h.send("m4", "fast after clear");
+  assert.deepEqual(h.logs.slice(logsBeforeClear), []);
 });

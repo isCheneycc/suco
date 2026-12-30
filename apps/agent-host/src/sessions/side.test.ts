@@ -6,6 +6,7 @@ import { afterEach, describe, test } from "node:test";
 import type { Command, Item, ModelSelection } from "@suco/protocol";
 import { makeTempDir } from "../temp.ts";
 import { createRpcHandlers } from "../api/rpc.ts";
+import { ResumeUnavailable } from "../harnesses/contract.ts";
 import { type FakeAdapterOptions, FakeAdapter, type FakeSession } from "../harnesses/fake/adapter.ts";
 import { ProviderRegistry } from "../harnesses/registry.ts";
 import { Orchestrator } from "../orchestration/orchestrator.ts";
@@ -188,8 +189,8 @@ describe("side chats (旁聊)", () => {
     assert.equal(h.read.activeTurn("t1"), undefined);
   });
 
-  test("a fork that fails: a new temporary conversation, handed the main conversation as it was", async () => {
-    const h = await setup({ sideForkError: new Error("fake: no such session") });
+  test("a fork that reports ResumeUnavailable: a new temporary conversation, handed the main conversation as it was", async () => {
+    const h = await setup({ sideForkError: new ResumeUnavailable("fake: no such session") });
     await h.exchange("t1", "项目代号 LANTERN-91");
     const sideId = await h.open();
     await h.exchange("t1", "后来的消息");
@@ -202,6 +203,58 @@ describe("side chats (旁聊)", () => {
     assert.doesNotMatch(pkg, /后来的消息/, "only what was there when the side chat opened");
     assert.doesNotMatch(pkg, /thread_read/, "a side chat has no Suco tools");
     assert.ok(h.logs.some((l) => l.includes("cannot fork")));
+  });
+
+  test("an adapter without supportsSideFork opens a fresh temporary side session directly with anchored context", async () => {
+    const h = await setup({ supportsSideFork: false });
+    await h.exchange("t1", "项目代号 LANTERN-91");
+    const sideId = await h.open();
+    // Prewarm already opened a fresh session directly (mainNativeId === null), without attempting a native fork.
+    assert.equal(h.claude.sessions.length, 2);
+    const prewarmed = h.claude.sessions[1]!;
+    assert.equal(prewarmed.input.side?.mainNativeId, null);
+    assert.equal(
+      h.logs.some((l) => l.includes("cannot fork")),
+      false,
+      "known-incapable adapter takes the normal fresh-session path without fallback warnings",
+    );
+    await h.exchange("t1", "后来的消息");
+    await h.exchange(sideId, "项目代号是什么？");
+    assert.equal(h.claude.sessions.length, 2, "reused the prewarmed fresh side session");
+    const pkg = handedOff(prewarmed) ?? "";
+    assert.match(pkg, /LANTERN-91/);
+    assert.doesNotMatch(pkg, /后来的消息/, "anchored context stops where the side chat opened");
+  });
+
+  test("a non-ResumeUnavailable side fork error propagates without fallback and does not poison future opens", async () => {
+    const h = await setup({ sideForkError: new Error("transport disconnected") });
+    await h.exchange("t1", "项目代号 LANTERN-91");
+    const main = h.claude.sessions[0]!;
+    const sideId = await h.open();
+    // Prewarm failed with a transport error (not ResumeUnavailable) and did NOT fall back to a fresh session.
+    assert.equal(h.claude.sessions.length, 1);
+    assert.equal(
+      h.logs.some((l) => l.includes("cannot fork")),
+      false,
+    );
+
+    // Sending a message while the transport error persists fails the turn instead of masking it with a fresh session.
+    await h.send(sideId, "第一次问");
+    assert.equal(h.claude.sessions.length, 1);
+    const failedTurn = h.read.turnsFrom(sideId).at(-1)!;
+    assert.equal(failedTurn.status, "failed");
+    assert.match(failedTurn.error ?? "", /transport disconnected/);
+
+    // Once the transient failure clears, the next open still tries native fork (not mis-downgraded by earlier failure).
+    h.claude.options.sideForkError = undefined;
+    await h.exchange(sideId, "第二次问");
+    const forked = h.claude.sessions.at(-1)!;
+    assert.equal(forked.input.side?.mainNativeId, main.nativeThreadId);
+    assert.doesNotMatch(
+      handedOff(forked) ?? "",
+      /LANTERN-91/,
+      "native fork keeps main history natively instead of falling back to main handoff",
+    );
   });
 
   test("closed and opened again (or the Host restarted): a new session, handed the main conversation and the side chat so far", async () => {
@@ -248,7 +301,7 @@ describe("side chats (旁聊)", () => {
     assert.doesNotMatch(handedOff(next) ?? "", /后来的请求/);
   });
 
-  test("an empty shared side chat is kept on reopen; a fork that fails later is not tried again", async () => {
+  test("an empty shared side chat stays live while main moves on; after it drops, reopen uses the saved anchor", async () => {
     const h = await setup();
     await h.exchange("t1", "项目代号 LANTERN-91");
     const first = await h.open();
@@ -258,16 +311,35 @@ describe("side chats (旁聊)", () => {
     assert.equal(second, first);
     assert.equal(fork.closed, false);
 
-    // Claude's fork fails once its CLI runs (session.failed): the next session is a new temporary conversation.
-    const again = h.claude.sessions.at(-1)!;
-    assert.ok(again.input.side?.mainNativeId);
-    again.emit({ type: "session.failed", message: "fake: no conversation to fork" });
+    // Once the live fork drops after the main conversation moved on, the next open builds from the saved anchor.
+    assert.ok(fork.input.side?.mainNativeId);
+    fork.emit({ type: "session.failed", message: "fake: connection lost" });
     await h.sessions.idle();
     await h.exchange(second, "项目代号是什么？");
     const fresh = h.claude.sessions.at(-1)!;
-    assert.notEqual(fresh, again);
+    assert.notEqual(fresh, fork);
     assert.equal(fresh.input.side?.mainNativeId, null);
     assert.match(handedOff(fresh) ?? "", /LANTERN-91/);
+    assert.doesNotMatch(handedOff(fresh) ?? "", /\bm2\b/, "main messages after anchor stay excluded");
+  });
+
+  test("a prewarmed native side fork that drops with session.failed while main is unchanged still retries native fork", async () => {
+    const h = await setup();
+    await h.exchange("t1", "项目代号 LANTERN-91");
+    const main = h.claude.sessions[0]!;
+    const sideId = await h.open();
+    const prewarmed = h.claude.sessions[1]!;
+    assert.equal(prewarmed.input.side?.mainNativeId, main.nativeThreadId);
+
+    // Ordinary disconnect before any side turn (and with main unchanged) must not silently disable native fork.
+    prewarmed.emit({ type: "session.failed", message: "transport disconnected" });
+    await h.sessions.idle();
+
+    await h.exchange(sideId, "项目代号是什么？");
+    const reopened = h.claude.sessions.at(-1)!;
+    assert.notEqual(reopened, prewarmed);
+    assert.equal(reopened.input.side?.mainNativeId, main.nativeThreadId);
+    assert.equal(handedOff(reopened), null);
   });
 
   test("two opens at once of a conversation with none: one side chat, both given it", async () => {

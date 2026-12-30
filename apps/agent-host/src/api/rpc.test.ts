@@ -196,20 +196,41 @@ test("scratch and home refresh global Codex skills without inheriting the launch
   assert.equal(existsSync(dir), false);
 });
 
-test("slow skill discovery discards a stale listing and retries after sibling churn", async (t) => {
-  const root = realpathSync(mkdtempSync(join(scratch, "skills-slow-")));
+test("slow skill discovery ignores sibling churn without retrying, rejects real moves for concurrent waiters, and clears cache", async (t) => {
+  const parent = realpathSync(mkdtempSync(join(scratch, "skills-parent-")));
+  const decoyParent = realpathSync(mkdtempSync(join(scratch, "skills-decoy-")));
+  const root = join(parent, "repo");
+  const decoyRoot = join(decoyParent, "repo");
+  mkdirSync(root);
+  mkdirSync(decoyRoot);
+
   let reads = 0;
-  let continuousChurn = false;
+  let swapTarget: readonly [string, string] | null = null;
+  let siblingChurn = true;
+  let restoredGate: ReturnType<typeof deferred> | null = null;
+  let releaseGate: ReturnType<typeof deferred> | null = null;
   const adapter = Object.assign(new FakeAdapter({ provider: "codex", displayName: "Codex" }), {
     skillDiscovery: {
       provider: "codex" as const,
-      async discover() {
+      async discover(ctx: { cwd: string | null }) {
         reads++;
-        if (reads === 1 || continuousChurn) {
+        let name = "real-skill";
+        if (siblingChurn) {
           t.mock.timers.tick(600);
-          mkdirSync(root + "-sibling-" + reads);
+          mkdirSync(join(parent, "sibling-" + reads));
+        } else if (swapTarget) {
+          const [from, to] = swapTarget;
+          renameSync(from, from + "-moved");
+          symlinkSync(to, from);
+          name = realpathSync(ctx.cwd!) === decoyRoot ? "foreign-skill" : "unexpected";
+          unlinkSync(from);
+          renameSync(from + "-moved", from);
+          restoredGate?.resolve();
+          await releaseGate?.promise;
+        } else if (releaseGate) {
+          restoredGate?.resolve();
+          await releaseGate.promise;
         }
-        const name = reads === 1 ? "stale" : "current";
         return {
           skills: [
             {
@@ -235,18 +256,63 @@ test("slow skill discovery discards a stale listing and retries after sibling ch
   await h.providers.refresh("codex");
   h.run({ type: "project.create", projectId: "p", name: "p", path: root });
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
-  const lookup = () => h.handlers["providers.workspaceCommands"]({ provider: "codex", projectId: "p" });
-  const result = await lookup();
+  const lookup = (fresh = false) =>
+    h.handlers["providers.workspaceCommands"]({ provider: "codex", projectId: "p", fresh });
+
   assert.deepEqual(
-    result.commands.map((command) => command.name),
-    ["current"],
+    (await lookup()).commands.map((c) => c.name),
+    ["real-skill"],
+  );
+  assert.equal(reads, 1);
+
+  mkdirSync(join(parent, "sibling-after"));
+  assert.deepEqual(
+    (await lookup()).commands.map((c) => c.name),
+    ["real-skill"],
+  );
+  assert.equal(reads, 1);
+
+  // Healthy concurrent lookups still coalesce onto a single discovery scan.
+  siblingChurn = false;
+  h.providers.skills.invalidate("codex");
+  restoredGate = deferred();
+  releaseGate = deferred();
+  const okA = lookup();
+  await restoredGate.promise;
+  const okB = lookup();
+  releaseGate.resolve();
+  assert.deepEqual(
+    (await Promise.all([okA, okB])).map((r) => r.commands.map((c) => c.name)),
+    [["real-skill"], ["real-skill"]],
   );
   assert.equal(reads, 2);
 
-  h.providers.skills.invalidate("codex");
-  continuousChurn = true;
-  await assert.rejects(lookup(), /workspace checkout changed during skill discovery/);
-  assert.equal(reads, 4, "continued churn must not extend the expired retry window");
+  // Real ancestor/root move-and-restore rejects A and coalesced B (started after restore), and C recovers.
+  for (const pair of [
+    [parent, decoyParent],
+    [root, decoyRoot],
+  ] as const) {
+    h.providers.skills.invalidate("codex");
+    swapTarget = pair;
+    restoredGate = deferred();
+    releaseGate = deferred();
+    const a = lookup();
+    await restoredGate.promise;
+    const readsBeforeB: number = reads;
+    const b = lookup(false);
+    await setImmediate();
+    assert.equal(reads, readsBeforeB, "concurrent B must coalesce onto A's pending discovery");
+    releaseGate.resolve();
+    await assert.rejects(a, /workspace checkout changed during skill discovery/);
+    await assert.rejects(b, /workspace checkout changed during skill discovery/);
+    swapTarget = null;
+    restoredGate = null;
+    releaseGate = null;
+    assert.deepEqual(
+      (await lookup(false)).commands.map((c) => c.name),
+      ["real-skill"],
+    );
+  }
 });
 
 test("workspace commands select the requested provider and reject unauthorized or unavailable results", async (t) => {
@@ -736,19 +802,163 @@ test("R1-1 and R1-3 managed resource storage and nested checkouts stay outside f
   }
   assert.deepEqual((await handlers["files.listDir"]({ threadId, dir: "" })).entries, []);
   const search = files.search.bind(files);
-  let once = true;
+  let searchCalls = 0;
   t.mock.method(files, "search", async (...args: Parameters<typeof search>) => {
-    if (once) {
-      once = false;
-      mkdirSync(root + "-sibling");
-      return { paths: ["from-unstable-listing"], truncated: false };
-    }
+    searchCalls++;
+    mkdirSync(root + "-sibling-" + searchCalls);
     return search(...args);
   });
   assert.deepEqual(
     (await handlers["files.search"]({ threadId, projectId: null, query: "private", limit: 10 })).paths,
     [],
   );
+  assert.equal(searchCalls, 1, "unrelated sibling churn must not cause extra search retries");
+});
+
+test("files.search refreshes top-level changes without fresh, ignores sibling churn, rejects real moves without reusing cache, and rechecks auth", async (t) => {
+  const db = openDatabase(":memory:");
+  const supervisor = new ProcessSupervisor(db, () => {});
+  t.after(async () => {
+    await supervisor.stopAll();
+    db.close();
+  });
+  const orchestrator = new Orchestrator(db, { scratchRoot: scratch });
+  const providers = new ProviderRegistry([], { log: () => {}, quotaIntervalMs: 0 });
+  const sessions = new SessionManager({ orchestrator, providers, log: () => {} });
+  const files = new FileIndex({ supervisor });
+  const handlers = createRpcHandlers(orchestrator, providers, sessions, { files });
+
+  const parent = realpathSync(mkdtempSync(join(scratch, "search-parent-")));
+  const decoyParent = realpathSync(mkdtempSync(join(scratch, "search-decoy-")));
+  const root = join(parent, "repo");
+  const decoyRoot = join(decoyParent, "repo");
+  mkdirSync(root);
+  mkdirSync(decoyRoot);
+  writeFileSync(join(root, "one.txt"), "one");
+  writeFileSync(join(decoyRoot, "foreign.txt"), "foreign");
+
+  const threadId = "t-search";
+  orchestrator.dispatch({ commandId: "p", command: { type: "project.create", projectId: "p", name: "p", path: root } });
+  orchestrator.dispatch({
+    commandId: "t",
+    command: { type: "thread.create", threadId, projectId: "p", title: "", ...THREAD_DEFAULTS },
+  });
+  const search = (fresh = false, ctx?: Parameters<(typeof handlers)["files.search"]>[1]) =>
+    handlers["files.search"]({ threadId, projectId: null, query: "", limit: 10, fresh }, ctx);
+
+  const run = supervisor.run.bind(supervisor);
+  let gitSpawns = 0;
+  let swapTarget: readonly [string, string] | null = null;
+  let swapped = false;
+  let createInsideDuringRead = false;
+  let restoredGate: ReturnType<typeof deferred> | null = null;
+  let releaseGate: ReturnType<typeof deferred> | null = null;
+  t.mock.method(supervisor, "run", async (spec: Parameters<typeof run>[0]) => {
+    gitSpawns++;
+    if (createInsideDuringRead) {
+      createInsideDuringRead = false;
+      writeFileSync(join(root, "mid.txt"), "mid");
+    }
+    if (swapTarget && !swapped) {
+      swapped = true;
+      const [from, to] = swapTarget;
+      renameSync(from, from + "-moved");
+      symlinkSync(to, from);
+      let output: Awaited<ReturnType<typeof run>>;
+      try {
+        output = await run(spec);
+      } finally {
+        unlinkSync(from);
+        renameSync(from + "-moved", from);
+      }
+      restoredGate?.resolve();
+      await releaseGate?.promise;
+      return output;
+    }
+    if (!swapTarget && releaseGate && !spec.args?.includes("--deleted")) {
+      restoredGate?.resolve();
+      await releaseGate.promise;
+    }
+    return run(spec);
+  });
+
+  // 1. Non-git root: top-level create/rename refreshes immediately without fresh:true; sibling churn keeps cache warm.
+  assert.deepEqual((await search()).paths, ["one.txt"]);
+  const spawnsAfterCold = gitSpawns;
+  mkdirSync(join(parent, "unrelated-sibling"));
+  assert.deepEqual((await search()).paths, ["one.txt"]);
+  assert.equal(gitSpawns, spawnsAfterCold, "unrelated sibling churn must not invalidate FileIndex cache");
+
+  writeFileSync(join(root, "two.txt"), "two");
+  assert.deepEqual((await search()).paths, ["one.txt", "two.txt"]);
+  renameSync(join(root, "one.txt"), join(root, "renamed.txt"));
+  assert.deepEqual((await search()).paths, ["renamed.txt", "two.txt"]);
+
+  // Creating a top-level file during a search is not treated as a workspace switch.
+  createInsideDuringRead = true;
+  assert.ok((await search(true)).paths.includes("two.txt"));
+  assert.ok((await search()).paths.includes("mid.txt"));
+
+  // 2. Real git repo: healthy concurrent searches coalesce onto one scan.
+  execFileSync("git", ["init", "-q"], { cwd: root });
+  execFileSync("git", ["init", "-q"], { cwd: decoyRoot });
+  files.invalidate(root);
+  restoredGate = deferred();
+  releaseGate = deferred();
+  const spawnsBeforeCoalesce = gitSpawns;
+  const okA = search();
+  await restoredGate.promise;
+  const okB = search();
+  await setImmediate();
+  assert.equal(gitSpawns - spawnsBeforeCoalesce, 2, "concurrent searches share a single git ls-files pair");
+  releaseGate.resolve();
+  assert.deepEqual((await okA).paths.toSorted(), ["mid.txt", "renamed.txt", "two.txt"]);
+  assert.deepEqual((await okB).paths.toSorted(), ["mid.txt", "renamed.txt", "two.txt"]);
+  restoredGate = null;
+  releaseGate = null;
+
+  // 3. Ancestor move-and-restore rejects A and coalesced B (started after restore), and C recovers.
+  files.invalidate(root);
+  swapTarget = [parent, decoyParent];
+  swapped = false;
+  restoredGate = deferred();
+  releaseGate = deferred();
+  const a = search();
+  await restoredGate.promise;
+  const spawnsBeforeB = gitSpawns;
+  const b = search(false);
+  await setImmediate();
+  assert.equal(gitSpawns, spawnsBeforeB, "concurrent B must coalesce onto A's pending FileIndex listing");
+  releaseGate.resolve();
+  await assert.rejects(a, /workspace checkout changed during file search/);
+  await assert.rejects(b, /workspace checkout changed during file search/);
+  swapTarget = null;
+  restoredGate = null;
+  releaseGate = null;
+  assert.deepEqual((await search()).paths.toSorted(), ["mid.txt", "renamed.txt", "two.txt"]);
+
+  // Root move-and-restore also rejects and never reuses the discarded listing.
+  files.invalidate(root);
+  swapTarget = [root, decoyRoot];
+  swapped = false;
+  await assert.rejects(search(), /workspace checkout changed during file search/);
+  assert.equal(swapped, true);
+  swapTarget = null;
+  assert.deepEqual((await search()).paths.toSorted(), ["mid.txt", "renamed.txt", "two.txt"]);
+
+  // 4. Post-read authorization recheck still rejects with Forbidden when revoked mid-search.
+  let authChecks = 0;
+  await assert.rejects(
+    search(true, {
+      connectionId: "test",
+      authorize() {
+        authChecks++;
+        if (authChecks === 2) throw new Forbidden("revoked");
+      },
+    }),
+    Forbidden,
+  );
+  assert.equal(authChecks, 2);
 });
 
 test("preview.openFile pick forwards optional title and export.markdown forwards optional locale", async (t) => {
