@@ -13,6 +13,7 @@ import { Checkpoints, type FileChange } from "../checkpoints/checkpoints.ts";
 import { TOOL_TOUCHES_EFFECT, touchesReactor, toolTouchesHandler, TURN_TOUCHES_EFFECT } from "../git/touches.ts";
 import { EffectWorker } from "../orchestration/effects.ts";
 import { ProcessSupervisor } from "../processes/supervisor.ts";
+import { ResumeUnavailable } from "../harnesses/contract.ts";
 import { type FakeAdapterOptions, FakeAdapter, type FakeSession } from "../harnesses/fake/adapter.ts";
 import { ProviderRegistry } from "../harnesses/registry.ts";
 import { Orchestrator } from "../orchestration/orchestrator.ts";
@@ -219,14 +220,14 @@ describe("rollback (PRD §7.2 D)", () => {
     assert.equal(handedOff(h.codex!.sessions[1]!), null);
   });
 
-  test("a copy that fails lets the conversation go: the next one is handed only what was kept", async () => {
-    const h = await setup({ fork: { forkError: new Error("disk full") } });
+  test("a copy that reports ResumeUnavailable lets the conversation go: the next one is handed only what was kept", async () => {
+    const h = await setup({ fork: { forkError: new ResumeUnavailable("conversation gone") } });
     await h.exchange("m1");
     await h.exchange("SECRET-TO-FORGET");
     await rollBack(h, "t1", h.turnOf("t1", 2).id);
     assert.equal(h.read.nativeThreadId("t1", "claude"), undefined);
     assert.ok(
-      h.logs.some((l) => l.includes("letting it go") && l.includes("disk full")),
+      h.logs.some((l) => l.includes("letting it go") && l.includes("conversation gone")),
       h.logs.join("\n"),
     );
     await h.send("m3");
@@ -235,6 +236,16 @@ describe("rollback (PRD §7.2 D)", () => {
     const handoff = handedOff(fresh)!;
     assert.ok(handoff.includes("[r1] user: m1") && handoff.includes("[r2] reply (claude/fake-model): re m1"), handoff);
     assert.ok(!handoff.includes("SECRET-TO-FORGET"), "nothing of what went");
+  });
+
+  test("a non-ResumeUnavailable copy failure propagates instead of silently dropping the native conversation", async () => {
+    const h = await setup({ fork: { forkError: new Error("disk full") } });
+    await h.exchange("m1");
+    await h.exchange("m2");
+    const originalNative = h.read.nativeThreadId("t1", "claude");
+    await assert.rejects(rollBack(h, "t1", h.turnOf("t1", 2).id), /disk full/);
+    assert.equal(h.read.nativeThreadId("t1", "claude"), originalNative, "native binding stays intact on real failure");
+    assert.equal(h.read.turnsFrom("t1").length, 2, "rollback did not commit after real copy failure");
   });
 
   test("across providers: only conversations that saw what goes are cut; one with nothing kept is let go", async () => {
@@ -620,6 +631,7 @@ describe("fork (PRD §7.2 E)", () => {
 
   test("a provider that cannot copy leaves the fork to start anew with the whole record", async () => {
     const h = await setup();
+    assert.equal(h.claude.forkConversation, undefined);
     await h.exchange("m1");
     await h.rpc["thread.fork"]({
       commandId: randomUUID(),
@@ -631,6 +643,11 @@ describe("fork (PRD §7.2 E)", () => {
     });
     assert.equal(h.read.thread("f1")?.title, "mine");
     assert.equal(h.read.nativeThreadId("f1", "claude"), undefined);
+    assert.equal(
+      h.logs.some((l) => l.includes("could not copy")),
+      false,
+      "incapable provider skips forkConversation directly without error logs",
+    );
     await h.send("f-m", "f1");
     const handoff = handedOff(h.claude.sessions.at(-1)!)!;
     assert.ok(handoff.includes("[r1] user: m1"), handoff);

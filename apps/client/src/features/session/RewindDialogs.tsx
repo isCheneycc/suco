@@ -7,10 +7,11 @@ import { effect, Scroll, signal, Text, View } from "nsh";
 import { Checkbox, Dialog, Input, Radio, RadioGroup } from "nsh/base";
 import type { FrozenRestore } from "@suco/protocol/client";
 import { forkTitle } from "@suco/shared";
-import { Button, Icon, IconButton, RADIUS, SURFACE } from "../../components/index.ts";
+import { Button, DotMatrix, Icon, IconButton, RADIUS, SURFACE } from "../../components/index.ts";
 import { connection } from "../../services/host.ts";
 import { deviceCache, orchestration } from "../../stores/host.ts";
 import {
+  canConfirmRollback,
   canReleaseFrozen,
   forkUnderAllowed,
   rollbackDescription,
@@ -20,30 +21,32 @@ import {
 import { showToast } from "../../stores/toast.ts";
 import { untitledSession } from "../../stores/sidebarModel.ts";
 import { activeLocale, t, tp } from "../../platform/i18n.ts";
-import { editSentInComposer, putBackSentInComposer } from "../../stores/composerPort.ts";
+import { putBackSentInComposer, reserveComposerAttachments } from "../../stores/composerPort.ts";
 import {
-  applyCommittedEditOnce,
+  applyCommittedRollbackOnce,
+  closeRollbackDialog,
   type EditedMessage,
   type ForkAttempt,
   forkConversation,
   forkDialog,
-  newForkAttempt,
-  pendingRollbackEdits,
-  pollPendingEdits,
-  rollBack,
   frozenDialog,
+  newForkAttempt,
+  pendingRollbacks,
+  pollPendingRollbacks,
   releaseFrozen,
   resolveFrozen,
+  retryRollbackFileCheck,
   rewindFailure,
-  type RollbackOutcome,
+  rollBack,
   rollbackDialog,
-  watchUnansweredEdit,
+  type RollbackOutcome,
+  watchUnansweredRollback,
 } from "./rewindActions.ts";
 
 const DIALOG_CLASS = `w-[420px] max-w-[92%] gap-4 my-auto self-center ${SURFACE.dialog} p-5`;
 
 /** A dialog's top line: its title on one line, what it is for under it, and close. */
-function DialogHeader(props: { title: string; subtitle?: string | null; onClose: () => void }) {
+function DialogHeader(props: { title: string; subtitle?: string | null; closeLabel?: string; onClose: () => void }) {
   return (
     <View class="flex-row items-start justify-between gap-3">
       <View class="min-w-0 flex-1 gap-0.5">
@@ -52,20 +55,13 @@ function DialogHeader(props: { title: string; subtitle?: string | null; onClose:
           {(s) => <Text class={`line-clamp-1 ${uiText("xs")} text-muted-foreground`}>{s()}</Text>}
         </If>
       </View>
-      <IconButton icon="close" size="sm" label={t("common.close")} onPress={props.onClose} />
+      <IconButton icon="close" size="sm" label={props.closeLabel ?? t("common.close")} onPress={props.onClose} />
     </View>
   );
 }
 
-const closeRollback = () => rollbackDialog.set(null);
-
 const applyEdit = (edit: EditedMessage) => putBackSentInComposer(edit.message, edit.modelOverride);
 
-/** An "编辑并重发" left unanswered or still in flight when its dialog closes: settles once via `thread.rollbackStatus`. */
-function settle(dialog: NonNullable<ReturnType<typeof rollbackDialog>>) {
-  if (!dialog.edit) return;
-  watchUnansweredEdit(dialog.operationId, dialog.threadId, dialog.edit, applyEdit);
-}
 const closeFork = () => forkDialog.set(null);
 
 /** The conversation the fork dialog is open for, while it is there. */
@@ -175,27 +171,32 @@ function RollbackConfirmation() {
   const busy = signal(false);
   /** The last try's answer did not come: pressed again, the same confirmation goes (choices kept as they were). */
   const unanswered = signal(false);
-  // Every opening starts clean: the files stay as they are unless asked.
+  let lastOpening: number | null = null;
+  // Every opening starts clean; updating the same opening's preview must never reset busy or local choices.
   effect(() => {
-    void rollbackDialog()?.opening;
+    const opening = rollbackDialog()?.opening ?? null;
+    if (opening === lastOpening) return;
+    lastOpening = opening;
     restore.set(false);
     resolving.set(false);
     error.set(null);
     busy.set(false);
     unanswered.set(false);
   });
-  // Resume background settlement of any closed unanswered "编辑并重发" once the Host reconnects.
+  // Resume background settlement of any hidden unanswered rollback once the Host reconnects.
   effect(() => {
-    if (connection.status().phase === "ready") pollPendingEdits(applyEdit);
+    if (connection.status().phase === "ready") pollPendingRollbacks(applyEdit);
   });
+  const hiding = () => busy() || unanswered();
   const close = () => {
     const dialog = rollbackDialog();
-    if (dialog && (unanswered() || busy())) settle(dialog);
-    closeRollback();
+    if (dialog && hiding()) watchUnansweredRollback(dialog.operationId, applyEdit);
+    closeRollbackDialog();
   };
   const resolve = async () => {
     const dialog = rollbackDialog();
-    if (!dialog || busy() || resolving() || !canRelease(dialog.preview.frozenRestore)) return;
+    if (!dialog || busy() || resolving() || !canConfirmRollback(dialog) || !canRelease(dialog.preview.frozenRestore))
+      return;
     resolving.set(true);
     error.set(null);
     try {
@@ -208,68 +209,77 @@ function RollbackConfirmation() {
   };
   const confirm = async () => {
     const dialog = rollbackDialog();
-    if (!dialog || busy() || resolving()) return;
+    if (!dialog || busy() || resolving() || !canConfirmRollback(dialog)) return;
     const current = deviceCache.capture();
+    const attemptStartedAt = performance.now();
+    const plannedFiles = restore() && dialog.preview.files ? dialog.preview.files.total : null;
+    const planId = plannedFiles !== null ? (dialog.preview.files?.planId ?? null) : null;
+    const started = pendingRollbacks.startAttempt(
+      dialog.operationId,
+      dialog.threadId,
+      {
+        edit: dialog.edit,
+        confirmedAt: attemptStartedAt,
+        plannedFiles,
+      },
+      dialog.edit
+        ? () => reserveComposerAttachments(dialog.threadId, dialog.edit!.message.resources.length)
+        : undefined,
+    );
+    if (!started) return;
     busy.set(true);
     error.set(null);
-    const files = restore() ? (dialog.preview.files?.planId ?? null) : null;
-    const done: { outcome: RollbackOutcome | null } = { outcome: null };
-    const run = async () => {
-      if (dialog.edit) pendingRollbackEdits.startAttempt(dialog.operationId, dialog.threadId, dialog.edit);
-      try {
-        done.outcome = await rollBack(dialog, files);
-      } finally {
-        if (dialog.edit) pendingRollbackEdits.finishAttempt(dialog.operationId);
-      }
-      if (!current()) return false;
-      if (!done.outcome.ok) {
-        if (dialog.edit && !done.outcome.unknown) pendingRollbackEdits.clearIfIdle(dialog.operationId);
-        return false;
-      }
-      if (!dialog.edit) return true;
-      const closed = rollbackDialog()?.opening !== dialog.opening;
-      // Claim once so a concurrent retry answer and a post-close status check never insert the text twice.
-      return applyCommittedEditOnce(dialog.operationId, applyEdit, closed);
-    };
-    // "编辑并重发": reserve attachment room before sending; the single `applyCommittedEditOnce` path restores the draft.
-    if (dialog.edit) await editSentInComposer(dialog.edit.message, dialog.edit.modelOverride, run, false);
-    else await run();
+    let outcome: RollbackOutcome;
+    try {
+      outcome = await rollBack(dialog, planId);
+    } finally {
+      pendingRollbacks.finishAttempt(dialog.operationId);
+    }
     if (!current()) return;
-    if (rollbackDialog()?.opening !== dialog.opening) {
-      // Closed while waiting and still unknown: now that `inFlight` dropped, start/resume `thread.rollbackStatus`.
-      if (done.outcome && !done.outcome.ok && done.outcome.unknown) settle(dialog);
-      else if (dialog.edit && pendingRollbackEdits.isWatching(dialog.operationId)) pollPendingEdits(applyEdit);
+    const hidden = rollbackDialog()?.opening !== dialog.opening;
+    if (outcome.ok) {
+      // Claim once so a concurrent retry answer and a post-hide status check never apply, release, or toast twice.
+      applyCommittedRollbackOnce(dialog.operationId, applyEdit, {
+        files: outcome.files,
+        hidden,
+      });
+      if (!hidden) {
+        busy.set(false);
+        unanswered.set(false);
+        closeRollbackDialog();
+      }
+      return;
+    }
+    if (!outcome.unknown) pendingRollbacks.clearIfIdle(dialog.operationId);
+    if (hidden) {
+      // Hidden while waiting and still unknown: now that `inFlight` dropped, start/resume `thread.rollbackStatus`.
+      if (outcome.unknown) watchUnansweredRollback(dialog.operationId, applyEdit);
+      else if (!outcome.notified) showToast(outcome.error, { tone: "error" });
       return;
     }
     busy.set(false);
-    const result = done.outcome;
-    // Not run: the composer had no room for the message's resources (it said so).
-    if (result === null) return;
-    if (!result.ok) {
-      error.set(result.error);
-      unanswered.set(result.unknown);
-      return;
-    }
-    // Answered: nothing left to settle.
-    unanswered.set(false);
-    close();
-    if (result.files !== null) {
-      showToast(tp("rewindDialog.rolledBackWithFiles.one", "rewindDialog.rolledBackWithFiles.other", result.files));
-    } else if (!dialog.edit) showToast(t("rewindDialog.rolledBack"));
+    error.set(outcome.error);
+    unanswered.set(outcome.unknown);
   };
   return (
     <If when={rollbackDialog()}>
       {(d) => {
-        const files = () => d().preview.files;
+        const ready = () => canConfirmRollback(d());
+        const fileCheckError = () => {
+          const fc = d().fileCheck;
+          return fc.status === "failed" ? fc.error : null;
+        };
+        const files = () => (ready() ? d().preview.files : null);
         const description = () => {
           const { preview, edit } = d();
+          const showUnavailable = ready() && !preview.frozenRestore;
           return rollbackDescription({
             turns: preview.turns,
             edit: edit !== null,
             hasAttachments: (edit?.message.resources.length ?? 0) > 0,
-            filesUnavailable: preview.frozenRestore ? null : preview.filesUnavailable,
-            filesUnavailableReason: preview.frozenRestore ? null : (preview.filesUnavailableReason ?? null),
-            restoringFiles: restore() ? (preview.files?.files ?? []) : [],
+            filesUnavailable: showUnavailable ? preview.filesUnavailable : null,
+            filesUnavailableReason: showUnavailable ? (preview.filesUnavailableReason ?? null) : null,
+            restoringFiles: ready() && restore() ? (preview.files?.files ?? []) : [],
           });
         };
         const title = () => (d().edit ? t("rewindDialog.editResendTitle") : t("rewindDialog.rollbackTitle"));
@@ -285,10 +295,34 @@ function RollbackConfirmation() {
               backdropClass={SURFACE.backdrop}
               class={`${DIALOG_CLASS} max-h-[92%] ${uiFont()}`}
             >
-              <DialogHeader title={title()} onClose={close} />
+              <DialogHeader
+                title={title()}
+                closeLabel={hiding() ? t("rewindDialog.hide") : t("common.close")}
+                onClose={close}
+              />
               <View class="min-h-0 shrink gap-3">
                 <Text class={`${uiText("sm")} text-muted-foreground`}>{description()}</Text>
-                <If when={d().preview.frozenRestore}>
+                <If when={d().fileCheck.status === "checking"}>
+                  <View class="flex-row items-center gap-2">
+                    <DotMatrix size={14} />
+                    <Text class={`${uiText("sm")} text-muted-foreground`}>{t("rewindDialog.checkingFiles")}</Text>
+                  </View>
+                </If>
+                <If when={fileCheckError()}>
+                  {(checkError) => (
+                    <View class="flex-row items-center gap-2">
+                      <Text class={`min-w-0 flex-1 ${uiText("sm")} text-destructive`}>{checkError()}</Text>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        label={t("rewindDialog.retryFileCheck")}
+                        disabled={busy() || resolving()}
+                        onPress={() => retryRollbackFileCheck(d())}
+                      />
+                    </View>
+                  )}
+                </If>
+                <If when={ready() ? d().preview.frozenRestore : null}>
                   {(frozen) => (
                     <View class="min-h-0 shrink gap-2">
                       <View class="flex-row items-center gap-2">
@@ -301,7 +335,7 @@ function RollbackConfirmation() {
                             variant="secondary"
                             label={t("rewindDialog.unfreezeTitle")}
                             busy={resolving()}
-                            disabled={busy()}
+                            disabled={busy() || unanswered()}
                             onPress={() => void resolve()}
                           />
                         </If>
@@ -360,12 +394,23 @@ function RollbackConfirmation() {
                 </If>
               </View>
               <View class="shrink-0 flex-row justify-end gap-2">
-                <Button label={t("common.cancel")} variant="secondary" onPress={close} />
                 <Button
-                  label={d().edit ? t("rewindDialog.rollbackAndEdit") : t("rewindDialog.rollbackAction")}
+                  label={hiding() ? t("rewindDialog.hide") : t("common.cancel")}
+                  variant="secondary"
+                  onPress={close}
+                />
+                <Button
+                  label={
+                    busy()
+                      ? t("rewindDialog.rollingBack")
+                      : d().edit
+                        ? t("rewindDialog.rollbackAndEdit")
+                        : t("rewindDialog.rollbackAction")
+                  }
+                  icon={busy() ? "inProgress" : undefined}
                   variant="destructive"
                   busy={busy()}
-                  disabled={resolving()}
+                  disabled={resolving() || !ready()}
                   onPress={() => void confirm()}
                 />
               </View>
@@ -489,7 +534,8 @@ export function ForkDialog() {
         <View class="flex-row justify-end gap-2">
           <Button label={t("common.cancel")} variant="secondary" onPress={close} />
           <Button
-            label={t("rewindDialog.forkAction")}
+            label={busy() ? t("rewindDialog.forking") : t("rewindDialog.forkAction")}
+            icon={busy() ? "inProgress" : undefined}
             variant="primary"
             busy={busy()}
             disabled={!source()}

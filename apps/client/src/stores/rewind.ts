@@ -18,6 +18,134 @@ export function canReleaseFrozen(frozen: FrozenRestore | null, scopes: readonly 
   return frozen?.canResolve === true && scopes?.includes("write") === true;
 }
 
+/** Threshold (ms) above which local rewind timings are logged for diagnostics (without content, IDs, or paths). */
+export const SLOW_REWIND_MS = 150;
+
+export type RollbackFileCheckState =
+  | { readonly status: "ready" }
+  | { readonly status: "checking" }
+  | { readonly status: "failed"; readonly error: string };
+
+/** Derives the initial file-check state explicitly from `filesPending` (never from `files === null`). */
+export function initialRollbackFileCheck(
+  preview: Pick<RpcResult<"thread.rollbackPreview">, "filesPending">,
+): RollbackFileCheckState {
+  return preview.filesPending === true ? { status: "checking" } : { status: "ready" };
+}
+
+/** Confirmation is allowed only once file checking finished cleanly and `filesPending` is no longer set. */
+export function canConfirmRollback(state: {
+  preview: Pick<RpcResult<"thread.rollbackPreview">, "filesPending">;
+  fileCheck: RollbackFileCheckState;
+}): boolean {
+  return state.fileCheck.status === "ready" && state.preview.filesPending !== true;
+}
+
+export type RollbackFileCheckResolution =
+  | {
+      readonly kind: "applied";
+      readonly preview: RpcResult<"thread.rollbackPreview">;
+      readonly fileCheck: { readonly status: "ready" };
+    }
+  | { readonly kind: "scope_changed" }
+  | { readonly kind: "incomplete"; readonly error: string };
+
+/** Validates a follow-up `fileCheck: { expectedScope }` response without treating pending or changed scope as ready. */
+export function resolveRollbackFileCheck(
+  expectedScope: string,
+  nextPreview: RpcResult<"thread.rollbackPreview">,
+): RollbackFileCheckResolution {
+  if (nextPreview.scope !== expectedScope) return { kind: "scope_changed" };
+  if (nextPreview.filesPending === true) {
+    return { kind: "incomplete", error: tr("rewindDialog.checkFilesIncomplete") };
+  }
+  return { kind: "applied", preview: nextPreview, fileCheck: { status: "ready" } };
+}
+
+export type FileCheckFailureKind = "scope_changed" | "refused" | "retryable";
+
+/** Distinguishes scope change (re-fetch), business refusal (close + refusal toast), and retryable RPC/unknown failures. */
+export function classifyFileCheckError(
+  error: { readonly code?: string; readonly reason?: string | null } | null | undefined,
+): FileCheckFailureKind {
+  if (error?.reason === "rollback_scope_changed") return "scope_changed";
+  if (error?.code === "command_rejected" || error?.code === "forbidden") return "refused";
+  return "retryable";
+}
+
+/** Guards late file-check results so they only apply to the exact same dialog opening, thread, and scope. */
+export function matchesRollbackDialog(
+  current: {
+    readonly opening: number;
+    readonly threadId: string;
+    readonly preview: { readonly scope: string };
+  } | null,
+  target: { readonly opening: number; readonly threadId: string; readonly scope: string },
+): boolean {
+  return (
+    current !== null &&
+    current.opening === target.opening &&
+    current.threadId === target.threadId &&
+    current.preview.scope === target.scope
+  );
+}
+
+/**
+ * Resolves the restored file count for user feedback: prefers the direct `thread.rollback` result
+ * (`number | null`), falling back to the confirmed plan's file count when settled via `thread.rollbackStatus`.
+ */
+export function resolvedRestoredFileCount(
+  directFiles: number | null | undefined,
+  plannedFiles: number | null,
+): number | null {
+  return directFiles !== undefined ? directFiles : plannedFiles;
+}
+
+/** User-facing message when `thread.rollback` is rejected due to `rollback_scope_changed`. */
+export function rollbackScopeChangedMessage(visible: boolean): string {
+  return visible ? REWIND_REFUSALS.rollback_scope_changed! : tr("rewindDialog.rollbackScopeChangedHidden");
+}
+
+/** User-facing toast after a committed rollback, or `null` when the refilled composer already shows it in-place. */
+export function rollbackCommittedToast(options: {
+  edit: boolean;
+  files: number | null;
+  hidden: boolean;
+}): string | null {
+  if (options.files !== null) {
+    return trPlural("rewindDialog.rolledBackWithFiles.one", "rewindDialog.rolledBackWithFiles.other", options.files);
+  }
+  if (options.edit) return options.hidden ? tr("session.rolledBackToComposer") : null;
+  return tr("rewindDialog.rolledBack");
+}
+
+export type SlowRewindTiming =
+  | {
+      readonly stage: "preview";
+      readonly mode: "edit" | "rollback";
+      readonly openMs: number;
+      readonly totalMs: number;
+      readonly deferred: boolean;
+    }
+  | {
+      readonly stage: "confirm";
+      readonly mode: "edit" | "rollback";
+      readonly totalMs: number;
+      readonly restoreFiles: boolean;
+      readonly hidden: boolean;
+    };
+
+/** Formats a local slow-operation diagnostic line (>= 150ms only), strictly free of user content, IDs, or paths. */
+export function formatSlowRewindTiming(timing: SlowRewindTiming): string | null {
+  if (!Number.isFinite(timing.totalMs) || timing.totalMs < SLOW_REWIND_MS) return null;
+  const total = Math.round(timing.totalMs);
+  if (timing.stage === "preview") {
+    const open = Math.round(Math.max(0, Number.isFinite(timing.openMs) ? timing.openMs : 0));
+    return `[client] slow rewind preview: mode=${timing.mode} openMs=${open} totalMs=${total} deferred=${timing.deferred}`;
+  }
+  return `[client] slow rewind confirm: mode=${timing.mode} totalMs=${total} restoreFiles=${timing.restoreFiles} hidden=${timing.hidden}`;
+}
+
 /** Rollback, fork and frozen previews all open in the same dialog slot. */
 export function rewindOpenings() {
   let latest = 0;
@@ -185,39 +313,86 @@ export function rollbackSettlement(status: RpcResult<"thread.rollbackStatus">["s
   }
 }
 
-const SETTLED_ROLLBACK_EDITS_MAX = 128;
+const MAX_SETTLED_ROLLBACKS = 128;
 
-interface PendingRollbackEdit<T> {
+export type ReleaseRollbackReservation = () => void;
+
+interface PendingRollback<T> {
   operationId: string;
   threadId: string;
-  edit: T;
+  payload: T;
+  release: ReleaseRollbackReservation | null;
   inFlight: number;
   watching: boolean;
   checking: boolean;
 }
 
 /**
- * Tracks "编辑并重发" rollbacks by `operationId` so a normal answer, a retry answer, and a post-close status check
+ * Tracks both plain rollbacks and edits by `operationId` so a normal answer, a retry answer, and a post-close status check
  * all share one idempotent claim path: each committed operation puts the message back into the composer at most once,
- * and an unanswered rollback stays watched across reconnects until the Host reports a terminal outcome.
+ * holds any attachment reservation across retries and post-hide reconciliation until settled/dropped, and stays watched
+ * across reconnects until the Host reports a terminal outcome.
  */
-export class PendingRollbackEdits<T> {
-  readonly #pending = new Map<string, PendingRollbackEdit<T>>();
+export class PendingRollbacks<T> {
+  readonly #pending = new Map<string, PendingRollback<T>>();
   readonly #settled = new Set<string>();
 
-  clear() {
+  clear(): void {
+    const entries = [...this.#pending.values()];
     this.#pending.clear();
     this.#settled.clear();
+    for (const entry of entries) this.#release(entry);
   }
 
-  startAttempt(operationId: string, threadId: string, edit: T): boolean {
+  /** Drops all entries for a removed thread and releases any held reservations once. */
+  clearThread(threadId: string): string[] {
+    const removed: string[] = [];
+    for (const [operationId, entry] of this.#pending) {
+      if (entry.threadId !== threadId) continue;
+      this.#pending.delete(operationId);
+      this.#rememberSettled(operationId);
+      this.#release(entry);
+      removed.push(operationId);
+    }
+    return removed;
+  }
+
+  /** Drops entries whose thread no longer exists in `existing` and releases any held reservations once. */
+  pruneThreads(existing: ReadonlyMap<string, unknown> | ReadonlySet<string>): string[] {
+    const removed: string[] = [];
+    for (const [operationId, entry] of this.#pending) {
+      if (existing.has(entry.threadId)) continue;
+      this.#pending.delete(operationId);
+      this.#rememberSettled(operationId);
+      this.#release(entry);
+      removed.push(operationId);
+    }
+    return removed;
+  }
+
+  startAttempt(
+    operationId: string,
+    threadId: string,
+    payload: T,
+    reserve?: () => ReleaseRollbackReservation | null,
+  ): boolean {
     if (this.#settled.has(operationId)) return false;
     const existing = this.#pending.get(operationId);
     if (existing) {
       existing.inFlight++;
       return true;
     }
-    this.#pending.set(operationId, { operationId, threadId, edit, inFlight: 1, watching: false, checking: false });
+    const release = reserve ? reserve() : null;
+    if (reserve && release === null) return false;
+    this.#pending.set(operationId, {
+      operationId,
+      threadId,
+      payload,
+      release,
+      inFlight: 1,
+      watching: false,
+      checking: false,
+    });
     return true;
   }
 
@@ -227,34 +402,39 @@ export class PendingRollbackEdits<T> {
   }
 
   /** Marks an operation to be settled in the background (dialog closed while unanswered or in flight). */
-  watch(operationId: string, threadId: string, edit: T): void {
-    if (this.#settled.has(operationId)) return;
-    const existing = this.#pending.get(operationId);
-    if (existing) {
-      existing.watching = true;
-      return;
-    }
-    this.#pending.set(operationId, { operationId, threadId, edit, inFlight: 0, watching: true, checking: false });
+  watch(operationId: string): void {
+    const entry = this.#pending.get(operationId);
+    if (entry) entry.watching = true;
   }
 
-  isWatching(operationId: string): boolean {
-    return this.#pending.get(operationId)?.watching ?? false;
-  }
-
-  /** Claims the edit payload once when the rollback committed; subsequent calls for the same id return `null`. */
-  claim(operationId: string): { threadId: string; edit: T } | null {
+  /**
+   * Claims the payload once when the rollback committed; subsequent calls for the same id return `null`.
+   * When `consume` is provided, any held reservation stays active until `consume` finishes and is always released once.
+   */
+  claim(
+    operationId: string,
+    consume?: (claimed: { threadId: string; payload: T }) => void,
+  ): { threadId: string; payload: T } | null {
     if (this.#settled.has(operationId)) return null;
     const entry = this.#pending.get(operationId);
     this.#pending.delete(operationId);
     this.#rememberSettled(operationId);
-    return entry ? { threadId: entry.threadId, edit: entry.edit } : null;
+    if (!entry) return null;
+    const claimed = { threadId: entry.threadId, payload: entry.payload };
+    try {
+      consume?.(claimed);
+    } finally {
+      this.#release(entry);
+    }
+    return claimed;
   }
 
-  /** Drops an uncommitted entry when no rollback request for it is still in flight. */
+  /** Drops an uncommitted entry when no rollback request for it is still in flight, releasing any held reservation. */
   clearIfIdle(operationId: string): boolean {
     const entry = this.#pending.get(operationId);
     if (!entry || entry.inFlight > 0) return false;
     this.#pending.delete(operationId);
+    this.#release(entry);
     return true;
   }
 
@@ -281,9 +461,16 @@ export class PendingRollbackEdits<T> {
     if (entry) entry.checking = false;
   }
 
+  #release(entry: PendingRollback<T>): void {
+    const release = entry.release;
+    if (!release) return;
+    entry.release = null;
+    release();
+  }
+
   #rememberSettled(operationId: string): void {
     this.#settled.add(operationId);
-    if (this.#settled.size > SETTLED_ROLLBACK_EDITS_MAX) {
+    if (this.#settled.size > MAX_SETTLED_ROLLBACKS) {
       this.#settled.delete(this.#settled.values().next().value!);
     }
   }

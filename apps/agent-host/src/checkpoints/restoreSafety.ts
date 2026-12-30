@@ -4,7 +4,7 @@ import type { PlanBinding, PlanOwner, RestoreHook } from "./restorePlans.ts";
 import { previewFiles, verifyExpected, verifyTarget, verifyWritten, writeFileStep } from "./restoreFiles.ts";
 import type { Envelope } from "../orchestration/orchestrator.ts";
 import { realpathSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   MAX_FRAME_BYTES,
@@ -61,6 +61,18 @@ function restoreCheckout(workspace: Workspace) {
   } catch (error) {
     throw new RestoreRefused("restore_stale", error);
   }
+}
+
+/**
+ * Exact checkout scope prefix (`""` or `"sub/path/"`) matching `Checkpoints.capture` (`scopePrefix`).
+ * Never compare against `identity.subtreePrefix`, which omits the trailing `/` and is case/NFC-normalized.
+ */
+function expectedScopePrefix(identity: CheckoutIdentity): string | null {
+  if (identity.kind !== "git") return null;
+  const own = relative(identity.root.realpath, identity.workspaceRoot.realpath);
+  if (own === ".." || own.startsWith(`..${sep}`) || isAbsolute(own)) return null;
+  const prefix = own === "" ? "" : `${own.split(sep).join("/")}/`;
+  return resolve(identity.root.realpath, prefix) === identity.workspaceRoot.realpath ? prefix : null;
 }
 
 async function intersects(held: CheckoutIdentity, w: Workspace) {
@@ -138,6 +150,7 @@ interface Target {
   confirm: () => void;
 }
 
+type GitCheckoutIdentity = Extract<CheckoutIdentity, { kind: "git" }>;
 type VerifiedChain = RestoreChain & { identity: CheckoutIdentity };
 const checkout = (chain: VerifiedChain, target: Target) => ({
   identity: chain.identity,
@@ -185,9 +198,104 @@ export class RestoreSafety {
     };
   }
 
-  async preview(target: Target, owner: PlanOwner) {
+  #gitCheckout(workspace: Workspace): GitCheckoutIdentity {
+    const identity = restoreCheckout(workspace);
+    if (
+      identity.kind !== "git" ||
+      workspace.kind === "scratch" ||
+      workspace.environmentId !== this.#orchestrator.environmentId
+    )
+      throw new RestoreRefused("restore_snapshot");
+    return identity;
+  }
+
+  async #awaitEndSaves(workspace: Workspace, turns: Turn[]): Promise<void> {
+    for (const turn of turns) {
+      if (turn.workspaceId !== workspace.id || turn.workspaceVersion !== workspace.version)
+        throw new RestoreRefused("restore_stale");
+      await this.#sessions.endSaved(turn.id);
+      if (this.#sessions.endOverlapped(turn.id)) throw new RestoreRefused("restore_snapshot");
+    }
+  }
+
+  /**
+   * Proves purely from authoritative complete capture records and current checkout identity
+   * (zero Git calls, zero waits) that rolling back `target.turns` changes zero files.
+   * Only valid for `thread_rollback` preview — never for `turn_undo` or before file writes.
+   */
+  #confirmedZeroRollbackChanges(target: Target, preResolvedIdentity?: CheckoutIdentity): boolean {
+    if (target.kind !== "thread_rollback" || target.turns.length === 0) return false;
+    const { workspace, turns } = target;
+    if (this.#orchestrator.restorePlans.conflict(workspace)) return false;
+    if (
+      workspace.kind === "scratch" ||
+      workspace.deliveryState === "removed" ||
+      workspace.environmentId !== this.#orchestrator.environmentId
+    )
+      return false;
+
+    let identity = preResolvedIdentity;
+    if (!identity) {
+      try {
+        identity = restoreCheckout(workspace);
+      } catch {
+        return false;
+      }
+    }
+    if (identity.kind !== "git" || identity.environmentId !== this.#orchestrator.environmentId) return false;
+    const scopePrefix = expectedScopePrefix(identity);
+    if (scopePrefix === null) return false;
+
+    const read = this.#orchestrator.readModel;
+    if (read.pendingCaptureEffectIds(turns.map((t) => t.id)).length > 0) return false;
+
+    let expectedTree: string | null = null;
+    for (const turn of turns) {
+      if (
+        turn.completedAt === null ||
+        turn.workspaceId !== workspace.id ||
+        turn.workspaceVersion !== workspace.version ||
+        this.#sessions.endOverlapped(turn.id)
+      )
+        return false;
+      let summary;
+      try {
+        summary = read.turnCaptureSummary(turn.id);
+      } catch {
+        return false;
+      }
+      if (!summary || summary.hasFiles || !summary.effectDone) return false;
+      const { set } = summary;
+      if (
+        set.turnId !== turn.id ||
+        set.status !== "captured" ||
+        !set.complete ||
+        set.environmentId !== identity.environmentId ||
+        set.workspaceId !== workspace.id ||
+        set.workspaceVersion !== workspace.version ||
+        set.checkoutId !== identity.checkoutId ||
+        !set.beforeTree ||
+        !set.afterTree ||
+        set.beforeTree !== set.afterTree ||
+        !matchesCapture(set, set.beforeTree, set.afterTree, scopePrefix)
+      )
+        return false;
+      if (expectedTree !== null && set.beforeTree !== expectedTree) return false;
+      expectedTree = set.afterTree;
+    }
+    return expectedTree !== null;
+  }
+
+  /**
+   * Synchronous check for `thread.rollbackPreview` with `fileCheck: "defer"`: returns `true` only when
+   * rollback preview can immediately conclude zero files changed without waiting for Git, `endSaved`, or outbox.
+   */
+  canSkipRollbackPreview(target: Target): boolean {
+    return this.#confirmedZeroRollbackChanges(target);
+  }
+
+  async #preparePreview(target: Target, owner: PlanOwner, chain: VerifiedChain) {
     const plans = this.#orchestrator.restorePlans;
-    const chain = await this.#validated(target);
     let files;
     try {
       files = await previewFiles(this.#checkpoints, chain);
@@ -198,6 +306,59 @@ export class RestoreSafety {
     if (plans.conflict(target.workspace)) throw new RestoreRefused("restore_frozen");
     const ref = plans.prepare(this.#binding(target, owner), checkout(chain, target), refs(chain), files);
     return { files: chain.changes, total: files.length, ...ref };
+  }
+
+  async preview(target: Target, owner: PlanOwner) {
+    return this.#preparePreview(target, owner, await this.#validated(target));
+  }
+
+  /**
+   * Complete rollback preview: waits for `endSaved` and target capture effects to settle, reuses the shared
+   * zero-change check to skip Git `restoreChain` / `previewFiles` and empty plans, and otherwise runs full safety.
+   */
+  async previewRollback(target: Target, owner: PlanOwner) {
+    if (target.kind !== "thread_rollback") return this.preview(target, owner);
+    const { turns, workspace } = target;
+    const plans = this.#orchestrator.restorePlans;
+    if (plans.conflict(workspace)) throw new RestoreRefused("restore_frozen");
+    const read = this.#orchestrator.readModel;
+    let identity: GitCheckoutIdentity;
+    let deadline: number;
+    try {
+      identity = this.#gitCheckout(workspace);
+      await this.#awaitEndSaves(workspace, turns);
+      // Start the shared 1s outbox settlement budget only after end checkpoints finish saving.
+      deadline = performance.now() + 1000;
+      const pendingCaptures = read.pendingCaptureEffectIds(turns.map((t) => t.id));
+      if (pendingCaptures.length) {
+        await this.#waitForTouchEffects(pendingCaptures, deadline);
+      }
+      if (plans.conflict(workspace)) throw new RestoreRefused("restore_frozen");
+      const currentWorkspace = read.requireWorkspace(workspace.id);
+      if (
+        currentWorkspace.version !== workspace.version ||
+        currentWorkspace.path !== workspace.path ||
+        currentWorkspace.deliveryState !== workspace.deliveryState ||
+        currentWorkspace.deliveryState === "removed" ||
+        currentWorkspace.managed !== workspace.managed ||
+        currentWorkspace.branch !== workspace.branch ||
+        currentWorkspace.checkoutId !== workspace.checkoutId
+      )
+        throw new RestoreRefused("restore_stale");
+      identity = this.#gitCheckout(currentWorkspace);
+      for (const turn of turns) {
+        if (this.#sessions.endOverlapped(turn.id)) throw new RestoreRefused("restore_snapshot");
+      }
+    } catch (error) {
+      if (error instanceof RestoreRefused) throw error;
+      throw new RestoreRefused(error instanceof CheckpointStale ? "restore_external" : "restore_snapshot", error);
+    }
+    if (this.#confirmedZeroRollbackChanges(target, identity)) {
+      target.confirm();
+      if (plans.conflict(workspace)) throw new RestoreRefused("restore_frozen");
+      return null;
+    }
+    return this.#preparePreview(target, owner, await this.#validated(target, { identity, deadline }));
   }
 
   /** Called inside RestoreGate.run. The command, its receipt and the final state commit together. */
@@ -341,12 +502,23 @@ export class RestoreSafety {
     }
   }
 
-  async #settledRecords(root: CheckoutIdentity, turns: Turn[]) {
+  async #waitForTouchEffects(pending: readonly number[], deadline: number): Promise<void> {
+    const read = this.#orchestrator.readModel;
+    for (;;) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw new RestoreRefused("restore_unknown");
+      await delay(Math.min(25, remaining));
+      const state = read.restoreTouchState(pending);
+      if (state === "failed" || performance.now() > deadline) throw new RestoreRefused("restore_unknown");
+      if (state === "done") return;
+    }
+  }
+
+  async #settledRecords(root: CheckoutIdentity, turns: Turn[], deadline = performance.now() + 1000) {
     const first = turns[0]!;
     const read = this.#orchestrator.readModel;
     const selected = new Set(turns.map((t) => t.id));
     // The worker also runs unrelated effects (including title generation). Never wait for global idle.
-    const deadline = performance.now() + 1000;
     for (;;) {
       const startSequence = this.#orchestrator.events.headSequence();
       const records = read.restoreRecords(first.id);
@@ -401,43 +573,40 @@ export class RestoreSafety {
       }
       if (!pending.length) return { startSequence, records, relevant, physicalPeers };
 
-      for (;;) {
-        const remaining = deadline - performance.now();
-        if (remaining <= 0) throw new RestoreRefused("restore_unknown");
-        await delay(Math.min(25, remaining));
-        const state = read.restoreTouchState(pending);
-        if (state === "failed" || performance.now() > deadline) throw new RestoreRefused("restore_unknown");
-        if (state === "done") break;
-      }
+      await this.#waitForTouchEffects(pending, deadline);
       // The worker commits files.touched and done together. Re-read the log, including any new peer activity.
       await this.#idle(root);
     }
   }
 
-  async #validated(target: Target): Promise<VerifiedChain> {
+  async #validated(
+    target: Target,
+    settled?: { identity: GitCheckoutIdentity; deadline: number },
+  ): Promise<VerifiedChain> {
     const { turns, workspace } = target;
     if (this.#orchestrator.restorePlans.conflict(workspace)) throw new RestoreRefused("restore_frozen");
     const first = turns[0]!;
     const read = this.#orchestrator.readModel;
     let plan: RestoreChain & { identity: CheckoutIdentity };
     try {
-      const identity = restoreCheckout(workspace);
-      if (
-        identity.kind !== "git" ||
-        workspace.kind === "scratch" ||
-        workspace.environmentId !== this.#orchestrator.environmentId
-      )
-        throw new RestoreRefused("restore_snapshot");
+      const identity = settled?.identity ?? this.#gitCheckout(workspace);
       const root = identity.workspaceRoot.realpath;
       await this.#idle(identity);
-      for (const turn of turns) {
-        if (turn.workspaceId !== workspace.id || turn.workspaceVersion !== workspace.version)
-          throw new RestoreRefused("restore_stale");
-        await this.#sessions.endSaved(turn.id);
-        if (this.#sessions.endOverlapped(turn.id)) throw new RestoreRefused("restore_snapshot");
+      if (settled) {
+        for (const turn of turns) {
+          if (turn.workspaceId !== workspace.id || turn.workspaceVersion !== workspace.version)
+            throw new RestoreRefused("restore_stale");
+          if (this.#sessions.endOverlapped(turn.id)) throw new RestoreRefused("restore_snapshot");
+        }
+      } else {
+        await this.#awaitEndSaves(workspace, turns);
       }
 
-      const { startSequence, records, relevant, physicalPeers } = await this.#settledRecords(identity, turns);
+      const { startSequence, records, relevant, physicalPeers } = await this.#settledRecords(
+        identity,
+        turns,
+        settled?.deadline,
+      );
       const firstEdit = new Map<string, string>();
       const seen = new Set<string>();
       const others = new Set<string>();
@@ -531,7 +700,7 @@ export class RestoreSafety {
         const { set, files } = captures[i]!;
         if (
           !matchesCapture(set, step.before, step.end, plan.prefix) ||
-          read.turnCapture(step.turnId)?.set.id !== set.id ||
+          read.turnCaptureSummary(step.turnId)?.set.id !== set.id ||
           this.#sessions.endOverlapped(step.turnId)
         )
           throw new RestoreRefused("restore_snapshot");
