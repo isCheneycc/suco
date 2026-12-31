@@ -118,20 +118,71 @@ export function visibleHistoryFloor(rows: readonly ConversationRow[], firstKey: 
   return null;
 }
 
+/** Must match NSH 0.11.1 `nsh-js/src/list.rs` `FULL_KEY_DIFF_LIMIT`. */
+export const NATIVE_LIST_KEY_DIFF_LIMIT = 4096;
+
 /**
- * True when a window mutation trimmed the top (older edge shifted forward) or mutated both head and tail
- * simultaneously (where `<List>` cannot apply a single-end `maintainVisibleContentPosition` splice and UI
- * must restore the measured anchor row & in-row offset explicitly).
+ * Whether NSH's array + `keyExtractor` diff (`ListDiff::splice` or `ListDiff::new_partial` -> `reorder_sparse`)
+ * natively preserves `anchorKey`'s measurement and scroll anchor across `beforeRows -> afterRows`:
+ * - Unchanged prefix, shifted suffix, and single-end mutations preserve every surviving row natively.
+ * - Two-sided sliding-window mutations preserve every surviving in-order row when both sides of the changed
+ *   middle stay within `NATIVE_LIST_KEY_DIFF_LIMIT` (4096).
+ * - Returns `false` when `anchorKey` disappeared/changed (e.g. a merged fold), moved past its surviving neighbors,
+ *   or fell inside a changed middle larger than `NATIVE_LIST_KEY_DIFF_LIMIT`.
  */
-export function needsForcedAnchorRestore(
-  before: { readonly oldest: number | null; readonly newest: number | null },
-  after: { readonly oldest: number | null; readonly newest: number | null },
+export function canNativeListPreserveRow(
+  beforeRows: readonly ConversationRow[],
+  afterRows: readonly ConversationRow[],
+  anchorKey: string,
+  beforeIndex?: number,
 ): boolean {
-  const headTrimmed = before.oldest !== null && after.oldest !== null && after.oldest > before.oldest;
-  if (headTrimmed) return true;
-  const headChanged = before.oldest !== after.oldest;
-  const tailChanged = before.newest !== after.newest;
-  return headChanged && tailChanged;
+  if (beforeRows.length === 0 || afterRows.length === 0 || anchorKey === "") return false;
+  const oldIdx =
+    beforeIndex !== undefined &&
+    Number.isInteger(beforeIndex) &&
+    beforeIndex >= 0 &&
+    beforeIndex < beforeRows.length &&
+    beforeRows[beforeIndex]!.key === anchorKey
+      ? beforeIndex
+      : beforeRows.findIndex((row) => row.key === anchorKey);
+  if (oldIdx < 0) return false;
+  const newIdx = afterRows.findIndex((row) => row.key === anchorKey);
+  if (newIdx < 0) return false;
+
+  const max = Math.min(beforeRows.length, afterRows.length);
+  let start = 0;
+  while (start < max && beforeRows[start]!.key === afterRows[start]!.key) {
+    start++;
+  }
+  let end = 0;
+  while (
+    end < max - start &&
+    beforeRows[beforeRows.length - 1 - end]!.key === afterRows[afterRows.length - 1 - end]!.key
+  ) {
+    end++;
+  }
+  if (oldIdx < start || oldIdx >= beforeRows.length - end) {
+    return true;
+  }
+
+  const removed = beforeRows.length - start - end;
+  const inserted = afterRows.length - start - end;
+  if (removed === 0 || inserted === 0) {
+    return true;
+  }
+  if (removed > NATIVE_LIST_KEY_DIFF_LIMIT || inserted > NATIVE_LIST_KEY_DIFF_LIMIT) {
+    return false;
+  }
+
+  // Mirror `nsh-core` `ListDiff::stayed`: an interior matched row keeps its anchor when at least one
+  // surviving immediate neighbor remains adjacent, or when neither immediate neighbor survived.
+  const prevKey = oldIdx > 0 ? beforeRows[oldIdx - 1]!.key : null;
+  const nextKey = oldIdx + 1 < beforeRows.length ? beforeRows[oldIdx + 1]!.key : null;
+  if (prevKey !== null && newIdx > 0 && afterRows[newIdx - 1]!.key === prevKey) return true;
+  if (nextKey !== null && newIdx + 1 < afterRows.length && afterRows[newIdx + 1]!.key === nextKey) return true;
+  const prevSurvived = prevKey !== null && afterRows.some((row) => row.key === prevKey);
+  const nextSurvived = nextKey !== null && afterRows.some((row) => row.key === nextKey);
+  return !prevSurvived && !nextSurvived;
 }
 
 /** An adjacent page or trim can replace a partial fold's synthetic key. Follow any surviving member of that fold. */
@@ -149,6 +200,7 @@ type Boundary = {
   index: number;
   top: number;
   short: boolean;
+  resolved: boolean;
   mergedCalled: boolean;
   position: Promise<MeasuredPosition>;
 };
@@ -174,26 +226,51 @@ export function createHistoryBoundary() {
         sample = null;
         return;
       }
-      if (sample?.first.key === first.key && sample.index === index && sample.top === window.top) return;
+      if (
+        sample &&
+        !sample.mergedCalled &&
+        sample.first.key === first.key &&
+        sample.index === index &&
+        sample.top === window.top
+      ) {
+        return;
+      }
       const entry: Boundary = {
         first,
         rows,
         index,
         top: window.top,
         short: window.content < window.viewport,
+        resolved: false,
         mergedCalled: false,
         position: Promise.resolve({ position: null, beforeMerge: false }),
       };
       entry.position = measure().then(
-        (position) => ({ position, beforeMerge: !entry.mergedCalled }),
-        () => ({ position: null, beforeMerge: false }),
+        (position) => {
+          entry.resolved = true;
+          return { position, beforeMerge: !entry.mergedCalled };
+        },
+        () => {
+          entry.resolved = true;
+          return { position: null, beforeMerge: false };
+        },
       );
       sample = entry;
     },
-    async merged(rows: readonly ConversationRow[], options?: { readonly forceExact?: boolean }) {
+    async merged(rows: readonly ConversationRow[]) {
       const captured = sample;
       if (!captured) return null;
       captured.mergedCalled = true;
+      // When measurement has not completed before merge, only `captured.first` could ever match.
+      // If NSH already preserves it natively (and no short-page spacer disabled anchoring), skip awaiting.
+      if (
+        !captured.resolved &&
+        !captured.short &&
+        canNativeListPreserveRow(captured.rows, rows, captured.first.key, captured.index)
+      ) {
+        sample = null;
+        return null;
+      }
       const { position, beforeMerge } = await captured.position;
       if (captured !== sample || !position || !Number.isInteger(position.index) || !Number.isFinite(position.offset)) {
         return null;
@@ -201,16 +278,14 @@ export function createHistoryBoundary() {
       sample = null;
       // When `measure()` completed before merge, `captured.rows[position.index]` is the exact pre-merge top row
       // even if `onViewableItemsChanged` lagged by a row during fast scrolling; otherwise require strict index match.
-      const targetRow =
-        position.index === captured.index ? captured.first : beforeMerge ? captured.rows[position.index] : undefined;
+      const targetIndex = position.index === captured.index ? captured.index : beforeMerge ? position.index : -1;
+      const targetRow = targetIndex >= 0 ? captured.rows[targetIndex] : undefined;
       if (!targetRow) return null;
-      if (options?.forceExact) {
-        const index = findRowAfterWindowChange(targetRow, rows);
-        return index < 0 ? null : { index, offset: position.offset };
+      if (!captured.short && canNativeListPreserveRow(captured.rows, rows, targetRow.key, targetIndex)) {
+        return null;
       }
-      const exact = captured.short ? rows.findIndex((row) => row.key === targetRow.key) : -1;
-      const index = exact >= 0 ? exact : mergedHistoryIndex(targetRow, rows);
-      return index === null ? null : { index, offset: position.offset };
+      const index = findRowAfterWindowChange(targetRow, rows);
+      return index < 0 ? null : { index, offset: position.offset };
     },
   };
 }
@@ -218,4 +293,78 @@ export function createHistoryBoundary() {
 /** A rollback retains the cursor. Trimming advances it, and must not start a backfill. */
 export function needsEmptyHistoryRecovery(previous: number | null, current: number | null): boolean {
   return previous !== null && current !== null && current <= previous;
+}
+
+export interface VisibleRow {
+  readonly key: string;
+  readonly index: number;
+}
+
+export interface VisibleKeyRebindCandidate {
+  readonly first: VisibleRow;
+  readonly last: VisibleRow;
+  readonly firstRowKey: string;
+  readonly lastRowKey: string;
+}
+
+/**
+ * Detects a stale `(first, last)` visible range whose indices still exist in `rows` while at least one
+ * bound row key no longer matches (the NSH index-only `onViewableItemsChange` deduplication case).
+ * Returns `null` when aligned (fast path for normal/streaming frames) or when indices are out of bounds.
+ */
+export function captureVisibleKeyRebind(
+  rows: readonly ConversationRow[],
+  first: VisibleRow | undefined,
+  last: VisibleRow | undefined,
+): VisibleKeyRebindCandidate | null {
+  if (!first || !last) return null;
+  if (!Number.isInteger(first.index) || !Number.isInteger(last.index)) return null;
+  if (first.index < 0 || last.index < first.index || last.index >= rows.length) return null;
+  const firstRow = rows[first.index]!;
+  const lastRow = rows[last.index]!;
+  if (firstRow.key === first.key && lastRow.key === last.key) return null;
+  return {
+    first,
+    last,
+    firstRowKey: firstRow.key,
+    lastRowKey: lastRow.key,
+  };
+}
+
+/**
+ * Validates that a deferred `list.measureScrollPosition()` confirms a captured stale visible range before
+ * rebinding its row keys:
+ * - Native `first` / `last` did not change while waiting (native did not already re-report).
+ * - The rows at `first.index` / `last.index` kept the exact keys captured when measurement started.
+ * - The native measurement is valid and its top row index equals `captured.first.index`.
+ */
+export function resolveVisibleKeyRebind(
+  captured: VisibleKeyRebindCandidate,
+  current: {
+    readonly rows: readonly ConversationRow[];
+    readonly first: VisibleRow | undefined;
+    readonly last: VisibleRow | undefined;
+  },
+  measured: Position,
+): { readonly first: VisibleRow; readonly last: VisibleRow } | null {
+  if (!measured || !Number.isInteger(measured.index) || !Number.isFinite(measured.offset)) return null;
+  if (measured.index !== captured.first.index) return null;
+  if (
+    !current.first ||
+    !current.last ||
+    current.first.index !== captured.first.index ||
+    current.first.key !== captured.first.key ||
+    current.last.index !== captured.last.index ||
+    current.last.key !== captured.last.key
+  ) {
+    return null;
+  }
+  const curFirstRow = current.rows[captured.first.index];
+  const curLastRow = current.rows[captured.last.index];
+  if (!curFirstRow || !curLastRow) return null;
+  if (curFirstRow.key !== captured.firstRowKey || curLastRow.key !== captured.lastRowKey) return null;
+  return {
+    first: { index: captured.first.index, key: curFirstRow.key },
+    last: { index: captured.last.index, key: curLastRow.key },
+  };
 }

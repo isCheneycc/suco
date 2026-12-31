@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { setImmediate as settleRequests } from "node:timers/promises";
 import type { Item, LiveItem, OrchestrationEvent, Turn } from "@suco/protocol";
 import { fromHistory, orderedEntries, type ConversationState } from "./conversation.ts";
 import { estimateConversationBytes, trimConversationToTail, WORK_RUN_OVERHEAD_BYTES } from "./conversationBudget.ts";
 import { visibleProtectionOrdinalRange } from "./historyAnchor.ts";
 import { STALLED_HISTORY } from "./historyLoader.ts";
+import { createHistoryScrollNavigation } from "./historyScrollNavigation.ts";
 import { compactHistoryWork } from "./historyWorkRuns.ts";
 import { buildRows } from "./messageRows.ts";
 import {
@@ -513,6 +515,193 @@ describe("createHistoryReaderCore lifecycle and concurrency", () => {
       counts: () => ({ openCount, retryCount, pruneCount }),
     };
   }
+
+  function scrollHarness() {
+    const tail = fromHistory(makePage("t1", 901, 1000));
+    const h = createHarness({
+      initialGlobal: { status: "ready", state: tail, loadingOlder: false, olderError: null },
+    });
+    let ready = true;
+    let owned = false;
+    const landings: number[] = [];
+    const frames = new Set<() => void>();
+    const navigation = createHistoryScrollNavigation({
+      reader: h.core,
+      load: h.visible,
+      active: () => true,
+      ready: () => ready,
+      begin() {
+        // Acquiring the viewport cancels the previous owner, even for a retry.
+        navigation.cancel();
+        assert.equal(owned, false);
+        owned = true;
+      },
+      finish() {
+        assert.equal(owned, true);
+        owned = false;
+      },
+      land(ordinal, atStart) {
+        assert.equal(owned, true);
+        assert.equal(atStart, ordinal === 1);
+        landings.push(ordinal);
+      },
+      jumpToEnd: () => h.core.latest(),
+      pending() {},
+      interval: 0,
+      nextFrame(run) {
+        frames.add(run);
+        return () => frames.delete(run);
+      },
+    });
+    function frame() {
+      const batch = Array.from(frames);
+      frames.clear();
+      for (const run of batch) run();
+    }
+    function start() {
+      navigation.start({ progress: 1, fraction: 0.01 }, 1000);
+    }
+    async function fail(progress: number) {
+      start();
+      navigation.release(progress);
+      h.queries.at(-1)!.reject(new Error("timeout"));
+      await settleRequests();
+      assert.equal(h.visible()?.status, "failed");
+      assert.equal(owned, false);
+      ready = false;
+    }
+    function mount() {
+      ready = true;
+      navigation.ready();
+    }
+    function oldest() {
+      const load = h.visible();
+      assert.equal(load?.status, "ready");
+      return load.state.oldestOrdinal;
+    }
+    return { ...h, navigation, start, fail, oldest, mount, frame, landings, owned: () => owned };
+  }
+
+  describe("explicit scrollbar seeks", () => {
+    test("retry keeps its target while the old tail returns first and the same window then changes contents", async () => {
+      const h = scrollHarness();
+      await h.fail(0.5);
+      assert.ok(h.navigation.retry());
+      assert.equal(h.oldest(), 901);
+      h.mount();
+      h.frame();
+      assert.equal(h.owned(), true);
+      assert.deepEqual(h.landings, []);
+      assert.deepEqual(
+        h.queries.map(({ query }) => query.aroundOrdinal),
+        [501, 501],
+      );
+      h.queries[1]!.resolve(makePage("t1", 452, 551, { hasNewer: true }));
+      await settleRequests();
+      assert.equal(h.oldest(), 452);
+      h.frame();
+      h.mount();
+      h.frame();
+      assert.deepEqual(h.landings, [501]);
+      assert.equal(h.owned(), false);
+    });
+
+    test("taking over a restored local window cancels the retried seek and ignores a late page", async () => {
+      const h = scrollHarness();
+      const first = h.core.seek(501);
+      h.queries[0]!.resolve(makePage("t1", 452, 551, { hasNewer: true }));
+      await first;
+      await h.fail(0);
+      assert.ok(h.navigation.retry());
+      h.mount();
+      assert.equal(h.oldest(), 452);
+      h.navigation.cancel();
+      h.queries[2]!.resolve(makePage("t1", 1, 100, { hasNewer: true }));
+      await settleRequests();
+      h.frame();
+      assert.equal(h.oldest(), 452);
+      assert.deepEqual(h.landings, []);
+      assert.equal(h.owned(), false);
+    });
+
+    test("a second failure still retries the exact start and waits for a late mount on a cache hit", async () => {
+      const h = scrollHarness();
+      await h.fail(0);
+      assert.ok(h.navigation.retry());
+      h.queries[1]!.reject(new Error("still offline"));
+      await settleRequests();
+      assert.equal(h.owned(), false);
+      h.cache.putBrowse("t1", fromHistory(makePage("t1", 1, 100, { hasNewer: true })));
+      assert.ok(h.navigation.retry());
+      await settleRequests();
+      assert.equal(h.queries.length, 2);
+      assert.equal(h.oldest(), 1);
+      h.frame();
+      assert.deepEqual(h.landings, []);
+      h.mount();
+      h.frame();
+      h.frame();
+      assert.deepEqual(h.landings, [1]);
+      assert.equal(h.owned(), false);
+    });
+
+    test("cancel works without a visible window after the live tail was evicted", async () => {
+      const h = scrollHarness();
+      await h.fail(0);
+      h.setGlobal(undefined);
+      assert.ok(h.navigation.retry());
+      assert.equal(h.visible()?.status, "loading");
+      h.navigation.cancel();
+      h.queries[1]!.resolve(makePage("t1", 1, 100, { hasNewer: true }));
+      await settleRequests();
+      assert.equal(h.getLocal(), null);
+      assert.equal(h.owned(), false);
+      assert.deepEqual(h.landings, []);
+    });
+
+    test("a superseding navigation cancels a scheduled landing after the response", async () => {
+      const h = scrollHarness();
+      await h.fail(0.5);
+      assert.ok(h.navigation.retry());
+      h.mount();
+      h.queries[1]!.resolve(makePage("t1", 452, 551, { hasNewer: true }));
+      await settleRequests();
+      h.navigation.cancel();
+      h.frame();
+      assert.deepEqual(h.landings, []);
+      assert.equal(h.owned(), false);
+    });
+
+    test("a failed drag survives teardown, but permission loss cannot be retried", async () => {
+      const h = scrollHarness();
+      h.start();
+      h.navigation.move(0);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      h.queries[0]!.reject(new Error("offline"));
+      await Promise.resolve();
+      h.navigation.cancelDrag();
+      await settleRequests();
+      assert.ok(h.navigation.retry());
+      h.queries[1]!.reject(new FakeForbiddenError());
+      await settleRequests();
+      assert.equal(h.navigation.retry(), false);
+      h.navigation.cancel();
+      assert.equal(h.visible()?.status, "failed");
+      assert.equal(h.owned(), false);
+    });
+
+    test("dismissed scrollbar errors do not claim unrelated failures", async () => {
+      const h = scrollHarness();
+      await h.fail(0);
+      h.navigation.cancel();
+      assert.equal(h.oldest(), 901);
+      const other = h.core.seek(220);
+      h.queries[1]!.reject(new Error("unrelated"));
+      await other;
+      assert.equal(h.navigation.retry(), false);
+      assert.equal(h.visible()?.status, "failed");
+    });
+  });
 
   test("live mode shares global tail and forks into isolated local window on loadOlder without mutating global", async () => {
     const tail = fromHistory(makePage("t1", 101, 200, { sequence: 20, hasMore: true }));

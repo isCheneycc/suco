@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { Item, RuntimeRequestRecord, Task, ThreadHistory, Turn } from "@suco/protocol";
-import { conversationRows, fromHistory, highestOrdinal, orderedEntries } from "./conversation.ts";
-import { buildRows, type RowInputs } from "./messageRows.ts";
+import { conversationRows, fromHistory, highestOrdinal, orderedEntries, rowContainsKey } from "./conversation.ts";
+import { buildRows, endMark, newMessageSince, type RowInputs } from "./messageRows.ts";
 import { groupTools } from "./toolGroups.ts";
 import {
   captureRowAnchor,
@@ -79,6 +79,14 @@ const command = (id: string, turnId: string, ordinal: number): Item =>
     status: "completed",
     output: "ok",
   }) as Item;
+
+const followupCall = (id: string, turnId: string, ordinal: number, generation: number): Item => ({
+  ...base(id, turnId, ordinal),
+  kind: "tool_call",
+  tool: { kind: "mcp", server: "suco", tool: "task_followup", input: { taskId: "k1", message: "继续" } },
+  status: "completed",
+  output: JSON.stringify({ taskId: "k1", generation, status: "running" }),
+});
 
 const task = (id: string, ordinal: number): Task => ({
   id,
@@ -416,5 +424,94 @@ describe("historyAnchor", () => {
     const newerState = { ...newerCase.state, hasNewer: true };
     const newerRec = expandedBoundaryRecovery(newerCase.rows, newerState, { isEpisodeOpen: () => true });
     assert.equal(newerRec?.direction, "newer");
+  });
+
+  test("preserves delegation wave anchor and ordinal range across pagination tail truncation and reconnection", () => {
+    const t1 = turn("turn-1", 1);
+    const t2 = turn("turn-2", 2, { requestedBy: "system" });
+    const k1 = { ...task("k1", 703), waveId: "u1", generation: 2 };
+    const k2 = { ...task("k2", 704), waveId: "u1" };
+    const commentary: Item = {
+      ...base("cm1", "turn-1", 702),
+      kind: "assistant_message",
+      text: "先委派两个子任务。",
+      phase: "commentary",
+    };
+    const wake: Item = {
+      ...base("w1", "turn-2", 705),
+      kind: "user_message",
+      text: "wake",
+      resources: [],
+      origin: "system",
+      taskId: "k1",
+      references: [],
+    };
+    const followup = followupCall("fu1", "turn-2", 706, 2);
+
+    // Tail-truncated window (`hasNewer: true`) falls back to emitFlatFallback while keeping delegations rows.
+    const truncated = rowsOf(
+      {
+        hasMore: false,
+        hasNewer: true,
+        turns: [t1, t2],
+        items: [user("u1", "turn-1", 701), commentary, wake, followup],
+      },
+      [k1, k2],
+    ).rows;
+    const reconnected = rowsOf(
+      {
+        hasMore: false,
+        turns: [t1, t2],
+        items: [user("u1", "turn-1", 701), commentary, wake, followup, reply("rFinal", "turn-2", 707)],
+      },
+      [k1, k2],
+    ).rows;
+
+    const truncWaveIdx = truncated.findIndex((r) => r.key === "delegations:task:k1");
+    const truncFuIdx = truncated.findIndex((r) => r.key === "delegations:followup:fu1");
+    assert.ok(truncWaveIdx >= 0 && truncFuIdx > truncWaveIdx);
+    const waveRow = truncated[truncWaveIdx]!;
+    const fuRow = truncated[truncFuIdx]!;
+    assert.deepEqual(rowEntryOrdinalRange(waveRow), { min: 703, max: 704 });
+    assert.deepEqual(rowEntryOrdinalRange(fuRow), { min: 706, max: 706 });
+    assert.equal(stableRowMemberKey(waveRow), "task:k1");
+    assert.equal(stableRowTailMemberKey(waveRow), "task:k2");
+
+    const waveAnchor = captureRowAnchor(truncated, truncWaveIdx, 10);
+    const fuAnchor = captureRowAnchor(truncated, truncFuIdx, 6);
+    assert.deepEqual(waveAnchor, { key: "delegations:task:k1", offset: 10, memberKey: "task:k1", ordinal: 703 });
+    assert.deepEqual(fuAnchor, { key: "delegations:followup:fu1", offset: 6, memberKey: "followup:fu1", ordinal: 706 });
+
+    const reconWaveIdx = reconnected.findIndex((r) => r.key === "delegations:task:k1");
+    assert.ok(reconWaveIdx >= 0);
+    const merged = reconnected[reconWaveIdx]!;
+    assert.ok(merged.kind === "delegations" && merged.delegations[0]?.followups === 1);
+    assert.deepEqual(rowEntryOrdinalRange(merged), { min: 703, max: 706 });
+    assert.equal(stableRowTailMemberKey(merged), "followup:fu1");
+    assert.equal(resolveAnchorRowIndex(reconnected, waveAnchor), reconWaveIdx);
+    assert.equal(resolveAnchorRowIndex(reconnected, fuAnchor), reconWaveIdx);
+    assert.equal(findRowAfterWindowChange(waveRow, reconnected), reconWaveIdx);
+    assert.equal(findRowAfterWindowChange(fuRow, reconnected), reconWaveIdx);
+  });
+
+  test("a failed turn can load or trim the initial delegation without losing merged follow-ups", () => {
+    const turns = [turn("t1", 1, { status: "failed", error: "boom" })];
+    const tasks = [{ ...task("k1", 2), waveId: "u1", generation: 3 }];
+    const first = followupCall("first", "t1", 3, 2);
+    const last = followupCall("last", "t1", 4, 3);
+    const page = rowsOf({ turns, items: [first], hasMore: true, hasNewer: true }, tasks).rows;
+    const full = rowsOf({ turns, items: [user("u1", "t1", 1), first, last] }, tasks).rows;
+    const old = page.findIndex((r) => r.key === "delegations:followup:first");
+    const merged = full.findIndex((r) => r.key === "delegations:task:k1");
+    assert.ok(old >= 0 && merged >= 0);
+    assert.ok(!rowContainsKey(page[old]!, "task:k1"));
+    assert.equal(resolveAnchorRowIndex(full, captureRowAnchor(page, old, 4)), merged);
+    assert.equal(findRowAfterWindowChange(page[old]!, full), merged);
+    assert.equal(findRowAfterWindowChange(full[merged]!, page), old);
+    assert.deepEqual(rowEntryOrdinalRange(full[merged]!), { min: 2, max: 4 });
+    assert.equal(endMark(full).message, "followup:last");
+    assert.equal(newMessageSince(full, endMark(page)), true);
+    const tail = rowsOf({ turns, items: [last], hasMore: true }, tasks).rows;
+    assert.equal(newMessageSince(full, endMark(tail)), false);
   });
 });

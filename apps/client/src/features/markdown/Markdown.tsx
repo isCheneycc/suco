@@ -1,5 +1,5 @@
 // Shared Markdown renderer, code block view, link handling, and `<TextView>` search highlighting.
-// Intentionally zero dependencies on `Composer`, `sideChat`, `DelegationBlock`, `ApprovalDock`, `Message`, or `LegacyUiBlock`.
+// Intentionally zero dependencies on `Composer`, `sideChat`, `ApprovalDock`, `Message`, or `LegacyUiBlock`.
 import {
   Animated,
   AnimatedValue,

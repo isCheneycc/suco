@@ -7,12 +7,14 @@ import { colorScheme, computed, nativeComponent, openUrl, signal, untracked, Vie
 import { OpenUiRuntime } from "suco-native";
 import { OPENUI_FENCE_LANGUAGE } from "@suco/protocol/client";
 import { t } from "../../../platform/i18n.ts";
+import { touchMapLru } from "../../../stores/boundedCache.ts";
 import {
   allocOpenUiInstanceId,
   isOpenUiActionEventAllowed,
   isOpenUiDiagnosticEventAllowed,
   isOpenUiStateChangeEventAllowed,
   loadOpenUiBlockState,
+  OPENUI_BLOCK_STATE_MAX_ENTRIES,
   type OpenUiBlockSourceKind,
   openUiBlockStateKey,
   type OpenUiFailureCode,
@@ -108,6 +110,10 @@ const SucoOpenUiNativeView = nativeComponent<SucoOpenUiNativeProps, SucoOpenUiNa
 
 let nextAnonymousBlockId = 1;
 const EMPTY_ACTION_IDS: readonly string[] = [];
+// SwiftUI reports intrinsic heights only after the list has laid out each native view.
+// Keep a small, in-memory hint per stable block so remounting a conversation doesn't
+// collapse all of its cards to zero first. Never retain the source or a native view.
+const measuredHeights = new Map<string, number>();
 const currentOpenUiTheme = (): "light" | "dark" => (colorScheme() === "dark" ? "dark" : "light");
 
 function openExternalWebUrl(url: string): void {
@@ -159,6 +165,11 @@ export function OpenUiBlock(props: OpenUiBlockProps) {
 
   const stateKey = computed(() => openUiBlockStateKey(props.threadId, props.owner, sourceKind(), blockIndex()));
   const blockId = computed(() => stateKey() ?? anonymousId);
+  const measuredKey = signal<string | null>(null);
+  const reservedHeight = () => {
+    const key = stateKey();
+    return key && measuredKey() !== key && phase() === "final" ? measuredHeights.get(key) : undefined;
+  };
 
   // Single-button Host-backed submitted/pending locks (never persisted into restorable Swift local state).
   const submittedActionIds = computed<readonly string[]>(() => {
@@ -233,7 +244,7 @@ export function OpenUiBlock(props: OpenUiBlockProps) {
   });
 
   return (
-    <View class="my-1.5 w-full">
+    <View class="my-1.5 w-full" style={{ minHeight: shouldDegrade() ? undefined : reservedHeight() }}>
       <If
         when={!shouldDegrade()}
         else={
@@ -246,6 +257,15 @@ export function OpenUiBlock(props: OpenUiBlockProps) {
       >
         <SucoOpenUiNativeView
           class="w-full"
+          onLayout={({ bounds }) => {
+            const key = stateKey();
+            const { width, height } = bounds.size;
+            if (!key || phase() !== "final" || width <= 0 || height <= 0 || !Number.isFinite(height)) return;
+            touchMapLru(measuredHeights, key, height, OPENUI_BLOCK_STATE_MAX_ENTRIES);
+            // Constrain only the wrapper until the child has its own measurement.
+            // A narrower or wider layout can then grow or shrink freely.
+            measuredKey.set(key);
+          }}
           focusable
           snapshot={snapshot()}
           onStateChange={(payload) => {

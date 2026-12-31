@@ -6,6 +6,7 @@ import type { HistoryReader, HistoryViewportRange } from "../../stores/historyRe
 import type { ConversationLoad } from "../../stores/conversations.ts";
 import { type FoldExpansionCheck, stateHasNewer, visibleProtectionOrdinalRange } from "../../stores/historyAnchor.ts";
 import {
+  captureVisibleKeyRebind,
   createHistoryBoundary,
   didHistoryAdvance,
   HISTORY_TRIM_SETTLE_MS,
@@ -16,7 +17,8 @@ import {
   historyIsDeep,
   historyStep,
   needsEmptyHistoryRecovery,
-  needsForcedAnchorRestore,
+  resolveVisibleKeyRebind,
+  type VisibleRow,
 } from "../../stores/historyPaging.ts";
 import { getMemoryPressureLevel } from "../../stores/memoryGovernor.ts";
 
@@ -43,6 +45,7 @@ interface HistoryView {
     anchorOffset: number,
     afterRows: readonly ConversationRow[],
     headTrimmed: boolean,
+    beforeRows: readonly ConversationRow[],
   ): void;
 }
 
@@ -62,8 +65,8 @@ function currentPressure(state: ConversationState): HistoryPressure {
 
 export function createHistoryPaging(view: HistoryView) {
   const spacer = signal(0);
-  const firstVisible = signal<{ key: string; index: number } | undefined>(undefined);
-  const lastVisible = signal<{ key: string; index: number } | undefined>(undefined);
+  const firstVisible = signal<VisibleRow | undefined>(undefined);
+  const lastVisible = signal<VisibleRow | undefined>(undefined);
   const trimActivity = signal(0);
   let frame: number | undefined;
   let demand: { dir: HistoryDirection; kind: HistoryDemand; pages: number } | null = null;
@@ -83,6 +86,9 @@ export function createHistoryPaging(view: HistoryView) {
   const loading = computed(() => loadingDir() !== null);
   let settle: ReturnType<typeof setTimeout> | undefined;
   let ownership = 0;
+  let restoreGen = 0;
+  let visibleSeq = 0;
+  let visibleRebindGen = 0;
 
   function bumpTrimActivity() {
     trimActivity.set(untracked(trimActivity) + 1);
@@ -90,6 +96,7 @@ export function createHistoryPaging(view: HistoryView) {
 
   function cancel() {
     ownership++;
+    restoreGen++;
     boundary.clear();
     demand = null;
     if (frame !== undefined) cancelAnimationFrame(frame);
@@ -201,7 +208,8 @@ export function createHistoryPaging(view: HistoryView) {
   }
 
   // Observe serial older/newer page loads, verify cursor progress, preserve expanded fold keys,
-  // and restore measured anchors when a fold key changed or when far-edge trimming moved the head.
+  // and restore measured anchors only when NSH cannot preserve the top row natively (e.g. fold key changed,
+  // short-page spacer, or oversized diff exceeding NSH's key-diff limit).
   let activeLoad: {
     dir: HistoryDirection;
     beforeOldest: number | null;
@@ -213,6 +221,7 @@ export function createHistoryPaging(view: HistoryView) {
     untracked(() => {
       const current = view.load();
       if (dir !== null && current?.status === "ready") {
+        restoreGen++;
         activeLoad = {
           dir,
           beforeOldest: current.state.oldestOrdinal,
@@ -236,20 +245,31 @@ export function createHistoryPaging(view: HistoryView) {
       if (err === null) {
         view.onFoldMerged?.(previous.beforeRows, afterRows);
       }
-      const forceExact =
-        err === null &&
-        needsForcedAnchorRestore(
-          { oldest: previous.beforeOldest, newest: previous.beforeNewest },
-          { oldest: afterOldest, newest: afterNewest },
-        );
-      if (advanced || forceExact) {
-        if (view.active() && view.ready() && (demand || forceExact) && !view.navigating()) {
+      if (advanced) {
+        if (view.active() && view.ready() && demand && !view.navigating()) {
           const version = ownership;
-          void boundary.merged(afterRows, { forceExact }).then((anchor) => {
-            if (anchor && !disposed && version === ownership && view.active() && view.ready() && !view.navigating()) {
-              view.restore(anchor.index, anchor.offset);
+          const gen = restoreGen;
+          void boundary.merged(afterRows).then((anchor) => {
+            if (
+              !anchor ||
+              disposed ||
+              version !== ownership ||
+              gen !== restoreGen ||
+              !view.active() ||
+              !view.ready() ||
+              view.navigating() ||
+              untracked(loadingDir) !== null
+            ) {
+              return;
             }
+            const targetKey = afterRows[anchor.index]?.key;
+            if (targetKey === undefined || untracked(view.rows)[anchor.index]?.key !== targetKey) {
+              return;
+            }
+            view.restore(anchor.index, anchor.offset);
           });
+        } else {
+          boundary.clear();
         }
       } else {
         boundary.clear();
@@ -272,6 +292,7 @@ export function createHistoryPaging(view: HistoryView) {
   });
 
   function browse(dir: HistoryDirection, options?: BrowseOptions) {
+    restoreGen++;
     const now = Date.now();
     const explicit = options?.explicit === true;
     const fresh = explicit || options?.discrete === true || now - lastGestureAt[dir] > 220;
@@ -371,6 +392,68 @@ export function createHistoryPaging(view: HistoryView) {
     }
   });
 
+  // NSH deduplicates `onViewableItemsChange` by `(first, last)` index only (`nsh-core` lists.rs:694,
+  // `nsh-js` list.rs:2060). When a window swap keeps the exact same visible index range (e.g. a single
+  // collapsed work run 0..0 -> 0..0), wait one frame for native delivery, verify via `measureScrollPosition()`
+  // that the list is still at `first.index` with unchanged rows/list/visible state, then rebind row keys.
+  const staleVisibleKey = computed<string | null>(() => {
+    if (!view.active() || !view.ready()) return null;
+    const candidate = captureVisibleKeyRebind(view.rows(), firstVisible(), lastVisible());
+    if (!candidate) return null;
+    return `${candidate.first.index}\0${candidate.first.key}\0${candidate.firstRowKey}\0${candidate.last.index}\0${candidate.last.key}\0${candidate.lastRowKey}`;
+  });
+  effect(() => {
+    if (staleVisibleKey() === null) return;
+    const gen = ++visibleRebindGen;
+    let rebindFrame: number | undefined = requestAnimationFrame(() => {
+      rebindFrame = undefined;
+      if (disposed || gen !== visibleRebindGen) return;
+      if (!untracked(view.active) || !untracked(view.ready)) return;
+      const targetList = view.list();
+      if (!targetList) return;
+      const candidate = captureVisibleKeyRebind(untracked(view.rows), untracked(firstVisible), untracked(lastVisible));
+      if (!candidate) return;
+      const seqAtMeasure = visibleSeq;
+      void targetList
+        .measureScrollPosition()
+        .catch(() => null)
+        .then((measured) => {
+          if (disposed || gen !== visibleRebindGen || visibleSeq !== seqAtMeasure) return;
+          if (!untracked(view.active) || !untracked(view.ready) || view.list() !== targetList) return;
+          const rebound = resolveVisibleKeyRebind(
+            candidate,
+            {
+              rows: untracked(view.rows),
+              first: untracked(firstVisible),
+              last: untracked(lastVisible),
+            },
+            measured,
+          );
+          if (!rebound) return;
+          const curFirst = untracked(firstVisible);
+          const curLast = untracked(lastVisible);
+          let changed = false;
+          if (rebound.first.key !== curFirst?.key || rebound.first.index !== curFirst?.index) {
+            firstVisible.set(rebound.first);
+            changed = true;
+          }
+          if (rebound.last.key !== curLast?.key || rebound.last.index !== curLast?.index) {
+            lastVisible.set(rebound.last);
+            changed = true;
+          }
+          if (changed) {
+            bumpTrimActivity();
+            observeBoundary();
+          }
+        });
+    });
+    cleanup(() => {
+      visibleRebindGen++;
+      if (rebindFrame !== undefined) cancelAnimationFrame(rebindFrame);
+      rebindFrame = undefined;
+    });
+  });
+
   // Settled trim: once the view stops moving and no navigation is active, measure the first visible row,
   // pass the fold-aware visible [firstOrdinal, lastOrdinal] to `reader.trim`, and restore the first row's offset if trimmed.
   const canScheduleTrim = () =>
@@ -462,7 +545,7 @@ export function createHistoryPaging(view: HistoryView) {
 
           queueMicrotask(() => {
             if (disposed || ownership !== trimOwner || !untracked(view.active) || !untracked(view.ready)) return;
-            view.onTrimmed(anchorRow, anchorIndex, anchorOffset, untracked(view.rows), headTrimmed);
+            view.onTrimmed(anchorRow, anchorIndex, anchorOffset, untracked(view.rows), headTrimmed, currentRows);
           });
         });
     }, HISTORY_TRIM_SETTLE_MS);
@@ -488,8 +571,16 @@ export function createHistoryPaging(view: HistoryView) {
     reset,
     visible(tokens: readonly { item: ConversationRow; index: number }[]) {
       if (tokens.length === 0) {
-        if (untracked(firstVisible) !== undefined) firstVisible.set(undefined);
-        if (untracked(lastVisible) !== undefined) lastVisible.set(undefined);
+        let cleared = false;
+        if (untracked(firstVisible) !== undefined) {
+          firstVisible.set(undefined);
+          cleared = true;
+        }
+        if (untracked(lastVisible) !== undefined) {
+          lastVisible.set(undefined);
+          cleared = true;
+        }
+        if (cleared) visibleSeq++;
         return;
       }
       let first = tokens[0]!;
@@ -511,6 +602,7 @@ export function createHistoryPaging(view: HistoryView) {
         changed = true;
       }
       if (changed) {
+        visibleSeq++;
         bumpTrimActivity();
         observeBoundary();
       }

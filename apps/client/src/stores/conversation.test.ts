@@ -538,7 +538,7 @@ test("find matches only currently visible text, respecting collapsed tool output
   assert.deepEqual(findRows(rows, "secret-pkg", { isToolOpen: (id) => id === "c1" }), [3]);
 });
 
-test("R3-2 & R3-3: find skips lines past CODE_FOLD_LINES in folded code blocks and summary/error in folded delegation cards", () => {
+test("R3-2 & R3-3: find skips lines past CODE_FOLD_LINES in folded code blocks and hidden summary/error in compact task rows", () => {
   const codeLines = Array.from({ length: CODE_FOLD_LINES + 5 }, (_, i) =>
     i === CODE_FOLD_LINES - 1
       ? "const visibleAt50 = 'VISIBLE_LINE_50';"
@@ -605,14 +605,10 @@ test("R3-2 & R3-3: find skips lines past CODE_FOLD_LINES in folded code blocks a
   assert.deepEqual(findRows(rows, "HIDDEN_LINE_51"), []);
   assert.deepEqual(findRows(rows, "HIDDEN_LINE_51", { isCodeBlockOpen: (k) => k === blockKey }), [0]);
 
-  // Standalone delegation card: expanded by default -> matches title, summary, error; folded -> matches title only.
+  // Standalone task row renders as a single-line CompactAgentRow: matches title only, never hidden summary or error.
   assert.deepEqual(findRows(rows, "独立委派标题"), [1]);
-  assert.deepEqual(findRows(rows, "DELEGATION_SUMMARY_NEEDLE"), [1]);
-  assert.deepEqual(findRows(rows, "DELEGATION_ERROR_NEEDLE"), [1]);
-  const foldedDelegation = { isDelegationOpen: (id: string) => id !== "k1" };
-  assert.deepEqual(findRows(rows, "独立委派标题", foldedDelegation), [1]);
-  assert.deepEqual(findRows(rows, "DELEGATION_SUMMARY_NEEDLE", foldedDelegation), []);
-  assert.deepEqual(findRows(rows, "DELEGATION_ERROR_NEEDLE", foldedDelegation), []);
+  assert.deepEqual(findRows(rows, "DELEGATION_SUMMARY_NEEDLE"), []);
+  assert.deepEqual(findRows(rows, "DELEGATION_ERROR_NEEDLE"), []);
 });
 
 test("R3-2 & R4-1: folded code blocks inside blockquotes and list items hide lines >50 without swallowing text after the list", () => {

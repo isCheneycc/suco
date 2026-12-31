@@ -1,5 +1,7 @@
 import { createHistoryDetails, HistoryDetails } from "./historyDetails.ts";
 import { createHistoryPaging, HISTORY_SCROLL_INTERVAL } from "./historyPaging.ts";
+import { HistoryScrollbar } from "./HistoryScrollbar.tsx";
+import { createHistoryScroll } from "./historyScroll.ts";
 import { watchOutputs } from "../resources/outputs.ts";
 // The conversation's message stream, oldest first: at its end it follows a reply as it streams; scrolled up
 // it keeps what the user reads where it is (rows growing below or loading above never move it) and offers a way back
@@ -83,6 +85,7 @@ import {
 import {
   captureRowAnchor,
   expandedBoundaryRecovery,
+  findNearestOrdinalRowIndex,
   findRowAfterWindowChange,
   needsAnchorSeek,
   resolveAnchorRowIndex,
@@ -90,7 +93,7 @@ import {
   rowEntryOrdinalRange,
   stateHasNewer,
 } from "../../stores/historyAnchor.ts";
-import { historyNeedsTrim, type HistoryDirection } from "../../stores/historyPaging.ts";
+import { canNativeListPreserveRow, historyNeedsTrim, type HistoryDirection } from "../../stores/historyPaging.ts";
 import { createHistoryReader } from "../../stores/historyReader.ts";
 import { type ConversationLoad, conversations, onConversationInvalidated } from "../../stores/conversations.ts";
 import {
@@ -145,7 +148,6 @@ import {
 } from "../delegations/locate.ts";
 import type { EpisodeRevealTarget } from "./EpisodeRow.tsx";
 import {
-  isDelegationExpanded,
   isEpisodeDelegationsExpanded,
   isEpisodeExpanded,
   isToggled,
@@ -370,7 +372,6 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     isCommandGroupOpen: (groupKey) => isToggled(groupKey),
     isReasoningOpen: (id) => isToggled(`reasoning:${id}`),
     isCodeBlockOpen: (key) => isToggled(key),
-    isDelegationOpen: isDelegationExpanded,
     isChecklistSnapshotOpen: (turnId) => isToggled(`checklist:${turnId}`),
   };
   const computeLocalMatches = (query: string): LocalFindMatch[] => {
@@ -1255,6 +1256,10 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   };
 
   const applyScrollState = (isAway: boolean, isFar: boolean, offsetY: number, immediateAnchor = false) => {
+    // Native cards can initially measure short enough for the entire history to fit.
+    // A temporary bottom report must not erase the saved row before reconciliation.
+    // A real gesture takes over in browseHistory() and clears the target first.
+    if (reconcileTarget !== null) return;
     const isDetached = untracked(detached);
     const effectiveAway = isDetached ? true : isAway;
     const effectiveFar = isDetached ? true : isFar;
@@ -1268,7 +1273,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         invalidateAnchorMeasure();
         readingAnchor = null;
         reader.remember(null);
-      } else if (reconcileTarget === null) {
+      } else {
         // Drop any stale anchor immediately when the offset moved so a fast switch never pairs a new Y with an old row.
         if (prevOffsetY === null || Math.abs(offsetY - prevOffsetY) > 1) {
           readingAnchor = null;
@@ -1817,15 +1822,8 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     lastScrollY = e.offset.y;
     lastContentHeight = e.contentSize.height;
     lastViewportHeight = e.size.height;
-    if (untracked(draggingHistory) && Math.abs(lastScrollY - prevScrollY) > 1 && !paging.adjusting()) {
-      const firstDragMove = !dragMoved;
-      if (firstDragMove) {
-        dragMoved = true;
-        scrollTracker.userScrollStart();
-      }
-      browseHistory(lastScrollY < prevScrollY ? "older" : "newer", { discrete: firstDragMove });
-    }
-    paging.geometry();
+    trackNativeDrag(lastScrollY);
+    updateGeometry();
     let anchorState = untracked(turnAnchor);
     let effectiveContentHeight = e.contentSize.height;
 
@@ -1995,7 +1993,31 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     locatedDelegation.set(null);
   };
   const draggingHistory = signal(false);
+  const usingScrollbar = signal(false);
+  let dragY = 0;
   let dragMoved = false;
+  function trackNativeDrag(y: number) {
+    if (!untracked(draggingHistory)) return;
+    const delta = y - dragY;
+    if (paging.adjusting()) {
+      dragY = y;
+      return;
+    }
+    if (Math.abs(delta) <= 1) return;
+    dragY = y;
+    if (!dragMoved) scrollTracker.userScrollStart();
+    browseHistory(delta < 0 ? "older" : "newer", { discrete: !dragMoved });
+    dragMoved = true;
+  }
+  const historyWindow = () => {
+    const content = Math.max(0, lastContentHeight - Math.max(turnAnchor().footerHeight, paging.spacer()));
+    return {
+      top: lastScrollY,
+      bottom: Math.max(0, content - lastScrollY - lastViewportHeight),
+      viewport: lastViewportHeight,
+      content,
+    };
+  };
   const paging = createHistoryPaging({
     reader,
     active,
@@ -2003,16 +2025,9 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     load,
     rows,
     list: () => list,
-    window: () => {
-      const realContent = Math.max(0, lastContentHeight - Math.max(turnAnchor().footerHeight, paging.spacer()));
-      return {
-        top: lastScrollY,
-        bottom: Math.max(0, realContent - lastScrollY - lastViewportHeight),
-        viewport: lastViewportHeight,
-        content: realContent,
-      };
-    },
+    window: historyWindow,
     navigating: () =>
+      usingScrollbar() ||
       pendingRemoteJump()?.error === null ||
       remoteJumpScrollTimer !== undefined ||
       (locating()?.threadId === readingThread && locating()?.phase === "loading") ||
@@ -2055,7 +2070,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         }
       }
     },
-    onTrimmed(anchorRow, anchorIndex, anchorOffset, afterRows, headTrimmed) {
+    onTrimmed(anchorRow, anchorIndex, anchorOffset, afterRows, headTrimmed, beforeRows) {
       if (!list) return;
       if (!untracked(away) && !untracked(detached)) {
         if (headTrimmed) {
@@ -2074,6 +2089,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         }
         if (headTrimmed || nextIndex !== anchorIndex || afterRows[nextIndex]?.key !== anchorRow.key) {
           readingOffsetY = null;
+          if (canNativeListPreserveRow(beforeRows, afterRows, anchorRow.key, anchorIndex)) return;
           clearDeferredScroll();
           clearSettleTimer();
           scrollTracker.release();
@@ -2083,6 +2099,48 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     },
   });
   getFirstVisible = () => paging.firstVisible();
+
+  const scrollbar = createHistoryScroll({
+    threadId: readingThread,
+    ready: listReady,
+    active,
+    state,
+    reader,
+    rows,
+    first: paging.firstVisible,
+    last: paging.lastVisible,
+    window: historyWindow,
+    begin() {
+      takeViewport("read");
+      paging.cancel();
+      paging.spacer.set(0);
+      cancelPendingSendIntent();
+      cancelAutoScroll({ releaseTracker: true });
+      usingScrollbar.set(true);
+    },
+    land(ordinal, atStart) {
+      if (!list) return;
+      const current = untracked(rows);
+      const index = atStart ? 0 : findNearestOrdinalRowIndex(current, ordinal);
+      if (index < 0) return;
+      invalidateAnchorMeasure();
+      away.set(true);
+      far.set(true);
+      readingOffsetY = null;
+      readingAnchor = captureRowAnchor(current, index, 0);
+      reader.remember(readingAnchor?.ordinal ?? ordinal);
+      if (atStart) list.scrollToOffset({ offset: 0, animated: false });
+      else list.scrollToIndex({ index, viewPosition: 0.5, animated: false });
+    },
+    finish() {
+      usingScrollbar.set(false);
+    },
+    jumpToEnd,
+  });
+  function updateGeometry() {
+    paging.geometry();
+    scrollbar.geometry();
+  }
 
   // Recover trimmed entries when the user expands a truncated boundary `episode` / `tools` fold.
   // Bounded per expansion gesture and stops once the window hits budget or errors, preventing trim/refetch loops.
@@ -2131,6 +2189,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   // A page can still be shared after the originating view changed its mind. Only the latest
   // explicit operation may move this list. Keep the search results when cancelling a landing.
   function takeViewport(owner: "find" | "locate" | "read" | "end" | "send") {
+    scrollbar.cancel();
     if (owner !== "read") {
       paging.cancel();
       paging.spacer.set(0);
@@ -2189,6 +2248,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   let opened = false;
   effect(() => {
     if (!active()) {
+      scrollbar.cancel();
       draggingHistory.set(false);
       if (opened) {
         untracked(persistReadingPosition);
@@ -2325,6 +2385,10 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           }
           delegationHighlightId = locatedTaskId;
         }
+      } else if (matched.kind === "task") {
+        if (target.target.kind === "task" && matched.task.id === target.target.taskId) {
+          delegationHighlightId = matched.task.id;
+        }
       } else if (matched.kind === "episode") {
         setEpisodeOpen(matched.episodeId, true, props.threadId);
         revealInEpisode = key !== matched.key;
@@ -2430,7 +2494,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                       retryFind();
                       return;
                     }
-                    reader.retry();
+                    if (!scrollbar.retry()) reader.retry();
                   }
             }
           />
@@ -2480,171 +2544,191 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                   />
                 )}
               </If>
-              <List
-                ref={(node) => {
-                  const instanceChanged = node !== list;
-                  const mounted = node !== undefined && instanceChanged;
-                  if (instanceChanged) scrollTracker.resetGeometry();
-                  list = node;
-                  const ready = node !== undefined;
-                  if (ready !== untracked(listReady)) listReady.set(ready);
-                  if (mounted && mountPlan.initialScrollAtEnd && !untracked(detached)) {
-                    clearScrollTimers();
-                    if (untracked(endFailed)) endFailed.set(false);
-                    if (!restored) {
-                      restored = true;
-                      readingAnchor = null;
-                      readingOffsetY = null;
-                      away.set(false);
-                      far.set(false);
-                      persistReadingPosition();
-                    }
-                    if (untracked(active)) {
-                      scrollTracker.expectEnd();
-                      armSettleTimer();
-                    }
-                  }
-                }}
-                each={rowSource()}
-                keyExtractor={(row) => row.key}
-                estimatedItemSize={200}
-                class="flex-1"
-                contentClass="py-4"
-                initialScrollAtEnd={mountPlan.initialScrollAtEnd}
-                initialScrollIndex={mountPlan.initialScrollIndex}
-                smoothWheel
-                maintainVisibleContentPosition={
-                  anchorOwnsScroll(turnAnchor()) || paging.spacer() > 0
-                    ? undefined
-                    : detached() || away()
-                      ? { animated: !reduceMotion() }
-                      : {
-                          autoscrollToBottomThreshold: FOLLOW_WITHIN,
-                          animated: !reduceMotion(),
-                        }
-                }
-                scrollEventThrottle={HISTORY_SCROLL_INTERVAL}
-                onLayout={({ bounds }) => {
-                  if (!untracked(active)) return;
-                  lastViewportHeight = bounds.size.height;
-                  paging.geometry();
-                  const { shouldArmSettleCheck } = scrollTracker.setViewportHeight(bounds.size.height);
-                  if (shouldArmSettleCheck) ensureSettleTimer();
-                  requestAnchorGeometry();
-                }}
-                onWheel={(e) => {
-                  if (!untracked(active)) return;
-                  const dy = e.delta.y;
-                  const dx = e.delta.x;
-                  if (!(Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > 0)) return;
-                  browseHistory(dy < 0 ? "older" : "newer");
-                }}
-                onKeyDown={(e) => {
-                  if (e.defaultPrevented) return;
-                  if (["PageUp", "ArrowUp", "Home"].includes(e.key)) browseHistory("older", { discrete: true });
-                  if (["PageDown", "ArrowDown", "End"].includes(e.key)) browseHistory("newer", { discrete: true });
-                }}
-                onScroll={onScroll}
-                onContentSizeChange={(e) => {
-                  if (!untracked(active)) return;
-                  const prevH = lastContentHeight;
-                  lastContentHeight = e.size.height;
-                  paging.geometry();
-                  const anchorState = untracked(turnAnchor);
-                  if (anchorState.phase === "anchored" || anchorState.phase === "holding") {
-                    const contentDelta = e.size.height - prevH;
-                    const expectedFooterDelta = pendingFooterDelta;
-                    pendingFooterDelta = 0;
-                    if (Math.abs(contentDelta - expectedFooterDelta) > 1.5) {
-                      requestAnchorGeometry();
-                    }
-                    return;
-                  }
-                  pendingFooterDelta = 0;
-                  const { shouldArmSettleCheck } = scrollTracker.onContentSizeChange(e.size.height);
-                  if (shouldArmSettleCheck) ensureSettleTimer();
-                }}
-                onScrollDragStart={() => {
-                  // macOS can report MayBegin without movement. Wait for a delta before taking over.
-                  draggingHistory.set(true);
-                  dragMoved = false;
-                }}
-                onScrollDragEnd={() => {
-                  draggingHistory.set(false);
-                  scrollTracker.userScrollEnd();
-                  if (untracked(active) && (untracked(away) || untracked(detached))) captureReadingAnchor(true);
-                }}
-                onScrollEnd={(e) => {
-                  if (!untracked(active) || !restored) {
-                    scrollTracker.userScrollEnd();
-                    return;
-                  }
-                  lastScrollY = e.offset.y;
-                  paging.geometry();
-                  if (anchorSuppressesAway(untracked(turnAnchor))) {
-                    scrollTracker.userScrollEnd();
-                    return;
-                  }
-                  handleSettleDecision(scrollTracker.onScrollEnd(e.offset.y, Date.now()), true);
-                }}
-                onPrefetch={onPrefetch}
-                onLoadMoreAtStart={paging.schedule}
-                onLoadMore={paging.schedule}
-                onViewableItemsChange={({ viewableItems }) => paging.visible(viewableItems)}
-                empty={
-                  <If
-                    when={
-                      !state()?.hasMore && !detached() && orchestration().threads.get(props.threadId)?.origin === "side"
-                    }
-                  >
-                    <Hint text={t("messageList.sideEmptyHint")} class="px-6 py-8 text-center" />
-                  </If>
-                }
-                header={<OlderStatus load={load} onRetry={retryOlder} />}
-                footer={
-                  <View>
-                    <NewerStatus load={load} onRetry={retryNewer} />
-                    <View
-                      ref={(node) => {
-                        anchorFooterRef = node;
-                      }}
-                      style={{ height: Math.max(turnAnchor().footerHeight, paging.spacer()), pointerEvents: "none" }}
-                    />
-                  </View>
-                }
+              <HistoryScrollbar
+                metrics={scrollbar.metrics}
+                onDragStart={scrollbar.start}
+                onDrag={scrollbar.move}
+                onDragEnd={scrollbar.release}
+                onCancel={scrollbar.cancelDrag}
               >
-                {(row) => {
-                  const revealTarget = () => {
-                    const rowKey = row().key;
-                    const loc = locatedEpisodeTarget();
-                    if (loc?.rowKey === rowKey) return loc.target;
-                    const found = foundFoldTarget();
-                    if (found?.rowKey === rowKey) return found.target;
-                    return null;
-                  };
-                  const highlightedTaskId = () => {
-                    const loc = locatedDelegation();
-                    return loc?.rowKey === row().key ? loc.taskId : null;
-                  };
-                  const rowSearchQuery = () => {
-                    const q = activeFindQuery();
-                    return q !== null && matchedLocalKeys().has(row().key) ? q : null;
-                  };
-                  return (
-                    <HistoryDetails.Provider value={details}>
-                      <ConversationRowHost
-                        threadId={props.threadId}
-                        row={row()}
-                        found={row().key === foundKey() || row().key === highlighted()}
-                        searchQuery={rowSearchQuery()}
-                        revealTarget={revealTarget()}
-                        highlightedTaskId={highlightedTaskId()}
-                        livePresentation={livePresentation}
+                <List
+                  ref={(node) => {
+                    const instanceChanged = node !== list;
+                    const mounted = node !== undefined && instanceChanged;
+                    if (instanceChanged) scrollTracker.resetGeometry();
+                    list = node;
+                    const ready = node !== undefined;
+                    if (ready !== untracked(listReady)) listReady.set(ready);
+                    if (mounted && mountPlan.initialScrollAtEnd && !untracked(detached) && !untracked(usingScrollbar)) {
+                      clearScrollTimers();
+                      if (untracked(endFailed)) endFailed.set(false);
+                      if (!restored) {
+                        restored = true;
+                        readingAnchor = null;
+                        readingOffsetY = null;
+                        away.set(false);
+                        far.set(false);
+                        persistReadingPosition();
+                      }
+                      if (untracked(active)) {
+                        scrollTracker.expectEnd();
+                        armSettleTimer();
+                      }
+                    }
+                  }}
+                  each={rows()}
+                  scrollbar={!scrollbar.enabled()}
+                  keyExtractor={(row) => row.key}
+                  estimatedItemSize={200}
+                  class="flex-1"
+                  contentClass="py-4"
+                  initialScrollAtEnd={mountPlan.initialScrollAtEnd}
+                  initialScrollIndex={mountPlan.initialScrollIndex}
+                  smoothWheel
+                  maintainVisibleContentPosition={
+                    anchorOwnsScroll(turnAnchor()) || paging.spacer() > 0
+                      ? undefined
+                      : detached() || away()
+                        ? { animated: !reduceMotion() }
+                        : {
+                            autoscrollToBottomThreshold: FOLLOW_WITHIN,
+                            // Remounting existing cards can add an entire viewport as they
+                            // measure. Only animate new output in an active turn.
+                            animated: atWork() && settleTimer() === null && !reduceMotion(),
+                          }
+                  }
+                  scrollEventThrottle={HISTORY_SCROLL_INTERVAL}
+                  onLayout={({ bounds }) => {
+                    if (!untracked(active)) return;
+                    lastViewportHeight = bounds.size.height;
+                    updateGeometry();
+                    const { shouldArmSettleCheck } = scrollTracker.setViewportHeight(bounds.size.height);
+                    if (shouldArmSettleCheck) ensureSettleTimer();
+                    requestAnchorGeometry();
+                  }}
+                  onWheel={(e) => {
+                    if (!untracked(active)) return;
+                    const dy = e.delta.y;
+                    const dx = e.delta.x;
+                    if (!(Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > 0)) return;
+                    browseHistory(dy < 0 ? "older" : "newer");
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.defaultPrevented) return;
+                    if (["PageUp", "ArrowUp", "Home"].includes(e.key)) browseHistory("older", { discrete: true });
+                    if (["PageDown", "ArrowDown", "End"].includes(e.key)) browseHistory("newer", { discrete: true });
+                  }}
+                  onScroll={onScroll}
+                  onContentSizeChange={(e) => {
+                    if (!untracked(active)) return;
+                    const prevH = lastContentHeight;
+                    lastContentHeight = e.size.height;
+                    updateGeometry();
+                    const anchorState = untracked(turnAnchor);
+                    if (anchorState.phase === "anchored" || anchorState.phase === "holding") {
+                      const contentDelta = e.size.height - prevH;
+                      const expectedFooterDelta = pendingFooterDelta;
+                      pendingFooterDelta = 0;
+                      if (Math.abs(contentDelta - expectedFooterDelta) > 1.5) {
+                        requestAnchorGeometry();
+                      }
+                      return;
+                    }
+                    pendingFooterDelta = 0;
+                    const { shouldArmSettleCheck } = scrollTracker.onContentSizeChange(e.size.height);
+                    if (shouldArmSettleCheck) ensureSettleTimer();
+                  }}
+                  onScrollDragStart={({ offset }) => {
+                    // macOS can report MayBegin without movement. Wait for a delta before taking over.
+                    draggingHistory.set(true);
+                    dragY = offset.y;
+                    dragMoved = false;
+                  }}
+                  onScrollDragEnd={({ offset }) => {
+                    // A quick drag may end before the first throttled onScroll arrives.
+                    if (untracked(active) && restored) {
+                      trackNativeDrag(offset.y);
+                      lastScrollY = offset.y;
+                      updateGeometry();
+                    }
+                    draggingHistory.set(false);
+                    scrollTracker.userScrollEnd();
+                    if (untracked(active) && (untracked(away) || untracked(detached))) captureReadingAnchor(true);
+                  }}
+                  onScrollEnd={(e) => {
+                    if (!untracked(active) || !restored) {
+                      scrollTracker.userScrollEnd();
+                      return;
+                    }
+                    lastScrollY = e.offset.y;
+                    updateGeometry();
+                    if (anchorSuppressesAway(untracked(turnAnchor))) {
+                      scrollTracker.userScrollEnd();
+                      return;
+                    }
+                    handleSettleDecision(scrollTracker.onScrollEnd(e.offset.y, Date.now()), true);
+                  }}
+                  onPrefetch={onPrefetch}
+                  onLoadMoreAtStart={paging.schedule}
+                  onLoadMore={paging.schedule}
+                  onViewableItemsChange={({ viewableItems }) => paging.visible(viewableItems)}
+                  empty={
+                    <If
+                      when={
+                        !state()?.hasMore &&
+                        !detached() &&
+                        orchestration().threads.get(props.threadId)?.origin === "side"
+                      }
+                    >
+                      <Hint text={t("messageList.sideEmptyHint")} class="px-6 py-8 text-center" />
+                    </If>
+                  }
+                  header={<OlderStatus load={load} onRetry={retryOlder} />}
+                  footer={
+                    <View>
+                      <NewerStatus load={load} onRetry={retryNewer} />
+                      <View
+                        ref={(node) => {
+                          anchorFooterRef = node;
+                        }}
+                        style={{ height: Math.max(turnAnchor().footerHeight, paging.spacer()), pointerEvents: "none" }}
                       />
-                    </HistoryDetails.Provider>
-                  );
-                }}
-              </List>
+                    </View>
+                  }
+                >
+                  {(row) => {
+                    const revealTarget = () => {
+                      const rowKey = row().key;
+                      const loc = locatedEpisodeTarget();
+                      if (loc?.rowKey === rowKey) return loc.target;
+                      const found = foundFoldTarget();
+                      if (found?.rowKey === rowKey) return found.target;
+                      return null;
+                    };
+                    const highlightedTaskId = () => {
+                      const loc = locatedDelegation();
+                      return loc?.rowKey === row().key ? loc.taskId : null;
+                    };
+                    const rowSearchQuery = () => {
+                      const q = activeFindQuery();
+                      return q !== null && matchedLocalKeys().has(row().key) ? q : null;
+                    };
+                    return (
+                      <HistoryDetails.Provider value={details}>
+                        <ConversationRowHost
+                          threadId={props.threadId}
+                          row={row()}
+                          found={row().key === foundKey() || row().key === highlighted()}
+                          searchQuery={rowSearchQuery()}
+                          revealTarget={revealTarget()}
+                          highlightedTaskId={highlightedTaskId()}
+                          livePresentation={livePresentation}
+                        />
+                      </HistoryDetails.Provider>
+                    );
+                  }}
+                </List>
+              </HistoryScrollbar>
               <BackToEnd shown={showBack()} fresh={fresh()} onPress={jumpToEnd} />
             </>
           );

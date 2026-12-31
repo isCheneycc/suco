@@ -27,7 +27,7 @@ export function stableRowMemberKey(row: ConversationRow): string | undefined {
     case "tools":
       return row.rows[0]?.key;
     case "delegations":
-      return row.delegations[0]?.key;
+      return row.sources[0]?.key;
     case "item":
     case "request":
     case "task":
@@ -50,7 +50,7 @@ export function stableRowTailMemberKey(row: ConversationRow): string | undefined
     case "tools":
       return row.rows.at(-1)?.key;
     case "delegations":
-      return row.delegations.at(-1)?.key;
+      return row.sources.at(-1)?.key;
     case "item":
     case "request":
     case "task":
@@ -69,7 +69,7 @@ function rowMemberKeys(row: ConversationRow): readonly string[] {
     case "tools":
       return row.rows.map((inner) => inner.key);
     case "delegations":
-      return row.delegations.map((entry) => entry.key);
+      return row.sources.map((source) => source.key);
     default:
       return [];
   }
@@ -145,15 +145,9 @@ export function rowEntryOrdinalRange(row: ConversationRow): EntryOrdinalRange | 
       return min === null || max === null ? null : { min, max };
     }
     case "delegations": {
-      let min: number | null = null;
-      let max: number | null = null;
-      for (const entry of row.delegations) {
-        const ord = entry.sourceOrdinal;
-        if (ord === null) continue;
-        if (min === null || ord < min) min = ord;
-        if (max === null || ord > max) max = ord;
-      }
-      return min === null || max === null ? null : { min, max };
+      const first = row.sources[0];
+      const last = row.sources.at(-1);
+      return first && last ? { min: first.ordinal, max: last.ordinal } : null;
     }
     case "episode": {
       let min: number | null = null;

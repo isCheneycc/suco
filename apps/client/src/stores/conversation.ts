@@ -413,15 +413,19 @@ export type EpisodeStep =
   | { kind: "wake"; key: string; item: Extract<Item, { kind: "user_message" }> }
   | { kind: "switch"; key: string; turn: Turn; from: ModelSelection | null; otherConversation: boolean };
 
+/** A persisted creation or follow-up, including calls combined into a single displayed entry. */
+export interface DelegationSource {
+  readonly key: string;
+  readonly ordinal: number;
+}
+
 /** One delegation entry rendered in a chronological `delegations` timeline wave. */
 export interface EpisodeDelegation {
-  /** The entry that gave this row its key. Active placeholders have no loaded source yet. */
-  readonly sourceOrdinal: number | null;
   readonly key: string;
   readonly task: Task;
   /** Task was later followed up in another episode, so live status/workMs belong to a later generation. */
   readonly superseded?: boolean;
-  /** Number of non-failed `task_followup` / `task_continue` calls targeting this task within this episode. */
+  /** Number of non-failed `task_followup` / `task_continue` calls targeting this task within this wave. */
   readonly followups: number;
 }
 
@@ -511,6 +515,8 @@ export type ConversationRow =
       key: string;
       /** Stable id used to persist `> 3` overflow expansion (`episodeDelegations:${groupId}`). */
       groupId: string;
+      /** In timeline order, independent of display grouping and status sorting. Excludes live placeholders. */
+      sources: readonly DelegationSource[];
       delegations: readonly EpisodeDelegation[];
       /** Un-embedded image deliverables produced by owned tasks in this wave once settled. */
       images?: readonly ResourceRef[];
