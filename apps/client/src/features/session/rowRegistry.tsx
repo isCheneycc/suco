@@ -11,7 +11,7 @@ import { type ConversationRow, sameModel } from "../../stores/conversation.ts";
 import { modelDisplayName } from "../../stores/modelNames.ts";
 import { type CellKind, rowCellKind, rowIsEmpty } from "../../stores/rowSpecs.ts";
 import { conversationWidthClass } from "../../stores/ui.ts";
-import { DelegationBlock } from "./DelegationBlock.tsx";
+import { CompactAgentRow } from "./CompactAgentRow.tsx";
 import { ChecklistSnapshotRow } from "./dock/ChecklistSnapshotCard.tsx";
 import { DelegationsRow, type EpisodeRevealTarget, EpisodeRow, WaitingDelegationsRow } from "./EpisodeRow.tsx";
 import { AssistantRow, CompactionRow, ItemRow, LiveRow, Reasoning, TurnEnd } from "./Message.tsx";
@@ -347,7 +347,14 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
   },
   task: (ctx) => {
     const r = keepWhile(ctx.row, (value) => rowOf(value, "task"));
-    return <DelegationBlock task={r().task} superseded={r().superseded} />;
+    return (
+      <CompactAgentRow
+        task={r().task}
+        superseded={r().superseded}
+        followups={0}
+        highlighted={(ctx.highlightedTaskId() ?? null) === r().task.id}
+      />
+    );
   },
   waiting: (ctx) => {
     const r = keepWhile(ctx.row, (value) => rowOf(value, "waiting"));

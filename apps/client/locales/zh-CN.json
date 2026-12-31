@@ -2016,7 +2016,6 @@
       "one": "%{count} 个已中断",
       "other": "%{count} 个已中断"
     },
-    "openChildSession": "打开子会话：%{title}",
     "openChildSessionWithModel": "打开子会话：%{model} %{title}",
     "childSessionDeletedSuffix": "%{model} %{title}，已删除",
     "deleted": "已删除"
@@ -2275,31 +2274,7 @@
       "cancelled": "已停止",
       "denied": "已拒绝"
     },
-    "expandBlock": "展开委派块",
-    "collapseBlock": "收起委派块",
-    "writeScope": "可写范围：%{paths}",
-    "scopeJoiner": "、",
-    "scopeCheckError": "无法检查范围外改动：%{error}",
-    "outsideChanges": "范围外改动 %{count}%{more} 个文件：%{paths}",
-    "changesNote": {
-      "pending": "改动还在记录中，请稍后刷新",
-      "unavailable": "部分回合缺少快照，无法核对全部改动",
-      "conflict": "部分文件有并行修改，不列出未确认改动",
-      "incomplete": "部分改动无法确认归属，未列出"
-    },
-    "collapseChanges": "收起改动",
-    "viewChanges": "查看改动",
-    "changes": "改动",
-    "refreshChanges": "刷新改动",
-    "stopTask": "停止任务",
-    "loadingChanges": "正在读取改动…",
-    "changesLoadFailed": "读不到改动：%{error}",
-    "noChanges": "没有改动",
-    "filesTruncated": "%{count} 个文件，改动太多，只显示前一部分",
-    "filesCount": {
-      "one": "%{count} 个文件",
-      "other": "%{count} 个文件"
-    }
+    "stopTask": "停止任务"
   },
   "sessionView": {
     "sidebarToolbarA11y": "侧栏视图",
@@ -2509,7 +2484,10 @@
     "backToBottom": "回到底部",
     "loadingOlder": "正在加载更早的消息…",
     "loadingNewer": "正在加载更新的消息…",
-    "stalledHistory": "未能取得更早的记录"
+    "stalledHistory": "未能取得更早的记录",
+    "historyScrollbarA11y": "会话历史滚动条",
+    "historyScrollbarPageUpA11y": "向上翻页",
+    "historyScrollbarPageDownA11y": "向下翻页"
   },
   "message": {
     "diagram": "图形",

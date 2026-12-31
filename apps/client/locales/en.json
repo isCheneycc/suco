@@ -2016,7 +2016,6 @@
       "one": "%{count} interrupted",
       "other": "%{count} interrupted"
     },
-    "openChildSession": "Open child session: %{title}",
     "openChildSessionWithModel": "Open child session: %{model} %{title}",
     "childSessionDeletedSuffix": "%{model} %{title}, deleted",
     "deleted": "Deleted"
@@ -2275,31 +2274,7 @@
       "cancelled": "Stopped",
       "denied": "Declined"
     },
-    "expandBlock": "Expand delegation block",
-    "collapseBlock": "Collapse delegation block",
-    "writeScope": "Writable scope: %{paths}",
-    "scopeJoiner": ", ",
-    "scopeCheckError": "Unable to check out-of-scope edits: %{error}",
-    "outsideChanges": "%{count}%{more} file(s) changed outside scope: %{paths}",
-    "changesNote": {
-      "pending": "Changes are still being recorded; refresh shortly",
-      "unavailable": "Some turns lack snapshots; not all changes could be verified",
-      "conflict": "Parallel edits detected; unconfirmed changes omitted",
-      "incomplete": "Some changes could not be attributed and were omitted"
-    },
-    "collapseChanges": "Collapse changes",
-    "viewChanges": "View changes",
-    "changes": "Changes",
-    "refreshChanges": "Refresh changes",
-    "stopTask": "Stop Task",
-    "loadingChanges": "Loading changes…",
-    "changesLoadFailed": "Could not load changes: %{error}",
-    "noChanges": "No changes",
-    "filesTruncated": "%{count} files; too many changes, showing partial diff",
-    "filesCount": {
-      "one": "%{count} file",
-      "other": "%{count} files"
-    }
+    "stopTask": "Stop Task"
   },
   "sessionView": {
     "sidebarToolbarA11y": "Workbench tools",
@@ -2509,7 +2484,10 @@
     "backToBottom": "Jump to bottom",
     "loadingOlder": "Loading older messages…",
     "loadingNewer": "Loading newer messages…",
-    "stalledHistory": "Could not retrieve earlier records"
+    "stalledHistory": "Could not retrieve earlier records",
+    "historyScrollbarA11y": "Session history scrollbar",
+    "historyScrollbarPageUpA11y": "Scroll up a page",
+    "historyScrollbarPageDownA11y": "Scroll down a page"
   },
   "message": {
     "diagram": "Diagram",

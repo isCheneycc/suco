@@ -6,38 +6,6 @@ import { containingWorkRun, type HistoryWorkRun } from "./historyWorkRuns.ts";
 import type { OrchestrationState } from "./orchestrationState.ts";
 import { isPendingBlockingRequest, requestLinkedTaskId } from "./requestSpecs.ts";
 
-/** Stable per-generation owner identity for a delegation block's summary Markdown and embedded UI blocks (S2). */
-export function taskSummaryOwner(task: Pick<Task, "id" | "generation">): string {
-  return `delegation:${task.id}:${task.generation}`;
-}
-
-/** Mirror bindWorkspace even after the child thread is deleted. A removed explicit
- * Worktree must never redirect a relative path into the project's default checkout. */
-export function taskSummaryBinding(state: OrchestrationState, task: Task) {
-  const child = state.threads.get(task.childThreadId);
-  const requester = state.threads.get(task.requesterThreadId);
-  const id =
-    child?.workspaceId ??
-    task.workspaceId ??
-    (task.workspaceMode === "worktree"
-      ? undefined
-      : requester?.projectId === task.projectId
-        ? requester.workspaceId
-        : task.projectId === null
-          ? undefined
-          : state.projects.get(task.projectId)?.defaultWorkspaceId);
-  const workspace = id ? state.workspaces.get(id) : undefined;
-  const source = workspace?.projectId === task.projectId ? workspace : undefined;
-  const available = !!source && source.deliveryState !== "removed";
-  return {
-    threadId: available ? child?.id : undefined,
-    folder: available ? source.path : null,
-    workspacePath: source?.path,
-    assetWorkspaceId: source?.id,
-    recordedOnly: !available,
-  };
-}
-
 /** Active and completed turns retain their executed tier even after the child changes its next selection. */
 export function taskSelection(state: OrchestrationState, task: Task) {
   const active = state.activeTurns.get(task.childThreadId);

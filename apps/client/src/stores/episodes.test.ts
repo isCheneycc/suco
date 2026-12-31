@@ -181,6 +181,28 @@ const makeTask = (id: string, ordinal: number, patch: Partial<Task> = {}): Task 
   ...patch,
 });
 
+const taskImage = (name: string): ArtifactRef => ({
+  kind: "artifact_revision",
+  environmentId: "env",
+  artifactId: "art",
+  revisionId: name,
+  manifestId: "m1",
+  entryPath: name,
+  title: name,
+  artifactKind: "image",
+  mime: "image/png",
+  size: 64,
+});
+
+const followupCall = (id: string, turnId: string, ordinal: number, taskId: string, generation = 2) =>
+  toolCall(
+    id,
+    turnId,
+    ordinal,
+    { kind: "mcp", server: "suco", tool: "task_followup", input: { taskId } },
+    { output: JSON.stringify({ taskId, generation }) },
+  );
+
 function makeDelegationApproval(
   id: string,
   ordinal: number,
@@ -221,6 +243,7 @@ function build(
     requests?: RuntimeRequestRecord[];
     pending?: RuntimeRequestRecord[];
     live?: LiveItem[];
+    hasNewer?: boolean;
   } = {},
 ) {
   const history: ThreadHistory = {
@@ -230,6 +253,7 @@ function build(
     items,
     requests: opts.requests ?? [],
     hasMore: false,
+    hasNewer: opts.hasNewer ?? false,
   };
   const state = fromHistory(history);
   const inputs: RowInputs = {
@@ -557,12 +581,17 @@ describe("foldEpisodes", () => {
       { tasks: [task1] },
     );
 
-    // u1 has no final reply -> fallback keeps task1 visible; u2 + r2 is clean; w1 stays visible and its clean
-    // task_status is silently merged so no redundant "查看了委派状态" fold wraps a single status poll.
+    // u1 has no final reply -> fallback projects task1 into a compact delegations row; u2 + r2 is clean; w1 stays
+    // visible and its clean task_status is silently merged so no redundant fold wraps a single status poll.
     assert.deepEqual(
       rows.map((r) => (r.kind === "episode" ? `ep:${r.episodeId}` : r.key)),
-      ["u1", "task:k1", "end:t1", "u2", "r2", "w1", "r3", "thinking"],
+      ["u1", "delegations:task:k1", "end:t1", "u2", "r2", "w1", "r3", "thinking"],
     );
+    assert.equal(
+      rows.some((r) => r.kind === "task"),
+      false,
+    );
+    assert.ok(rows[1]?.kind === "delegations" && rowContainsKey(rows[1], "task:k1"));
   });
 
   test("R1-1: failed or interrupted earlier turn in an episode never hides its error when a wake-up turn succeeds", () => {
@@ -634,7 +663,9 @@ describe("foldEpisodes", () => {
     assert.ok(anchor);
     assert.equal(anchor.ordinal, 501);
     assert.equal(rowOrdinal(wave), 501);
-    assert.deepEqual(rowEntryOrdinalRange(wave), { min: 501, max: 501 });
+    assert.deepEqual(rowEntryOrdinalRange(wave), { min: 501, max: 502 });
+    assert.ok(rowContainsKey(wave, "followup:fu2"));
+    assert.ok(!rowContainsKey(wave, "task:k1"));
     const cold = build([later], items, { tasks: [task] });
     assert.equal(cold[resolveAnchorRowIndex(cold, anchor)]?.key, wave.key);
   });
@@ -1953,7 +1984,7 @@ describe("foldEpisodes", () => {
         stepMcp[1].liveActivity?.preview.at(-1)?.key === "cMcp",
     );
 
-    // 4) Interactive exclusions while live: active DelegationBlock and completed image tool stay outside;
+    // 4) Interactive exclusions while live: active delegation and completed image tool stay outside;
     //    pending dock-surface tool_approval renders exclusively in ComposerDock (zero timeline duplication);
     //    completed earlier delegation folds inside steps; streaming final reply renders below cleanly.
     const shot: ArtifactRef = {
@@ -2732,9 +2763,9 @@ describe("foldEpisodes", () => {
 
     // Up to 3 delegations keep pure chronological order even with mixed statuses.
     const three = [
-      { key: "task:k1", task: kDone1, sourceOrdinal: kDone1.ordinal, followups: 0 },
-      { key: "task:k4", task: kFail, sourceOrdinal: kFail.ordinal, followups: 0 },
-      { key: "task:k2", task: kDone2, sourceOrdinal: kDone2.ordinal, followups: 0 },
+      { key: "task:k1", task: kDone1, followups: 0 },
+      { key: "task:k4", task: kFail, followups: 0 },
+      { key: "task:k2", task: kDone2, followups: 0 },
     ];
     assert.deepEqual(
       orderEpisodeDelegations(three).map((d) => d.task.id),
@@ -2743,11 +2774,11 @@ describe("foldEpisodes", () => {
 
     // > 3 delegations prioritize failed/attention -> running -> completed while preserving chronological order per tier.
     const five = [
-      { key: "task:k1", task: kDone1, sourceOrdinal: kDone1.ordinal, followups: 0 },
-      { key: "task:k2", task: kDone2, sourceOrdinal: kDone2.ordinal, followups: 0 },
-      { key: "task:k3", task: kDone3, sourceOrdinal: kDone3.ordinal, followups: 0 },
-      { key: "task:k4", task: kFail, sourceOrdinal: kFail.ordinal, followups: 0 },
-      { key: "task:k5", task: kRun, sourceOrdinal: kRun.ordinal, followups: 0 },
+      { key: "task:k1", task: kDone1, followups: 0 },
+      { key: "task:k2", task: kDone2, followups: 0 },
+      { key: "task:k3", task: kDone3, followups: 0 },
+      { key: "task:k4", task: kFail, followups: 0 },
+      { key: "task:k5", task: kRun, followups: 0 },
     ];
     assert.deepEqual(
       orderEpisodeDelegations(five).map((d) => d.task.id),
@@ -3028,7 +3059,8 @@ describe("foldEpisodes", () => {
     );
     assert.ok(ep2Running?.kind === "episode" && ep2Running.live === true);
 
-    // M2: flat fallback episode (interrupted turn without final reply) marks its task row superseded once u2 follows up k1.
+    // M2: flat fallback episode (interrupted turn without final reply) projects its task into a superseded
+    // delegations row once u2 follows up k1, never emitting a standalone task card.
     const interruptedT1 = turn("t1", 1, { status: "interrupted", startedAt: 10_000, completedAt: 12_000 });
     const flatWithFollowup = build(
       [interruptedT1, t3],
@@ -3048,9 +3080,19 @@ describe("foldEpisodes", () => {
         ],
       },
     );
-    const flatTaskRow = flatWithFollowup.find((r) => r.kind === "task" && r.task.id === "k1");
-    assert.ok(flatTaskRow?.kind === "task" && flatTaskRow.superseded === true);
-    // Superseded flat DelegationBlock does not expose later-generation summary in ⌘F.
+    assert.equal(
+      flatWithFollowup.some((r) => r.kind === "task"),
+      false,
+    );
+    const flatTaskWave = flatWithFollowup.find((r) => r.kind === "delegations" && r.key === "delegations:task:k1");
+    assert.ok(
+      flatTaskWave?.kind === "delegations" &&
+        flatTaskWave.groupId === "task:k1" &&
+        flatTaskWave.delegations[0]?.key === "task:k1" &&
+        flatTaskWave.sources[0]?.ordinal === 2 &&
+        flatTaskWave.delegations[0]?.superseded === true,
+    );
+    // Compact delegations row never exposes later-generation summary in ⌘F.
     assert.deepEqual(findRows(flatWithFollowup, "gen2-secret-summary"), []);
   });
 
@@ -3755,13 +3797,22 @@ describe("foldEpisodes", () => {
       ],
       { tasks: [k1Gen3] },
     );
-    const flatTask = multiFlat.find((r) => r.kind === "task" && r.task.id === "k1");
+    assert.equal(
+      multiFlat.some((r) => r.kind === "task"),
+      false,
+    );
+    const flatTask = multiFlat.find((r) => r.kind === "delegations" && r.key === "delegations:task:k1");
     const flatFu1 = multiFlat.find((r) => r.kind === "delegations" && r.key === "delegations:followup:fu1");
     const flatFu2 = multiFlat.find((r) => r.kind === "delegations" && r.key === "delegations:followup:fu2");
-    assert.ok(flatTask?.kind === "task" && flatTask.superseded === true);
+    assert.ok(
+      flatTask?.kind === "delegations" &&
+        flatTask.delegations[0]?.key === "task:k1" &&
+        flatTask.sources[0]?.ordinal === 2 &&
+        flatTask.delegations[0]?.superseded === true,
+    );
     assert.ok(flatFu1?.kind === "delegations" && flatFu1.delegations[0]?.superseded === true);
     assert.ok(flatFu2?.kind === "delegations" && flatFu2.delegations[0]?.superseded === undefined);
-    // Original superseded K1 card no longer leaks gen3-unique-summary to ⌘F!
+    // Compact delegations rows never leak gen3-unique-summary to ⌘F.
     assert.deepEqual(findRows(multiFlat, "gen3-unique-summary"), []);
   });
 
@@ -3790,7 +3841,7 @@ describe("foldEpisodes", () => {
     assert.equal(
       steeredWithWork.some((r) => r.kind === "task"),
       false,
-      "steered-out delegated episode never flips back to flat DelegationBlock",
+      "steered-out delegated episode keeps its delegation wave",
     );
     assert.ok(steeredWithWork.some((r) => r.kind === "delegations" && r.key === "delegations:task:k1"));
     const postPreSteer = steeredWithWork.find((r) => r.kind === "episode" && r.episodeId === "after:task:k1");
@@ -3799,7 +3850,7 @@ describe("foldEpisodes", () => {
       "uses endOverride.at (35s - 15s = 20s) while shared turn is still running",
     );
 
-    // Case B: delegation-only before steer stays as compact `delegations` row instead of flipping to DelegationBlock
+    // Case B: delegation-only before steer stays as compact `delegations` row
     const steeredDelegationOnly = build(
       [t1Running],
       [
@@ -4724,6 +4775,312 @@ describe("foldEpisodes", () => {
     assert.ok(
       streamWaitEp?.kind === "episode" && streamWaitEp.summary === "等待委派回复",
       "streaming commentary preserves delegation waiting indicator when no active maintenance holds focus",
+    );
+  });
+
+  test("standalone return notices never expose internal wake text to conversation find", () => {
+    const task = makeTask("k1", 2, { status: "failed", error: "lost reply" });
+    const wake = userMsg("wake", "t2", 4, {
+      origin: "system",
+      taskId: task.id,
+      text: '[Suco] Delegated task k1 ("Task k1", codex/test) failed (generation 1).\nResult summary: private finding\nError: lost reply\ndeliverables: []\nCall task_status with taskId "k1" to read the full result, then continue: report the result to the user, or act on it.',
+    });
+    const items = [userMsg("u1", "t1", 1), assistant("m1", "t1", 3, "继续", "commentary"), wake];
+    for (const failed of [false, true]) {
+      const turns = [
+        turn("t1", 1, failed ? { status: "failed", error: "parent failed" } : {}),
+        turn("t2", 2, { requestedBy: "system" }),
+      ];
+      const rows = build(turns, items, { tasks: [task], hasNewer: !failed });
+      assert.ok(rows.some((r) => r.key === "wake" && r.kind === "item"));
+      for (const hidden of ["private finding", "lost reply", "Call task_status"]) {
+        assert.deepEqual(findRows(rows, hidden), []);
+      }
+      assert.equal(findRows(rows, "Task k1").length, 1);
+    }
+    const visible = build([turn("t3", 3)], [userMsg("user", "t3", 1, { text: "private finding" })]);
+    assert.equal(findRows(visible, "private finding").length, 1);
+  });
+
+  test("paging the final reply out and back preserves delegation membership, visible titles and image ownership", () => {
+    const embedded = taskImage("embedded.png");
+    const deliverable = taskImage("deliverable.png");
+    const screenshot = taskImage("tool.png");
+    const pdf: ArtifactRef = { ...taskImage("report.pdf"), artifactKind: "file", mime: "application/pdf" };
+    const tasks = [
+      makeTask("k1", 4, { generation: 2, resources: [embedded, pdf] }),
+      makeTask("k2", 5, { resources: [screenshot] }),
+      makeTask("k3", 6),
+      makeTask("k4", 7, { status: "failed", error: "failed-k4", resources: [deliverable] }),
+    ];
+    const turns = [turn("t1", 1), turn("t2", 2, { requestedBy: "system" })];
+    const items = [
+      userMsg("u1", "t1", 1),
+      toolCall("cShot", "t1", 2, { kind: "command", command: "capture", cwd: null }, { resources: [screenshot] }),
+      assistant("m1", "t1", 3, "先并行派四个任务。", "commentary"),
+      userMsg("w1", "t2", 8, { origin: "system", taskId: "k1" }),
+      toolCall("cVerify", "t2", 9, { kind: "command", command: "pnpm test", cwd: null }),
+      followupCall("fu1", "t2", 10, "k1"),
+    ];
+    const partial = build(turns, items, { tasks, hasNewer: true });
+    assert.deepEqual(
+      partial.map((r) => r.key),
+      ["u1", "cShot", "m1", "delegations:task:k1", "w1", "cVerify", "delegations:followup:fu1"],
+    );
+    const waves = partial.filter((r) => r.kind === "delegations");
+    const [created, followed] = waves;
+    assert.ok(created && followed);
+    assert.deepEqual(
+      created.sources.map((s) => s.ordinal),
+      [4, 5, 6, 7],
+    );
+    assert.deepEqual(followed.sources, [{ key: "followup:fu1", ordinal: 10 }]);
+    assert.deepEqual(
+      created.delegations.map((d) => [d.key, !!d.superseded]),
+      [
+        ["task:k1", true],
+        ["task:k2", false],
+        ["task:k3", false],
+        ["task:k4", false],
+      ],
+    );
+    assert.deepEqual(
+      followed.delegations.map((d) => [d.key, d.followups, !!d.superseded]),
+      [["followup:fu1", 1, false]],
+    );
+    assert.deepEqual(
+      visibleEpisodeDelegations(created.delegations, false).map((d) => d.task.id),
+      ["k4", "k1", "k2"],
+    );
+    assert.ok(rowContainsKey(created, "task:k3"), "hidden task remains locatable");
+    assert.deepEqual(findRows(partial, "Task k3"), []);
+    assert.deepEqual(findRows(partial, "Task k3", { isEpisodeDelegationsOpen: (id) => id === created.groupId }), [3]);
+    assert.deepEqual(findRows(partial, "Summary for"), []);
+    assert.deepEqual(findRows(partial, "failed-k4"), []);
+    assert.deepEqual(created.images, [deliverable]);
+    assert.deepEqual(followed.images, [embedded]);
+    const final = assistant("rFinal", "t3", 12, "![emb](embedded.png)", "final");
+    assert.ok(final.kind === "assistant_message");
+    const full = build(
+      [...turns, turn("t3", 3, { requestedBy: "system" })],
+      [
+        ...items,
+        userMsg("w2", "t3", 11, { origin: "system", taskId: "k1" }),
+        { ...final, resources: [embedded], assetTargets: ["embedded.png"], embeddedAssets: [0] },
+      ],
+      { tasks },
+    );
+    assert.ok(full.some((r) => r.kind === "episode"));
+    const { images: _embedded, ...followedWithoutImage } = followed;
+    assert.deepEqual(
+      full.filter((r) => r.kind === "delegations"),
+      [created, followedWithoutImage],
+    );
+  });
+
+  test("adjacent creates and follow-ups share a wave, preserving intervening errors, messages and requests", () => {
+    const first = turn("t1", 1, { status: "failed", error: "err-1" });
+    const next = turn("t2", 2);
+    const rows = build(
+      [first, next],
+      [
+        userMsg("u1", "t1", 1),
+        assistant("m1", "t1", 2, "第一轮。", "commentary"),
+        followupCall("fu1", "t1", 5, "k1"),
+        toolCall("c1", "t1", 6, { kind: "command", command: "ls", cwd: null }),
+        userMsg("u2", "t2", 7),
+        assistant("m2", "t2", 8, "第二轮。", "commentary"),
+        followupCall("fu2", "t2", 9, "k2"),
+      ],
+      {
+        tasks: [
+          makeTask("k1", 3, { generation: 2 }),
+          makeTask("k2", 4, { generation: 2 }),
+          makeTask("k3", 10, { waveId: "u2" }),
+        ],
+      },
+    );
+    assert.deepEqual(
+      rows
+        .filter((r) => r.kind === "delegations")
+        .map((r) => [
+          r.groupId,
+          r.sources.map((s) => s.ordinal),
+          r.delegations.map((d) => [d.key, d.followups, !!d.superseded]),
+        ]),
+      [
+        [
+          "task:k1",
+          [3, 4, 5],
+          [
+            ["task:k1", 1, false],
+            ["task:k2", 0, true],
+          ],
+        ],
+        [
+          "followup:fu2",
+          [9, 10],
+          [
+            ["followup:fu2", 1, false],
+            ["task:k3", 0, false],
+          ],
+        ],
+      ],
+    );
+    assert.ok(rows.some((r) => r.kind === "turnEnd" && r.turn.error === "err-1"));
+    const request = makeDelegationApproval("req-mid", 3, "answered", { kind: "approve", scope: "once" });
+    const split = build(
+      [turn("t1", 1)],
+      [userMsg("u1", "t1", 1), assistant("cm1", "t1", 5, "继续推进。", "commentary")],
+      {
+        tasks: [makeTask("kA", 2), makeTask("kB", 4)],
+        requests: [{ ...request, turnId: "t1", request: { kind: "plan_approval", plan: "confirm before kB" } }],
+      },
+    );
+    assert.deepEqual(
+      split.map((r) => r.key),
+      ["u1", "delegations:task:kA", "req-mid", "delegations:task:kB", "cm1", "thinking"],
+    );
+  });
+
+  test("a later unloaded generation owns its outcome, but cancellation alone is not a follow-up", () => {
+    const rows = build(
+      [turn("t1", 1), turn("t2", 2)],
+      [
+        userMsg("u1", "t1", 1),
+        assistant("m1", "t1", 4, "已派发。", "commentary"),
+        userMsg("u2", "t2", 5),
+        followupCall("fuGen2", "t2", 6, "k1"),
+        assistant("m2", "t2", 7, "已续接。", "commentary"),
+      ],
+      {
+        hasNewer: true,
+        tasks: [
+          makeTask("k1", 2, { generation: 3, resources: [taskImage("gen3.png")] }),
+          makeTask("kCancel", 3, { generation: 2, status: "cancelled" }),
+        ],
+      },
+    );
+    const waves = rows.filter((r) => r.kind === "delegations");
+    assert.deepEqual(
+      waves.flatMap((r) => r.delegations.map((d) => [d.key, !!d.superseded])),
+      [
+        ["task:k1", true],
+        ["task:kCancel", false],
+        ["followup:fuGen2", true],
+      ],
+    );
+    assert.deepEqual(
+      waves.flatMap((r) => r.images ?? []),
+      [],
+    );
+  });
+
+  test("cancelling a queued return attributes the image only to its actual follow-up generation", () => {
+    const image = taskImage("result.png");
+    const tasks = [makeTask("k1", 2, { status: "cancelled", generation: 4, resources: [image] })];
+    const items = [
+      userMsg("u1", "t1", 1),
+      assistant("m1", "t1", 3, "已派发。", "commentary"),
+      followupCall("fu2", "t1", 4, "k1", 2),
+      assistant("m2", "t1", 5, "继续。", "commentary"),
+      followupCall("fu3", "t1", 6, "k1", 3),
+    ];
+    for (const count of [2, 4, 5]) {
+      const rows = build([turn("t1", 1)], items.slice(0, count), { tasks, hasNewer: true });
+      const waves = rows.filter((r) => r.kind === "delegations");
+      assert.equal(waves.length, count === 5 ? 3 : count / 2);
+      for (const wave of waves) {
+        const owns = wave.groupId === "followup:fu3";
+        assert.equal(!!wave.delegations[0]?.superseded, !owns);
+        assert.deepEqual(wave.images ?? [], owns ? [image] : []);
+      }
+    }
+  });
+
+  test("a resource-bearing follow-up keeps its tool row without giving the launch its cancelled result", () => {
+    const attachment = taskImage("tool.png");
+    const tasks = [makeTask("k1", 2, { status: "cancelled", generation: 3, resources: [taskImage("return.png")] })];
+    const call = followupCall("fu2", "t1", 4, "k1");
+    assert.ok(call.kind === "tool_call");
+    const items = [
+      userMsg("u1", "t1", 1),
+      assistant("m1", "t1", 3, "继续。", "commentary"),
+      { ...call, resources: [attachment] },
+    ];
+    for (const hasNewer of [true, false]) {
+      const page = hasNewer ? items : [...items, assistant("r1", "t1", 5, "完成。", "final")];
+      const rows = build([turn("t1", 1)], page, { tasks, hasNewer });
+      const launch = rows.find((r) => r.kind === "delegations");
+      assert.ok(launch?.delegations[0]?.superseded);
+      assert.equal(launch.images, undefined);
+      assert.ok(rows.some((r) => r.kind !== "delegations" && rowContainsKey(r, "fu2")));
+    }
+  });
+
+  test("a partial history without generation evidence defers the latest result until the tail loads", () => {
+    const image = taskImage("return.png");
+    const tasks = [makeTask("k1", 2, { status: "cancelled", generation: 4, resources: [image] })];
+    const items = [
+      userMsg("u1", "t1", 1),
+      assistant("m1", "t1", 3, "继续。", "commentary"),
+      toolCall("fu2", "t1", 4, { kind: "mcp", server: "suco", tool: "task_followup", input: { taskId: "k1" } }),
+    ];
+    const partial = build([turn("t1", 1)], items, { tasks, hasNewer: true });
+    const old = partial.find((r) => r.kind === "delegations" && rowContainsKey(r, "followup:fu2"));
+    assert.ok(old?.kind === "delegations" && old.delegations[0]?.superseded);
+    assert.equal(old.images, undefined);
+    const full = build([turn("t1", 1)], [...items, followupCall("fu3", "t1", 5, "k1", 3)], { tasks });
+    const latest = full.find((r) => r.kind === "delegations" && rowContainsKey(r, "followup:fu3"));
+    assert.ok(latest?.kind === "delegations");
+    assert.deepEqual(latest.images, [image]);
+  });
+
+  test("abnormal flat fallback preserves running delegation wait when parent is idle and avoids duplicate thinking when trailing delegation is running", () => {
+    // 1) Delegation-only failed turn with running task -> emits delegations + end:t1 + waiting tail.
+    const tFailed = turn("t1", 1, { status: "failed", error: "upstream boom", startedAt: 10_000, completedAt: 12_000 });
+    const kRun = makeTask("kRun", 2, { status: "running", completedAt: null, workMs: 0 });
+    const idleFailedRows = build([tFailed], [userMsg("u1", "t1", 1)], { tasks: [kRun] });
+    assert.deepEqual(
+      idleFailedRows.map((r) => r.key),
+      ["u1", "delegations:task:kRun", "end:t1", "waiting", "thinking"],
+    );
+    assert.equal(
+      idleFailedRows.some((r) => r.kind === "task"),
+      false,
+    );
+    const waitRow = idleFailedRows.find((r) => r.kind === "waiting");
+    assert.ok(waitRow?.kind === "waiting" && waitRow.count === 1);
+
+    // 2) Earlier turn failed + active wake turn whose trailing emitted row is a running delegation wave ->
+    //    no duplicate `thinking` spinner (`turn: null`) while error and wake notice remain visible.
+    const tWakeRunning = turn("t2", 2, {
+      requestedBy: "system",
+      status: "running",
+      startedAt: 20_000,
+      completedAt: null,
+    });
+    const kDone = makeTask("kDone", 2, { number: 1, status: "completed", waveId: "u1" });
+    const kNextRun = makeTask("kNext", 4, {
+      number: 2,
+      status: "running",
+      completedAt: null,
+      workMs: 0,
+      waveId: "u1",
+    });
+    const runningAfterFail = build(
+      [tFailed, tWakeRunning],
+      [userMsg("u1", "t1", 1), userMsg("w1", "t2", 3, { origin: "system", taskId: "kDone" })],
+      { tasks: [kDone, kNextRun] },
+    );
+    assert.deepEqual(
+      runningAfterFail.map((r) => r.key),
+      ["u1", "delegations:task:kDone", "end:t1", "w1", "delegations:task:kNext", "thinking"],
+    );
+    assert.equal(
+      runningAfterFail.find((r) => r.kind === "thinking")?.turn,
+      null,
+      "trailing running delegations row handles active frontier without flashing thinking",
     );
   });
 });

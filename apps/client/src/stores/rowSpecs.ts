@@ -201,8 +201,6 @@ export interface FindVisibility {
   isCommandGroupOpen?: (groupKey: string) => boolean;
   isReasoningOpen?: (itemId: string) => boolean;
   isCodeBlockOpen?: (key: string) => boolean;
-  /** Standalone `DelegationBlock` cards default to open until folded (`true` when omitted). */
-  isDelegationOpen?: (taskId: string) => boolean;
   /** Standalone `checklistSnapshot` rows default to collapsed (`false` when omitted). */
   isChecklistSnapshotOpen?: (turnId: string) => boolean;
 }
@@ -745,6 +743,8 @@ export const ROW_SPECS = {
         return reasoningVisibleText(item.id, item.text, false, visibility);
       }
       if (item.kind === "user_message") {
+        // WakeNotice renders a short notice. Its raw prompt may contain a child reply and internal instructions.
+        if (item.origin === "system") return "";
         return [
           foldUserCodeFences(shownText(item.text, displayReferences(item)), item.id, visibility),
           ...item.resources.map(resourceName),
@@ -813,12 +813,7 @@ export const ROW_SPECS = {
     kind: "task",
     cellKind: () => "task",
     containsKey: (row, key) => row.key === key,
-    searchableText(row, visibility) {
-      if (row.superseded) return row.task.title;
-      return (visibility.isDelegationOpen?.(row.task.id) ?? true)
-        ? [row.task.title, row.task.summary ?? "", row.task.error ?? ""].filter(Boolean).join("\n")
-        : row.task.title;
-    },
+    searchableText: (row) => row.task.title,
   },
   thinking: {
     kind: "thinking",
@@ -865,7 +860,7 @@ export const ROW_SPECS = {
   delegations: {
     kind: "delegations",
     cellKind: () => "delegations",
-    containsKey: (row, key) => row.key === key || row.delegations.some((entry) => entry.key === key),
+    containsKey: (row, key) => row.key === key || row.sources.some((source) => source.key === key),
     searchableText(row, visibility) {
       return visibleEpisodeDelegations(row.delegations, visibility.isEpisodeDelegationsOpen?.(row.groupId) === true)
         .map((entry) => entry.task.title)
@@ -948,7 +943,7 @@ export function rowOrdinal(row: ConversationRow, turns?: ReadonlyMap<string, Tur
     case "task":
       return row.task.ordinal;
     case "delegations":
-      return row.delegations.find((entry) => entry.sourceOrdinal !== null)?.sourceOrdinal ?? undefined;
+      return row.sources[0]?.ordinal;
     case "item":
       return row.item.ordinal;
     case "request":

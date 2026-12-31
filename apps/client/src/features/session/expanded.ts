@@ -1,5 +1,5 @@
 // What the user opened (or folded) in the message stream, by a key of its own: a reasoning, a tool's output, a long
-// code block, a delegation, or a settled work episode. The list recycles a row's cell as it scrolls away, which makes
+// code block, a delegation wave, or a settled work episode. The list recycles a row's cell as it scrolls away, which makes
 // its content again: kept here, a block opened stays open when the user scrolls back, so its height does not jump
 // under them. Bounded by LRU and managed by `MemoryGovernor` so state never grows unbounded across sessions.
 import { batch, signal, untracked } from "nsh";
@@ -131,11 +131,6 @@ export function setToolsExpanded(rowKeys: readonly string[], open: boolean, thre
     open,
     threadId,
   );
-}
-
-/** Single source of truth for whether a standalone DelegationBlock is expanded (open by default until folded). */
-export function isDelegationExpanded(taskId: string): boolean {
-  return !isToggled(`delegation:${taskId}`);
 }
 
 /** Whether a delegation wave's `> 3` overflow list is currently expanded (shared by DelegationsRow and ⌘F). */

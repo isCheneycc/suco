@@ -32,23 +32,10 @@ import {
   type ResourceRef,
   type ModelSelection,
   type RuntimeRequestRecord,
-  type Task,
   type Turn,
   type TurnChecklist,
 } from "@suco/protocol/client";
-import {
-  PressSurface,
-  Chevron,
-  ContinuousShimmer,
-  Icon,
-  IconButton,
-  isAppForeground,
-  ProviderIcon,
-  RADIUS,
-  Tag,
-  ThinkingOrb,
-  TooltipText,
-} from "../../components/index.ts";
+import { Chevron, ContinuousShimmer, Icon, isAppForeground, RADIUS, ThinkingOrb } from "../../components/index.ts";
 import {
   EPISODE_CHECKLIST_REVEAL_KEY,
   EPISODE_DELEGATION_PREVIEW_LIMIT,
@@ -63,16 +50,7 @@ import {
 } from "../../stores/historyWorkRows.ts";
 import type { ToolOutputTarget } from "../../stores/historyWorkDetails.ts";
 import type { HistoryWorkRun } from "../../stores/historyWorkRuns.ts";
-import { prefetchConversation } from "../../stores/conversations.ts";
-import { childWasMade, taskElapsedMs, taskErrorProvider } from "../../stores/delegations.ts";
-import { formatTurnError } from "../../stores/errors.ts";
-import {
-  episodeBodyMaxHeight,
-  type EpisodeFollowState,
-  formatDuration,
-  formatElapsed,
-  nextEpisodeFollowState,
-} from "../../stores/episodes.ts";
+import { episodeBodyMaxHeight, type EpisodeFollowState, nextEpisodeFollowState } from "../../stores/episodes.ts";
 import {
   diffLiveActivityPreview,
   evaluateLivePreviewEasing,
@@ -88,12 +66,7 @@ import {
 } from "../../stores/liveActivity.ts";
 import { commandGroupLabel, displayCommand } from "../../stores/toolDisplay.ts";
 import { episodeCanExpand } from "../../stores/rowSpecs.ts";
-import { orchestration } from "../../stores/host.ts";
-import { visibleConversation } from "../../stores/workbenchState.ts";
-import { modelLabelOf, taskModel } from "../../stores/modelNames.ts";
-import { openDelegation } from "../side/side.ts";
-import { cancelTask } from "./actions.ts";
-import { TaskSpeed, TASK_STATUS } from "./DelegationBlock.tsx";
+import { CompactAgentRow } from "./CompactAgentRow.tsx";
 import {
   isEpisodeDelegationsExpanded,
   isEpisodeExpanded,
@@ -1068,160 +1041,6 @@ function EpisodeStepView(props: {
       </If>
       <If when={asStep("switch")}>{(s) => props.renderSwitch(s().turn, s().from, s().otherConversation)}</If>
     </>
-  );
-}
-
-/**
- * Borderless single-line delegation row in a chronological delegation wave:
- * `[ProviderIcon] <model>  <title>  [续接 N 次]   #N   <status> <duration>  ›`
- * Clicking opens the child conversation directly in the right workbench; hovering/pressing prefetches its history.
- */
-function CompactAgentRow(props: { task: Task; superseded?: boolean; followups: number; highlighted?: boolean }) {
-  const task = () => props.task;
-  const visible = contentVisible();
-  const childExists = () => orchestration().threads.has(task().childThreadId);
-  const childDeleted = () => !childExists() && childWasMade(task());
-  // When superseded by a follow-up in a later episode, live status & cumulative workMs belong to that later generation.
-  const showOutcome = () => props.superseded !== true;
-  const selection = () => (showOutcome() ? taskModel(task()) : task().target);
-  const isRunning = () => showOutcome() && task().status === "running";
-  const canStop = () => showOutcome() && (task().status === "running" || task().status === "pending_approval");
-  const isSelected = () => visibleConversation()?.threadId === task().childThreadId;
-
-  const now = signal(Date.now());
-  effect(() => {
-    if (!visible() || !isRunning() || task().startedAt === null) return;
-    now.set(Date.now());
-    const timer = setInterval(() => now.set(Date.now()), 1000);
-    cleanup(() => clearInterval(timer));
-  });
-
-  const hovered = signal(false);
-  let lastChildId = untracked(() => task().childThreadId);
-  effect(() => {
-    const nextChildId = task().childThreadId;
-    if (nextChildId === lastChildId) return;
-    lastChildId = nextChildId;
-    if (untracked(hovered)) hovered.set(false);
-  });
-  const hoverTarget = computed(() => (hovered() && childExists() && !isSelected() ? task().childThreadId : null));
-  effect(() => {
-    const id = hoverTarget();
-    if (!id) return;
-    const timer = setTimeout(() => prefetchConversation(id), 75);
-    cleanup(() => clearTimeout(timer));
-  });
-
-  const elapsed = () => {
-    if (!showOutcome()) return null;
-    const tsk = task();
-    const ms = taskElapsedMs(tsk, isRunning() ? now() : (tsk.completedAt ?? Date.now()));
-    if (ms === null) return null;
-    return isRunning() ? formatElapsed(ms) : formatDuration(ms);
-  };
-  const status = () => TASK_STATUS[task().status];
-  const disabledTooltip = () => {
-    if (childExists()) return undefined;
-    const tsk = task();
-    if (tsk.status === "pending_approval") return <TooltipText text={t("delegations.pendingChildTooltip")} />;
-    if (tsk.error) {
-      const text = formatTurnError(tsk.error, taskErrorProvider(tsk)) ?? tsk.error;
-      return <TooltipText text={text} />;
-    }
-    return undefined;
-  };
-  const followupLabel = () =>
-    props.followups > 0
-      ? tp("conversation.delegationFollowups.one", "conversation.delegationFollowups.other", props.followups)
-      : null;
-  const taskTargetLabel = () => (task().number > 0 ? `#${task().number} ${task().title}` : task().title);
-
-  return (
-    <View class="-mx-1.5 flex-row items-center gap-0.5">
-      <PressSurface
-        accessibilityLabel={[
-          childExists()
-            ? t("session.openChildSessionWithModel", { model: modelLabelOf(selection()), title: task().title })
-            : childDeleted()
-              ? t("session.childSessionDeletedSuffix", { model: modelLabelOf(selection()), title: task().title })
-              : `${modelLabelOf(selection())} ${task().title}`,
-          task().number > 0 ? `#${task().number}` : null,
-          followupLabel(),
-          showOutcome() ? status().label : null,
-        ]
-          .filter(Boolean)
-          .join(t("checklist.listJoiner"))}
-        selected={isSelected()}
-        disabled={!childExists()}
-        tooltip={disabledTooltip()}
-        onMouseEnter={() => hovered.set(true)}
-        onMouseLeave={() => hovered.set(false)}
-        onPressDown={() => {
-          if (childExists()) prefetchConversation(task().childThreadId);
-        }}
-        onPress={(event) => openDelegation(task(), event.modifiers.shift)}
-        class={`group min-w-0 flex-1 flex-row items-center gap-2 ${RADIUS.lg} px-1.5 py-[5px] ${
-          props.highlighted ? "bg-primary/15" : ""
-        } ${childExists() ? "hover:bg-accent selected:bg-accent/70" : "opacity-75"}`}
-      >
-        <View class="w-4 shrink-0 items-center justify-center">
-          <ProviderIcon provider={selection().provider} size={15} />
-        </View>
-        <Text class={`shrink-0 ${uiText(13.5, 500)} text-foreground`}>{modelLabelOf(selection())}</Text>
-        {/* Only the original target and latest generation have reliable speed snapshots. */}
-        <If when={showOutcome() || props.followups === 0}>
-          <TaskSpeed selection={selection()} />
-        </If>
-        <Text
-          class={`line-clamp-1 min-w-0 flex-1 ${uiText(13.5)} text-muted-foreground ${
-            childExists() ? "group-hover:text-foreground group-selected:text-foreground" : ""
-          }`}
-        >
-          {task().title}
-        </Text>
-        <If when={followupLabel()}>
-          {(label) => <Text class={`shrink-0 ${uiText("xs")} tabular-nums text-faint`}>{label()}</Text>}
-        </If>
-        <If when={task().number > 0}>
-          <Text class={`shrink-0 ${uiText("xs")} tabular-nums text-faint`}>{`#${task().number}`}</Text>
-        </If>
-        <If when={showOutcome()}>
-          <If
-            when={isRunning()}
-            else={
-              <If when={task().status === "completed"} else={<Tag tone={status().tone} label={status().label} />}>
-                <Icon name="check" size={12} class="shrink-0 text-success" />
-              </If>
-            }
-          >
-            <ThinkingOrb size={13} />
-          </If>
-        </If>
-        <If when={elapsed()}>
-          {(duration) => <Text class={`shrink-0 ${uiText(12.5)} tabular-nums text-faint`}>{duration()}</Text>}
-        </If>
-        <If
-          when={childExists()}
-          else={
-            <If when={childDeleted()}>
-              <Text class={`shrink-0 ${uiText("xs")} text-faint`}>{t("session.deleted")}</Text>
-            </If>
-          }
-        >
-          <Icon name="chevronRight" size={12} class="shrink-0 text-faint group-hover:text-muted-foreground" />
-        </If>
-      </PressSurface>
-      <If when={canStop()}>
-        <IconButton
-          icon="stop"
-          label={t("conversation.stopTaskA11y", { target: taskTargetLabel() })}
-          size="2xs"
-          tooltip={t("delegationBlock.stopTask")}
-          class="hover:text-destructive"
-          onPress={() => void cancelTask(task().id, task().generation)}
-        />
-      </If>
-    </View>
   );
 }
 

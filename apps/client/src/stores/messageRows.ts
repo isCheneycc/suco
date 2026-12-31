@@ -23,104 +23,28 @@ import type { ToolLabelOptions } from "./toolDisplay.ts";
 import { groupTools, toolCallCounts, toolsSummary } from "./toolGroups.ts";
 import { analyzeTurnSemantics } from "./turnSemantics.ts";
 
-export type RowSplice = readonly [at: number, removed: number, inserted: number];
-
-const SNAPSHOT_ID = Symbol("MessageRowSnapshotId");
-const SNAPSHOT_META = Symbol("MessageRowSnapshotMeta");
-
-interface SnapshotMeta {
-  readonly threadId: string;
-  readonly locale: AppLocale;
-}
-
 /**
- * Immutable indexed row snapshot compatible with NSH 0.10.0 `ReadonlyListSource<ConversationRow>`.
- * Stores only the prior snapshot's identity symbol and `(threadId, locale)` scope (never a strong parent
- * reference chain) so old streaming snapshots are garbage-collected immediately while skipped or
- * cache-rebuilt snapshots from the same thread/locale can still reconcile incrementally without clearing
- * NSH's measured row heights.
+ * Immutable row snapshot returned by `createRowSourceMemo()`.
+ * Exposes `rows` for NSH array + `keyExtractor` diffing alongside `length` and `at(index)` for
+ * `RowSlice` consumers such as `collectPrefetchMarkdown`.
  */
 export interface MessageRowSnapshot {
-  readonly [SNAPSHOT_ID]: symbol;
-  readonly [SNAPSHOT_META]: SnapshotMeta | null;
   readonly rows: readonly ConversationRow[];
   readonly length: number;
   at(index: number): ConversationRow;
-  spliceFrom(
-    previous: readonly ConversationRow[] | { readonly length: number; at(index: number): ConversationRow },
-  ): RowSplice | undefined;
 }
 
-function createRowSnapshot(
-  rows: readonly ConversationRow[],
-  meta: SnapshotMeta | null,
-  expectedParentId: symbol | null,
-  span: RowSplice | undefined,
-): MessageRowSnapshot {
-  const id = Symbol("rows");
+function createRowSnapshot(rows: readonly ConversationRow[]): MessageRowSnapshot {
   return {
-    [SNAPSHOT_ID]: id,
-    [SNAPSHOT_META]: meta,
     rows,
-    get length() {
-      return rows.length;
-    },
+    length: rows.length,
     at(index: number) {
       return rows[index]!;
-    },
-    spliceFrom(previous) {
-      if (typeof previous !== "object" || previous === null || !(SNAPSHOT_ID in previous)) {
-        return undefined;
-      }
-      const prev = previous as MessageRowSnapshot;
-      if (prev[SNAPSHOT_ID] === id) return NOOP_SPLICE;
-      if (expectedParentId !== null && prev[SNAPSHOT_ID] === expectedParentId) {
-        return span;
-      }
-      const prevMeta = prev[SNAPSHOT_META];
-      if (
-        meta === null ||
-        prevMeta === null ||
-        prevMeta.threadId !== meta.threadId ||
-        prevMeta.locale !== meta.locale
-      ) {
-        return undefined;
-      }
-      return reconcileRowRebuild(prev.rows, rows);
     },
   };
 }
 
-export const EMPTY_ROW_SNAPSHOT: MessageRowSnapshot = createRowSnapshot([], null, null, undefined);
-
-const NOOP_SPLICE: RowSplice = [0, 0, 0];
-
-/**
- * Computes structural prefix/suffix splice against `prev` strictly by stable `row.key` so `loadOlder()`
- * head-prepend anchoring and O(1) structural diffs stay intact even while tail rows stream.
- */
-function reconcileRowRebuild(
-  prev: readonly ConversationRow[],
-  next: readonly ConversationRow[],
-): RowSplice | undefined {
-  if (prev.length === 0 || next.length === 0) return undefined;
-
-  let prefix = 0;
-  const maxPrefix = Math.min(prev.length, next.length);
-  while (prefix < maxPrefix && prev[prefix]!.key === next[prefix]!.key) prefix++;
-
-  let suffix = 0;
-  const maxSuffix = Math.min(prev.length - prefix, next.length - prefix);
-  while (suffix < maxSuffix && prev[prev.length - 1 - suffix]!.key === next[next.length - 1 - suffix]!.key) {
-    suffix++;
-  }
-
-  const removed = prev.length - prefix - suffix;
-  const inserted = next.length - prefix - suffix;
-  if (removed === 0 && inserted === 0) return NOOP_SPLICE;
-  if (prefix === 0 && suffix === 0) return undefined;
-  return [prefix, removed, inserted] as const;
-}
+export const EMPTY_ROW_SNAPSHOT: MessageRowSnapshot = createRowSnapshot([]);
 
 /** What the rows are built from, besides the streamed text. */
 export interface RowInputs {
@@ -295,11 +219,11 @@ function patch(
 }
 
 /**
- * A memo of row snapshots (`ReadonlyListSource<ConversationRow>` + exact `spliceFrom` spans):
- * - Streaming `patch()` frames emit a new snapshot with `[0, 0, 0]` (zero structural diff; NSH refreshes only
- *   bound cells whose row reference changed) and reuse the prior snapshot when nothing changed.
- * - Full rebuilds compute structural splices by stable `row.key` (keeping `loadOlder()` head-prepend anchors intact
- *   even while a tail `live` row or `episode` is streaming) while refreshing changed rows in place.
+ * A memo of immutable row snapshots:
+ * - Streaming `patch()` frames reuse unchanged row references (fresh objects only for streaming rows whose text
+ *   grew) and return the prior snapshot when nothing changed.
+ * - Full rebuilds run only when dependencies, thread, locale, or live shape change; `<List each={rows()}>` with
+ *   `keyExtractor={(row) => row.key}` reconciles overlapping rows natively.
  */
 export function createRowSourceMemo() {
   let last: {
@@ -322,24 +246,19 @@ export function createRowSourceMemo() {
     const effectiveLive = detached ? [] : live;
     const shape = detached ? "" : liveShape(state, effectiveLive);
     const locale = currentLocale();
-    const meta: SnapshotMeta = { threadId, locale };
     const prev = last && last.threadId === threadId && last.locale === locale ? last : null;
     if (prev && prev.shape === shape && sameDeps(prev.deps, deps)) {
       if (!shape) return prev.snapshot;
       const patched = patch(prev.snapshot.rows, prev.where, effectiveLive, threadId, prev.labelOptions);
       if (!patched.changed) return prev.snapshot;
-      const snapshot = createRowSnapshot(patched.rows, meta, prev.snapshot[SNAPSHOT_ID], NOOP_SPLICE);
+      const snapshot = createRowSnapshot(patched.rows);
       last = { ...prev, snapshot };
       return snapshot;
     }
     const builtInputs = inputs();
     const rows = buildRows(builtInputs, effectiveLive);
     const where = slots(rows);
-    const span = prev ? reconcileRowRebuild(prev.snapshot.rows, rows) : undefined;
-    const snapshot =
-      rows.length === 0
-        ? EMPTY_ROW_SNAPSHOT
-        : createRowSnapshot(rows, meta, prev ? prev.snapshot[SNAPSHOT_ID] : null, span);
+    const snapshot = rows.length === 0 ? EMPTY_ROW_SNAPSHOT : createRowSnapshot(rows);
     last = { deps, threadId, shape, locale, snapshot, where, labelOptions: builtInputs.labelOptions };
     return snapshot;
   };
@@ -365,7 +284,7 @@ export function createMessageRowCache(capacity = 6) {
           source: createRowSourceMemo(),
         };
       } else if (entry.state !== state) {
-        // Keep the per-pane/thread source memo across state updates so `spliceFrom` links appends & prepends.
+        // Reuse the per-pane/thread memo closure across state updates.
         entry = { state, entries: orderedEntries(state), source: entry.source };
       }
       recent.delete(cacheKey);
@@ -416,16 +335,6 @@ const after = (row: ConversationRow) =>
   row.kind === "queueHeld" ||
   row.key === "divider:next";
 
-/** The newest created/followed-up delegation key inside a delegation wave row (chronological order, unaffected by status reordering). */
-function lastDelegationKey(row: ConversationRow): string | null {
-  if (row.kind !== "delegations" || row.delegations.length === 0) return null;
-  for (let i = row.delegations.length - 1; i >= 0; i--) {
-    const entry = row.delegations[i]!;
-    if (entry.key.startsWith("task:") || entry.key.startsWith("followup:")) return entry.key;
-  }
-  return null;
-}
-
 /**
  * Where the end of the conversation is, to tell what comes after it from what loads before it: the last message
  * (including a newly created delegation inside a delegation wave), else (none loaded: a long turn's last page may
@@ -439,10 +348,7 @@ export function endMark(rows: readonly ConversationRow[]): { message: string | n
     if (row === null && !after(r)) row = r.key;
     if (message === null) {
       if (isMessage(r)) message = r.key;
-      else {
-        const delegated = lastDelegationKey(r);
-        if (delegated !== null) message = delegated;
-      }
+      else if (r.kind === "delegations") message = r.sources.at(-1)?.key ?? null;
     }
   }
   return { message, row };
@@ -453,7 +359,7 @@ function keyPosition(rows: readonly ConversationRow[], key: string): { row: numb
     const r = rows[i]!;
     if (r.key === key) return { row: i, sub: -1 };
     if (r.kind === "delegations") {
-      const sub = r.delegations.findIndex((d) => d.key === key);
+      const sub = r.sources.findIndex((source) => source.key === key);
       if (sub >= 0) return { row: i, sub };
     }
     if (rowContainsKey(r, key)) return { row: i, sub: -1 };

@@ -12,13 +12,10 @@ import {
   matchesQuery,
   taskElapsedMs,
   taskErrorProvider,
-  taskSummaryBinding,
-  taskSummaryOwner,
   taskSelection,
 } from "./delegations.ts";
-import { createOpenUiBlockStateStore, openUiBlockStateKey } from "./openUiBlockState.ts";
 import { EMPTY_STATE, type OrchestrationState } from "./orchestrationState.ts";
-import { thread, workspace } from "./testFixtures.ts";
+import { thread } from "./testFixtures.ts";
 
 const CODEX = { provider: "codex", model: "sol", effort: null, speed: null, ultracode: false } as const;
 const CLAUDE = { provider: "claude", model: "opus", effort: null, speed: null, ultracode: false } as const;
@@ -386,72 +383,9 @@ describe("taskElapsedMs and childWasMade with paused workMs", () => {
   });
 });
 
-test("deleted child summaries keep the actual inherited, isolated or cross-project workspace", () => {
-  const parent = thread("parent", { projectId: "p", workspaceId: "inherited" });
-  const inherited = { ...workspace, id: "inherited", path: "/inherited", kind: "worktree" as const };
-  const isolated = { ...inherited, id: "isolated", path: "/isolated" };
-  const workspaces = new Map([
-    [workspace.id, workspace],
-    [inherited.id, inherited],
-    [isolated.id, isolated],
-  ]);
-  const current = {
-    ...state([], [parent]),
-    workspaces,
-    projects: new Map([["p", { id: "p", name: "P", createdAt: 0, defaultWorkspaceId: "w" }]]),
-  };
-  const shared = task(1, "parent", "wave", { projectId: "p" });
-  const explicit = { ...shared, workspaceMode: "worktree" as const, workspaceId: isolated.id };
-  assert.equal(taskSummaryBinding(current, shared).folder, "/inherited");
-  assert.equal(taskSummaryBinding(current, explicit).folder, "/isolated");
-  assert.deepEqual(taskSummaryBinding(current, explicit), {
-    threadId: undefined,
-    folder: "/isolated",
-    workspacePath: "/isolated",
-    assetWorkspaceId: "isolated",
-    recordedOnly: false,
-  });
-  const removed = {
-    ...current,
-    workspaces: new Map([[isolated.id, { ...isolated, deliveryState: "removed" as const }]]),
-  };
-  assert.deepEqual(taskSummaryBinding(removed, explicit), {
-    threadId: undefined,
-    folder: null,
-    workspacePath: "/isolated",
-    assetWorkspaceId: "isolated",
-    recordedOnly: true,
-  });
-  workspaces.delete(isolated.id);
-  assert.equal(taskSummaryBinding(current, explicit).folder, null);
-  const cross = { ...current, threads: new Map([[parent.id, { ...parent, projectId: "elsewhere" }]]) };
-  assert.equal(taskSummaryBinding(cross, shared).folder, "/p");
-});
-
 test("taskErrorProvider prefers failed result turn provider, then live child thread provider, then initial target", () => {
   const t = task(1, "parent", "wave", { target: CODEX, resultTurnId: "turn-2" });
   assert.equal(taskErrorProvider(t, "codex", "antigravity"), "antigravity");
   assert.equal(taskErrorProvider(t, "antigravity", undefined), "antigravity");
   assert.equal(taskErrorProvider(t, undefined, undefined), "codex");
-});
-
-test("Stage 1.2b (S2): taskSummaryOwner isolates delegation summary OpenUI block state per task & generation under requesterThreadId", () => {
-  const t1g1 = task(1, "req-1", "wave", { generation: 1 });
-  const t1g2 = task(1, "req-1", "wave", { generation: 2 });
-  const t2g1 = task(2, "req-1", "wave", { generation: 1 });
-
-  const k1 = openUiBlockStateKey(t1g1.requesterThreadId, taskSummaryOwner(t1g1), "openuiFence", 0);
-  const k2 = openUiBlockStateKey(t1g2.requesterThreadId, taskSummaryOwner(t1g2), "openuiFence", 0);
-  const k3 = openUiBlockStateKey(t2g1.requesterThreadId, taskSummaryOwner(t2g1), "openuiFence", 0);
-  assert.ok(k1 && k2 && k3);
-  assert.notEqual(k1, k2);
-  assert.notEqual(k1, k3);
-
-  const store = createOpenUiBlockStateStore({ maxEntries: 8 });
-  store.set(k1, JSON.stringify({ tab: "a" }));
-  store.set(k2, JSON.stringify({ tab: "b" }));
-  store.set(k3, JSON.stringify({ tab: "c" }));
-  assert.equal(store.size(), 3);
-  assert.equal(store.deleteThread("req-1"), 3);
-  assert.equal(store.size(), 0);
 });
