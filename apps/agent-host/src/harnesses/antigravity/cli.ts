@@ -7,7 +7,7 @@ import type { Log } from "../../log.ts";
 import type { ProcessSupervisor } from "../../processes/supervisor.ts";
 import { inspectFileIdentity } from "../../runtimes/cliUpdate.ts";
 import type { CliVersionProbe, ProviderDiscovery } from "../contract.ts";
-import { accountCheckError, type DetectionResult } from "../detection.ts";
+import { accountCheckError, discoveryCheckError, type DetectionResult } from "../detection.ts";
 import { checkExecutable } from "../environment.ts";
 import { compareVersions, MINIMUM_VERSIONS, readVersionOutput } from "../versions.ts";
 import { cleanAntigravityEnv } from "./acpClient.ts";
@@ -184,11 +184,11 @@ export async function detectAntigravity(
     }
     if (login.status !== "logged_in") {
       return {
-        status: {
-          state: "error",
-          message: `agy login --status returned unrecognized output (${exit})`,
-          at: ctx.now(),
-        },
+        status: accountCheckError(
+          `agy login --status returned unrecognized output (${exit})`,
+          ctx.now(),
+          login.rawMessage,
+        ),
         executable,
         accountKey: null,
       };
@@ -249,10 +249,13 @@ export async function discoverAntigravity(
   ]);
 
   if (modelsRes.timedOut || modelsRes.code !== 0) {
-    throw new Error(
-      `agy models failed (${modelsRes.timedOut ? "timeout" : `exit ${modelsRes.code}`}): ${
-        modelsRes.stderr.trim() || modelsRes.stdout.trim()
-      }`,
+    const output = modelsRes.stderr.trim() || modelsRes.stdout.trim();
+    const diagnostic = [modelsRes.stderr, modelsRes.stdout].filter(Boolean).join("\n");
+    const timedOut = modelsRes.timedOut || /\btimed out waiting for available models\b/i.test(diagnostic);
+    throw discoveryCheckError(
+      `agy models failed (${modelsRes.timedOut ? "timeout" : `exit ${modelsRes.code}`}): ${output}`,
+      diagnostic,
+      timedOut,
     );
   }
   const models = parseModelsOutput(modelsRes.stdout);

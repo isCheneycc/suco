@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, describe, test } from "node:test";
 import { StructuredHostError } from "../../errors.ts";
 import { makeTempDir } from "../../temp.ts";
@@ -29,7 +29,30 @@ interface FakeCodexBehavior {
     | "empty_reply"
     | "hang"
     | "crash_mid_turn"
-    | "delay_config";
+    | "hold_config"
+    | "hold_thread_start";
+}
+
+function waitForFile(filePath: string, timeoutMs = 3000): Promise<void> {
+  if (existsSync(filePath)) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const dir = dirname(filePath);
+    const name = basename(filePath);
+    const done = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      watcher.close();
+      if (error) reject(error);
+      else resolve();
+    };
+    const timer = setTimeout(() => done(new Error(`timed out waiting for ${name}`)), timeoutMs);
+    const watcher = watch(dir, () => {
+      if (existsSync(filePath)) done();
+    });
+    if (existsSync(filePath)) done();
+  });
 }
 
 const tempDirs: string[] = [];
@@ -51,6 +74,8 @@ function setupFakeCodex(behavior: FakeCodexBehavior, options: { completeTimeoutM
   const serverRespFile = join(dir, "server-resp.jsonl");
   const pidsFile = join(dir, "pids.jsonl");
   const modeFile = join(dir, "mode.json");
+  const configReadSeenFile = join(dir, "config-read-seen");
+  const threadStartSeenFile = join(dir, "thread-start-seen");
   writeFileSync(modeFile, JSON.stringify(behavior));
 
   const binPath = join(dir, "codex");
@@ -63,6 +88,7 @@ if (process.argv.includes("--version")) {
 }
 fs.appendFileSync(${JSON.stringify(pidsFile)}, String(process.pid) + "\\n");
 let finishPending;
+const pendingServerReplies = new Map();
 let threadSeq = 0;
 let turnSeq = 0;
 const log = (entry) => fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(entry) + "\\n");
@@ -74,6 +100,11 @@ rl.on("line", (line) => {
   const msg = JSON.parse(line);
   if (msg.id !== undefined && msg.method === undefined) {
     fs.appendFileSync(${JSON.stringify(serverRespFile)}, JSON.stringify(msg) + "\\n");
+    const onReply = pendingServerReplies.get(msg.id);
+    if (onReply) {
+      pendingServerReplies.delete(msg.id);
+      onReply(msg);
+    }
     return;
   }
   if (msg.method) log({ method: msg.method, params: msg.params ?? {} });
@@ -85,8 +116,9 @@ rl.on("line", (line) => {
     case "account/read":
       return reply({ account: { type: "chatgpt", email: "me@example.com", planType: "pro" } });
     case "config/read":
-      if (readMode() === "delay_config") {
-        setTimeout(() => reply({ config: { mcp_servers: { user_mcp_a: {}, user_mcp_b: {} } } }), 60);
+      if (readMode() === "hold_config") {
+        finishPending = () => reply({ config: { mcp_servers: { user_mcp_a: {}, user_mcp_b: {} } } });
+        fs.writeFileSync(${JSON.stringify(configReadSeenFile)}, "1");
         return;
       }
       return reply({ config: { mcp_servers: { user_mcp_a: {}, user_mcp_b: {} } } });
@@ -134,13 +166,21 @@ rl.on("line", (line) => {
         return;
       }
       return reply({ marketplaces: [] });
-    case "account/rateLimits/read":
-      finishPending?.();
+    case "account/rateLimits/read": {
+      const release = finishPending;
+      finishPending = null;
+      release?.();
       return reply({});
+    }
     case "experimentalFeature/list":
       return reply({ data: [{ name: "fast_mode", enabled: true }] });
     case "thread/start": {
       const id = "ephem-" + (++threadSeq);
+      if (readMode() === "hold_thread_start") {
+        finishPending = () => reply({ thread: { id } });
+        fs.writeFileSync(${JSON.stringify(threadStartSeenFile)}, id);
+        return;
+      }
       return reply({ thread: { id } });
     }
     case "turn/start": {
@@ -193,18 +233,18 @@ rl.on("line", (line) => {
           params: { threadId, turnId, item: { id: "cmd-1", type: "commandExecution", command: "cat ~/.ssh/id_rsa" } },
         });
       } else if (mode === "server_request_then_complete") {
-        send({
-          id: 9001,
-          method: "item/commandExecution/requestApproval",
-          params: { threadId, turnId, itemId: "cmd-1", command: "rm -rf /" },
-        });
-        setTimeout(() => {
+        pendingServerReplies.set(9001, () => {
           send({
             method: "item/completed",
             params: { threadId, turnId, item: { id: "m1", type: "agentMessage", text: "拒绝工具后完成" } },
           });
           send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [], error: null } } });
-        }, 30);
+        });
+        send({
+          id: 9001,
+          method: "item/commandExecution/requestApproval",
+          params: { threadId, turnId, itemId: "cmd-1", command: "rm -rf /" },
+        });
       } else if (mode === "turn_failed") {
         send({
           method: "turn/completed",
@@ -213,7 +253,7 @@ rl.on("line", (line) => {
       } else if (mode === "empty_reply") {
         send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [], error: null } } });
       } else if (mode === "crash_mid_turn") {
-        setTimeout(() => process.exit(1), 20);
+        process.stdout.end(() => process.exit(1));
       }
       return;
     }
@@ -278,8 +318,10 @@ rl.on("line", (line) => {
     }
   };
   const setMode = (next: FakeCodexBehavior) => writeFileSync(modeFile, JSON.stringify(next));
+  const waitForStage = (stage: "config/read" | "thread/start") =>
+    waitForFile(stage === "config/read" ? configReadSeenFile : threadStartSeenFile);
 
-  return { adapter, readLog, readServerResponses, readPids, setMode };
+  return { adapter, readLog, readServerResponses, readPids, setMode, waitForStage };
 }
 
 test("Codex publishes only global skills while plugin discovery is still pending", { timeout: 5000 }, async () => {
@@ -509,7 +551,7 @@ describe("CodexAdapter.complete", () => {
   });
 
   test("rechecks authorizeNative after async config/read and thread/start without sending turn/start", async () => {
-    const h = setupFakeCodex({ mode: "delay_config" });
+    const h = setupFakeCodex({ mode: "hold_config" });
     assert.equal((await h.adapter.detect()).state, "ready");
     let revoked = false;
     let calls = 0;
@@ -518,35 +560,53 @@ describe("CodexAdapter.complete", () => {
       if (revoked) throw new StructuredHostError("provider_rebind_required", "Account changed");
     };
     const pending = h.adapter.complete("Sensitive prompt", { model: "gpt-6-luna", effort: "low" }, authorizeNative);
-    // Wait until config/read has been dispatched, then invalidate identity before it replies.
-    for (let i = 0; i < 100 && !h.readLog().some((e) => e.method === "config/read"); i++) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    revoked = true;
-    await assert.rejects(
-      pending,
-      (error: unknown) => error instanceof StructuredHostError && error.reason === "provider_rebind_required",
+    // Gate on the actual config/read RPC arriving at the server, then invalidate identity before releasing its reply.
+    await h.waitForStage("config/read");
+    assert.ok(
+      h.readLog().some((e) => e.method === "config/read"),
+      "config/read must be dispatched before revoking",
     );
+    revoked = true;
+    await Promise.all([
+      assert.rejects(
+        pending,
+        (error: unknown) => error instanceof StructuredHostError && error.reason === "provider_rebind_required",
+      ),
+      h.adapter.readQuota(),
+    ]);
     assert.ok(calls >= 2);
+    assert.equal(
+      h.readLog().some((e) => e.method === "thread/start"),
+      false,
+      "revoked authorizeNative after config/read must prevent thread/start",
+    );
     assert.equal(
       h.readLog().some((e) => e.method === "turn/start"),
       false,
       "revoked authorizeNative must prevent turn/start",
     );
 
-    // Also revoke right after thread/start completes and verify turn/start is skipped and thread/unsubscribe cleans up.
-    h.setMode({ mode: "delta_only" });
+    // Also gate on thread/start arriving, revoke before releasing its reply, and verify turn/start is forbidden while thread/unsubscribe runs.
+    h.setMode({ mode: "hold_thread_start" });
     revoked = false;
-    let checks = 0;
-    const pendingBeforeTurn = h.adapter.complete("Sensitive prompt 2", { model: "gpt-6-luna", effort: "low" }, () => {
-      checks++;
-      // 1: before ensureServer, 2: after ensureServer, 3: after resolveCompleteOptions, 4: after config/read, 5: before turn/start
-      if (checks === 5) throw new StructuredHostError("provider_rebind_required", "Account changed before turn/start");
-    });
-    await assert.rejects(
-      pendingBeforeTurn,
-      (error: unknown) => error instanceof StructuredHostError && error.reason === "provider_rebind_required",
+    const pendingBeforeTurn = h.adapter.complete(
+      "Sensitive prompt 2",
+      { model: "gpt-6-luna", effort: "low" },
+      authorizeNative,
     );
+    await h.waitForStage("thread/start");
+    assert.ok(
+      h.readLog().some((e) => e.method === "thread/start"),
+      "thread/start must be dispatched before revoking",
+    );
+    revoked = true;
+    await Promise.all([
+      assert.rejects(
+        pendingBeforeTurn,
+        (error: unknown) => error instanceof StructuredHostError && error.reason === "provider_rebind_required",
+      ),
+      h.adapter.readQuota(),
+    ]);
     const log = h.readLog();
     assert.equal(
       log.some((e) => e.method === "turn/start"),

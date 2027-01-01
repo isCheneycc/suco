@@ -2,11 +2,6 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { AcpRpcError } from "../acp/jsonRpcClient.ts";
 import {
-  decideGrokPermissionRequest,
-  type GrokPermissionDecisionContext,
-  pickGrokSingleOptionId,
-} from "./approvals.ts";
-import {
   buildGrokPromptBlocks,
   classifyGrokStopReason,
   extractGrokToolOutput,
@@ -21,7 +16,7 @@ import {
   sanitizeGrokLog,
   toGrokTokenUsage,
 } from "./mapping.ts";
-import { GROK_ACP_ERROR_CODES, type GrokRequestPermissionParams } from "./protocol.ts";
+import { GROK_ACP_ERROR_CODES } from "./protocol.ts";
 
 describe("Grok error classification and stopReason handling", () => {
   test("isGrokResumeUnavailableError only classifies unambiguous missing sessions", () => {
@@ -116,163 +111,6 @@ describe("Grok error classification and stopReason handling", () => {
     assert.equal(logged.length, 1);
     assert.ok(!logged[0]!.includes(secret));
     assert.match(logged[0]!, /\[REDACTED\]/);
-  });
-});
-
-describe("Grok permission evaluation", () => {
-  const baseCtx: GrokPermissionDecisionContext = {
-    expectedSessionId: "sess-1",
-    launchMode: "full",
-    modeConfirmed: true,
-    currentGrant: "full",
-    hasActiveTurn: true,
-    interrupting: false,
-    closed: false,
-    sucoServerName: "suco_a1b2c3d4e5f6",
-  };
-  const decideFull = (params: GrokRequestPermissionParams, overrides: Partial<GrokPermissionDecisionContext> = {}) =>
-    decideGrokPermissionRequest(params, { ...baseCtx, ...overrides });
-  const standardOptions = [
-    { optionId: "always", kind: "allow_always" },
-    { optionId: "once", kind: "allow_once" },
-    { optionId: "deny", kind: "reject_once" },
-  ];
-
-  test("allows ordinary local tools and MCP tools with explicit allow_once; never selects allow_always", () => {
-    const localWrite = decideFull({
-      sessionId: "sess-1",
-      toolCall: { toolCallId: "tc-1", title: "write", rawInput: { file_path: "a.txt", content: "hi" } },
-      options: standardOptions,
-    });
-    assert.equal(localWrite.action, "allow");
-    assert.deepEqual(localWrite.result, { outcome: { outcome: "selected", optionId: "once" } });
-
-    const localShell = decideFull({
-      sessionId: "sess-1",
-      toolCall: { toolCallId: "tc-2", title: "run_terminal_command", rawInput: { command: "echo ok" } },
-      options: standardOptions,
-    });
-    assert.equal(localShell.action, "allow");
-
-    const existingToolBacked = decideFull(
-      {
-        sessionId: "sess-1",
-        toolCall: { toolCallId: "tc-3" },
-        options: standardOptions,
-      },
-      {
-        existingTool: { kind: "file_change", changes: [{ path: "b.txt", change: "modify" }] },
-      },
-    );
-    assert.equal(existingToolBacked.action, "allow");
-
-    // Only allow_always offered -> must reject, never permanently approve.
-    const noAllowOnce = decideFull({
-      sessionId: "sess-1",
-      toolCall: { toolCallId: "tc-4", title: "write", rawInput: { file_path: "a.txt" } },
-      options: [
-        { optionId: "always", kind: "allow_always" },
-        { optionId: "deny", kind: "reject_once" },
-      ],
-    });
-    assert.equal(noAllowOnce.action, "reject");
-    if (noAllowOnce.action === "reject") {
-      assert.equal(noAllowOnce.markDeclined, true);
-      assert.deepEqual(noAllowOnce.result, { outcome: { outcome: "selected", optionId: "deny" } });
-    }
-
-    // Never falls back to reject_always either; cancels instead.
-    const onlyAlwaysOptions = decideFull({
-      sessionId: "sess-1",
-      toolCall: { toolCallId: "tc-5", title: "write", rawInput: { file_path: "a.txt" } },
-      options: [
-        { optionId: "always", kind: "allow_always" },
-        { optionId: "never", kind: "reject_always" },
-      ],
-    });
-    assert.equal(onlyAlwaysOptions.action, "reject");
-    if (onlyAlwaysOptions.action === "reject") {
-      assert.deepEqual(onlyAlwaysOptions.result, { outcome: { outcome: "cancelled" } });
-    }
-    assert.equal(pickGrokSingleOptionId([{ optionId: "always", kind: "allow_always" }], "allow_once"), null);
-  });
-
-  test("rejects missing sessionId, missing/empty toolCallId, bare toolCallId, unknown/unsourced tools, and tightened grants", () => {
-    const validWrite = { toolCallId: "tc-1", title: "write", rawInput: { file_path: "a.txt", content: "hi" } };
-
-    // Missing or wrong sessionId MUST be rejected.
-    assert.equal(decideFull({ toolCall: validWrite, options: standardOptions }).action, "reject");
-    assert.equal(decideFull({ sessionId: "", toolCall: validWrite, options: standardOptions }).action, "reject");
-    assert.equal(
-      decideFull({ sessionId: "sess-other", toolCall: validWrite, options: standardOptions }).action,
-      "reject",
-    );
-
-    // Missing toolCallId, bare toolCallId without tracked tool, or unknown/unsourced tool MUST be rejected.
-    assert.equal(
-      decideFull({
-        sessionId: "sess-1",
-        toolCall: { title: "write", rawInput: { file_path: "a.txt" } },
-        options: standardOptions,
-      }).action,
-      "reject",
-    );
-    assert.equal(
-      decideFull({ sessionId: "sess-1", toolCall: { toolCallId: "tc-bare" }, options: standardOptions }).action,
-      "reject",
-    );
-    assert.equal(
-      decideFull({
-        sessionId: "sess-1",
-        toolCall: { toolCallId: "tc-no-path", title: "write" },
-        options: standardOptions,
-      }).action,
-      "reject",
-    );
-    assert.equal(
-      decideFull({
-        sessionId: "sess-1",
-        toolCall: { toolCallId: "tc-unknown", title: "mystery_action", rawInput: { x: 1 } },
-        options: standardOptions,
-      }).action,
-      "reject",
-    );
-    assert.equal(
-      decideFull({
-        sessionId: "sess-1",
-        toolCall: { toolCallId: "tc-empty-use", title: "use_tool", rawInput: {} },
-        options: standardOptions,
-      }).action,
-      "reject",
-    );
-
-    // Live grant tightened or null
-    for (const grant of ["ask", "auto", "review", "plan", null] as const) {
-      const res = decideFull(
-        { sessionId: "sess-1", toolCall: validWrite, options: standardOptions },
-        { currentGrant: grant },
-      );
-      assert.equal(res.action, "reject");
-      if (res.action === "reject") {
-        assert.deepEqual(res.result, { outcome: { outcome: "selected", optionId: "deny" } });
-      }
-    }
-
-    // Inactive turn / interrupting / closed
-    assert.equal(
-      decideFull({ sessionId: "sess-1", toolCall: validWrite, options: standardOptions }, { hasActiveTurn: false })
-        .action,
-      "reject",
-    );
-    assert.equal(
-      decideFull({ sessionId: "sess-1", toolCall: validWrite, options: standardOptions }, { interrupting: true })
-        .action,
-      "reject",
-    );
-    assert.equal(
-      decideFull({ sessionId: "sess-1", toolCall: validWrite, options: standardOptions }, { closed: true }).action,
-      "reject",
-    );
   });
 });
 

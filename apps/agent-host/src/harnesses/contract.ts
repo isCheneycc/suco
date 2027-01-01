@@ -31,8 +31,10 @@ import type {
   TokenUsage,
   ToolCall,
   ToolStatus,
+  WorkspaceTrustState,
 } from "@suco/protocol";
 import { isLightweightModel, TOOL_IMAGES_MAX } from "@suco/protocol";
+import { isSupportedImageMime } from "@suco/shared";
 import type { InputPart, SkillDiscovery } from "../skills/contract.ts";
 
 // The harness adapter contract. Orchestration reads capabilities, never provider names.
@@ -54,6 +56,48 @@ export interface RuleFileInput {
   cwd: string | null;
   home: string;
 }
+
+/** Explicit skill/command discovery contract: every adapter must either supply a discovery port or state why not. */
+export type ProviderSkillSupport =
+  | { readonly supported: true; readonly discovery: SkillDiscovery<unknown> }
+  | { readonly supported: false; readonly reason: string };
+
+export interface WorkspaceTrustCheck {
+  state: WorkspaceTrustState;
+  /** Canonical path that will be trusted (e.g. repository root or workspace folder). */
+  targetPath: string | null;
+  canGrant: boolean;
+}
+
+export interface WorkspaceTrustGrantOptions {
+  home?: string;
+  /** Synchronous authorization + checkout/target guard invoked immediately before persisting trust. */
+  beforeWrite?: (resolvedTargetPath: string) => void;
+}
+
+/**
+ * Thrown when a provider already persisted folder trust on disk/config, but the post-write verification
+ * probe failed (or still reported untrusted). Callers must invalidate skills and schedule session reload
+ * for `committedTargetPath` while surfacing the verification failure without auto-retrying the write.
+ */
+export class WorkspaceTrustVerificationError extends Error {
+  override name = "WorkspaceTrustVerificationError";
+  readonly committedTargetPath: string;
+
+  constructor(message: string, committedTargetPath: string, options?: ErrorOptions) {
+    super(message, options);
+    this.committedTargetPath = committedTargetPath;
+  }
+}
+
+/** Explicit folder-trust contract for providers that gate project rules, skills, hooks, or MCP on directory trust. */
+export type ProviderWorkspaceTrustSupport =
+  | { readonly supported: false }
+  | {
+      readonly supported: true;
+      check(cwd: string, options?: { fresh?: boolean; home?: string }): Promise<WorkspaceTrustCheck>;
+      grant(cwd: string, options?: WorkspaceTrustGrantOptions): Promise<{ targetPath: string }>;
+    };
 
 export type CliVersionProbe =
   | { state: "ok"; version: string; executable: string; fileIdentity?: string }
@@ -122,13 +166,15 @@ export interface HarnessAdapter {
   /** Lightweight local CLI version probe (skips login check, server startup, discovery, and quota). */
   probeVersion?(): Promise<CliVersionProbe>;
   /** Instruction files this provider reads for the given working folder and user home. */
-  ruleFiles?(input: RuleFileInput): Promise<RuleFile[]>;
+  ruleFiles(input: RuleFileInput): Promise<RuleFile[]>;
   /** Installed? Version? Logged in? Passive: starts no MCP servers or hooks. Never throws. */
   detect(options?: CliDetectionOptions): Promise<DetectionResult>;
   /** Models, commands, skills and plugins. Passive. Only called once `detect()` reported `ready`. */
   discover(): Promise<ProviderDiscovery>;
-  /** Optional SPI port consumed by Host's `SkillCatalog` and `SkillResolver`. */
-  readonly skillDiscovery?: SkillDiscovery<unknown>;
+  /** Required explicit SPI declaration consumed by Host's `SkillCatalog` and `SkillResolver`. */
+  readonly skills: ProviderSkillSupport;
+  /** Required explicit declaration of whether this provider gates project context on folder trust. */
+  readonly workspaceTrust: ProviderWorkspaceTrustSupport;
   /** Never throws: failures become `{ state: "unavailable" }`. */
   readQuota(): Promise<Quota>;
   redeemReset?(key: string, requestId: string, authorize: () => void): Promise<ResetOutcome | "changed">;
@@ -329,16 +375,13 @@ export interface TurnAttachment {
   path: string;
 }
 
-/** Types the client shows as images: one too large to go as an image goes as a file, still shown as one. */
-const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
-
 /**
  * Each image's number among the images the user sees, in the order the user attached them (the composer's, which
  * "the first picture" or 图一 means; one removed, those after it move up), one too large to go as an image included.
  */
 function imageNumbers(attachments: readonly TurnAttachment[]): Map<TurnAttachment, number> {
   const numbers = new Map<TurnAttachment, number>();
-  for (const a of attachments) if (a.kind === "image" || IMAGE_TYPES.has(a.mime)) numbers.set(a, numbers.size + 1);
+  for (const a of attachments) if (a.kind === "image" || isSupportedImageMime(a.mime)) numbers.set(a, numbers.size + 1);
   return numbers;
 }
 

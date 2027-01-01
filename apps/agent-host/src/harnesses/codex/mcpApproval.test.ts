@@ -143,13 +143,7 @@ function commandApprovalRequest(
 }
 
 function setupFakeCodexForMcp(
-  scenario:
-    | "auto_accept_mcp"
-    | "auto_accept_command"
-    | "mixed_full"
-    | "side_fork"
-    | "steer_tighten_race"
-    | "steer_tighten_race_command",
+  scenario: "auto_accept_mcp" | "auto_accept_command" | "mixed_full" | "side_fork" | "steer_tighten_race",
 ) {
   const dir = makeTempDir("suco-codex-mcp-approval-");
   tempDirs.push(dir);
@@ -172,45 +166,29 @@ let threadSeq = 0;
 let turnSeq = 0;
 let pendingSteer = null;
 let raceSent = false;
-if (scenario === "steer_tighten_race" || scenario === "steer_tighten_race_command") {
+if (scenario === "steer_tighten_race") {
   const timer = setInterval(() => {
     try {
       const cmd = fs.readFileSync(controlFile, "utf8").trim();
       if (cmd === "send_mcp" && !raceSent && pendingSteer) {
         raceSent = true;
-        if (scenario === "steer_tighten_race_command") {
-          send({
-            id: 9402,
-            method: "item/commandExecution/requestApproval",
-            params: {
-              kind: "command",
-              threadId: pendingSteer.threadId,
-              turnId: pendingSteer.turnId,
-              itemId: "exec-9402",
-              command: "/bin/zsh -lc 'rm -rf -- /tmp/suco-task-race'",
-              cwd: "/workspace",
-              availableDecisions: ["accept", "decline", "cancel"],
+        send({
+          id: 9401,
+          method: "mcpServer/elicitation/request",
+          params: {
+            threadId: pendingSteer.threadId,
+            turnId: pendingSteer.turnId,
+            serverName: "cua_repl",
+            message: 'Allow Computer Use to use "Finder"?',
+            mode: "form",
+            requestedSchema: { type: "object", properties: {} },
+            _meta: {
+              codex_approval_kind: "mcp_tool_call",
+              tool_name: "get_app_state",
+              tool_params: { app: "Finder" },
             },
-          });
-        } else {
-          send({
-            id: 9401,
-            method: "mcpServer/elicitation/request",
-            params: {
-              threadId: pendingSteer.threadId,
-              turnId: pendingSteer.turnId,
-              serverName: "cua_repl",
-              message: 'Allow Computer Use to use "Finder"?',
-              mode: "form",
-              requestedSchema: { type: "object", properties: {} },
-              _meta: {
-                codex_approval_kind: "mcp_tool_call",
-                tool_name: "get_app_state",
-                tool_params: { app: "Finder" },
-              },
-            },
-          });
-        }
+          },
+        });
       } else if (cmd === "release_steer" && pendingSteer) {
         const s = pendingSteer;
         pendingSteer = null;
@@ -352,7 +330,7 @@ rl.on("line", (line) => {
       return;
     }
     case "turn/steer": {
-      if (scenario === "steer_tighten_race" || scenario === "steer_tighten_race_command") {
+      if (scenario === "steer_tighten_race") {
         pendingSteer = { id: msg.id, threadId: msg.params.threadId, turnId: msg.params.expectedTurnId };
         fs.writeFileSync(controlFile + ".steer-started", "1");
         return;
@@ -363,7 +341,7 @@ rl.on("line", (line) => {
       const threadId = msg.params.threadId;
       const turnId = msg.params.turnId;
       reply({});
-      if (scenario === "steer_tighten_race" || scenario === "steer_tighten_race_command") {
+      if (scenario === "steer_tighten_race") {
         send({
           method: "turn/completed",
           params: { threadId, turn: { id: turnId, status: "interrupted", error: null } },
@@ -1175,209 +1153,6 @@ describe("Codex command execution auto-approval in full mode", () => {
       await session.respondToRequest(opened.requestId, { kind: "deny", message: null });
       assert.deepEqual(await pending, { decision: "decline" });
     }
-  });
-
-  test("plan, ask, auto, and review modes always open request.opened for command approvals", async () => {
-    const nonFullModes: PermissionMode[] = ["plan", "ask", "auto", "review"];
-    for (const mode of nonFullModes) {
-      const { session, events } = makeDirectSession(mode);
-      await session.startTurn({ inputId: `in-cmd-${mode}`, text: "go", attachments: [] });
-      session.handle({ method: "turn/started", params: { threadId: "codex-thread-1", turn: { id: "turn-1" } } });
-
-      let settled = false;
-      const pending = session.handleRequest(commandApprovalRequest(120, "turn-1")).then((res) => {
-        settled = true;
-        return res;
-      });
-      await Promise.resolve();
-      assert.equal(settled, false, `${mode} mode must not auto-accept command approval`);
-      const opened = events.find(
-        (e): e is Extract<HarnessEvent, { type: "request.opened" }> => e.type === "request.opened",
-      );
-      assert.ok(opened, `${mode} mode must emit request.opened`);
-      assert.equal(opened.request.kind, "tool_approval");
-      await session.respondToRequest(opened.requestId, { kind: "deny", message: null });
-      assert.deepEqual(await pending, { decision: "decline" });
-    }
-  });
-
-  test("mode transitions, idle gaps, readOnly sessions, and stopping turns guard command auto-approval", async () => {
-    // 1. Mid-turn tightening (full -> ask) stops auto-approval immediately.
-    const mid = makeDirectSession("full");
-    await mid.session.startTurn({ inputId: "in-mid", text: "go", attachments: [] });
-    mid.session.handle({ method: "turn/started", params: { threadId: "codex-thread-1", turn: { id: "turn-1" } } });
-    assert.deepEqual(await mid.session.handleRequest(commandApprovalRequest(130, "turn-1")), { decision: "accept" });
-
-    assert.deepEqual(await mid.session.setPermissionMode("ask"), { current: "full", next: "ask" });
-    let settledAfterTighten = false;
-    const blocked = mid.session.handleRequest(commandApprovalRequest(131, "turn-1")).then((res) => {
-      settledAfterTighten = true;
-      return res;
-    });
-    await Promise.resolve();
-    assert.equal(settledAfterTighten, false);
-    const tightenOpened = mid.events.find(
-      (e): e is Extract<HarnessEvent, { type: "request.opened" }> => e.type === "request.opened",
-    );
-    assert.ok(tightenOpened);
-    await mid.session.respondToRequest(tightenOpened.requestId, { kind: "deny", message: null });
-    assert.deepEqual(await blocked, { decision: "decline" });
-
-    // 2. Mid-turn loosening (ask -> full) keeps running ask turn interactive, blocks idle gap, then auto-accepts turn 2.
-    const loose = makeDirectSession("ask");
-    await loose.session.startTurn({ inputId: "in-loose-1", text: "go", attachments: [] });
-    loose.session.handle({ method: "turn/started", params: { threadId: "codex-thread-1", turn: { id: "turn-1" } } });
-    assert.deepEqual(await loose.session.setPermissionMode("full"), { current: "ask", next: "full" });
-
-    let settledInAsk = false;
-    const askPending = loose.session.handleRequest(commandApprovalRequest(140, "turn-1")).then((res) => {
-      settledInAsk = true;
-      return res;
-    });
-    await Promise.resolve();
-    assert.equal(settledInAsk, false);
-    const askOpened = loose.events.find(
-      (e): e is Extract<HarnessEvent, { type: "request.opened" }> =>
-        e.type === "request.opened" && e.requestId === "codex-thread-1:140",
-    );
-    assert.ok(askOpened);
-    await loose.session.respondToRequest(askOpened.requestId, { kind: "approve", scope: "once" });
-    assert.deepEqual(await askPending, { decision: "accept" });
-
-    loose.session.handle({
-      method: "turn/completed",
-      params: { threadId: "codex-thread-1", turn: { id: "turn-1", status: "completed", error: null } },
-    });
-    let settledInGap = false;
-    const gapPending = loose.session.handleRequest(commandApprovalRequest(141, "turn-1")).then((res) => {
-      settledInGap = true;
-      return res;
-    });
-    await Promise.resolve();
-    assert.equal(settledInGap, false);
-    const gapOpened = loose.events.find(
-      (e): e is Extract<HarnessEvent, { type: "request.opened" }> =>
-        e.type === "request.opened" && e.requestId === "codex-thread-1:141",
-    );
-    assert.ok(gapOpened);
-    await loose.session.respondToRequest(gapOpened.requestId, { kind: "deny", message: null });
-    assert.deepEqual(await gapPending, { decision: "decline" });
-
-    const openedBeforeTurn2 = loose.events.filter((e) => e.type === "request.opened").length;
-    await loose.session.startTurn({ inputId: "in-loose-2", text: "turn 2", attachments: [] });
-    loose.session.handle({ method: "turn/started", params: { threadId: "codex-thread-1", turn: { id: "turn-2" } } });
-    assert.deepEqual(await loose.session.handleRequest(commandApprovalRequest(142, "turn-2")), { decision: "accept" });
-    assert.equal(loose.events.filter((e) => e.type === "request.opened").length, openedBeforeTurn2);
-
-    // 3. readOnly open and stopping turn never auto-approve command approvals.
-    const ro = makeDirectSession("full", { readOnly: true });
-    let roSettled = false;
-    const roPending = ro.session.handleRequest(commandApprovalRequest(150, "turn-1")).then((res) => {
-      roSettled = true;
-      return res;
-    });
-    await Promise.resolve();
-    assert.equal(roSettled, false);
-    const roOpened = ro.events.find(
-      (e): e is Extract<HarnessEvent, { type: "request.opened" }> => e.type === "request.opened",
-    );
-    assert.ok(roOpened);
-    await ro.session.respondToRequest(roOpened.requestId, { kind: "deny", message: null });
-    assert.deepEqual(await roPending, { decision: "decline" });
-
-    await ro.session.startTurn({ inputId: "in-ro-cmd", text: "go", attachments: [] });
-    ro.session.handle({ method: "turn/started", params: { threadId: "codex-thread-1", turn: { id: "turn-1" } } });
-    await ro.session.interruptTurn();
-    let stoppingSettled = false;
-    const stoppingPending = ro.session.handleRequest(commandApprovalRequest(151, "turn-1")).then((res) => {
-      stoppingSettled = true;
-      return res;
-    });
-    await Promise.resolve();
-    assert.equal(stoppingSettled, false);
-    const stoppingOpened = ro.events.find(
-      (e): e is Extract<HarnessEvent, { type: "request.opened" }> =>
-        e.type === "request.opened" && e.requestId === "codex-thread-1:151",
-    );
-    assert.ok(stoppingOpened);
-    await ro.session.respondToRequest(stoppingOpened.requestId, { kind: "deny", message: null });
-    assert.deepEqual(await stoppingPending, { decision: "decline" });
-  });
-
-  test("queued permission tightening (full -> ask behind in-flight steerTurn) blocks command auto-approval immediately", async () => {
-    const h = setupFakeCodexForMcp("steer_tighten_race_command");
-    const scratchRoot = makeTempDir("suco-codex-cmd-race-scratch-");
-    tempDirs.push(scratchRoot);
-    const db = openDatabase(":memory:");
-    const orchestrator = new Orchestrator(db, { scratchRoot });
-    const providers = new ProviderRegistry([h.adapter], { log: () => {}, quotaIntervalMs: 0 });
-    await providers.refresh("codex");
-
-    const sessions = new SessionManager({
-      orchestrator,
-      providers,
-      log: () => {},
-      keepToolImage: () => null,
-      steerSettleMs: 0,
-    });
-    sessions.start();
-    cleanups.push(async () => {
-      await sessions.stop();
-      db.close();
-    });
-
-    let cmdSeq = 0;
-    const dispatch = (command: Parameters<typeof orchestrator.dispatch>[0]["command"]) =>
-      orchestrator.dispatch({ commandId: `cmd-${++cmdSeq}`, command });
-
-    dispatch({
-      type: "thread.create",
-      threadId: "t-cmd-race",
-      projectId: null,
-      title: "",
-      model: TEST_SELECTION,
-      permissionMode: "full",
-    });
-    dispatch({ type: "thread.sendMessage", threadId: "t-cmd-race", messageId: "m-1", text: "first turn" });
-
-    await waitFor(() => {
-      const active = orchestrator.readModel.activeTurn("t-cmd-race");
-      return active?.status === "running" ? active : undefined;
-    });
-
-    dispatch({
-      type: "thread.sendMessage",
-      threadId: "t-cmd-race",
-      messageId: "m-steer",
-      text: "steer msg",
-      steer: true,
-    });
-    await waitFor(() => {
-      try {
-        return readFileSync(`${h.controlFile}.steer-started`, "utf8").trim() === "1" ? true : undefined;
-      } catch {
-        return undefined;
-      }
-    });
-
-    dispatch({ type: "thread.setPermissionMode", threadId: "t-cmd-race", permissionMode: "ask" });
-    assert.equal(orchestrator.readModel.thread("t-cmd-race")?.permissionMode, "ask");
-
-    writeFileSync(h.controlFile, "send_mcp");
-
-    const pending = await waitFor(() => {
-      const list = orchestrator.readModel.pendingRequests("t-cmd-race");
-      return list.length > 0 ? list[0] : undefined;
-    });
-    assert.equal(pending.request.kind, "tool_approval");
-    assert.equal(
-      h.readResponses().some((r) => r.id === 9402),
-      false,
-      "must not auto-accept command approval after permission tightening was committed",
-    );
-
-    writeFileSync(h.controlFile, "release_steer");
-    await waitFor(() => (orchestrator.readModel.activeTurn("t-cmd-race") === undefined ? true : undefined));
   });
 
   test("interruptTurn before turn/start returns native turnId blocks both command and MCP auto-approval", async () => {

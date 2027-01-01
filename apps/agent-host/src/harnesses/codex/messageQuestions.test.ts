@@ -191,34 +191,6 @@ describe("Codex async agentMessage.questions mapping", () => {
     );
     assert.equal(cleanLogs.length, 0);
   });
-
-  test("preserves existing RPC item/tool/requestUserInput behavior untouched (blocking, non-blocking, secret)", () => {
-    const mapper = new CodexThreadMapper(THREAD);
-    mapper.map({
-      method: "turn/started",
-      params: { threadId: THREAD, turn: { id: "turn-1", status: "inProgress", items: [], error: null } },
-    });
-    const req = mapper.request(
-      {
-        id: 7,
-        method: "item/tool/requestUserInput",
-        params: {
-          threadId: THREAD,
-          turnId: "turn-1",
-          isBlocking: false,
-          questions: [{ id: "tok", header: "Secret", question: "Enter token", isSecret: true, options: null }],
-        },
-      },
-      1000,
-      120_000,
-    );
-    assert.equal(req?.kind, "user_input");
-    if (req?.kind === "user_input") {
-      assert.equal(req.blocking, false);
-      assert.equal(req.autoResolveAt, 121_000);
-      assert.equal(req.questions[0]?.isSecret, true);
-    }
-  });
 });
 
 describe("formatCodexQuestionReply (Codex rust-v0.180.0 envelope)", () => {

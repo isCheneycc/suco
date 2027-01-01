@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { chmodSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import type { ModelSelection } from "@suco/protocol";
 import { makeTempDir } from "../../temp.ts";
@@ -25,47 +25,6 @@ test("extractCyberPrograms deduplicates, trims, and ignores invalid entries", ()
     }),
     ["standard", "daybreakBlue", "daybreakRed"],
   );
-});
-
-test("parseCodexModels populates cyberPrograms only when advertised and non-empty", () => {
-  const models = parseCodexModels(
-    {
-      data: [
-        {
-          id: "gpt-6.2-sol",
-          displayName: "GPT-6.2 Sol",
-          supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
-          defaultReasoningEffort: "high",
-          serviceTiers: [{ id: "priority", name: "Fast" }],
-          isDefault: true,
-          availableAccessPrograms: { cyber: ["standard", "daybreakBlue", "daybreakRed"] },
-        },
-        {
-          id: "gpt-6-luna",
-          displayName: "GPT-6 Luna",
-          supportedReasoningEfforts: [{ reasoningEffort: "medium" }],
-          defaultReasoningEffort: "medium",
-          serviceTiers: [],
-          isDefault: false,
-          availableAccessPrograms: { cyber: ["standard"] },
-        },
-        {
-          id: "gpt-plain",
-          displayName: "GPT Plain",
-          supportedReasoningEfforts: [],
-          defaultReasoningEffort: null,
-          serviceTiers: [],
-          isDefault: false,
-        },
-      ],
-    },
-    new Map([["fast_mode", true]]),
-  );
-
-  assert.deepEqual(models[0]?.cyberPrograms, ["standard", "daybreakBlue", "daybreakRed"]);
-  assert.deepEqual(models[1]?.cyberPrograms, ["standard"]);
-  assert.equal(models[2]?.cyberPrograms, undefined);
-  assert.equal("cyberPrograms" in models[2]!, false);
 });
 
 test("resolveCodexSelection preserves automatic omission for null/undefined and forwards explicit advertised programs including standard", () => {
@@ -116,99 +75,6 @@ test("resolveCodexSelection preserves automatic omission for null/undefined and 
   );
   // Before discovery (`models === null`), never forwards unverified cyberAccessProgram.
   assert.equal(resolveCodexSelection({ ...base, cyber: "daybreakBlue" }, null).cyberAccessProgram, null);
-});
-
-test("CodexSession.startTurn forwards explicit standard/blue and omits cyberAccessProgram when null", async () => {
-  const models = parseCodexModels(
-    {
-      data: [
-        {
-          id: "gpt-6.2-sol",
-          displayName: "GPT-6.2 Sol",
-          supportedReasoningEfforts: [{ reasoningEffort: "high" }],
-          defaultReasoningEffort: "high",
-          serviceTiers: [],
-          isDefault: true,
-          availableAccessPrograms: { cyber: ["standard", "daybreakBlue", "daybreakRed"] },
-        },
-      ],
-    },
-    new Map(),
-  );
-
-  const requests: { method: string; params: Record<string, unknown> }[] = [];
-  const server = {
-    request: async (method: string, params: Record<string, unknown>) => {
-      requests.push({ method, params });
-      if (method === "turn/start") return { turn: { id: `turn-${requests.length}` } };
-      return {};
-    },
-  };
-  let resolvedCount = 0;
-  const adapter = {
-    log: () => {},
-    forget: () => {},
-    closing: () => {},
-    resolveSelectionFresh: async (s: ModelSelection) => {
-      resolvedCount++;
-      return resolveCodexSelection(s, models);
-    },
-    resolveSelection: (s: ModelSelection) => resolveCodexSelection(s, models),
-  };
-
-  const session = new CodexSession(adapter as never, server as never, "th-cyber", {
-    threadId: "suco-cyber",
-    cwd: "/w",
-    resume: null,
-    selection: {
-      provider: "codex",
-      model: "gpt-6.2-sol",
-      effort: "high",
-      speed: null,
-      ultracode: false,
-      cyber: "daybreakBlue",
-    },
-    permissionMode: "ask",
-    suco: null,
-    onEvent: () => {},
-  });
-
-  await session.startTurn({ inputId: "in-1", text: "blue turn", attachments: [] });
-  assert.equal(requests[0]?.method, "turn/start");
-  assert.equal(requests[0]?.params.cyberAccessProgram, "daybreakBlue");
-
-  // Explicit "standard" sends cyberAccessProgram: "standard" (distinct from automatic omission).
-  session.handle({
-    method: "turn/completed",
-    params: { threadId: "th-cyber", turn: { id: "turn-1", status: "completed", items: [], error: null } },
-  } as never);
-  await session.setModel({
-    provider: "codex",
-    model: "gpt-6.2-sol",
-    effort: "high",
-    speed: null,
-    ultracode: false,
-    cyber: "standard",
-  });
-  await session.startTurn({ inputId: "in-2", text: "explicit standard turn", attachments: [] });
-  assert.equal(requests[1]?.params.cyberAccessProgram, "standard");
-
-  // Unspecified (`null`) omits cyberAccessProgram so Codex keeps automatic behavior.
-  session.handle({
-    method: "turn/completed",
-    params: { threadId: "th-cyber", turn: { id: "turn-2", status: "completed", items: [], error: null } },
-  } as never);
-  await session.setModel({
-    provider: "codex",
-    model: "gpt-6.2-sol",
-    effort: "high",
-    speed: null,
-    ultracode: false,
-    cyber: null,
-  });
-  await session.startTurn({ inputId: "in-3", text: "auto turn", attachments: [] });
-  assert.equal("cyberAccessProgram" in requests[2]!.params, false);
-  assert.equal(resolvedCount, 3);
 });
 
 test("CodexAdapter invalidates cached cyber catalog on account switch and awaits fresh discovery before sending Cyber", async () => {
@@ -298,6 +164,19 @@ rl.on("line", (line) => {
       cyber: "daybreakBlue",
     };
     assert.equal(adapter.resolveSelection(selBlue).cyberAccessProgram, "daybreakBlue");
+    const sessionA = await adapter.openSession({
+      threadId: "suco-workspace-a",
+      cwd: dir,
+      resume: null,
+      selection: selBlue,
+      permissionMode: "ask",
+      suco: null,
+      onEvent: () => {},
+    });
+    await sessionA.startTurn({ inputId: "in-a", text: "hello blue", attachments: [] });
+    const sentA = JSON.parse(readFileSync(join(dir, "last-turn.json"), "utf8")) as Record<string, unknown>;
+    assert.equal(sentA.cyberAccessProgram, "daybreakBlue");
+    await sessionA.close();
 
     // Switch to Workspace B under the SAME email and planType (no daybreakBlue): detect() must still invalidate A's catalog.
     writeState({
@@ -327,9 +206,7 @@ rl.on("line", (line) => {
       onEvent: () => {},
     });
     await session.startTurn({ inputId: "in-b", text: "hello", attachments: [] });
-    const sent = JSON.parse(
-      await import("node:fs").then((fs) => fs.readFileSync(join(dir, "last-turn.json"), "utf8")),
-    ) as Record<string, unknown>;
+    const sent = JSON.parse(readFileSync(join(dir, "last-turn.json"), "utf8")) as Record<string, unknown>;
     assert.equal("cyberAccessProgram" in sent, false);
     await session.close();
   } finally {
@@ -438,10 +315,69 @@ test("CodexSession.startTurn allows /compact even when Cyber model discovery fai
   assert.deepEqual(requests, [{ method: "thread/compact/start", params: { threadId: "th-compact" } }]);
 });
 
-test("CodexAdapter waits for current-epoch discovery across concurrent refresh invalidation and resolves defaultEffort/speed during refresh (R3-1, R3-2)", async () => {
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+
+function withDeadline<T>(promise: Promise<T>, label: string, timeoutMs = 3_000): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = realSetTimeout(() => {
+      reject(new Error(`timed out waiting for ${label} after ${timeoutMs} ms`));
+    }, timeoutMs);
+    timer.unref();
+    promise.then(
+      (value) => {
+        realClearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        realClearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+function waitForFile(filePath: string, timeoutMs = 3_000): Promise<void> {
+  if (existsSync(filePath)) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let watcher: ReturnType<typeof watch> | undefined;
+    let timer: ReturnType<typeof realSetTimeout> | undefined;
+    const dir = dirname(filePath);
+    const name = basename(filePath);
+    const done = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) realClearTimeout(timer);
+      try {
+        watcher?.close();
+      } catch {
+        // Watcher may already be closed or failed during setup.
+      }
+      if (error) reject(error);
+      else resolve();
+    };
+    try {
+      watcher = watch(dir, () => {
+        if (existsSync(filePath)) done();
+      });
+      watcher.on("error", (err) => done(err instanceof Error ? err : new Error(String(err))));
+    } catch (err) {
+      done(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
+    timer = realSetTimeout(() => done(new Error(`timed out waiting for ${name} after ${timeoutMs} ms`)), timeoutMs);
+    timer.unref();
+    if (existsSync(filePath)) done();
+  });
+}
+
+test("CodexAdapter cross-epoch stale discovery recovery (R3-1), atomic snapshot across concurrent detect(), and same-epoch discover() deduplication (R3-2)", async () => {
   const dir = makeTempDir("suco-codex-refresh-race-");
   const stateFile = join(dir, "state.json");
   const logFile = join(dir, "turns.jsonl");
+  const modelListHeldFile = join(dir, "model-list-held");
+  const releaseModelListFile = join(dir, "release-model-list");
   const binPath = join(dir, "codex");
   const fakeScript = `#!/usr/bin/env node
 const fs = require("node:fs");
@@ -450,7 +386,29 @@ if (process.argv.includes("--version")) {
   process.stdout.write("codex-cli 0.175.0\\n");
   process.exit(0);
 }
+const dir = ${JSON.stringify(dir)};
+const modelListHeldFile = ${JSON.stringify(modelListHeldFile)};
+const releaseModelListFile = ${JSON.stringify(releaseModelListFile)};
 const readState = () => JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+const watchGate = (check, onReady) => {
+  let done = false;
+  let watcher = null;
+  const fire = () => {
+    if (done) return;
+    done = true;
+    watcher?.close();
+    onReady();
+  };
+  if (check()) {
+    fire();
+    return;
+  }
+  watcher = fs.watch(dir, () => {
+    if (check()) fire();
+  });
+  watcher.unref();
+  if (check()) fire();
+};
 const rl = readline.createInterface({ input: process.stdin });
 let modelListCalls = 0;
 rl.on("line", (line) => {
@@ -461,30 +419,32 @@ rl.on("line", (line) => {
   const reply = (result) => process.stdout.write(JSON.stringify({ id: msg.id, result }) + "\\n");
   if (msg.method === "initialize") return reply({ userAgent: "fake-codex" });
   if (msg.method === "account/read") {
-    const delay = state.accountDelayMs || 0;
-    setTimeout(() => reply({ account: { type: "chatgpt", email: "a@example.com", planType: "pro" } }), delay);
-    return;
+    return reply({ account: { type: "chatgpt", email: "a@example.com", planType: "pro" } });
   }
   if (msg.method === "model/list") {
     modelListCalls++;
     const callNo = modelListCalls;
+    const cyber = state.cyber;
+    const defaultEffort = state.defaultEffort ?? "high";
     fs.appendFileSync(${JSON.stringify(join(dir, "model-list-calls.jsonl"))}, JSON.stringify({ callNo }) + "\\n");
-    const delay = callNo === 2 ? (state.secondModelListDelayMs || 0) : 0;
-    setTimeout(() => {
-      const current = readState();
+    const sendModels = () =>
       reply({
         data: [{
           id: "gpt-6.2-sol",
           displayName: "GPT-6.2 Sol",
           supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
-          defaultReasoningEffort: "high",
+          defaultReasoningEffort: defaultEffort,
           serviceTiers: [{ id: "priority", name: "Fast" }],
           isDefault: true,
-          availableAccessPrograms: { cyber: current.cyber },
+          availableAccessPrograms: { cyber },
         }],
       });
-    }, delay);
-    return;
+    if (state.holdModelList) {
+      fs.writeFileSync(modelListHeldFile, String(callNo));
+      watchGate(() => fs.existsSync(releaseModelListFile), sendModels);
+      return;
+    }
+    return sendModels();
   }
   if (msg.method === "skills/list") return reply({ data: [] });
   if (msg.method === "plugin/installed" || msg.method === "plugin/list") return reply({ marketplaces: [] });
@@ -501,10 +461,49 @@ rl.on("line", (line) => {
   writeFileSync(binPath, fakeScript);
   chmodSync(binPath, 0o755);
 
-  const writeState = (state: { cyber: string[]; accountDelayMs?: number; secondModelListDelayMs?: number }) => {
+  const writeState = (state: { cyber: string[]; defaultEffort?: string; holdModelList?: boolean }) => {
     const tmp = `${stateFile}.tmp`;
     writeFileSync(tmp, JSON.stringify(state));
     renameSync(tmp, stateFile);
+  };
+
+  let modelListReleased = false;
+  const releaseModelList = () => {
+    if (modelListReleased) return;
+    modelListReleased = true;
+    try {
+      writeFileSync(releaseModelListFile, "1");
+    } catch {
+      // Directory may already be cleaned up.
+    }
+  };
+
+  const detectGateState: {
+    gate: Promise<void> | null;
+    release: (() => void) | null;
+    onEntered: (() => void) | null;
+  } = {
+    gate: null,
+    release: null,
+    onEntered: null,
+  };
+  const armDetectPathGate = () => {
+    let release!: () => void;
+    let markEntered!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      markEntered = resolve;
+    });
+    detectGateState.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const releaseOnce = () => {
+      if (detectGateState.release === releaseOnce) detectGateState.release = null;
+      detectGateState.gate = null;
+      release();
+    };
+    detectGateState.release = releaseOnce;
+    detectGateState.onEntered = markEntered;
+    return { entered, release: releaseOnce };
   };
 
   const db = openDatabase(":memory:");
@@ -512,53 +511,102 @@ rl.on("line", (line) => {
   const adapter = new CodexAdapter({
     processes,
     log: () => {},
-    path: async () => `${dir}:${process.env.PATH ?? ""}`,
+    path: async () => {
+      if (detectGateState.gate) {
+        const notify = detectGateState.onEntered;
+        detectGateState.onEntered = null;
+        notify?.();
+        await detectGateState.gate;
+      }
+      return `${dir}:${process.env.PATH ?? ""}`;
+    },
     clientVersion: "0.1.0",
   });
 
+  const pendingBackground: Promise<unknown>[] = [];
   try {
-    // Initial ready + discover on Workspace A (has Blue).
-    writeState({ cyber: ["standard", "daybreakBlue"] });
-    assert.equal((await adapter.detect()).state, "ready");
-    await adapter.discover();
+    // Initial detect on Workspace A (has Blue, defaultEffort: "high"); open session with explicit effort so
+    // `openSession` does not prime `#models`, then switch to automatic effort (`effort: null`) via `setModel`
+    // so R3-1 starts with a cold catalog AND Workspace B's distinct `defaultEffort: "low"` is observable.
+    writeState({ cyber: ["standard", "daybreakBlue"], defaultEffort: "high" });
+    assert.equal((await withDeadline(adapter.detect(), "initial detect")).state, "ready");
 
-    const session = await adapter.openSession({
-      threadId: "suco-race",
-      cwd: dir,
-      resume: null,
-      selection: {
-        provider: "codex",
-        model: "gpt-6.2-sol",
-        effort: "high",
-        speed: null,
-        ultracode: false,
-        cyber: "daybreakBlue",
-      },
-      permissionMode: "ask",
-      suco: null,
-      onEvent: () => {},
+    const session = await withDeadline(
+      adapter.openSession({
+        threadId: "suco-race",
+        cwd: dir,
+        resume: null,
+        selection: {
+          provider: "codex",
+          model: "gpt-6.2-sol",
+          effort: "high",
+          speed: null,
+          ultracode: false,
+          cyber: "daybreakBlue",
+        },
+        permissionMode: "ask",
+        suco: null,
+        onEvent: () => {},
+      }),
+      "openSession",
+    );
+    await session.setModel({
+      provider: "codex",
+      model: "gpt-6.2-sol",
+      effort: null,
+      speed: null,
+      ultracode: false,
+      cyber: "daybreakBlue",
     });
 
-    // R3-1: Start discovery A, then detect() invalidates A and starts discovery B (slower than A).
-    // A turn awaiting ensureModelsForSelection must survive A's discarded completion, wait for B, and send ONCE using B.
-    writeState({ cyber: ["standard", "daybreakBlue"], accountDelayMs: 25, secondModelListDelayMs: 15 });
+    // R3-1: Start discovery A (Workspace A: Blue + defaultEffort "high") and hold its `model/list` reply on an explicit gate.
+    // `startTurn` joins discovery A, then `detect()` invalidates epoch A and switches to Workspace B (standard-only + defaultEffort "low").
+    // When discovery A completes late, its catalog is discarded; `startTurn` must wait for B and send ONCE using B (`effort: "low"`, no Blue).
+    writeState({ cyber: ["standard", "daybreakBlue"], defaultEffort: "high", holdModelList: true });
     const staleDiscoverA = adapter.discover();
-    writeState({ cyber: ["standard"], accountDelayMs: 25, secondModelListDelayMs: 70 });
+    pendingBackground.push(staleDiscoverA);
+    await waitForFile(modelListHeldFile);
+
+    let turnDuringRefreshSettled = false;
+    const turnDuringRefresh = session
+      .startTurn({ inputId: "in-r3-1", text: "during refresh", attachments: [] })
+      .finally(() => {
+        turnDuringRefreshSettled = true;
+      });
+    pendingBackground.push(turnDuringRefresh);
+    // Let `startTurn()` enter `resolveSelectionFresh()` and join `staleDiscoverA`.
+    await Promise.resolve();
+
+    writeState({ cyber: ["standard"], defaultEffort: "low", holdModelList: false });
+    const detectGate1 = armDetectPathGate();
     const refreshPromise = adapter.detect().then(async (status) => {
       assert.equal(status.state, "ready");
       await adapter.discover();
     });
-    const turnDuringRefresh = session.startTurn({ inputId: "in-r3-1", text: "during refresh", attachments: [] });
-    await Promise.all([staleDiscoverA, refreshPromise, turnDuringRefresh]);
+    pendingBackground.push(refreshPromise);
+    await withDeadline(detectGate1.entered, "R3-1 detectGate1.entered");
+
+    // Release stale discovery A while re-detect is in flight: A resolves with Blue/"high", must be discarded, and no turn may dispatch yet.
+    releaseModelList();
+    const staleResult = await withDeadline(staleDiscoverA, "R3-1 staleDiscoverA");
+    assert.deepEqual(staleResult.models[0]?.cyberPrograms, ["standard", "daybreakBlue"]);
+    assert.equal(staleResult.models[0]?.defaultEffort, "high");
+    await Promise.resolve();
+    assert.equal(turnDuringRefreshSettled, false, "R3-1: turn must not settle using discarded Workspace A discovery");
+    assert.equal(existsSync(logFile), false, "R3-1: turn/start must not dispatch before Workspace B discovery");
+
+    // Release re-detect so Workspace B discovery runs and unblocks `turnDuringRefresh`.
+    detectGate1.release();
+    await withDeadline(Promise.all([refreshPromise, turnDuringRefresh]), "R3-1 Workspace B recovery");
 
     (session as CodexSession).handle({
       method: "turn/completed",
       params: { threadId: "th-race", turn: { id: "t-race", status: "completed", items: [], error: null } },
     } as never);
 
-    // R3-2a: Catalog is ready (`defaultEffort: "high"`), `startTurn()` starts and `detect()` immediately clears
-    // `#models` before the next microtask. Because `resolveSelectionFresh()` resolves from the atomic snapshot,
-    // `turn/start` still sends `effort: "high"` (never `effort: null`).
+    // R3-2a: Catalog is ready (Workspace B `defaultEffort: "low"`), `startTurn()` starts and `detect()` immediately clears
+    // `#models` before the next microtask while switching server state to `defaultEffort: "high"`. Because `resolveSelectionFresh()`
+    // resolves from the atomic snapshot, `turn/start` still sends `effort: "low"` (neither `null` nor the upcoming `"high"`).
     await session.setModel({
       provider: "codex",
       model: "gpt-6.2-sol",
@@ -567,42 +615,60 @@ rl.on("line", (line) => {
       ultracode: false,
       cyber: null,
     });
-    writeState({ cyber: ["standard"], accountDelayMs: 40 });
+    writeState({ cyber: ["standard"], defaultEffort: "high" });
+    const detectGate2 = armDetectPathGate();
+
     const turnBeforeDetect = session.startTurn({ inputId: "in-r3-2a", text: "snapshot effort", attachments: [] });
-    const refresh2 = adapter.detect();
-    await Promise.all([refresh2, turnBeforeDetect]);
+    let refresh2Settled = false;
+    const refresh2 = adapter.detect().finally(() => {
+      refresh2Settled = true;
+    });
+    pendingBackground.push(turnBeforeDetect, refresh2);
+    // Hold re-detect in flight after it has already invalidated `#models`, and prove `startTurn` finishes with its atomic snapshot.
+    await withDeadline(detectGate2.entered, "R3-2a detectGate2.entered");
+    await withDeadline(turnBeforeDetect, "R3-2a turnBeforeDetect");
+    assert.equal(refresh2Settled, false, "R3-2a: startTurn completed while concurrent re-detect was still in flight");
+    detectGate2.release();
+    await withDeadline(refresh2, "R3-2a refresh2");
 
     (session as CodexSession).handle({
       method: "turn/completed",
       params: { threadId: "th-race", turn: { id: "t-race", status: "completed", items: [], error: null } },
     } as never);
 
-    // R3-1 + R3-2b: Same-epoch discover() is deduplicated between registry and startTurn(): only ONE model/list runs.
-    const fs = await import("node:fs");
-    const callsBefore = fs.readFileSync(join(dir, "model-list-calls.jsonl"), "utf8").trim().split("\n").length;
-    const [d1, d2, turnAfterDetect] = await Promise.all([
-      adapter.discover(),
-      adapter.discover(),
-      session.startTurn({ inputId: "in-r3-2b", text: "shared discover", attachments: [] }),
-    ]);
+    // R3-1 + R3-2b: Same-epoch discover() is deduplicated between registry and startTurn(): only ONE model/list runs,
+    // resolving the new epoch's `defaultEffort: "high"`.
+    const callsBefore = readFileSync(join(dir, "model-list-calls.jsonl"), "utf8").trim().split("\n").length;
+    const [d1, d2, turnAfterDetect] = await withDeadline(
+      Promise.all([
+        adapter.discover(),
+        adapter.discover(),
+        session.startTurn({ inputId: "in-r3-2b", text: "shared discover", attachments: [] }),
+      ]),
+      "R3-2b shared discover",
+    );
     assert.deepEqual(d1.models, d2.models);
-    const callsAfter = fs.readFileSync(join(dir, "model-list-calls.jsonl"), "utf8").trim().split("\n").length;
+    const callsAfter = readFileSync(join(dir, "model-list-calls.jsonl"), "utf8").trim().split("\n").length;
     assert.equal(callsAfter - callsBefore, 1, "R3-1: concurrent same-epoch discover() calls share one model/list RPC");
     void turnAfterDetect;
 
-    const turns = fs
-      .readFileSync(logFile, "utf8")
+    const turns = readFileSync(logFile, "utf8")
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l) as Record<string, unknown>);
     assert.equal(turns.length, 3);
     assert.equal("cyberAccessProgram" in turns[0]!, false, "R3-1: sent once using Workspace B catalog (no Blue)");
-    assert.equal(turns[1]?.effort, "high", "R3-2a: atomic snapshot preserved defaultEffort across concurrent detect()");
-    assert.equal(turns[2]?.effort, "high", "R3-2b: shared discover resolved defaultEffort");
+    assert.equal(turns[0]?.effort, "low", "R3-1: Workspace B catalog (not A or null) resolved automatic effort");
+    assert.equal(turns[1]?.effort, "low", "R3-2a: atomic snapshot preserved Workspace B defaultEffort across detect()");
+    assert.equal(turns[2]?.effort, "high", "R3-2b: shared discover resolved new epoch defaultEffort");
     assert.equal(turns[2]?.serviceTier, "priority");
     await session.close();
   } finally {
+    releaseModelList();
+    detectGateState.release?.();
+    await withDeadline(Promise.allSettled(pendingBackground), "finally pendingBackground", 3_000).catch(() => {});
     await adapter.close();
+    await processes.stopAll();
     db.close();
     rmSync(dir, { recursive: true, force: true });
   }

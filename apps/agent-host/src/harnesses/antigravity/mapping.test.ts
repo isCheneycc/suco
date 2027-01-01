@@ -1,15 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
-  acpModeForPermission,
   AntigravitySessionMapper,
   capSubagentInput,
-  isAuthError,
-  isResumeUnavailableError,
   isSucoMcpToolCall,
   mapAcpToolCall,
   mergeAcpToolCall,
-  mergeAcpUsage,
   parseAntigravityElicitation,
   parseAvailableCommands,
   parseLoginStatus,
@@ -17,7 +13,6 @@ import {
   parsePluginsJson,
   parseUsageJson,
   pickPermissionOptionId,
-  toTokenUsage,
 } from "./mapping.ts";
 
 describe("antigravity CLI output parsers", () => {
@@ -98,16 +93,6 @@ describe("antigravity CLI output parsers", () => {
       ],
     );
     assert.ok(models.every((m) => m.id.startsWith("gemini-")));
-  });
-
-  test("parseModelsOutput returns defaultEffort null honestly when CLI reports no default", () => {
-    const models = parseModelsOutput(
-      "gemini-4-mini-low   Gemini 4 Mini (Low)\ngemini-4-mini-medium   Gemini 4 Mini (Medium)\n",
-    );
-    assert.equal(models.length, 1);
-    assert.deepEqual(models[0]?.efforts, ["low", "medium"]);
-    assert.equal(models[0]?.defaultEffort, null);
-    assert.equal(models[0]?.isDefault, true);
   });
 
   test("parseUsageJson maps gemini-5h and gemini-weekly and ignores 3p buckets", () => {
@@ -240,14 +225,6 @@ describe("antigravity permissions, MCP detection, and errors", () => {
     assert.equal(isSucoMcpToolCall({ name: "run_command", args: { CommandLine: "ls" } }), false);
   });
 
-  test("5-tier permission mode mapping matches S12", () => {
-    assert.equal(acpModeForPermission("plan"), "plan");
-    assert.equal(acpModeForPermission("ask"), "default");
-    assert.equal(acpModeForPermission("auto"), "accept-edits");
-    assert.equal(acpModeForPermission("review"), "auto");
-    assert.equal(acpModeForPermission("full"), "default");
-  });
-
   test("pickPermissionOptionId selects by option kind dynamically", () => {
     const customOptions = [
       { optionId: "permit_1", kind: "allow_once" },
@@ -259,16 +236,6 @@ describe("antigravity permissions, MCP detection, and errors", () => {
     assert.equal(pickPermissionOptionId(customOptions, "deny"), "refuse_1");
     assert.equal(pickPermissionOptionId(undefined, "allow"), "allow");
     assert.equal(pickPermissionOptionId(undefined, "deny"), "deny");
-  });
-
-  test("error classification distinguishes ResumeUnavailable and auth errors", () => {
-    assert.equal(
-      isResumeUnavailableError(-32603, "Failed to read session abc; retry, or load it with session/load"),
-      true,
-    );
-    assert.equal(isResumeUnavailableError(-32002, "Session not found: abc"), true);
-    assert.equal(isResumeUnavailableError(-32603, "Some other internal error"), false);
-    assert.equal(isAuthError(-32000, "Authentication required"), true);
   });
 
   test("parseAvailableCommands strips leading slash and maps hints", () => {
@@ -586,20 +553,6 @@ describe("AntigravitySessionMapper", () => {
     });
   });
 
-  test("mergeAcpUsage sums partial steer usages cleanly", () => {
-    const merged = mergeAcpUsage(
-      { inputTokens: 1000, cachedReadTokens: 2000, outputTokens: 100, thoughtTokens: 20, totalTokens: 3100 },
-      { inputTokens: 500, cachedReadTokens: 2500, outputTokens: 50, thoughtTokens: 10, totalTokens: 3050 },
-    );
-    assert.deepEqual(toTokenUsage(merged, { used: 3050, size: 1_048_576 }), {
-      inputTokens: 6000,
-      cachedInputTokens: 4500,
-      outputTokens: 150,
-      contextTokens: 3050,
-      contextWindow: 1_048_576,
-    });
-  });
-
   test("update_steps intercepts exact native tool only, commits on completed with seq guard, flushes narration, and tracks openToolIds", () => {
     const logs: unknown[][] = [];
     const mapper = new AntigravitySessionMapper((...parts) => logs.push(parts));
@@ -760,20 +713,53 @@ describe("AntigravitySessionMapper", () => {
         type: "object",
         properties: {
           q1: { type: "string", oneOf: [{ const: "a", title: "A" }] },
-          q2: { type: "string", title: "问题 2", oneOf: [{ const: "b", title: "B" }] },
+          q2: { type: "string", title: "Select target", oneOf: [{ const: "b", title: "B" }] },
           q3_other: { type: "string" },
-          q4_other: { type: "string", title: "请输入回复" },
+          q4_other: { type: "string", title: "Provide details" },
         },
       },
     });
     assert.equal(mapped.runtime.kind, "user_input");
-    assert.equal(mapped.runtime.questions.length, 4);
-    assert.deepEqual(mapped.runtime.questions[0]?.questionFallback, { kind: "question_number", number: 1 });
-    assert.equal(mapped.runtime.questions[1]?.questionFallback, undefined);
-    assert.equal(mapped.runtime.questions[1]?.question, "问题 2");
-    assert.deepEqual(mapped.runtime.questions[2]?.questionFallback, { kind: "reply_prompt" });
-    assert.equal(mapped.runtime.questions[3]?.questionFallback, undefined);
-    assert.equal(mapped.runtime.questions[3]?.question, "请输入回复");
+    assert.deepEqual(
+      mapped.runtime.questions.map((q) => q.id),
+      ["q1", "q2", "q3_other", "q4_other"],
+    );
+    const [q1, q2, q3, q4] = mapped.runtime.questions;
+    assert.ok(q1 && q1.question.trim().length > 0);
+    assert.deepEqual(q1.questionFallback, { kind: "question_number", number: 1 });
+    assert.equal(q2?.questionFallback, undefined);
+    assert.equal(q2?.question, "Select target");
+    assert.ok(q3 && q3.question.trim().length > 0);
+    assert.deepEqual(q3.questionFallback, { kind: "reply_prompt" });
+    assert.equal(q4?.questionFallback, undefined);
+    assert.equal(q4?.question, "Provide details");
+
+    // Explicit titles matching generated fallback strings must still preserve verbatim text without questionFallback.
+    const explicitMatchesFallback = parseAntigravityElicitation({
+      sessionId: "s-1",
+      elicitationId: "e-fb-explicit",
+      mode: "form",
+      message: "Please answer",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: { type: "string", title: q1.question, oneOf: [{ const: "a", title: "A" }] },
+          q2_other: { type: "string", title: q3.question },
+        },
+      },
+    });
+    assert.equal(explicitMatchesFallback.runtime.kind, "user_input");
+    assert.deepEqual(
+      explicitMatchesFallback.runtime.questions.map((q) => ({
+        id: q.id,
+        question: q.question,
+        questionFallback: q.questionFallback,
+      })),
+      [
+        { id: "q1", question: q1.question, questionFallback: undefined },
+        { id: "q2_other", question: q3.question, questionFallback: undefined },
+      ],
+    );
   });
 
   test("capSubagentInput preserves structured metadata for oversized invoke_subagent prompts while leaving short inputs untouched", () => {

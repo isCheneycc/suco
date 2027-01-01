@@ -18,6 +18,8 @@ export interface GrokConnectionOptions extends GrokProcessOptions {
   /** The temporary, per-session MCP grant. Do not retain it in provider diagnostics. */
   sucoToken?: string;
   transportFactory?: () => AcpTransport;
+  /** Called when closing the client fails after a handshake error, letting callers retain it for reclamation. */
+  onCloseFailure?: (client: AcpJsonRpcClient, error: unknown) => void;
 }
 
 // Both headless and ACP commands can start a local runtime in a separate process group.
@@ -89,7 +91,7 @@ export interface GrokHandshake {
     mcpCapabilities?: { http?: boolean };
     sessionCapabilities?: { resume?: object; close?: object };
   };
-  _meta?: { modelState?: unknown };
+  _meta?: { modelState?: unknown; availableCommands?: unknown };
 }
 
 /** One private process per session or catalog probe. No project is opened during discovery. */
@@ -117,7 +119,15 @@ export async function connectGrok(options: GrokConnectionOptions) {
     if (handshake?.protocolVersion !== 1) throw new Error("Unsupported Grok ACP version");
     return { client, handshake };
   } catch (error) {
-    await client.close();
+    try {
+      await client.close();
+    } catch (closeErr) {
+      if (options.onCloseFailure) {
+        options.onCloseFailure(client, closeErr);
+      } else {
+        throw closeErr;
+      }
+    }
     throw error;
   }
 }

@@ -1,9 +1,10 @@
 import { samplePrompt } from "./prediction.ts";
 import { createCliLogin } from "../login.ts";
 import { codexRuntime } from "../runtimeSpecs.ts";
-import { accountCheckError, type DetectionResult } from "../detection.ts";
+import { accountCheckError, DiscoveryError, discoveryCheckError, type DetectionResult } from "../detection.ts";
 import { rmSync } from "node:fs";
-import { join } from "node:path";
+import { lstat } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import type { RuntimeLaunchSpec } from "../../runtimes/contract.ts";
@@ -35,6 +36,8 @@ import { makeTempDir } from "../../temp.ts";
 import type { Log } from "../../log.ts";
 import type { ProcessSupervisor } from "../../processes/supervisor.ts";
 import { codexRuleFiles } from "../../rules/files.ts";
+import { contains } from "../../workspaces/checkoutIdentity.ts";
+import { normalizeTrustFolderPath, resolveCanonicalDirectory } from "../workspaceTrustPath.ts";
 import {
   type AppliedPermissionMode,
   type CliVersionProbe,
@@ -48,6 +51,8 @@ import {
   type OpenSessionInput,
   pickLightweightModel,
   type ProviderDiscovery,
+  type ProviderSkillSupport,
+  type ProviderWorkspaceTrustSupport,
   type ForceStopResult,
   type ForkConversationInput,
   HandoffDeliveryUnknown,
@@ -59,6 +64,8 @@ import {
   TurnDeliveryUnknown,
   type TurnInput,
   type SideSessionInput,
+  type WorkspaceTrustGrantOptions,
+  WorkspaceTrustVerificationError,
 } from "../contract.ts";
 import { systemPath } from "../../runtimes/manager.ts";
 import { CODEX_EXECUTION_POLICIES, codexPermissionOverrides } from "../permissions.ts";
@@ -153,6 +160,83 @@ async function within<T>(call: Promise<T>): Promise<T> {
 }
 
 const EFFORTS = new Set<string>(["low", "medium", "high", "xhigh", "max", "ultra"]);
+const TRUST_RPC_TIMEOUT_MS = 15_000;
+
+/** Finds the nearest `.git` directory or file (regular repo, nested repo, or worktree) at or above `canonicalDir`. */
+export async function findCodexGitRoot(canonicalDir: string): Promise<string | null> {
+  let dir = canonicalDir;
+  for (;;) {
+    try {
+      await lstat(join(dir, ".git"));
+      return dir;
+    } catch {
+      // No `.git` at this level.
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+export interface CodexTrustResolution {
+  state: "trusted" | "untrusted";
+  targetPath: string;
+}
+
+/**
+ * Resolves Codex 0.180.0's native project trust semantics for `canonicalCwd`:
+ * - Checks `projects[canonicalCwd]` first; if absent and inside a git repo (`gitRoot !== null`), checks
+ *   `projects[gitRoot]`. Never inherits arbitrary ancestor directories outside `gitRoot` or for non-git folders.
+ * - Never reports `"trusted"` if `config/read` returned any project layer with a `disabledReason`.
+ * - Duplicate normalized project keys with conflicting levels fail closed (`"untrusted"` wins).
+ * - Target path to grant: `canonicalCwd` when `canonicalCwd` itself carries an explicit non-trusted entry
+ *   (so granting overrides it), otherwise `gitRoot ?? canonicalCwd`.
+ */
+export function resolveCodexProjectTrust(options: {
+  projects: unknown;
+  layers?: unknown;
+  canonicalCwd: string;
+  gitRoot: string | null;
+}): CodexTrustResolution {
+  const cwdKey = normalizeTrustFolderPath(options.canonicalCwd);
+  const rawGitRoot = options.gitRoot !== null ? normalizeTrustFolderPath(options.gitRoot) : null;
+  const gitRootKey = rawGitRoot !== null && contains(rawGitRoot, cwdKey) ? rawGitRoot : null;
+
+  const byPath = new Map<string, string>();
+  if (options.projects && typeof options.projects === "object" && !Array.isArray(options.projects)) {
+    for (const [rawKey, rawValue] of Object.entries(options.projects as Record<string, unknown>)) {
+      const level = str(obj(rawValue).trust_level)?.trim();
+      if (!level) continue;
+      const key = normalizeTrustFolderPath(rawKey);
+      const existing = byPath.get(key);
+      if (existing !== undefined && existing !== level) {
+        byPath.set(key, "untrusted");
+      } else {
+        byPath.set(key, level);
+      }
+    }
+  }
+
+  const cwdLevel = byPath.get(cwdKey);
+  const rootLevel = gitRootKey !== null && gitRootKey !== cwdKey ? byPath.get(gitRootKey) : undefined;
+  const hasExplicitCwdNonTrust = cwdLevel !== undefined && cwdLevel !== "trusted";
+  const targetPath = hasExplicitCwdNonTrust ? cwdKey : (gitRootKey ?? cwdKey);
+
+  const hasDisabledProjectLayer =
+    Array.isArray(options.layers) &&
+    options.layers.some((layer) => {
+      const l = obj(layer);
+      return str(obj(l.name).type) === "project" && Boolean(str(l.disabledReason)?.trim());
+    });
+
+  const projectsTrusted =
+    cwdLevel !== undefined ? cwdLevel === "trusted" : rootLevel !== undefined ? rootLevel === "trusted" : false;
+
+  return {
+    state: projectsTrusted && !hasDisabledProjectLayer ? "trusted" : "untrusted",
+    targetPath,
+  };
+}
 const SANDBOX_MODES = {
   readOnly: "read-only",
   workspaceWrite: "workspace-write",
@@ -226,6 +310,8 @@ export class CodexAdapter implements HarnessAdapter {
     ),
   };
   readonly skillDiscovery: CodexSkillDiscovery;
+  readonly skills: ProviderSkillSupport;
+  readonly workspaceTrust: ProviderWorkspaceTrustSupport;
   readonly inputCompiler = new CodexInputCompiler();
   readonly #options: CodexAdapterOptions;
   readonly #now: () => number;
@@ -356,6 +442,89 @@ export class CodexAdapter implements HarnessAdapter {
         return server.request("skills/list", { cwds: cwd === null ? [] : [cwd], forceReload: true });
       }),
     );
+    this.skills = { supported: true, discovery: this.skillDiscovery };
+    this.workspaceTrust = {
+      supported: true,
+      check: (cwd) => this.#checkWorkspaceTrust(cwd),
+      grant: (cwd, opts) => this.#grantWorkspaceTrust(cwd, opts),
+    };
+  }
+
+  async #readCodexTrustState(server: CodexAppServer, canonicalCwd: string, gitRoot: string | null) {
+    const res = obj(
+      await server.request("config/read", { cwd: canonicalCwd, includeLayers: true }, TRUST_RPC_TIMEOUT_MS),
+    );
+    if (!res.config || typeof res.config !== "object" || Array.isArray(res.config)) {
+      throw new Error("codex config/read returned an invalid config");
+    }
+    return resolveCodexProjectTrust({
+      projects: obj(res.config).projects,
+      layers: res.layers,
+      canonicalCwd,
+      gitRoot,
+    });
+  }
+
+  async #checkWorkspaceTrust(cwd: string) {
+    const canonicalCwd = await resolveCanonicalDirectory(cwd);
+    const gitRoot = await findCodexGitRoot(canonicalCwd);
+    const resolved = await this.#withServerOp(async () => {
+      const server = await this.#ensureServer();
+      return this.#readCodexTrustState(server, canonicalCwd, gitRoot);
+    });
+    return { state: resolved.state, targetPath: resolved.targetPath, canGrant: true };
+  }
+
+  async #grantWorkspaceTrust(cwd: string, options?: WorkspaceTrustGrantOptions): Promise<{ targetPath: string }> {
+    const canonicalCwd = await resolveCanonicalDirectory(cwd);
+    const gitRoot = await findCodexGitRoot(canonicalCwd);
+    const grantedTarget = await this.#withServerOp(async () => {
+      const server = await this.#ensureServer();
+      const before = await this.#readCodexTrustState(server, canonicalCwd, gitRoot);
+      const targetPath = await resolveCanonicalDirectory(before.targetPath);
+      options?.beforeWrite?.(targetPath);
+
+      const res = obj(
+        await server.request(
+          "config/value/write",
+          {
+            keyPath: `projects.${JSON.stringify(targetPath)}.trust_level`,
+            value: "trusted",
+            mergeStrategy: "upsert",
+          },
+          TRUST_RPC_TIMEOUT_MS,
+        ),
+      );
+      if (res.status !== "ok") {
+        if (res.status === "okOverridden") {
+          const detail = str(obj(res.overriddenMetadata).message) ?? "managed policy prevented trusting this folder";
+          throw new Error(`Codex folder trust was overridden: ${detail}`);
+        }
+        throw new Error(`Codex config/value/write returned unexpected status: ${JSON.stringify(res.status)}`);
+      }
+
+      // Write is already committed in Codex's config; notify skills and carry committedTargetPath if verification fails.
+      this.skillDiscovery.notifyInvalidated();
+      let after: CodexTrustResolution;
+      try {
+        after = await this.#readCodexTrustState(server, canonicalCwd, gitRoot);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new WorkspaceTrustVerificationError(
+          `Codex folder trust was saved for "${targetPath}", but post-write verification failed: ${detail}`,
+          targetPath,
+          { cause: error },
+        );
+      }
+      if (after.state !== "trusted") {
+        throw new WorkspaceTrustVerificationError(
+          `Codex still reports "${targetPath}" as untrusted after config/value/write`,
+          targetPath,
+        );
+      }
+      return targetPath;
+    });
+    return { targetPath: grantedTarget };
   }
 
   ruleFiles(input: RuleFileInput): Promise<RuleFile[]> {
@@ -639,7 +808,14 @@ export class CodexAdapter implements HarnessAdapter {
         return { models, commands, plugins };
       } catch (error) {
         if (this.#catalogEpoch === epoch) this.#models = null;
-        throw error;
+        if (error instanceof DiscoveryError) throw error;
+        const msg = message(error);
+        throw discoveryCheckError(
+          msg,
+          msg,
+          /\b(?:model\/list|plugin\/(?:installed|list)) timed out\b/i.test(msg),
+          error,
+        );
       }
     })().finally(() => {
       if (this.#discoverPromise?.promise === promise) this.#discoverPromise = null;

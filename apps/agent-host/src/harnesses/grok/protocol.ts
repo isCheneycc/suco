@@ -1,5 +1,6 @@
 // Wire types for Grok Build ACP (`grok --no-auto-update agent --no-leader stdio`, ACP v1 over NDJSON stdio).
 
+export type { AcpAvailableCommand } from "../acp/commands.ts";
 export type { AcpNotification, AcpServerRequest, JsonRpcErrorObject, JsonRpcId } from "../acp/jsonRpcClient.ts";
 
 export const GROK_ACP_ERROR_CODES = {

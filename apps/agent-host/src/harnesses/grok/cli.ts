@@ -46,7 +46,14 @@ export async function probeGrokVersion(
   }
 }
 
+const AccountError = z.object({
+  status: z.literal("error"),
+  message: z.string().optional(),
+});
+
 const Account = z.object({
+  status: z.enum(["authenticated", "unauthenticated"]).optional(),
+  message: z.string().optional(),
   isAuthenticated: z.boolean(),
   userInfo: z.object({ userId: z.union([z.string(), z.number()]).optional(), email: z.string().optional() }).nullish(),
 });
@@ -57,16 +64,40 @@ export function accountStatus(
   version: string,
   now = Date.now,
 ): { status: DetectionResult; identity: string | null; accountKey: string | null } {
-  const failure = (message: string) => ({
+  let raw: unknown;
+  let hasJson = false;
+  try {
+    raw = JSON.parse(result.stdout);
+    hasJson = true;
+  } catch {
+    // Fall through so timeouts still classify as timed out and non-timeouts report invalid JSON.
+  }
+  const topLevelMessage =
+    hasJson &&
+    raw !== null &&
+    typeof raw === "object" &&
+    !Array.isArray(raw) &&
+    "message" in raw &&
+    typeof raw.message === "string"
+      ? raw.message
+      : undefined;
+  const diagnostic = [result.stderr, topLevelMessage].filter(Boolean).join("\n");
+  const failure = (message: string, transientEvidence = false) => ({
     identity: null,
     accountKey: null,
-    status: accountCheckError(message, now(), result.stderr, result.timedOut),
+    status: accountCheckError(message, now(), diagnostic, transientEvidence),
   });
-  if (result.timedOut) return failure("grok whoami timed out");
-  let account;
-  try {
-    account = Account.parse(JSON.parse(result.stdout));
-  } catch {
+  if (result.timedOut) return failure("grok whoami timed out", true);
+  if (!hasJson) return failure("grok whoami returned an invalid account response");
+  const accountError = AccountError.safeParse(raw);
+  if (accountError.success) return failure("grok whoami failed");
+  const parsed = Account.safeParse(raw);
+  if (!parsed.success) return failure("grok whoami returned an invalid account response");
+  const account = parsed.data;
+  if (
+    (account.status === "unauthenticated" && account.isAuthenticated) ||
+    (account.status === "authenticated" && !account.isAuthenticated)
+  ) {
     return failure("grok whoami returned an invalid account response");
   }
   if (!account.isAuthenticated)
@@ -82,7 +113,11 @@ export function accountStatus(
       ? String(account.userInfo.userId).trim()
       : null;
   const id = userId ?? label;
-  if (!id) return failure("grok whoami did not identify the signed-in account");
+  if (!id) {
+    const userDetailsFetchFailed =
+      typeof account.message === "string" && /\bunable to fetch user details\b/i.test(account.message);
+    return failure("grok whoami did not identify the signed-in account", userDetailsFetchFailed);
+  }
   const accountKey =
     userId !== null
       ? `id:${userId}`

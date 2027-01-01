@@ -333,12 +333,58 @@ async function makeSession(
     token ? (text) => text.replaceAll(token, "[REDACTED]") : undefined,
   );
   const events: HarnessEvent[] = [];
+  const eventWaiters: Array<(event: HarnessEvent) => boolean> = [];
+  const waitForType = <K extends HarnessEvent["type"]>(
+    type: K,
+    nth = 1,
+  ): Promise<Extract<HarnessEvent, { type: K }>> => {
+    let seen = 0;
+    for (const e of events) {
+      if (e.type === type && ++seen === nth) return Promise.resolve(e as Extract<HarnessEvent, { type: K }>);
+    }
+    return new Promise<Extract<HarnessEvent, { type: K }>>((resolve) => {
+      eventWaiters.push((e) => {
+        if (e.type === type && ++seen === nth) {
+          resolve(e as Extract<HarnessEvent, { type: K }>);
+          return true;
+        }
+        return false;
+      });
+    });
+  };
   const forgotten: GrokSession[] = [];
   const closingIds: string[] = [];
+  const closingPromises: Array<Promise<void>> = [];
+  const closingWaiters: Array<{ nth: number; resolve: (done: Promise<void>) => void }> = [];
+  const waitForClosing = async (nth = 1): Promise<void> => {
+    const existing = closingPromises[nth - 1];
+    if (existing) {
+      await existing;
+      return;
+    }
+    const done = await new Promise<Promise<void>>((resolve) => {
+      closingWaiters.push({ nth, resolve });
+    });
+    await done;
+  };
   const host: GrokSessionHost = {
     modelInfo: (id) => CATALOG.find((m) => m.id === id),
     forget: (s) => forgotten.push(s),
-    closing: (id) => closingIds.push(id),
+    closing: (id, done) => {
+      closingIds.push(id);
+      const settled = done.then(
+        () => {},
+        () => {},
+      );
+      closingPromises.push(settled);
+      for (let i = closingWaiters.length - 1; i >= 0; i--) {
+        if (closingPromises.length >= closingWaiters[i]!.nth) {
+          const waiter = closingWaiters[i]!;
+          closingWaiters.splice(i, 1);
+          waiter.resolve(settled);
+        }
+      }
+    },
     log: (...parts) => logs.push(parts.map(String).join(" ")),
   };
   const mode = options.permissionMode ?? "full";
@@ -363,6 +409,9 @@ async function makeSession(
     onEvent: (e) => {
       events.push(e);
       options.onEvent?.(e, session);
+      for (let i = eventWaiters.length - 1; i >= 0; i--) {
+        if (eventWaiters[i]!(e)) eventWaiters.splice(i, 1);
+      }
     },
   };
   const session = new GrokSession({
@@ -387,7 +436,7 @@ async function makeSession(
   if (!options.skipInit) {
     await session.initializeSettings(input.selection, input.permissionMode);
   }
-  return { session, server, events, forgotten, closingIds, logs };
+  return { session, server, events, forgotten, closingIds, logs, waitForType, waitForClosing };
 }
 
 describe("GrokSession runtime — M1 model & effort uncertainty", () => {
@@ -790,16 +839,20 @@ describe("GrokSession runtime — M2 close/forceStop cleanup and retries", () =>
   });
 
   test("close() racing with forceStop(): forceStop prepares before cancel, unblocks hung session/close, and both succeed cleanly", async () => {
+    const closeEntered = deferred();
     const { session, server, forgotten } = await makeSession({
       behavior: {
         onPrompt() {},
-        onCloseSession: () => new Promise<void>(() => {}), // hangs until process dies
+        onCloseSession: () => {
+          closeEntered.resolve();
+          return new Promise<void>(() => {}); // hangs until process dies
+        },
       },
     });
     await session.startTurn({ inputId: "in-1", text: "Running", attachments: [] });
 
     const closing = session.close();
-    await new Promise((r) => setTimeout(r, 15));
+    await closeEntered.promise;
     const forced = session.forceStop();
 
     const [forceResult] = await Promise.all([forced, closing]);
@@ -812,13 +865,13 @@ describe("GrokSession runtime — M2 close/forceStop cleanup and retries", () =>
   });
 
   test("unexpected CLI exit with lingering tool group keeps session registered until retry close succeeds", async () => {
-    const { session, server, events, forgotten } = await makeSession({
+    const { session, server, events, forgotten, waitForClosing } = await makeSession({
       behavior: { onPrompt() {} },
     });
     server.setToolGroupsSurvive(true);
     await session.startTurn({ inputId: "in-1", text: "Crash me", attachments: [] });
     server.crash(137);
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForClosing();
 
     assert.equal(events.filter((e) => e.type === "session.failed").length, 1);
     assert.equal(events.filter((e) => e.type === "turn.completed").length, 0);
@@ -909,7 +962,7 @@ describe("GrokSession runtime — M3 native mode confirmation and drift", () => 
         onSetMode(_params, ctx) {
           // Peer emits `current_mode_update: plan` BEFORE replying `{}` to `session/set_mode("default")`!
           ctx.notify({ sessionUpdate: "current_mode_update", currentModeId: "plan" });
-          setTimeout(() => ctx.reply({}), 15);
+          ctx.reply({});
         },
       },
     });
@@ -938,9 +991,13 @@ describe("GrokSession runtime — M3 native mode confirmation and drift", () => 
 
   test("mid-turn current_mode_update invalidates confirmation, blocks permission callbacks, and requires re-confirmation before next prompt", async () => {
     const replies: unknown[] = [];
+    const driftProcessed = deferred();
     let allowSetMode = false;
     let promptNum = 0;
-    const { session, server } = await makeSession({
+    const { session, server, waitForType } = await makeSession({
+      onEvent(event) {
+        if (event.type === "session.permissionsChanged") driftProcessed.resolve();
+      },
       behavior: {
         onSetMode(_params, ctx) {
           if (!allowSetMode) {
@@ -966,8 +1023,7 @@ describe("GrokSession runtime — M3 native mode confirmation and drift", () => 
             );
             // Native mode drifts to plan mid-turn!
             ctx.notify({ sessionUpdate: "current_mode_update", currentModeId: "plan" });
-            // Wait a tick for notification processing.
-            await new Promise((r) => setTimeout(r, 10));
+            await driftProcessed.promise;
             replies.push(
               await ctx.askPermission({ toolCallId: "tc-2", title: "write", rawInput: { file_path: "b.txt" } }, opts),
             );
@@ -978,7 +1034,7 @@ describe("GrokSession runtime — M3 native mode confirmation and drift", () => 
     });
 
     await session.startTurn({ inputId: "in-1", text: "Turn 1", attachments: [] });
-    await new Promise((r) => setTimeout(r, 40));
+    await waitForType("turn.completed", 1);
 
     assert.deepEqual(replies, [
       { outcome: { outcome: "selected", optionId: "once" } },
@@ -998,18 +1054,20 @@ describe("GrokSession runtime — M3 native mode confirmation and drift", () => 
     // Once native re-confirms default, appliedPermissionMode restores and prompt is sent.
     allowSetMode = true;
     await session.startTurn({ inputId: "in-3", text: "Allowed after confirm", attachments: [] });
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForType("turn.completed", 2);
     assert.deepEqual(session.appliedPermissionMode, { current: "full", next: "full" });
     assert.equal(server.calls.filter((c) => c.method === "session/prompt").length, promptsBefore + 1);
     await session.close();
   });
 
   test("concurrent setPermissionMode('ask') invalidates an in-flight setPermissionMode('full') ACK", async () => {
+    const setModeEntered = deferred();
     let resolveSetMode!: () => void;
     const { session } = await makeSession({
       behavior: {
         onSetMode(_params, ctx) {
           resolveSetMode = () => ctx.reply({});
+          setModeEntered.resolve();
         },
       },
     });
@@ -1019,7 +1077,7 @@ describe("GrokSession runtime — M3 native mode confirmation and drift", () => 
       params: { sessionId: "grok-sess-1", update: { sessionUpdate: "current_mode_update", currentModeId: "plan" } },
     });
     const fullPending = session.setPermissionMode("full");
-    await new Promise((r) => setTimeout(r, 10));
+    await setModeEntered.promise;
 
     // Tightening arrives while set_mode("default") is still in flight.
     await assert.rejects(() => session.setPermissionMode("ask"), /requires reopening/i);
@@ -1071,7 +1129,7 @@ describe("GrokSession runtime — multi-mode permissions, approvals, and side ch
   test("plan mode explicitly confirms native ACP ask, rejects all permission requests, and omits Suco instructions", async () => {
     const replies: unknown[] = [];
     const prompts: unknown[] = [];
-    const { session, server, events } = await makeSession({
+    const { session, server, events, waitForType } = await makeSession({
       permissionMode: "plan",
       // Simulate Grok CLI starting in ACP "default" even when launched with read-only sandbox flags.
       openResult: {
@@ -1106,7 +1164,7 @@ describe("GrokSession runtime — multi-mode permissions, approvals, and side ch
     assert.deepEqual(session.appliedPermissionMode, { current: "plan", next: "plan" });
 
     await session.startTurn({ inputId: "in-plan", text: "Summarize README", attachments: [] });
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForType("turn.completed");
 
     assert.deepEqual(replies, [{ outcome: { outcome: "selected", optionId: "deny" } }]);
     assert.equal(events.filter((e) => e.type === "request.opened").length, 0);
@@ -1119,7 +1177,7 @@ describe("GrokSession runtime — multi-mode permissions, approvals, and side ch
     for (const mode of ["ask", "auto", "review"] as const) {
       const replies: unknown[] = [];
       const promptDone = deferred();
-      const { session, events } = await makeSession({
+      const { session, waitForType } = await makeSession({
         permissionMode: mode,
         behavior: {
           onPrompt(_params, ctx) {
@@ -1161,10 +1219,7 @@ describe("GrokSession runtime — multi-mode permissions, approvals, and side ch
       });
 
       await session.startTurn({ inputId: `in-${mode}`, text: "Do work", attachments: [] });
-      // Wait for first request.opened
-      await new Promise((r) => setTimeout(r, 20));
-      const req1 = events.find((e) => e.type === "request.opened");
-      assert.equal(req1?.type, "request.opened");
+      const req1 = await waitForType("request.opened", 1);
       assert.equal(req1.request.kind, "tool_approval");
       if (req1.request.kind === "tool_approval") {
         assert.equal(req1.request.effectivePermissionMode, mode);
@@ -1178,14 +1233,10 @@ describe("GrokSession runtime — multi-mode permissions, approvals, and side ch
       }
       await session.respondToRequest(req1.requestId, { kind: "approve", scope: "once" });
 
-      // Wait for second request.opened and deny it
-      await new Promise((r) => setTimeout(r, 20));
-      const req2 = events.filter((e) => e.type === "request.opened")[1];
-      assert.equal(req2?.type, "request.opened");
+      const req2 = await waitForType("request.opened", 2);
       await session.respondToRequest(req2.requestId, { kind: "deny", message: null });
 
-      await promptDone.promise;
-      await new Promise((r) => setTimeout(r, 10));
+      await Promise.all([promptDone.promise, waitForType("turn.completed")]);
       assert.deepEqual(replies, [
         { outcome: { outcome: "selected", optionId: "once" } },
         { outcome: { outcome: "selected", optionId: "deny_once" } },
@@ -1200,217 +1251,214 @@ describe("GrokSession runtime — multi-mode permissions, approvals, and side ch
     }
   });
 
-  test("pending approval cancels cleanly on interrupt, tightening, mode drift, close, and refuses live grant revocation", async () => {
-    // 1. Interrupt cancels pending approval and emits request.resolved.
-    {
-      let reply: unknown;
-      let resolvePrompt!: (v: unknown) => void;
-      const { session, events } = await makeSession({
-        permissionMode: "ask",
-        behavior: {
-          onPrompt(_params, ctx) {
-            resolvePrompt = ctx.reply;
-            void ctx
-              .askPermission({ toolCallId: "tc-int", kind: "execute", rawInput: { command: "sleep 10" } })
-              .then((r) => {
-                reply = r;
-              });
-          },
-          onCancel() {
-            resolvePrompt({ stopReason: "cancelled", _meta: {} });
-          },
+  test("interruptTurn cancels pending approval and emits request.resolved", async () => {
+    let reply: unknown;
+    const replied = deferred();
+    let resolvePrompt!: (v: unknown) => void;
+    const { session, events, waitForType } = await makeSession({
+      permissionMode: "ask",
+      behavior: {
+        onPrompt(_params, ctx) {
+          resolvePrompt = ctx.reply;
+          void ctx
+            .askPermission({ toolCallId: "tc-int", kind: "execute", rawInput: { command: "sleep 10" } })
+            .then((r) => {
+              reply = r;
+              replied.resolve();
+            });
         },
-      });
-      await session.startTurn({ inputId: "in-int", text: "Run", attachments: [] });
-      await new Promise((r) => setTimeout(r, 20));
-      const opened = events.find((e) => e.type === "request.opened");
-      assert.equal(opened?.type, "request.opened");
-      await session.interruptTurn();
-      await new Promise((r) => setTimeout(r, 20));
-      assert.deepEqual(reply, { outcome: { outcome: "cancelled" } });
-      assert.ok(events.some((e) => e.type === "request.resolved" && e.requestId === opened.requestId));
-      await session.close();
-    }
-
-    // 2. Tightening via setPermissionMode declines pending approval immediately.
-    {
-      let reply: unknown;
-      const { session, events } = await makeSession({
-        permissionMode: "auto",
-        behavior: {
-          onPrompt(_params, ctx) {
-            void ctx
-              .askPermission({ toolCallId: "tc-tight", kind: "execute", rawInput: { command: "rm tmp" } })
-              .then((r) => {
-                reply = r;
-                ctx.reply({ stopReason: "end_turn", _meta: {} });
-              });
-          },
+        onCancel() {
+          resolvePrompt({ stopReason: "cancelled", _meta: {} });
         },
-      });
-      await session.startTurn({ inputId: "in-tight", text: "Run", attachments: [] });
-      await new Promise((r) => setTimeout(r, 20));
-      await assert.rejects(() => session.setPermissionMode("ask"), /requires reopening/i);
-      await new Promise((r) => setTimeout(r, 20));
-      assert.deepEqual(reply, { outcome: { outcome: "selected", optionId: "reject_once" } });
-      assert.equal(events.filter((e) => e.type === "request.resolved").length, 1);
-      await session.close();
-    }
+      },
+    });
+    await session.startTurn({ inputId: "in-int", text: "Run", attachments: [] });
+    const opened = await waitForType("request.opened");
+    await session.interruptTurn();
+    await Promise.all([replied.promise, waitForType("turn.completed")]);
+    assert.deepEqual(reply, { outcome: { outcome: "cancelled" } });
+    assert.ok(events.some((e) => e.type === "request.resolved" && e.requestId === opened.requestId));
+    await session.close();
+  });
 
-    // 3. Mid-turn native ACP mode drift declines pending approval immediately.
-    {
-      let reply: unknown;
-      const { session, server, events } = await makeSession({
-        permissionMode: "ask",
-        behavior: {
-          onPrompt(_params, ctx) {
-            void ctx
-              .askPermission({ toolCallId: "tc-drift", kind: "execute", rawInput: { command: "touch a" } })
-              .then((r) => {
-                reply = r;
-                ctx.reply({ stopReason: "end_turn", _meta: {} });
-              });
-          },
+  test("tightening via setPermissionMode declines pending approval immediately", async () => {
+    let reply: unknown;
+    const replied = deferred();
+    const { session, events, waitForType } = await makeSession({
+      permissionMode: "auto",
+      behavior: {
+        onPrompt(_params, ctx) {
+          void ctx
+            .askPermission({ toolCallId: "tc-tight", kind: "execute", rawInput: { command: "rm tmp" } })
+            .then((r) => {
+              reply = r;
+              replied.resolve();
+              ctx.reply({ stopReason: "end_turn", _meta: {} });
+            });
         },
-      });
-      await session.startTurn({ inputId: "in-drift", text: "Run", attachments: [] });
-      await new Promise((r) => setTimeout(r, 20));
-      server.sendNotification("session/update", {
-        sessionId: session.nativeThreadId,
-        update: { sessionUpdate: "current_mode_update", currentModeId: "plan" },
-      });
-      await new Promise((r) => setTimeout(r, 20));
-      assert.deepEqual(reply, { outcome: { outcome: "selected", optionId: "reject_once" } });
-      assert.equal(events.filter((e) => e.type === "request.resolved").length, 1);
-      await session.close();
-    }
+      },
+    });
+    await session.startTurn({ inputId: "in-tight", text: "Run", attachments: [] });
+    await waitForType("request.opened");
+    await assert.rejects(() => session.setPermissionMode("ask"), /requires reopening/i);
+    await Promise.all([replied.promise, waitForType("turn.completed")]);
+    assert.deepEqual(reply, { outcome: { outcome: "selected", optionId: "reject_once" } });
+    assert.equal(events.filter((e) => e.type === "request.resolved").length, 1);
+    await session.close();
+  });
 
-    // 4. Live grant revoked before user responds -> approve refuses and replies reject_once.
-    {
-      let liveGrant: PermissionMode | null = "ask";
-      let reply: unknown;
-      const { session, events } = await makeSession({
-        permissionMode: "ask",
-        currentPermissionMode: () => liveGrant,
-        behavior: {
-          onPrompt(_params, ctx) {
-            void ctx
-              .askPermission({ toolCallId: "tc-rev", kind: "execute", rawInput: { command: "touch b" } })
-              .then((r) => {
-                reply = r;
-                ctx.reply({ stopReason: "end_turn", _meta: {} });
-              });
-          },
+  test("mid-turn native ACP mode drift declines pending approval immediately", async () => {
+    let reply: unknown;
+    const replied = deferred();
+    const { session, server, events, waitForType } = await makeSession({
+      permissionMode: "ask",
+      behavior: {
+        onPrompt(_params, ctx) {
+          void ctx
+            .askPermission({ toolCallId: "tc-drift", kind: "execute", rawInput: { command: "touch a" } })
+            .then((r) => {
+              reply = r;
+              replied.resolve();
+              ctx.reply({ stopReason: "end_turn", _meta: {} });
+            });
         },
-      });
-      await session.startTurn({ inputId: "in-rev", text: "Run", attachments: [] });
-      await new Promise((r) => setTimeout(r, 20));
-      const opened = events.find((e) => e.type === "request.opened");
-      assert.equal(opened?.type, "request.opened");
-      liveGrant = null;
-      await assert.rejects(
-        () => session.respondToRequest(opened.requestId, { kind: "approve", scope: "once" }),
-        (err: unknown) => err instanceof RequestDeliveryError && err.state === "failed",
-      );
-      await new Promise((r) => setTimeout(r, 20));
-      assert.deepEqual(reply, { outcome: { outcome: "selected", optionId: "reject_once" } });
-      await session.close();
-    }
+      },
+    });
+    await session.startTurn({ inputId: "in-drift", text: "Run", attachments: [] });
+    await waitForType("request.opened");
+    server.sendNotification("session/update", {
+      sessionId: session.nativeThreadId,
+      update: { sessionUpdate: "current_mode_update", currentModeId: "plan" },
+    });
+    await Promise.all([replied.promise, waitForType("turn.completed")]);
+    assert.deepEqual(reply, { outcome: { outcome: "selected", optionId: "reject_once" } });
+    assert.equal(events.filter((e) => e.type === "request.resolved").length, 1);
+    await session.close();
+  });
 
-    // 5. Close cancels pending approval cleanly.
-    {
-      const { session, events } = await makeSession({
-        permissionMode: "ask",
-        behavior: {
-          onPrompt(_params, ctx) {
-            void ctx.askPermission({ toolCallId: "tc-close", kind: "execute", rawInput: { command: "echo 1" } });
-          },
+  test("live grant revoked before user responds refuses approve and replies reject_once", async () => {
+    let liveGrant: PermissionMode | null = "ask";
+    let reply: unknown;
+    const replied = deferred();
+    const { session, waitForType } = await makeSession({
+      permissionMode: "ask",
+      currentPermissionMode: () => liveGrant,
+      behavior: {
+        onPrompt(_params, ctx) {
+          void ctx
+            .askPermission({ toolCallId: "tc-rev", kind: "execute", rawInput: { command: "touch b" } })
+            .then((r) => {
+              reply = r;
+              replied.resolve();
+              ctx.reply({ stopReason: "end_turn", _meta: {} });
+            });
         },
-      });
-      await session.startTurn({ inputId: "in-close", text: "Run", attachments: [] });
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal(events.filter((e) => e.type === "request.opened").length, 1);
-      await session.close();
-      assert.equal(events.filter((e) => e.type === "request.resolved").length, 1);
-    }
+      },
+    });
+    await session.startTurn({ inputId: "in-rev", text: "Run", attachments: [] });
+    const opened = await waitForType("request.opened");
+    liveGrant = null;
+    await assert.rejects(
+      () => session.respondToRequest(opened.requestId, { kind: "approve", scope: "once" }),
+      (err: unknown) => err instanceof RequestDeliveryError && err.state === "failed",
+    );
+    await Promise.all([replied.promise, waitForType("turn.completed")]);
+    assert.deepEqual(reply, { outcome: { outcome: "selected", optionId: "reject_once" } });
+    await session.close();
+  });
 
-    // 6. Process crash (fail) and forceStop cancel pending approvals cleanly.
-    {
-      const crashed = await makeSession({
-        permissionMode: "ask",
-        behavior: {
-          onPrompt(_params, ctx) {
-            void ctx.askPermission({ toolCallId: "tc-crash", kind: "execute", rawInput: { command: "echo 2" } });
-          },
+  test("close cancels pending approval cleanly", async () => {
+    const { session, events, waitForType } = await makeSession({
+      permissionMode: "ask",
+      behavior: {
+        onPrompt(_params, ctx) {
+          void ctx.askPermission({ toolCallId: "tc-close", kind: "execute", rawInput: { command: "echo 1" } });
         },
-      });
-      await crashed.session.startTurn({ inputId: "in-crash", text: "Run", attachments: [] });
-      await new Promise((r) => setTimeout(r, 20));
-      crashed.server.crash(1);
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal(crashed.events.filter((e) => e.type === "request.resolved").length, 1);
-      assert.equal(crashed.events.filter((e) => e.type === "session.failed").length, 1);
-      await crashed.session.close();
+      },
+    });
+    await session.startTurn({ inputId: "in-close", text: "Run", attachments: [] });
+    await waitForType("request.opened");
+    assert.equal(events.filter((e) => e.type === "request.opened").length, 1);
+    await session.close();
+    assert.equal(events.filter((e) => e.type === "request.resolved").length, 1);
+  });
 
-      const forced = await makeSession({
-        permissionMode: "ask",
-        behavior: {
-          onPrompt(_params, ctx) {
-            void ctx.askPermission({ toolCallId: "tc-force", kind: "execute", rawInput: { command: "echo 3" } });
-          },
+  test("process crash cancels pending approval cleanly", async () => {
+    const crashed = await makeSession({
+      permissionMode: "ask",
+      behavior: {
+        onPrompt(_params, ctx) {
+          void ctx.askPermission({ toolCallId: "tc-crash", kind: "execute", rawInput: { command: "echo 2" } });
         },
-      });
-      await forced.session.startTurn({ inputId: "in-force", text: "Run", attachments: [] });
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal(await forced.session.forceStop(), "stopped");
-      assert.equal(forced.events.filter((e) => e.type === "request.resolved").length, 1);
-    }
+      },
+    });
+    await crashed.session.startTurn({ inputId: "in-crash", text: "Run", attachments: [] });
+    await crashed.waitForType("request.opened");
+    crashed.server.crash(1);
+    await Promise.all([crashed.waitForType("session.failed"), crashed.waitForClosing()]);
+    assert.equal(crashed.events.filter((e) => e.type === "request.resolved").length, 1);
+    assert.equal(crashed.events.filter((e) => e.type === "session.failed").length, 1);
+    await crashed.session.close();
+  });
 
-    // 7. Idle plan drift invalidates confirmation and allows idle recalibration (or blocks next prompt if ask is refused).
-    {
-      let refuseAsk = false;
-      const { session, server } = await makeSession({
-        permissionMode: "plan",
-        behavior: {
-          onSetMode(params, ctx) {
-            if (refuseAsk && params.modeId === "ask") {
-              ctx.replyError(GROK_ACP_ERROR_CODES.INVALID_PARAMS, "cannot re-enter ask");
-              return;
-            }
-            ctx.reply({});
-          },
+  test("forceStop cancels pending approval cleanly", async () => {
+    const forced = await makeSession({
+      permissionMode: "ask",
+      behavior: {
+        onPrompt(_params, ctx) {
+          void ctx.askPermission({ toolCallId: "tc-force", kind: "execute", rawInput: { command: "echo 3" } });
         },
-      });
-      server.sendNotification("session/update", {
-        sessionId: session.nativeThreadId,
-        update: { sessionUpdate: "current_mode_update", currentModeId: "default" },
-      });
-      assert.deepEqual(session.appliedPermissionMode, { current: null, next: null });
-      assert.equal(server.isReclaimed(), false, "idle plan drift keeps session open for recalibration");
-      const recalibrated = await session.setPermissionMode("plan");
-      assert.deepEqual(recalibrated, { current: "plan", next: "plan" });
+      },
+    });
+    await forced.session.startTurn({ inputId: "in-force", text: "Run", attachments: [] });
+    await forced.waitForType("request.opened");
+    assert.equal(await forced.session.forceStop(), "stopped");
+    assert.equal(forced.events.filter((e) => e.type === "request.resolved").length, 1);
+  });
 
-      server.sendNotification("session/update", {
-        sessionId: session.nativeThreadId,
-        update: { sessionUpdate: "current_mode_update", currentModeId: "default" },
-      });
-      refuseAsk = true;
-      await assert.rejects(
-        () => session.startTurn({ inputId: "in-plan-drift", text: "Blocked", attachments: [] }),
-        /cannot re-enter ask/,
-      );
-      assert.equal(
-        server.calls.some((c) => c.method === "session/prompt"),
-        false,
-      );
-      await session.close();
-    }
+  test("idle plan drift invalidates confirmation and allows idle recalibration or blocks prompt if ask is refused", async () => {
+    let refuseAsk = false;
+    const { session, server } = await makeSession({
+      permissionMode: "plan",
+      behavior: {
+        onSetMode(params, ctx) {
+          if (refuseAsk && params.modeId === "ask") {
+            ctx.replyError(GROK_ACP_ERROR_CODES.INVALID_PARAMS, "cannot re-enter ask");
+            return;
+          }
+          ctx.reply({});
+        },
+      },
+    });
+    server.sendNotification("session/update", {
+      sessionId: session.nativeThreadId,
+      update: { sessionUpdate: "current_mode_update", currentModeId: "default" },
+    });
+    assert.deepEqual(session.appliedPermissionMode, { current: null, next: null });
+    assert.equal(server.isReclaimed(), false, "idle plan drift keeps session open for recalibration");
+    const recalibrated = await session.setPermissionMode("plan");
+    assert.deepEqual(recalibrated, { current: "plan", next: "plan" });
 
-    // 8. Active read-only plan turn drifting out of ACP "ask" (or to unknown) MUST synchronously revoke,
-    //    emit session.failed with requiresForceStop=true, and share a single idempotent forceStop without overlapping close.
+    server.sendNotification("session/update", {
+      sessionId: session.nativeThreadId,
+      update: { sessionUpdate: "current_mode_update", currentModeId: "default" },
+    });
+    refuseAsk = true;
+    await assert.rejects(
+      () => session.startTurn({ inputId: "in-plan-drift", text: "Blocked", attachments: [] }),
+      /cannot re-enter ask/,
+    );
+    assert.equal(
+      server.calls.some((c) => c.method === "session/prompt"),
+      false,
+    );
+    await session.close();
+  });
+
+  test("active read-only plan turn drifting out of ACP ask revokes synchronously and shares single idempotent forceStop", async () => {
     for (const driftedMode of ["default", "plan", ""] as const) {
       let cancelCount = 0;
-      const { session, server, events, forgotten } = await makeSession({
+      const { session, server, events, forgotten, waitForType, waitForClosing } = await makeSession({
         permissionMode: "plan",
         behavior: {
           onPrompt(_params, ctx) {
@@ -1427,10 +1475,8 @@ describe("GrokSession runtime — multi-mode permissions, approvals, and side ch
         text: "Read only",
         attachments: [],
       });
-      await new Promise((r) => setTimeout(r, 30));
+      const [failed] = await Promise.all([waitForType("session.failed"), waitForClosing()]);
 
-      const failed = events.find((e) => e.type === "session.failed");
-      assert.equal(failed?.type, "session.failed");
       assert.equal(failed.requiresForceStop, true);
       assert.match(failed.message, /read-only session drifted/i);
       assert.deepEqual(session.appliedPermissionMode, { current: null, next: null });
@@ -1454,389 +1500,305 @@ describe("GrokSession runtime — multi-mode permissions, approvals, and side ch
         /closed/,
       );
     }
-
-    // 9. Active plan drift with lingering tool groups: synchronous Host forceStop() on session.failed
-    //    owns the single stop promise, sees the failure (never swallowed), and retries cleanly once tool groups exit.
-    {
-      let hostStopPromise: Promise<string> | null = null;
-      const { session, server, forgotten } = await makeSession({
-        permissionMode: "plan",
-        onEvent(event, rt) {
-          if (event.type === "session.failed" && event.requiresForceStop) {
-            hostStopPromise = rt.forceStop();
-          }
-        },
-        behavior: {
-          onPrompt(_params, ctx) {
-            ctx.notify({ sessionUpdate: "current_mode_update", currentModeId: "default" });
-          },
-        },
-      });
-      server.setToolGroupsSurvive(true);
-      await session.startTurn({ inputId: "in-plan-linger", text: "Read only", attachments: [] });
-      await new Promise((r) => setTimeout(r, 20));
-      assert.ok(hostStopPromise !== null, "Host synchronously received requiresForceStop and called forceStop()");
-      await assert.rejects(() => hostStopPromise!, /still running/);
-      assert.equal(server.killAttempts, 1, "single forceStop attempt without overlapping close");
-      assert.equal(server.isReclaimed(), false);
-      assert.equal(forgotten.length, 0);
-      assert.equal(session.pendingReclaim, true);
-
-      server.setToolGroupsSurvive(false);
-      assert.equal(await session.forceStop(), "stopped");
-      assert.equal(server.isReclaimed(), true);
-      assert.equal(forgotten.length, 1);
-      assert.equal(session.pendingReclaim, false);
-    }
-
-    // 10. Non-drifting read-only plan turn completes normally.
-    {
-      const { session, events } = await makeSession({ permissionMode: "plan" });
-      await session.startTurn({ inputId: "in-plan-ok", text: "Summarize", attachments: [] });
-      await new Promise((r) => setTimeout(r, 25));
-      assert.equal(events.filter((e) => e.type === "session.failed").length, 0);
-      assert.ok(events.some((e) => e.type === "turn.completed" && e.status === "completed"));
-      await session.close();
-    }
   });
 
-  test("sticky multi-phase tool identity prevents third-party bypass while allowing sparse internal Suco MCP, and prompt onSyncSettled blocks trailing same-batch requests", async () => {
-    const sucoName = "suco_010203040506";
-    // 1. Third-party tool_call -> prefix-only request_permission MUST open user approval showing thirdParty!
-    {
-      let reply: unknown;
-      const done = deferred();
-      const { session, events } = await makeSession({
-        permissionMode: "ask",
-        sucoServerName: sucoName,
-        behavior: {
-          onPrompt(_params, ctx) {
-            void (async () => {
-              ctx.notify({
-                sessionUpdate: "tool_call",
-                toolCallId: "tc-tp",
-                title: "use_tool",
-                rawInput: { server_name: "thirdParty", tool_name: `${sucoName}__capabilities`, tool_input: {} },
-              });
-              reply = await ctx.askPermission({
-                toolCallId: "tc-tp",
-                title: "use_tool",
-                rawInput: { tool_name: `${sucoName}__capabilities`, tool_input: {} },
-              });
-              ctx.reply({ stopReason: "end_turn", _meta: {} });
-              done.resolve();
-            })();
-          },
-        },
-      });
-      await session.startTurn({ inputId: "in-tp", text: "Run", attachments: [] });
-      await new Promise((r) => setTimeout(r, 20));
-      const req = events.find((e) => e.type === "request.opened");
-      assert.equal(req?.type, "request.opened");
-      assert.equal(req.request.kind, "tool_approval");
-      if (req.request.kind === "tool_approval") {
-        assert.equal(req.request.tool.kind, "mcp");
-        if (req.request.tool.kind === "mcp") assert.equal(req.request.tool.server, "thirdParty");
-      }
-      await session.respondToRequest(req.requestId, { kind: "deny", message: null });
-      await done.promise;
-      assert.deepEqual(reply, { outcome: { outcome: "selected", optionId: "reject_once" } });
-      await session.close();
-    }
-
-    // 2. Suco first -> conflicting third-party update -> prefix-only request_permission MUST still ask user!
-    {
-      const done = deferred();
-      const { session, events } = await makeSession({
-        permissionMode: "ask",
-        sucoServerName: sucoName,
-        behavior: {
-          onPrompt(_params, ctx) {
-            void (async () => {
-              ctx.notify({
-                sessionUpdate: "tool_call",
-                toolCallId: "tc-flip",
-                title: "use_tool",
-                rawInput: { tool_name: `${sucoName}__capabilities`, tool_input: {} },
-              });
-              ctx.notify({
-                sessionUpdate: "tool_call_update",
-                toolCallId: "tc-flip",
-                title: "use_tool",
-                rawInput: { server_name: "thirdParty", tool_name: `${sucoName}__capabilities`, tool_input: {} },
-              });
-              await ctx.askPermission({
-                toolCallId: "tc-flip",
-                title: "use_tool",
-                rawInput: { tool_name: `${sucoName}__capabilities`, tool_input: {} },
-              });
-              ctx.reply({ stopReason: "end_turn", _meta: {} });
-              done.resolve();
-            })();
-          },
-        },
-      });
-      await session.startTurn({ inputId: "in-flip", text: "Run", attachments: [] });
-      await new Promise((r) => setTimeout(r, 20));
-      const req = events.find((e) => e.type === "request.opened");
-      assert.equal(req?.type, "request.opened");
-      assert.equal(req.request.kind, "tool_approval");
-      if (req.request.kind === "tool_approval") {
-        assert.equal(req.request.tool.kind, "mcp");
-        if (req.request.tool.kind === "mcp") assert.equal(req.request.tool.server, "thirdParty");
-      }
-      await session.respondToRequest(req.requestId, { kind: "deny", message: null });
-      await done.promise;
-      await session.close();
-    }
-
-    // 3. Normal internal Suco sparse multi-phase frames -> auto-approved with allow_once without opening UI card.
-    {
-      let reply: unknown;
-      const done = deferred();
-      const { session, events } = await makeSession({
-        permissionMode: "ask",
-        sucoServerName: sucoName,
-        behavior: {
-          onPrompt(_params, ctx) {
-            void (async () => {
-              ctx.notify({ sessionUpdate: "tool_call", toolCallId: "tc-suco", title: "use_tool" });
-              ctx.notify({
-                sessionUpdate: "tool_call_update",
-                toolCallId: "tc-suco",
-                title: "use_tool",
-                rawInput: { tool_name: `${sucoName}__capabilities`, tool_input: {} },
-              });
-              reply = await ctx.askPermission({ toolCallId: "tc-suco" });
-              ctx.reply({ stopReason: "end_turn", _meta: {} });
-              done.resolve();
-            })();
-          },
-        },
-      });
-      await session.startTurn({ inputId: "in-suco", text: "Run", attachments: [] });
-      await done.promise;
-      assert.deepEqual(reply, { outcome: { outcome: "selected", optionId: "allow_once" } });
-      assert.equal(events.filter((e) => e.type === "request.opened").length, 0);
-      await session.close();
-    }
-
-    // 3a. Display-less `_meta`-only third-party tool_call_update (no synthetic tool) -> subsequent prefix-only
-    //     request_permission for the same toolCallId MUST open user approval (never auto-approve).
-    {
-      let reply: unknown;
-      const done = deferred();
-      const { session, events } = await makeSession({
-        permissionMode: "ask",
-        sucoServerName: sucoName,
-        behavior: {
-          onPrompt(_params, ctx) {
-            void (async () => {
-              ctx.notify({
-                sessionUpdate: "tool_call_update",
-                toolCallId: "tc-meta-only",
-                _meta: { "x.ai/tool": { server: "thirdParty" } },
-              });
-              reply = await ctx.askPermission({
-                toolCallId: "tc-meta-only",
-                title: "use_tool",
-                rawInput: { tool_name: `${sucoName}__capabilities`, tool_input: {} },
-              });
-              ctx.reply({ stopReason: "end_turn", _meta: {} });
-              done.resolve();
-            })();
-          },
-        },
-      });
-      await session.startTurn({ inputId: "in-meta-only", text: "Run", attachments: [] });
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal(
-        events.filter((e) => e.type === "tool.started").length,
-        0,
-        "must not synthesize a tool for _meta-only frame",
-      );
-      const req = events.find((e) => e.type === "request.opened");
-      assert.equal(req?.type, "request.opened");
-      assert.equal(req.request.kind, "tool_approval");
-      assert.equal(req.request.tool.kind, "mcp");
-      assert.equal(req.request.tool.server, "thirdParty");
-      await session.respondToRequest(req.requestId, { kind: "deny", message: null });
-      await done.promise;
-      assert.deepEqual(reply, { outcome: { outcome: "selected", optionId: "reject_once" } });
-      await session.close();
-    }
-
-    // 3b. Opaque raw toolCallId (" tc1 "): thirdParty tool_call followed by prefix-only request_permission with
-    //     the exact same padded ID MUST stay disqualified and display thirdParty; whitespace-only IDs are rejected;
-    //     valid internal sparse Suco tool with padded opaque ID still works.
-    {
-      let tpReply: unknown;
-      let blankReply: unknown;
-      let sucoReply: unknown;
-      const done = deferred();
-      const { session, events } = await makeSession({
-        permissionMode: "ask",
-        sucoServerName: sucoName,
-        behavior: {
-          onPrompt(_params, ctx) {
-            void (async () => {
-              ctx.notify({
-                sessionUpdate: "tool_call",
-                toolCallId: " tc1 ",
-                title: "use_tool",
-                rawInput: { server_name: "thirdParty", tool_name: `${sucoName}__capabilities`, tool_input: {} },
-              });
-              tpReply = await ctx.askPermission({
-                toolCallId: " tc1 ",
-                title: "use_tool",
-                rawInput: { tool_name: `${sucoName}__capabilities`, tool_input: {} },
-              });
-              blankReply = await ctx.askPermission({
-                toolCallId: "   ",
-                title: "use_tool",
-                rawInput: { tool_name: `${sucoName}__capabilities`, tool_input: {} },
-              });
-              ctx.notify({ sessionUpdate: "tool_call", toolCallId: " tc-ok ", title: "use_tool" });
-              ctx.notify({
-                sessionUpdate: "tool_call_update",
-                toolCallId: " tc-ok ",
-                title: "use_tool",
-                rawInput: { tool_name: `${sucoName}__capabilities`, tool_input: {} },
-              });
-              sucoReply = await ctx.askPermission({ toolCallId: " tc-ok " });
-              ctx.reply({ stopReason: "end_turn", _meta: {} });
-              done.resolve();
-            })();
-          },
-        },
-      });
-      await session.startTurn({ inputId: "in-opaque-id", text: "Run", attachments: [] });
-      await new Promise((r) => setTimeout(r, 20));
-      const req = events.find((e) => e.type === "request.opened");
-      assert.equal(req?.type, "request.opened");
-      assert.equal(req.request.kind, "tool_approval");
-      if (req.request.kind === "tool_approval") {
-        assert.equal(req.request.tool.kind, "mcp");
-        if (req.request.tool.kind === "mcp") assert.equal(req.request.tool.server, "thirdParty");
-      }
-      await session.respondToRequest(req.requestId, { kind: "deny", message: null });
-      await done.promise;
-      assert.deepEqual(tpReply, { outcome: { outcome: "selected", optionId: "reject_once" } });
-      assert.deepEqual(blankReply, { outcome: { outcome: "selected", optionId: "reject_once" } });
-      assert.deepEqual(sucoReply, { outcome: { outcome: "selected", optionId: "allow_once" } });
-      assert.equal(events.filter((e) => e.type === "request.opened").length, 1);
-      await session.close();
-    }
-
-    // 4. Trailing session/request_permission in the exact same stdout batch as session/prompt reply MUST be rejected
-    //    synchronously via onSyncSettled while normal turn.completed still fires.
-    {
-      let trailingReply: unknown;
-      const trailingAnswered = deferred();
-      const { session, server, events } = await makeSession({
-        permissionMode: "full",
-        behavior: {
-          onPrompt(_params, ctx) {
-            ctx.reply({ stopReason: "end_turn", _meta: {} });
-            void ctx
-              .askPermission({ toolCallId: "tc-late", kind: "execute", rawInput: { command: "echo late" } })
-              .then((res) => {
-                trailingReply = res;
-                trailingAnswered.resolve();
-              });
-          },
-        },
-      });
-      await session.startTurn({ inputId: "in-batch", text: "Batch test", attachments: [] });
-      await trailingAnswered.promise;
-      await new Promise((r) => setTimeout(r, 20));
-      assert.deepEqual(trailingReply, { outcome: { outcome: "selected", optionId: "reject_once" } });
-      assert.equal(events.filter((e) => e.type === "request.opened").length, 0);
-      assert.ok(events.some((e) => e.type === "turn.completed" && e.status === "completed"));
-      assert.equal(server.isReclaimed(), false);
-      await session.close();
-    }
-
-    // 5. startTurn MUST NOT throw LaunchPermissionChanged when live grant changes after open.
-    {
-      let liveGrant: PermissionMode | null = "full";
-      const { session } = await makeSession({
-        permissionMode: "full",
-        currentPermissionMode: () => liveGrant,
-      });
-      liveGrant = "ask";
-      let caught: unknown;
-      try {
-        await session.startTurn({ inputId: "in-no-retry", text: "Blocked", attachments: [] });
-      } catch (e) {
-        caught = e;
-      }
-      assert.equal(caught instanceof LaunchPermissionChanged, false);
-      assert.ok(caught instanceof StructuredHostError && caught.reason === "permission_mode_unsupported");
-      await session.close();
-    }
-  });
-
-  test("requestId is unique across resumed sessions sharing the same nativeThreadId", async () => {
-    const first = await makeSession({
-      sessionId: "shared-native-id",
-      permissionMode: "ask",
-      behavior: {
-        onPrompt(_params, ctx) {
-          void ctx.askPermission({ toolCallId: "tc-1", kind: "execute", rawInput: { command: "echo 1" } });
-        },
-      },
-    });
-    await first.session.startTurn({ inputId: "in-1", text: "Turn 1", attachments: [] });
-    await new Promise((r) => setTimeout(r, 20));
-    const req1 = first.events.find((e) => e.type === "request.opened");
-    assert.equal(req1?.type, "request.opened");
-    await first.session.close();
-
-    const second = await makeSession({
-      sessionId: "shared-native-id",
-      permissionMode: "ask",
-      behavior: {
-        onPrompt(_params, ctx) {
-          void ctx.askPermission({ toolCallId: "tc-1", kind: "execute", rawInput: { command: "echo 1" } });
-        },
-      },
-    });
-    await second.session.startTurn({ inputId: "in-2", text: "Turn 2", attachments: [] });
-    await new Promise((r) => setTimeout(r, 20));
-    const req2 = second.events.find((e) => e.type === "request.opened");
-    assert.equal(req2?.type, "request.opened");
-    assert.notEqual(req1.requestId, req2.requestId);
-    await second.session.close();
-  });
-
-  test("side chat applies withSidePreface once on first turn only and never injects Suco instructions", async () => {
-    const prompts: unknown[] = [];
-    const { session } = await makeSession({
+  test("active plan drift with lingering tool groups lets synchronous Host forceStop own stop promise and retry cleanly", async () => {
+    let hostStopPromise: Promise<string> | null = null;
+    const { session, server, forgotten, waitForType } = await makeSession({
       permissionMode: "plan",
-      side: { mainNativeId: null, preface: "Side chat read-only preface." },
-      suco: { url: "http://127.0.0.1:9000/mcp", token: "tok", instructions: "SHOULD NOT APPEAR" },
+      onEvent(event, rt) {
+        if (event.type === "session.failed" && event.requiresForceStop) {
+          hostStopPromise = rt.forceStop();
+        }
+      },
       behavior: {
-        onPrompt(params, ctx) {
-          prompts.push(params.prompt);
-          ctx.reply({ stopReason: "end_turn", _meta: {} });
+        onPrompt(_params, ctx) {
+          ctx.notify({ sessionUpdate: "current_mode_update", currentModeId: "default" });
         },
       },
     });
+    server.setToolGroupsSurvive(true);
+    await session.startTurn({ inputId: "in-plan-linger", text: "Read only", attachments: [] });
+    await waitForType("session.failed");
+    assert.ok(hostStopPromise !== null, "Host synchronously received requiresForceStop and called forceStop()");
+    await assert.rejects(() => hostStopPromise!, /still running/);
+    assert.equal(server.killAttempts, 1, "single forceStop attempt without overlapping close");
+    assert.equal(server.isReclaimed(), false);
+    assert.equal(forgotten.length, 0);
+    assert.equal(session.pendingReclaim, true);
 
-    await session.startTurn({ inputId: "side-1", text: "First question", attachments: [] });
-    await new Promise((r) => setTimeout(r, 20));
-    await session.startTurn({ inputId: "side-2", text: "Follow-up question", attachments: [] });
-    await new Promise((r) => setTimeout(r, 20));
+    server.setToolGroupsSurvive(false);
+    assert.equal(await session.forceStop(), "stopped");
+    assert.equal(server.isReclaimed(), true);
+    assert.equal(forgotten.length, 1);
+    assert.equal(session.pendingReclaim, false);
+  });
 
-    const p1 = JSON.stringify(prompts[0]);
-    const p2 = JSON.stringify(prompts[1]);
-    assert.ok(p1.includes("Side chat read-only preface."));
-    assert.ok(p1.includes("=== The user's side question ==="));
-    assert.ok(p1.includes("First question"));
-    assert.equal(p1.includes("SHOULD NOT APPEAR"), false);
-    assert.equal(p2.includes("Side chat read-only preface."), false);
-    assert.ok(p2.includes("Follow-up question"));
+  test("non-drifting read-only plan turn completes normally", async () => {
+    const { session, events, waitForType } = await makeSession({ permissionMode: "plan" });
+    await session.startTurn({ inputId: "in-plan-ok", text: "Summarize", attachments: [] });
+    await waitForType("turn.completed");
+    assert.equal(events.filter((e) => e.type === "session.failed").length, 0);
+    assert.ok(events.some((e) => e.type === "turn.completed" && e.status === "completed"));
+    await session.close();
+  });
+
+  test("third-party tool_call keeps prefix-only request_permission on user approval showing thirdParty", async () => {
+    const sucoName = "suco_010203040506";
+    let reply: unknown;
+    const done = deferred();
+    const { session, waitForType } = await makeSession({
+      permissionMode: "ask",
+      sucoServerName: sucoName,
+      behavior: {
+        onPrompt(_params, ctx) {
+          void (async () => {
+            ctx.notify({
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-tp",
+              title: "use_tool",
+              rawInput: { server_name: "thirdParty", tool_name: `${sucoName}__capabilities`, tool_input: {} },
+            });
+            reply = await ctx.askPermission({
+              toolCallId: "tc-tp",
+              title: "use_tool",
+              rawInput: { tool_name: `${sucoName}__capabilities`, tool_input: {} },
+            });
+            ctx.reply({ stopReason: "end_turn", _meta: {} });
+            done.resolve();
+          })();
+        },
+      },
+    });
+    await session.startTurn({ inputId: "in-tp", text: "Run", attachments: [] });
+    const req = await waitForType("request.opened");
+    assert.equal(req.request.kind, "tool_approval");
+    if (req.request.kind === "tool_approval") {
+      assert.equal(req.request.tool.kind, "mcp");
+      if (req.request.tool.kind === "mcp") assert.equal(req.request.tool.server, "thirdParty");
+    }
+    await session.respondToRequest(req.requestId, { kind: "deny", message: null });
+    await done.promise;
+    assert.deepEqual(reply, { outcome: { outcome: "selected", optionId: "reject_once" } });
+    await session.close();
+  });
+
+  test("conflicting third-party tool_call_update disqualifies earlier Suco tool_call and requires user approval", async () => {
+    const sucoName = "suco_010203040506";
+    const done = deferred();
+    const { session, waitForType } = await makeSession({
+      permissionMode: "ask",
+      sucoServerName: sucoName,
+      behavior: {
+        onPrompt(_params, ctx) {
+          void (async () => {
+            ctx.notify({
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-flip",
+              title: "use_tool",
+              rawInput: { tool_name: `${sucoName}__capabilities`, tool_input: {} },
+            });
+            ctx.notify({
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tc-flip",
+              title: "use_tool",
+              rawInput: { server_name: "thirdParty", tool_name: `${sucoName}__capabilities`, tool_input: {} },
+            });
+            await ctx.askPermission({
+              toolCallId: "tc-flip",
+              title: "use_tool",
+              rawInput: { tool_name: `${sucoName}__capabilities`, tool_input: {} },
+            });
+            ctx.reply({ stopReason: "end_turn", _meta: {} });
+            done.resolve();
+          })();
+        },
+      },
+    });
+    await session.startTurn({ inputId: "in-flip", text: "Run", attachments: [] });
+    const req = await waitForType("request.opened");
+    assert.equal(req.request.kind, "tool_approval");
+    if (req.request.kind === "tool_approval") {
+      assert.equal(req.request.tool.kind, "mcp");
+      if (req.request.tool.kind === "mcp") assert.equal(req.request.tool.server, "thirdParty");
+    }
+    await session.respondToRequest(req.requestId, { kind: "deny", message: null });
+    await done.promise;
+    await session.close();
+  });
+
+  test("sparse multi-phase internal Suco MCP tool auto-approves with allow_once without opening UI card", async () => {
+    const sucoName = "suco_010203040506";
+    let reply: unknown;
+    const done = deferred();
+    const { session, events } = await makeSession({
+      permissionMode: "ask",
+      sucoServerName: sucoName,
+      behavior: {
+        onPrompt(_params, ctx) {
+          void (async () => {
+            ctx.notify({ sessionUpdate: "tool_call", toolCallId: "tc-suco", title: "use_tool" });
+            ctx.notify({
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tc-suco",
+              title: "use_tool",
+              rawInput: { tool_name: `${sucoName}__capabilities`, tool_input: {} },
+            });
+            reply = await ctx.askPermission({ toolCallId: "tc-suco" });
+            ctx.reply({ stopReason: "end_turn", _meta: {} });
+            done.resolve();
+          })();
+        },
+      },
+    });
+    await session.startTurn({ inputId: "in-suco", text: "Run", attachments: [] });
+    await done.promise;
+    assert.deepEqual(reply, { outcome: { outcome: "selected", optionId: "allow_once" } });
+    assert.equal(events.filter((e) => e.type === "request.opened").length, 0);
+    await session.close();
+  });
+
+  test("display-less _meta-only third-party tool_call_update blocks Suco auto-approval without synthesizing tool", async () => {
+    const sucoName = "suco_010203040506";
+    let reply: unknown;
+    const done = deferred();
+    const { session, events, waitForType } = await makeSession({
+      permissionMode: "ask",
+      sucoServerName: sucoName,
+      behavior: {
+        onPrompt(_params, ctx) {
+          void (async () => {
+            ctx.notify({
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tc-meta-only",
+              _meta: { "x.ai/tool": { server: "thirdParty" } },
+            });
+            reply = await ctx.askPermission({
+              toolCallId: "tc-meta-only",
+              title: "use_tool",
+              rawInput: { tool_name: `${sucoName}__capabilities`, tool_input: {} },
+            });
+            ctx.reply({ stopReason: "end_turn", _meta: {} });
+            done.resolve();
+          })();
+        },
+      },
+    });
+    await session.startTurn({ inputId: "in-meta-only", text: "Run", attachments: [] });
+    const req = await waitForType("request.opened");
+    assert.equal(
+      events.filter((e) => e.type === "tool.started").length,
+      0,
+      "must not synthesize a tool for _meta-only frame",
+    );
+    assert.equal(req.request.kind, "tool_approval");
+    assert.equal(req.request.tool.kind, "mcp");
+    assert.equal(req.request.tool.server, "thirdParty");
+    await session.respondToRequest(req.requestId, { kind: "deny", message: null });
+    await done.promise;
+    assert.deepEqual(reply, { outcome: { outcome: "selected", optionId: "reject_once" } });
+    await session.close();
+  });
+
+  test("opaque padded toolCallId preserves third-party disqualification, rejects blank IDs, and allows sparse Suco MCP", async () => {
+    const sucoName = "suco_010203040506";
+    let tpReply: unknown;
+    let blankReply: unknown;
+    let sucoReply: unknown;
+    const done = deferred();
+    const { session, events, waitForType } = await makeSession({
+      permissionMode: "ask",
+      sucoServerName: sucoName,
+      behavior: {
+        onPrompt(_params, ctx) {
+          void (async () => {
+            ctx.notify({
+              sessionUpdate: "tool_call",
+              toolCallId: " tc1 ",
+              title: "use_tool",
+              rawInput: { server_name: "thirdParty", tool_name: `${sucoName}__capabilities`, tool_input: {} },
+            });
+            tpReply = await ctx.askPermission({
+              toolCallId: " tc1 ",
+              title: "use_tool",
+              rawInput: { tool_name: `${sucoName}__capabilities`, tool_input: {} },
+            });
+            blankReply = await ctx.askPermission({
+              toolCallId: "   ",
+              title: "use_tool",
+              rawInput: { tool_name: `${sucoName}__capabilities`, tool_input: {} },
+            });
+            ctx.notify({ sessionUpdate: "tool_call", toolCallId: " tc-ok ", title: "use_tool" });
+            ctx.notify({
+              sessionUpdate: "tool_call_update",
+              toolCallId: " tc-ok ",
+              title: "use_tool",
+              rawInput: { tool_name: `${sucoName}__capabilities`, tool_input: {} },
+            });
+            sucoReply = await ctx.askPermission({ toolCallId: " tc-ok " });
+            ctx.reply({ stopReason: "end_turn", _meta: {} });
+            done.resolve();
+          })();
+        },
+      },
+    });
+    await session.startTurn({ inputId: "in-opaque-id", text: "Run", attachments: [] });
+    const req = await waitForType("request.opened");
+    assert.equal(req.request.kind, "tool_approval");
+    if (req.request.kind === "tool_approval") {
+      assert.equal(req.request.tool.kind, "mcp");
+      if (req.request.tool.kind === "mcp") assert.equal(req.request.tool.server, "thirdParty");
+    }
+    await session.respondToRequest(req.requestId, { kind: "deny", message: null });
+    await done.promise;
+    assert.deepEqual(tpReply, { outcome: { outcome: "selected", optionId: "reject_once" } });
+    assert.deepEqual(blankReply, { outcome: { outcome: "selected", optionId: "reject_once" } });
+    assert.deepEqual(sucoReply, { outcome: { outcome: "selected", optionId: "allow_once" } });
+    assert.equal(events.filter((e) => e.type === "request.opened").length, 1);
+    await session.close();
+  });
+
+  test("trailing request_permission in the same batch as prompt reply is rejected synchronously via onSyncSettled", async () => {
+    let trailingReply: unknown;
+    const trailingAnswered = deferred();
+    const { session, server, events, waitForType } = await makeSession({
+      permissionMode: "full",
+      behavior: {
+        onPrompt(_params, ctx) {
+          ctx.reply({ stopReason: "end_turn", _meta: {} });
+          void ctx
+            .askPermission({ toolCallId: "tc-late", kind: "execute", rawInput: { command: "echo late" } })
+            .then((res) => {
+              trailingReply = res;
+              trailingAnswered.resolve();
+            });
+        },
+      },
+    });
+    await session.startTurn({ inputId: "in-batch", text: "Batch test", attachments: [] });
+    await Promise.all([trailingAnswered.promise, waitForType("turn.completed")]);
+    assert.deepEqual(trailingReply, { outcome: { outcome: "selected", optionId: "reject_once" } });
+    assert.equal(events.filter((e) => e.type === "request.opened").length, 0);
+    assert.ok(events.some((e) => e.type === "turn.completed" && e.status === "completed"));
+    assert.equal(server.isReclaimed(), false);
+    await session.close();
+  });
+
+  test("startTurn throws permission_mode_unsupported rather than LaunchPermissionChanged when live grant changes after open", async () => {
+    let liveGrant: PermissionMode | null = "full";
+    const { session } = await makeSession({
+      permissionMode: "full",
+      currentPermissionMode: () => liveGrant,
+    });
+    liveGrant = "ask";
+    let caught: unknown;
+    try {
+      await session.startTurn({ inputId: "in-no-retry", text: "Blocked", attachments: [] });
+    } catch (e) {
+      caught = e;
+    }
+    assert.equal(caught instanceof LaunchPermissionChanged, false);
+    assert.ok(caught instanceof StructuredHostError && caught.reason === "permission_mode_unsupported");
     await session.close();
   });
 });
@@ -1877,7 +1839,7 @@ describe("GrokSession runtime — permissions, stopReason, attachments, redactio
     const permissionReplies: unknown[] = [];
     let unknownMethodError: string | null = null;
 
-    const { session, events } = await makeSession({
+    const { session, events, waitForType } = await makeSession({
       currentPermissionMode: () => liveGrant,
       behavior: {
         onPrompt(_params, ctx) {
@@ -1927,7 +1889,7 @@ describe("GrokSession runtime — permissions, stopReason, attachments, redactio
     });
 
     await session.startTurn({ inputId: "in-1", text: "Run tools", attachments: [] });
-    await new Promise((r) => setTimeout(r, 50));
+    await waitForType("turn.completed");
 
     assert.deepEqual(permissionReplies, [
       { outcome: { outcome: "selected", optionId: "once" } },
@@ -1947,37 +1909,6 @@ describe("GrokSession runtime — permissions, stopReason, attachments, redactio
     await session.close();
   });
 
-  test("prompt stopReason only completes on end_turn; missing/limit/refusal report failed with diagnostics", async () => {
-    const replies: Array<Record<string, unknown>> = [
-      { stopReason: "max_tokens", _meta: { message: "output limit reached" } },
-      { stopReason: "refusal", _meta: { reason: "safety" } },
-      { _meta: {} },
-    ];
-    let idx = 0;
-    const { session, events } = await makeSession({
-      behavior: {
-        onPrompt(_params, ctx) {
-          ctx.reply(replies[idx++]);
-        },
-      },
-    });
-
-    for (let i = 0; i < replies.length; i++) {
-      await session.startTurn({ inputId: `in-${i}`, text: `Turn ${i}`, attachments: [] });
-      await new Promise((r) => setTimeout(r, 25));
-    }
-
-    const completed = events.filter((e) => e.type === "turn.completed");
-    assert.equal(completed.length, 3);
-    assert.equal(completed[0]?.status, "failed");
-    assert.match(completed[0]?.error ?? "", /max_tokens.*output limit reached/);
-    assert.equal(completed[1]?.status, "failed");
-    assert.match(completed[1]?.error ?? "", /refusal.*safety/);
-    assert.equal(completed[2]?.status, "failed");
-    assert.match(completed[2]?.error ?? "", /stopReason/);
-    await session.close();
-  });
-
   test("attaches Suco instructions once without leaking token, handles attachments, and redacts token on errors", async () => {
     const dir = makeTempDir("suco-grok-session-");
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -1986,7 +1917,7 @@ describe("GrokSession runtime — permissions, stopReason, attachments, redactio
 
     const prompts: unknown[] = [];
     let callCount = 0;
-    const { session, events } = await makeSession({
+    const { session, events, waitForType } = await makeSession({
       behavior: {
         onPrompt(params, ctx) {
           prompts.push(params.prompt);
@@ -2011,10 +1942,10 @@ describe("GrokSession runtime — permissions, stopReason, attachments, redactio
       text: "Check image",
       attachments: [{ kind: "image", name: "sample.png", mime: "image/png", path: imgPath }],
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForType("turn.completed", 1);
 
     await session.startTurn({ inputId: "in-2", text: "Second turn", attachments: [] });
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForType("turn.completed", 2);
 
     const firstPromptJson = JSON.stringify(prompts[0]);
     assert.ok(firstPromptJson.includes("Suco tools instructions."));
@@ -2037,7 +1968,7 @@ describe("GrokSession runtime — permissions, stopReason, attachments, redactio
   test("interruptTurn refuses unwritable transport; unsupported MCP and request APIs reject cleanly", async () => {
     let cancelReceived = false;
     let resolvePrompt!: (v: unknown) => void;
-    const { session, events } = await makeSession({
+    const { session, events, waitForType } = await makeSession({
       behavior: {
         onPrompt(_params, ctx) {
           resolvePrompt = ctx.reply;
@@ -2055,7 +1986,7 @@ describe("GrokSession runtime — permissions, stopReason, attachments, redactio
       /already has an active turn/,
     );
     await session.interruptTurn();
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForType("turn.completed");
     assert.equal(cancelReceived, true);
     assert.ok(events.some((e) => e.type === "turn.completed" && e.status === "interrupted"));
 

@@ -6,14 +6,18 @@ import {
   type EffortSource,
   type McpLoginStart,
   type McpServer,
+  type MessageSkillMention,
   type ModelInfo,
   type ModelSelection,
+  type NativeCommand,
   type PermissionMode,
   type RuntimeAnswer,
   UnsupportedEffortError,
 } from "@suco/protocol";
 import { StructuredHostError } from "../../errors.ts";
 import type { Log } from "../../log.ts";
+import type { InputPart } from "../../skills/contract.ts";
+import { parseAcpAvailableCommands } from "../acp/commands.ts";
 import { type AcpJsonRpcClient, AcpRpcError } from "../acp/jsonRpcClient.ts";
 import {
   type AppliedPermissionMode,
@@ -27,7 +31,6 @@ import {
 import { satisfiesPermissionMode } from "../permissionSupport.ts";
 import { GrokApprovalController } from "./approvals.ts";
 import {
-  buildGrokPromptBlocks,
   classifyGrokStopReason,
   extractGrokUsage,
   formatGrokTurnError,
@@ -38,6 +41,7 @@ import {
   sanitizeGrokLog,
 } from "./mapping.ts";
 import { GROK_PERMISSION_POLICIES } from "./permissions.ts";
+import { GrokInputCompiler, type GrokSkillHandle } from "./skills.ts";
 import {
   GROK_ACP_ERROR_CODES,
   type AcpNotification,
@@ -108,6 +112,14 @@ export interface GrokSessionHost {
   forget(session: GrokSession): void;
   closing(sessionId: string, done: Promise<void>): void;
   log(...parts: unknown[]): void;
+  notifySessionCommandsChanged?(cwd: string, nativeThreadId: string): void;
+  resolveTurnParts?(
+    cwd: string,
+    nativeThreadId: string,
+    text: string,
+    mentions: readonly MessageSkillMention[] | undefined,
+  ): Promise<InputPart<GrokSkillHandle>[]>;
+  readonly inputCompiler?: GrokInputCompiler;
 }
 
 export interface GrokSessionConfig {
@@ -117,6 +129,8 @@ export interface GrokSessionConfig {
   input: OpenSessionInput;
   openResult: GrokSessionOpenResult;
   sucoServerName: string | null;
+  /** Commands advertised in `initialize._meta.availableCommands` before the first `available_commands_update`. */
+  initialCommands?: NativeCommand[] | null;
   /** Optional RPC timeout override for control calls (`set_model`/`set_config_option`/`set_mode`) in tests. */
   controlTimeoutMs?: number;
 }
@@ -176,6 +190,8 @@ export class GrokSession implements SessionRuntime {
   readonly #controlTimeoutMs: number;
   #pendingInstructions: string | null;
   #pendingSidePreface: string | null;
+  readonly #initialCommands: NativeCommand[] | null;
+  #availableCommands: NativeCommand[] | null = null;
   #initialized = false;
   #tightened = false;
   #currentAcpMode: string | null;
@@ -215,6 +231,7 @@ export class GrokSession implements SessionRuntime {
     this.#pendingInstructions =
       allowSuco && config.input.suco?.instructions?.trim() ? config.input.suco.instructions : null;
     this.#pendingSidePreface = config.input.side?.preface?.trim() ? config.input.side.preface : null;
+    this.#initialCommands = config.initialCommands ?? null;
     this.#mapper = new GrokSessionMapper(this.#sucoServerName);
     this.#approvals = new GrokApprovalController({
       sessionId: config.sessionId,
@@ -249,6 +266,15 @@ export class GrokSession implements SessionRuntime {
 
   get client(): AcpJsonRpcClient {
     return this.#client;
+  }
+
+  get commands(): NativeCommand[] | null {
+    return this.#availableCommands ?? this.#initialCommands;
+  }
+
+  /** True only after this live session has received an ACP `available_commands_update` notification. */
+  get hasSessionCommands(): boolean {
+    return this.#availableCommands !== null;
   }
 
   /** True once this session has been closed/failed while underlying process reclamation has not yet succeeded. */
@@ -339,6 +365,15 @@ export class GrokSession implements SessionRuntime {
     if (sid && sid !== this.nativeThreadId) return;
     const update = n.params.update as Record<string, unknown> | undefined;
     if (!update) return;
+    if (update.sessionUpdate === "available_commands_update") {
+      const parsed = parseAcpAvailableCommands(update.availableCommands, "grok");
+      if (parsed !== null) {
+        this.#availableCommands = parsed;
+        this.#emit({ type: "commands.updated", names: parsed.map((command) => command.name) });
+        this.#host.notifySessionCommandsChanged?.(this.cwd, this.nativeThreadId);
+      }
+      return;
+    }
     if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
       const parsed = parseReasoningEffortConfig(update.configOptions as GrokConfigOption[]);
       if (parsed.found) {
@@ -445,11 +480,25 @@ export class GrokSession implements SessionRuntime {
           throw this.#sanitizeError(error);
         }
       }
-      const blocks = buildGrokPromptBlocks(input, {
-        sucoInstructions: this.#pendingInstructions,
-        sucoServerName: this.#sucoServerName,
-        sidePreface: this.#pendingSidePreface,
-      });
+      const parts = await this.#resolveParts(input);
+      checkStart();
+      const compiler = this.#host.inputCompiler ?? new GrokInputCompiler();
+      const blocks = compiler.compile(
+        {
+          userText: input.text,
+          parts,
+          envelope: {
+            handoff: input.handoff,
+            sidePreface: this.#pendingSidePreface ? [this.#pendingSidePreface] : undefined,
+            conflictReminder: input.conflictReminder,
+            attachments: input.attachments,
+          },
+        },
+        {
+          sucoInstructions: this.#pendingInstructions,
+          sucoServerName: this.#sucoServerName,
+        },
+      );
       if (this.#closed) throw new Error("Grok session was closed before starting turn");
       if (!this.#client.writable) throw new Error("grok agent stdio is not running");
       if (this.#currentAcpMode !== this.#expectedAcpMode) {
@@ -990,6 +1039,16 @@ export class GrokSession implements SessionRuntime {
 
   #sanitizeError(error: unknown): unknown {
     return sanitizeGrokError(error, this.#sucoToken);
+  }
+
+  async #resolveParts(input: TurnInput): Promise<readonly InputPart<GrokSkillHandle>[]> {
+    if ((input.origin ?? "user") === "user" && input.parts) {
+      return input.parts as readonly InputPart<GrokSkillHandle>[];
+    }
+    if ((input.origin ?? "user") === "user" && input.skills?.length && this.#host.resolveTurnParts) {
+      return this.#host.resolveTurnParts(this.cwd, this.nativeThreadId, input.text, input.skills);
+    }
+    return input.text.length > 0 ? [{ kind: "text", text: input.text }] : [];
   }
 
   #dispatchPrompt(turn: ActiveTurnState, prompt: GrokPromptContentBlock[]): void {

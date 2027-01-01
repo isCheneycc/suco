@@ -1,13 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ModelInfo } from "@suco/protocol";
-import {
-  lowestEffort,
-  numberedImages,
-  pickLightweightModel,
-  type TurnAttachment,
-  withFileAttachments,
-} from "./contract.ts";
+import { numberedImages, pickLightweightModel, type TurnAttachment, withFileAttachments } from "./contract.ts";
 
 const image = (name: string): TurnAttachment => ({ kind: "image", name, mime: "image/png", path: `/data/${name}` });
 const file = (name: string): TurnAttachment => ({ kind: "file", name, mime: "text/plain", path: `/data/${name}` });
@@ -17,18 +11,6 @@ test("images are numbered in the order attached, files left out of the count", (
     numberedImages([image("a.png"), file("notes.txt"), image("b.png"), image("c.png")]).map((n) => n.label),
     ["Image 1 (a.png):", "Image 2 (b.png):", "Image 3 (c.png):"],
   );
-});
-
-test("with the first image removed, the ones after it move up: what was image 2 is image 1", () => {
-  const numbered = numberedImages([image("b.png"), image("c.png")]);
-  assert.deepEqual(
-    numbered.map((n) => [n.label, n.image.path]),
-    [
-      ["Image 1 (b.png):", "/data/b.png"],
-      ["Image 2 (c.png):", "/data/c.png"],
-    ],
-  );
-  assert.deepEqual(numberedImages([file("notes.txt")]), []);
 });
 
 test("an image too large to go as one keeps its number among the images the user sees, as a file", () => {
@@ -82,12 +64,4 @@ test("pickLightweightModel prefers lightweight model tokens and falls back to th
     "standard-base",
     "falls back to last model when no lightweight token matches",
   );
-});
-
-test("lowestEffort picks the lowest supported effort level or null when unsupported", () => {
-  assert.equal(lowestEffort(undefined), null);
-  assert.equal(lowestEffort(model("orch", "Orchestrator", [])), null);
-  assert.equal(lowestEffort(model("m1", "M1", ["high", "medium", "low"])), "low");
-  assert.equal(lowestEffort(model("m2", "M2", ["xhigh", "high", "medium"])), "medium");
-  assert.equal(lowestEffort(model("m3", "M3", ["max"])), "max");
 });

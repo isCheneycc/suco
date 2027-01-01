@@ -34,12 +34,13 @@ import { compareVersions } from "./versions.ts";
 import {
   describeProviderStatus,
   isTransientDetectionFailure,
+  isTransientDiscoveryError,
   publicStatus,
   type DetectionResult,
 } from "./detection.ts";
 import { ProviderLifecycle } from "./providerLifecycle.ts";
 import { DetectionRecovery, type DetectionRecoveryOptions } from "./detectionRecovery.ts";
-import type { HarnessAdapter } from "./contract.ts";
+import type { HarnessAdapter, ProviderSkillSupport, ProviderWorkspaceTrustSupport } from "./contract.ts";
 import { KNOWN_MODEL_DEFAULT_EFFORTS, lookupKnownModelDefault } from "./knownModelDefaults.ts";
 
 const DEFAULT_RUNTIME_PREFERENCE = { mode: "system" } as const;
@@ -338,8 +339,8 @@ export class ProviderRegistry {
     for (const adapter of adapters) {
       this.#lifecycles.set(adapter.provider, new ProviderLifecycle(() => this.#retryIdle(adapter.provider)));
       this.#adapters.set(adapter.provider, adapter);
-      if (adapter.skillDiscovery) {
-        this.skills.register(adapter.skillDiscovery);
+      if (adapter.skills?.supported) {
+        this.skills.register(adapter.skills.discovery);
       }
       this.#snapshots.set(adapter.provider, {
         provider: adapter.provider,
@@ -451,6 +452,14 @@ export class ProviderRegistry {
 
   adapter(provider: ProviderId): HarnessAdapter | undefined {
     return this.#adapters.get(provider);
+  }
+
+  skillSupport(provider: ProviderId): ProviderSkillSupport | undefined {
+    return this.#adapters.get(provider)?.skills;
+  }
+
+  workspaceTrustSupport(provider: ProviderId): ProviderWorkspaceTrustSupport | undefined {
+    return this.#adapters.get(provider)?.workspaceTrust;
   }
 
   #lifecycle(provider: ProviderId): ProviderLifecycle {
@@ -724,7 +733,7 @@ export class ProviderRegistry {
     const adapters = [...this.#adapters.values()].filter(
       (a) => !this.#disabled.has(a.provider) && typeof a.ruleFiles === "function",
     );
-    const results = await Promise.allSettled(adapters.map((a) => a.ruleFiles!({ cwd, home })));
+    const results = await Promise.allSettled(adapters.map((a) => a.ruleFiles({ cwd, home })));
     const lists: RuleFile[][] = [];
     for (const [i, result] of results.entries()) {
       if (result.status === "fulfilled") {
@@ -1074,6 +1083,7 @@ export class ProviderRegistry {
     this.#refreshQuotaReady.set(provider, quotaStage);
     this.#supersedeQuotaInFlight(provider, quotaStage);
 
+    let recoveryOutcome: "reset" | "failed" = "reset";
     const run = (async () => {
       let ownsProbeSlot = false;
       try {
@@ -1125,11 +1135,28 @@ export class ProviderRegistry {
             isTransientDetectionFailure(result.message, /timed out|timeout/i.test(result.message)))
         ) {
           this.#probeFailures.set(provider, result.message);
+          if (result.transient) recoveryOutcome = "failed";
+          const current = this.#snapshots.get(provider)!;
+          const nextRuntime = current.runtime && {
+            ...current.runtime,
+            updateCommand: null,
+            externalUpdate: undefined,
+          };
+          if (
+            silent &&
+            lastFailure === result.message &&
+            current.update?.error === result.message &&
+            current.update.latestVersion === null &&
+            !current.update.hasUpdate &&
+            !current.update.canUpdate &&
+            isDeepStrictEqual(current.runtime, nextRuntime)
+          ) {
+            return current;
+          }
           this.#log(`provider ${provider} observation failed: ${result.message}`);
-          if (result.transient) this.#recovery.failed(provider);
           this.#bumpUpdateEpoch(provider);
           return this.#update(provider, {
-            runtime: before.runtime && { ...before.runtime, updateCommand: null, externalUpdate: undefined },
+            runtime: nextRuntime,
             update: {
               latestVersion: null,
               hasUpdate: false,
@@ -1152,9 +1179,7 @@ export class ProviderRegistry {
             statusVersion(status),
           );
         if (result.state === "error" && result.transient) {
-          this.#recovery.failed(provider, this.#updating.has(provider));
-        } else {
-          this.#recovery.reset(provider);
+          recoveryOutcome = "failed";
         }
         // A repeated failure with only a new timestamp shouldn't repaint the row or
         // invalidate an independent manual update check.
@@ -1207,19 +1232,34 @@ export class ProviderRegistry {
         const commandsEpochBefore = this.#commandEpochs.get(provider) ?? 0;
         const accountChanged =
           before.status.state === "ready" && before.status.account?.label !== status.account?.label;
-        this.#update(provider, {
-          status,
-          pendingSwitch: undefined,
-          runtime,
-          executable,
-          setup: adapter.setup ?? null,
-          ...(installChanged || accountChanged ? this.#emptyCatalog(provider) : {}),
-          ...(installChanged
-            ? { update: keepStillPendingUpdate ? before.update : null }
-            : lastFailure && before.update?.error === lastFailure
-              ? { update: null }
-              : {}),
-        });
+        const latest = this.#snapshots.get(provider)!;
+        const clearLastFailure = Boolean(lastFailure && latest.update?.error === lastFailure);
+        const unchangedReadyHeader =
+          silent &&
+          latest.status.state === "ready" &&
+          !installChanged &&
+          !accountChanged &&
+          !latest.pendingSwitch &&
+          isDeepStrictEqual(latest.status, status) &&
+          isDeepStrictEqual(latest.runtime, runtime) &&
+          latest.executable === executable &&
+          isDeepStrictEqual(latest.setup, adapter.setup ?? null) &&
+          !clearLastFailure;
+        if (!unchangedReadyHeader) {
+          this.#update(provider, {
+            status,
+            pendingSwitch: undefined,
+            runtime,
+            executable,
+            setup: adapter.setup ?? null,
+            ...(installChanged || accountChanged ? this.#emptyCatalog(provider) : {}),
+            ...(installChanged
+              ? { update: keepStillPendingUpdate ? before.update : null }
+              : clearLastFailure
+                ? { update: null }
+                : {}),
+          });
+        }
         life.endVerification();
         this.#maybeAutoCheckUpdate(provider, installChanged, options);
 
@@ -1231,6 +1271,7 @@ export class ProviderRegistry {
         const discoverTask = adapter.discover().then(
           (value) => {
             if (!stillCurrent()) return;
+            recoveryOutcome = "reset";
             const pushedDuringRefresh = (this.#commandEpochs.get(provider) ?? 0) !== commandsEpochBefore;
             this.#update(provider, {
               models: this.#enrichModels(provider, value.models),
@@ -1242,30 +1283,50 @@ export class ProviderRegistry {
           },
           (error: unknown) => {
             if (!stillCurrent()) return;
+            recoveryOutcome = isTransientDiscoveryError(error) ? "failed" : "reset";
             const pushedDuringRefresh = (this.#commandEpochs.get(provider) ?? 0) !== commandsEpochBefore;
+            const discoveryError = message(error);
+            const current = this.#snapshots.get(provider)!;
+            const nextCommands = pushedDuringRefresh ? current.commands : null;
+            const nextMcp = adapter.listsConfiguredMcp ? null : current.configuredMcp;
+            if (
+              silent &&
+              current.discoveryError === discoveryError &&
+              current.models === null &&
+              current.plugins === null &&
+              current.commands === nextCommands &&
+              current.configuredMcp === nextMcp
+            ) {
+              return;
+            }
             this.#update(provider, {
               models: null,
               ...(pushedDuringRefresh ? {} : { commands: null }),
               plugins: null,
               ...this.#configuredMcp(provider),
-              discoveryError: message(error),
+              discoveryError,
             });
           },
         );
 
+        const publishQuota = (quota: Quota) => {
+          if (!stillCurrent()) return;
+          const currentQuota = this.#snapshots.get(provider)?.quota;
+          if (
+            silent &&
+            quota.state === "unavailable" &&
+            currentQuota?.state === "unavailable" &&
+            currentQuota.message === quota.message
+          ) {
+            return;
+          }
+          this.#update(provider, { quota });
+        };
         const quotaTask = adapter
           .readQuota()
           .then(
-            (quota) => {
-              if (!stillCurrent()) return;
-              this.#update(provider, { quota });
-            },
-            (error: unknown) => {
-              if (!stillCurrent()) return;
-              this.#update(provider, {
-                quota: { state: "unavailable", message: message(error), updatedAt: this.#now() },
-              });
-            },
+            (quota) => publishQuota(quota),
+            (error: unknown) => publishQuota({ state: "unavailable", message: message(error), updatedAt: this.#now() }),
           )
           .finally(() => finishQuotaStage(this.#snapshots.get(provider)!));
 
@@ -1280,6 +1341,13 @@ export class ProviderRegistry {
     })().finally(() => {
       this.#reloadingPath.delete(provider);
       if (this.#inFlight.get(provider) === run) this.#inFlight.delete(provider);
+      if (!this.#stopped && stillCurrent()) {
+        if (recoveryOutcome === "failed") {
+          this.#recovery.failed(provider, this.#updating.has(provider) || this.#operations.has(provider));
+        } else {
+          this.#recovery.reset(provider);
+        }
+      }
       this.#lifecycle(provider).flush();
     });
     this.#inFlight.set(provider, run);
@@ -1792,6 +1860,14 @@ export class ProviderRegistry {
       if (!options.reconnectIfNotReady) return Promise.resolve(current);
       void this.refresh(provider, { reloadPath: true });
       return this.#refreshQuotaReady.get(provider) ?? Promise.resolve(this.#snapshots.get(provider));
+    }
+    if (options.reconnectIfNotReady && current.discoveryError !== null) {
+      if (this.#inFlight.has(provider)) {
+        this.#recovery.restartInFlight(provider);
+      } else {
+        void this.refresh(provider, { reloadPath: true });
+        return this.#refreshQuotaReady.get(provider) ?? Promise.resolve(this.#snapshots.get(provider));
+      }
     }
 
     const epoch = this.#epoch(provider);

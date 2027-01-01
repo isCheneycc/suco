@@ -5,6 +5,7 @@ import { test, type TestContext } from "node:test";
 import { ProcessSupervisor } from "../../processes/supervisor.ts";
 import { openDatabase } from "../../storage/db.ts";
 import { makeTempDir } from "../../temp.ts";
+import { DiscoveryError, isTransientDiscoveryError } from "../detection.ts";
 import { detectAntigravity, discoverAntigravity, probeAntigravityVersion, readAntigravityQuota } from "./cli.ts";
 
 const calls = (file: string) =>
@@ -162,6 +163,11 @@ test("only transport failures in agy login --status are transient, with private 
   await check(false);
   code = 0;
   await check(false);
+  diagnostic = "connection refused";
+  await check(true);
+  diagnostic = "invalid_grant: connection refused";
+  await check(false);
+  diagnostic = "unknown";
   timedOut = true;
   await check(true);
   await check(false, nonExecutable);
@@ -308,4 +314,110 @@ echo "1.5.25"
     assert.equal(probe.state, "error");
     assert.notEqual(probe.reason, "provider_install_changed");
   }
+});
+
+test("discoverAntigravity classifies transient model discovery errors while keeping public messages and auth vetoes", async (t) => {
+  const { ctx, install } = fixture(t);
+  const executable = install("discover-classify", "1.6.5");
+
+  const runDiscovery = async (modelsResult: {
+    stdout: string;
+    stderr: string;
+    timedOut: boolean;
+    code: number | null;
+  }) => {
+    ctx.processes.run = async (request) => {
+      if (request.args?.join(" ") === "models") {
+        return { ...modelsResult, signal: null };
+      }
+      return { stdout: "[]", stderr: "", timedOut: false, code: 0, signal: null };
+    };
+    let rejected = false;
+    let caught: unknown;
+    try {
+      await discoverAntigravity(ctx, executable);
+    } catch (error) {
+      rejected = true;
+      caught = error;
+    }
+    assert.equal(rejected, true, "expected discoverAntigravity to reject");
+    return caught;
+  };
+
+  // Offline CLI stderr message from `agy models`
+  const offline = await runDiscovery({
+    stdout: "",
+    stderr: "Error: timed out waiting for available models",
+    timedOut: false,
+    code: 1,
+  });
+  assert.ok(offline instanceof DiscoveryError);
+  assert.equal(isTransientDiscoveryError(offline), true);
+  assert.match(offline.message, /^agy models failed \(exit 1\): Error: timed out waiting for available models$/);
+
+  // Process-level timeout
+  const procTimeout = await runDiscovery({
+    stdout: "",
+    stderr: "",
+    timedOut: true,
+    code: null,
+  });
+  assert.ok(procTimeout instanceof DiscoveryError);
+  assert.equal(isTransientDiscoveryError(procTimeout), true);
+  assert.match(procTimeout.message, /^agy models failed \(timeout\): $/);
+
+  // Network transport error
+  const refused = await runDiscovery({
+    stdout: "",
+    stderr: "dial tcp: connect: connection refused",
+    timedOut: false,
+    code: 1,
+  });
+  assert.ok(refused instanceof DiscoveryError);
+  assert.equal(isTransientDiscoveryError(refused), true);
+  assert.match(refused.message, /^agy models failed \(exit 1\): dial tcp: connect: connection refused$/);
+
+  // Auth failure vetoes transient classification even alongside timeout text or process timeout
+  const authVetoText = await runDiscovery({
+    stdout: "",
+    stderr: "invalid_grant: timed out waiting for available models",
+    timedOut: false,
+    code: 1,
+  });
+  assert.ok(authVetoText instanceof DiscoveryError);
+  assert.equal(isTransientDiscoveryError(authVetoText), false);
+  assert.match(authVetoText.message, /invalid_grant: timed out waiting for available models/);
+
+  const authVetoTimeout = await runDiscovery({
+    stdout: "",
+    stderr: "invalid_grant",
+    timedOut: true,
+    code: null,
+  });
+  assert.ok(authVetoTimeout instanceof DiscoveryError);
+  assert.equal(isTransientDiscoveryError(authVetoTimeout), false);
+  assert.match(authVetoTimeout.message, /^agy models failed \(timeout\): invalid_grant$/);
+
+  // Unknown non-zero exit is non-transient
+  const unknownExit = await runDiscovery({
+    stdout: "",
+    stderr: "unexpected internal error",
+    timedOut: false,
+    code: 2,
+  });
+  assert.ok(unknownExit instanceof DiscoveryError);
+  assert.equal(isTransientDiscoveryError(unknownExit), false);
+  assert.match(unknownExit.message, /^agy models failed \(exit 2\): unexpected internal error$/);
+
+  // Empty models list stays a plain non-transient Error
+  const noModels = await runDiscovery({
+    stdout: "",
+    stderr: "",
+    timedOut: false,
+    code: 0,
+  });
+  assert.equal(noModels instanceof DiscoveryError, false);
+  assert.ok(noModels instanceof Error);
+  assert.equal(isTransientDiscoveryError(noModels), false);
+  assert.equal(noModels.message, "agy models returned no Gemini models");
 });

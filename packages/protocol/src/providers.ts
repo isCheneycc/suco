@@ -122,6 +122,23 @@ export const NativeCommand = z.object({
 });
 export type NativeCommand = z.infer<typeof NativeCommand>;
 
+export const WorkspaceTrustState = z.enum(["trusted", "untrusted", "not_applicable"]);
+export type WorkspaceTrustState = z.infer<typeof WorkspaceTrustState>;
+
+export const WorkspaceTrustStatus = z.object({
+  state: WorkspaceTrustState,
+  canGrant: z.boolean(),
+  /** Canonical folder path that trusting applies to, when available. */
+  targetPath: z.string().nullable().optional(),
+  /** Host-computed opaque token binding provider, workspace version, checkout identity, and targetPath. */
+  confirmationToken: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .nullable()
+    .optional(),
+});
+export type WorkspaceTrustStatus = z.infer<typeof WorkspaceTrustStatus>;
+
 export const McpServerState = z.enum(["connected", "starting", "failed", "needs_auth", "disabled", "unknown"]);
 export const McpServer = z.object({
   name: z.string(),

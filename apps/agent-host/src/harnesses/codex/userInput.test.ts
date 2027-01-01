@@ -12,6 +12,8 @@ import { CODEX_NON_BLOCKING_TIMEOUT_MS, CodexThreadMapper } from "./mapping.ts";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void>> = [];
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
 
 afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()!();
@@ -46,6 +48,7 @@ const scenario = ${JSON.stringify(scenario)};
 const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
 const rl = readline.createInterface({ input: process.stdin });
 let turnSeq = 0;
+let pendingServerResolved = null;
 rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
@@ -60,6 +63,12 @@ rl.on("line", (line) => {
       return reply({ userAgent: "fake-codex-0.177.1" });
     case "account/read":
       return reply({ account: { type: "chatgpt", email: "dev@example.com", planType: "pro" } });
+    case "account/rateLimits/read": {
+      const release = pendingServerResolved;
+      pendingServerResolved = null;
+      release?.();
+      return reply({});
+    }
     case "model/list":
       return reply({
         data: [
@@ -160,9 +169,9 @@ rl.on("line", (line) => {
             ],
           },
         });
-        setTimeout(() => {
+        pendingServerResolved = () => {
           send({ method: "serverRequest/resolved", params: { threadId, requestId: 9003 } });
-        }, 30);
+        };
       }
       return;
     }
@@ -205,17 +214,53 @@ rl.on("line", (line) => {
     }
   };
 
-  return { adapter, dir, readResponses };
+  /** Round-trips a lightweight RPC over the same FIFO stdio pipe so prior stdin writes are processed on disk. */
+  const syncPipe = async () => {
+    await adapter.readQuota();
+  };
+
+  return { adapter, dir, readResponses, syncPipe };
 }
 
-async function waitFor<T>(fn: () => T | undefined, timeoutMs = 3000): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const val = fn();
-    if (val !== undefined) return val;
-    await new Promise((r) => setTimeout(r, 15));
-  }
-  throw new Error("waitFor timed out");
+function createEventWaiter() {
+  const events: HarnessEvent[] = [];
+  const waiters: Array<{
+    predicate: (e: HarnessEvent) => boolean;
+    resolve: (e: HarnessEvent) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+
+  const onEvent = (event: HarnessEvent) => {
+    events.push(event);
+    for (let i = waiters.length - 1; i >= 0; i--) {
+      const waiter = waiters[i]!;
+      if (waiter.predicate(event)) {
+        waiters.splice(i, 1);
+        realClearTimeout(waiter.timer);
+        waiter.resolve(event);
+      }
+    }
+  };
+
+  const next = <T extends HarnessEvent>(predicate: (e: HarnessEvent) => e is T, timeoutMs = 3_000): Promise<T> => {
+    const existing = events.find(predicate);
+    if (existing) return Promise.resolve(existing);
+    return new Promise<T>((resolve, reject) => {
+      const entry = {
+        predicate,
+        resolve: resolve as (e: HarnessEvent) => void,
+        timer: realSetTimeout(() => {
+          const idx = waiters.indexOf(entry);
+          if (idx >= 0) waiters.splice(idx, 1);
+          reject(new Error(`timed out waiting for matching harness event after ${timeoutMs} ms`));
+        }, timeoutMs),
+      };
+      entry.timer.unref();
+      waiters.push(entry);
+    });
+  };
+
+  return { events, onEvent, next };
 }
 
 describe("Codex item/tool/requestUserInput mapping & adapter", () => {
@@ -310,7 +355,7 @@ describe("Codex item/tool/requestUserInput mapping & adapter", () => {
     assert.equal(status.state, "ready");
     await h.adapter.discover();
 
-    const events: HarnessEvent[] = [];
+    const waiter = createEventWaiter();
     const session = await h.adapter.openSession({
       threadId: "t-codex-1",
       cwd: h.dir,
@@ -318,12 +363,12 @@ describe("Codex item/tool/requestUserInput mapping & adapter", () => {
       permissionMode: "ask",
       resume: null,
       suco: null,
-      onEvent: (e) => events.push(e),
+      onEvent: waiter.onEvent,
     });
     await session.startTurn({ inputId: "in-1", text: "go", attachments: [] });
 
-    const opened = await waitFor(() =>
-      events.find((e): e is Extract<HarnessEvent, { type: "request.opened" }> => e.type === "request.opened"),
+    const opened = await waiter.next(
+      (e): e is Extract<HarnessEvent, { type: "request.opened" }> => e.type === "request.opened",
     );
     assert.equal(opened.request.kind, "user_input");
 
@@ -338,10 +383,8 @@ describe("Codex item/tool/requestUserInput mapping & adapter", () => {
     };
     await session.respondToRequest(opened.requestId, answer);
 
-    const replies = await waitFor(() => {
-      const all = h.readResponses();
-      return all.length > 0 ? all : undefined;
-    });
+    await h.syncPipe();
+    const replies = h.readResponses();
     assert.equal(replies.length, 1);
     assert.deepEqual(replies[0], {
       id: 9001,
@@ -355,132 +398,121 @@ describe("Codex item/tool/requestUserInput mapping & adapter", () => {
     });
   });
 
-  test("non-blocking timeout sends { answers: {} } once and emits request.resolved with status expired", async () => {
-    const h = setupFakeCodex("non_blocking_timeout", { nonBlockingTimeoutMs: 60 });
-    await h.adapter.detect();
-    await h.adapter.discover();
+  test("pauseRequestAutoResolve pauses countdown idempotently and resumeRequestAutoResolve restarts it", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_700_000_000_000 });
+    try {
+      const h = setupFakeCodex("non_blocking_pause_resume", { nonBlockingTimeoutMs: 1_000 });
+      await h.adapter.detect();
+      await h.adapter.discover();
 
-    const events: HarnessEvent[] = [];
-    const session = await h.adapter.openSession({
-      threadId: "t-codex-1",
-      cwd: h.dir,
-      selection: TEST_SELECTION,
-      permissionMode: "ask",
-      resume: null,
-      suco: null,
-      onEvent: (e) => events.push(e),
-    });
-    await session.startTurn({ inputId: "in-2", text: "go", attachments: [] });
+      const waiter = createEventWaiter();
+      const session = await h.adapter.openSession({
+        threadId: "t-codex-1",
+        cwd: h.dir,
+        selection: TEST_SELECTION,
+        permissionMode: "ask",
+        resume: null,
+        suco: null,
+        onEvent: waiter.onEvent,
+      });
+      await session.startTurn({ inputId: "in-3", text: "go", attachments: [] });
 
-    const resolved = await waitFor(() =>
-      events.find((e): e is Extract<HarnessEvent, { type: "request.resolved" }> => e.type === "request.resolved"),
-    );
-    assert.equal(resolved.status, "expired");
+      const opened = await waiter.next(
+        (e): e is Extract<HarnessEvent, { type: "request.opened" }> => e.type === "request.opened",
+      );
+      // Advance partway through the 1000ms countdown, then pause idempotently.
+      t.mock.timers.tick(400);
+      assert.equal(session.pauseRequestAutoResolve?.(opened.requestId), true);
+      assert.equal(session.pauseRequestAutoResolve?.(opened.requestId), true);
 
-    const replies = await waitFor(() => {
-      const all = h.readResponses();
-      return all.length > 0 ? all : undefined;
-    });
-    assert.equal(replies.length, 1);
-    assert.deepEqual(replies[0], { id: 9002, result: { answers: {} } });
+      // Advance well past original 1000ms timeout while paused: must still NOT have expired!
+      t.mock.timers.tick(2_000);
+      assert.equal(
+        waiter.events.some((e) => e.type === "request.resolved"),
+        false,
+      );
+      await h.syncPipe();
+      assert.equal(h.readResponses().length, 0);
 
-    // Late answer after timeout must throw and never double-write.
-    await assert.rejects(() =>
-      session.respondToRequest(resolved.requestId, { kind: "user_input", action: "decline", answers: {} }),
-    );
-    await new Promise((r) => setTimeout(r, 40));
-    assert.equal(h.readResponses().length, 1);
+      // Resume timer -> remaining 600ms must not expire early, and must expire at 600ms.
+      session.resumeRequestAutoResolve?.(opened.requestId);
+      t.mock.timers.tick(599);
+      assert.equal(
+        waiter.events.some((e) => e.type === "request.resolved"),
+        false,
+      );
+      t.mock.timers.tick(1);
+      const resolved = waiter.events.find(
+        (e): e is Extract<HarnessEvent, { type: "request.resolved" }> => e.type === "request.resolved",
+      );
+      assert.ok(resolved, "request.resolved must be emitted synchronously when resumed timer expires");
+      assert.equal(resolved.status, "expired");
+      await h.syncPipe();
+      const replies = h.readResponses();
+      assert.equal(replies.length, 1);
+      assert.deepEqual(replies[0], { id: 9002, result: { answers: {} } });
+    } finally {
+      t.mock.timers.reset();
+    }
   });
 
-  test("pauseRequestAutoResolve pauses countdown idempotently and resumeRequestAutoResolve restarts it", async () => {
-    const h = setupFakeCodex("non_blocking_pause_resume", { nonBlockingTimeoutMs: 80 });
-    await h.adapter.detect();
-    await h.adapter.discover();
+  test("R1-7: non-blocking timeout emits request.resolved(expired) synchronously BEFORE stdio write completes, blocking any racing manual submit", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_700_000_000_000 });
+    try {
+      const h = setupFakeCodex("non_blocking_timeout", { nonBlockingTimeoutMs: 1_000 });
+      await h.adapter.detect();
+      await h.adapter.discover();
 
-    const events: HarnessEvent[] = [];
-    const session = await h.adapter.openSession({
-      threadId: "t-codex-1",
-      cwd: h.dir,
-      selection: TEST_SELECTION,
-      permissionMode: "ask",
-      resume: null,
-      suco: null,
-      onEvent: (e) => events.push(e),
-    });
-    await session.startTurn({ inputId: "in-3", text: "go", attachments: [] });
+      const waiter = createEventWaiter();
+      const observed: { resolvedRequestId: string | null; manualSubmitPromise: Promise<unknown> | null } = {
+        resolvedRequestId: null,
+        manualSubmitPromise: null,
+      };
+      let sessionRef: Awaited<ReturnType<typeof h.adapter.openSession>> | null = null;
 
-    const opened = await waitFor(() =>
-      events.find((e): e is Extract<HarnessEvent, { type: "request.opened" }> => e.type === "request.opened"),
-    );
-    assert.equal(session.pauseRequestAutoResolve?.(opened.requestId), true);
-    assert.equal(session.pauseRequestAutoResolve?.(opened.requestId), true);
+      const session = await h.adapter.openSession({
+        threadId: "t-codex-r1-7",
+        cwd: h.dir,
+        selection: TEST_SELECTION,
+        permissionMode: "ask",
+        resume: null,
+        suco: null,
+        onEvent: (e) => {
+          waiter.onEvent(e);
+          if (e.type === "request.resolved" && e.status === "expired") {
+            observed.resolvedRequestId = e.requestId;
+            // Simulate a manual submit racing right as timeout fires: adapter pending is already claimed!
+            observed.manualSubmitPromise =
+              sessionRef
+                ?.respondToRequest(e.requestId, {
+                  kind: "user_input",
+                  action: "submit",
+                  answers: { q_nb: { optionIds: ["加"], text: null } },
+                })
+                .then(
+                  () => null,
+                  (err: unknown) => err,
+                ) ?? null;
+          }
+        },
+      });
+      sessionRef = session;
+      await session.startTurn({ inputId: "in-r1-7", text: "go", attachments: [] });
 
-    // Wait longer than original 80ms timeout: must still NOT have expired!
-    await new Promise((r) => setTimeout(r, 140));
-    assert.equal(
-      events.some((e) => e.type === "request.resolved"),
-      false,
-    );
-    assert.equal(h.readResponses().length, 0);
+      await waiter.next((e): e is Extract<HarnessEvent, { type: "request.opened" }> => e.type === "request.opened");
+      t.mock.timers.tick(1_000);
 
-    // Resume timer -> now expires shortly after!
-    session.resumeRequestAutoResolve?.(opened.requestId);
-    const resolved = await waitFor(() =>
-      events.find((e): e is Extract<HarnessEvent, { type: "request.resolved" }> => e.type === "request.resolved"),
-    );
-    assert.equal(resolved.status, "expired");
-    const replies = await waitFor(() => {
-      const all = h.readResponses();
-      return all.length > 0 ? all : undefined;
-    });
-    assert.equal(replies.length, 1);
-  });
-
-  test("R1-7: non-blocking timeout emits request.resolved(expired) synchronously BEFORE stdio write completes, blocking any racing manual submit", async () => {
-    const h = setupFakeCodex("non_blocking_timeout", { nonBlockingTimeoutMs: 50 });
-    await h.adapter.detect();
-    await h.adapter.discover();
-
-    const events: HarnessEvent[] = [];
-    let resolvedRequestId: string | null = null;
-    let manualSubmitError: unknown = null;
-    let sessionRef: Awaited<ReturnType<typeof h.adapter.openSession>> | null = null;
-
-    const session = await h.adapter.openSession({
-      threadId: "t-codex-r1-7",
-      cwd: h.dir,
-      selection: TEST_SELECTION,
-      permissionMode: "ask",
-      resume: null,
-      suco: null,
-      onEvent: (e) => {
-        events.push(e);
-        if (e.type === "request.resolved" && e.status === "expired") {
-          resolvedRequestId = e.requestId;
-          // Simulate a manual submit racing right as timeout fires: adapter pending is already claimed!
-          void sessionRef
-            ?.respondToRequest(e.requestId, {
-              kind: "user_input",
-              action: "submit",
-              answers: { q_nb: { optionIds: ["加"], text: null } },
-            })
-            .catch((err: unknown) => {
-              manualSubmitError = err;
-            });
-        }
-      },
-    });
-    sessionRef = session;
-    await session.startTurn({ inputId: "in-r1-7", text: "go", attachments: [] });
-
-    await waitFor(() => (resolvedRequestId !== null && manualSubmitError !== null ? true : undefined));
-    const replies = await waitFor(() => {
-      const all = h.readResponses();
-      return all.length > 0 ? all : undefined;
-    });
-    assert.equal(replies.length, 1);
-    assert.deepEqual(replies[0], { id: 9002, result: { answers: {} } });
-    assert.ok(manualSubmitError instanceof Error);
+      assert.notEqual(observed.resolvedRequestId, null);
+      assert.ok(observed.manualSubmitPromise);
+      const manualSubmitError = await observed.manualSubmitPromise;
+      await h.syncPipe();
+      const replies = h.readResponses();
+      assert.equal(replies.length, 1);
+      assert.deepEqual(replies[0], { id: 9002, result: { answers: {} } });
+      assert.ok(manualSubmitError instanceof Error);
+    } finally {
+      t.mock.timers.reset();
+    }
   });
 
   test("serverRequest/resolved withdraws pending request atomically without double-writing", async () => {
@@ -488,7 +520,7 @@ describe("Codex item/tool/requestUserInput mapping & adapter", () => {
     await h.adapter.detect();
     await h.adapter.discover();
 
-    const events: HarnessEvent[] = [];
+    const waiter = createEventWaiter();
     const session = await h.adapter.openSession({
       threadId: "t-codex-1",
       cwd: h.dir,
@@ -496,12 +528,15 @@ describe("Codex item/tool/requestUserInput mapping & adapter", () => {
       permissionMode: "ask",
       resume: null,
       suco: null,
-      onEvent: (e) => events.push(e),
+      onEvent: waiter.onEvent,
     });
     await session.startTurn({ inputId: "in-4", text: "go", attachments: [] });
 
-    const resolved = await waitFor(() =>
-      events.find((e): e is Extract<HarnessEvent, { type: "request.resolved" }> => e.type === "request.resolved"),
+    await waiter.next((e): e is Extract<HarnessEvent, { type: "request.opened" }> => e.type === "request.opened");
+    // Release the fake CLI's serverRequest/resolved notification deterministically after request.opened is pending.
+    await h.syncPipe();
+    const resolved = await waiter.next(
+      (e): e is Extract<HarnessEvent, { type: "request.resolved" }> => e.type === "request.resolved",
     );
     assert.equal(h.readResponses().length, 0);
 
@@ -509,7 +544,7 @@ describe("Codex item/tool/requestUserInput mapping & adapter", () => {
     await assert.rejects(() =>
       session.respondToRequest(resolved.requestId, { kind: "user_input", action: "decline", answers: {} }),
     );
-    await new Promise((r) => setTimeout(r, 40));
+    await h.syncPipe();
     assert.equal(h.readResponses().length, 0);
   });
 });

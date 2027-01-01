@@ -12,11 +12,8 @@ import { test } from "node:test";
 import { makeTempDir } from "../temp.ts";
 import {
   hashNativeSkillIdentity,
-  hashSessionSkillIdentity,
   hashSkillRealPath,
-  isIdentityDowngrade,
   matchSkillDescriptor,
-  parseSkillIdentityTier,
   redactSkillPaths,
   SkillCatalog,
   type SkillDescriptor,
@@ -30,30 +27,6 @@ function addSkill(dir: string, header: string, body = "body") {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "SKILL.md"), `---\n${header}\n---\n${body}\n`);
 }
-
-test("identity tiers prevent silent downgrade and redact host paths", () => {
-  const fileId = hashSkillRealPath("/Users/alice/repo/.agents/skills/deploy/SKILL.md");
-  const nativeId = hashNativeSkillIdentity("antigravity", "user", "deploy");
-  const sessionId = hashSessionSkillIdentity("antigravity", "sess-1", "deploy");
-
-  assert.equal(parseSkillIdentityTier(fileId), "file");
-  assert.equal(parseSkillIdentityTier(nativeId), "native");
-  assert.equal(parseSkillIdentityTier(sessionId), "session");
-  assert.equal(parseSkillIdentityTier("bad:1234"), null);
-
-  assert.equal(isIdentityDowngrade(fileId, fileId), false);
-  assert.equal(isIdentityDowngrade(fileId, nativeId), true);
-  assert.equal(isIdentityDowngrade(fileId, sessionId), true);
-  assert.equal(isIdentityDowngrade(nativeId, sessionId), true);
-  assert.equal(isIdentityDowngrade(nativeId, fileId), false);
-
-  const redacted = redactSkillPaths("Failed to read /Users/alice/secret/SKILL.md and /private/tmp/x", [
-    "/Users/alice/secret",
-  ]);
-  assert.ok(!redacted.includes("/Users/alice"));
-  assert.ok(!redacted.includes("/private/tmp"));
-  assert.match(redacted, /<path>/);
-});
 
 test("skill metadata truncation keeps Unicode intact", (t) => {
   const root = makeTempDir("suco-skill-unicode-");
@@ -194,11 +167,28 @@ test("SkillCatalog isolates session results with TTL, single-flight and explicit
     handle: { secretPath: "/repo/.agents/skills/deploy/SKILL.md" },
   };
 
+  let releaseFirstDiscover: (() => void) | null = null;
+  let firstDiscoverGate: Promise<void> | null = new Promise<void>((resolve) => {
+    releaseFirstDiscover = resolve;
+  });
+  let markFirstDiscoverEntered: (() => void) | null = null;
+  const firstDiscoverEntered = new Promise<void>((resolve) => {
+    markFirstDiscoverEntered = resolve;
+  });
+
   const discovery: SkillDiscovery<{ secretPath: string }> = {
     provider: "antigravity",
     async discover(ctx) {
       calls++;
-      await new Promise((r) => setTimeout(r, 15));
+      if (markFirstDiscoverEntered) {
+        markFirstDiscoverEntered();
+        markFirstDiscoverEntered = null;
+      }
+      if (firstDiscoverGate) {
+        const pending = firstDiscoverGate;
+        firstDiscoverGate = null;
+        await pending;
+      }
       return { skills: ctx.nativeThreadId && overlay !== null ? overlay : [baseSkill], error: null };
     },
     onInvalidate(listener) {
@@ -213,10 +203,12 @@ test("SkillCatalog isolates session results with TTL, single-flight and explicit
   catalog.register(discovery);
 
   // Single-flight: concurrent calls share one discover invocation
-  const [r1, r2] = await Promise.all([
-    catalog.list("antigravity", { cwd: "/repo" }),
-    catalog.list("antigravity", { cwd: "/repo" }),
-  ]);
+  const p1 = catalog.list("antigravity", { cwd: "/repo" });
+  await firstDiscoverEntered;
+  const p2 = catalog.list("antigravity", { cwd: "/repo" });
+  assert.equal(calls, 1);
+  releaseFirstDiscover!();
+  const [r1, r2] = await Promise.all([p1, p2]);
   assert.equal(calls, 1);
   assert.equal(r1.commands.length, 1);
   assert.equal(r2.commands.length, 1);

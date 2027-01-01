@@ -2,29 +2,18 @@
 import type { TokenUsage, ToolCall, ToolCategory, ToolStatus } from "@suco/protocol";
 import { StructuredHostError } from "../../errors.ts";
 import type { Log } from "../../log.ts";
-import { readRegular } from "../../resources/files.ts";
 import { AcpRpcError } from "../acp/jsonRpcClient.ts";
 import { extractCommandTitle, inferCommandActions } from "../commandSemantics.ts";
-import {
-  type HarnessEvent,
-  numberedImages,
-  renderHandoff,
-  ResumeUnavailable,
-  tail,
-  type ToolImage,
-  toolImages,
-  type TurnAttachment,
-  type TurnInput,
-  withFileAttachments,
-  withHandoff,
-  withSidePreface,
-} from "../contract.ts";
+import { type HarnessEvent, ResumeUnavailable, tail, type ToolImage, toolImages, type TurnInput } from "../contract.ts";
 import {
   GROK_ACP_ERROR_CODES,
   type GrokPromptContentBlock,
   type GrokToolCallPayload,
   type GrokTurnUsage,
 } from "./protocol.ts";
+import { type BuildGrokPromptOptions, GrokInputCompiler } from "./skills.ts";
+
+export type { BuildGrokPromptOptions } from "./skills.ts";
 
 type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj => (v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : {});
@@ -1013,80 +1002,29 @@ export function toGrokTokenUsage(
   };
 }
 
-export interface BuildGrokPromptOptions {
-  /** Suco MCP / collaboration instructions attached once per session (never contains the bearer token). */
-  sucoInstructions?: string | null;
-  /** Random per-session MCP server name registered for Suco in this Grok session. */
-  sucoServerName?: string | null;
-  /** Side-chat preface attached once before the first side-chat message via `withSidePreface`. */
-  sidePreface?: string | null;
-  /** Injectable image reader for tests (defaults to `readRegular`). */
-  readImage?: (path: string, expected?: TurnAttachment["expected"]) => Uint8Array;
-}
+const grokPromptCompiler = new GrokInputCompiler();
 
 /**
- * Compiles a Suco `TurnInput` into Grok ACP prompt content blocks:
- * - Attaches Suco instructions (with the session's random MCP server name, never the bearer token) as context.
- * - Prepends a side-chat preface once via `withSidePreface` (or trails it after leading `/` commands).
- * - Preserves leading `/command` messages in block 0 while placing handoff/context in trailing blocks.
- * - Reads and verifies image attachments via `readRegular` before any prompt dispatch.
+ * Compiles a plain Suco `TurnInput` into Grok ACP prompt content blocks via `GrokInputCompiler`
+ * (single production prompt-compilation implementation shared with `GrokSession`).
  */
 export function buildGrokPromptBlocks(
   input: TurnInput,
   options: BuildGrokPromptOptions = {},
 ): GrokPromptContentBlock[] {
-  const readImage = options.readImage ?? readRegular;
-  const blocks: GrokPromptContentBlock[] = [];
-
-  const sucoNote = options.sucoInstructions?.trim()
-    ? options.sucoServerName
-      ? `${options.sucoInstructions.trim()}\n\nNote: Suco's MCP server is registered in this session as "${options.sucoServerName}".`
-      : options.sucoInstructions.trim()
-    : null;
-  const sidePreface = options.sidePreface?.trim() ? options.sidePreface : null;
-
-  if (input.text.startsWith("/")) {
-    blocks.push({ type: "text", text: input.text });
-    const contextParts: string[] = [];
-    if (sucoNote) contextParts.push(sucoNote);
-    if (sidePreface) contextParts.push(sidePreface);
-    if (input.conflictReminder) contextParts.push(input.conflictReminder);
-    if (input.handoff) contextParts.push(renderHandoff(input.handoff));
-    if (contextParts.length > 0) {
-      blocks.push({
-        type: "text",
-        text: `=== Suco context (applies to the request above) ===\n${contextParts.join("\n\n")}`,
-      });
-    }
-    const filesText = withFileAttachments("", input.attachments);
-    if (filesText) blocks.push({ type: "text", text: filesText });
-  } else {
-    if (sucoNote) {
-      blocks.push({
-        type: "text",
-        text: `=== Suco context ===\n${sucoNote}`,
-      });
-    }
-    let text = input.text;
-    if (input.conflictReminder) {
-      text = text ? `${input.conflictReminder}\n\n${text}` : input.conflictReminder;
-    }
-    if (sidePreface) {
-      text = withSidePreface(text, [sidePreface]);
-    }
-    text = withHandoff(text, input.handoff);
-    text = withFileAttachments(text, input.attachments);
-    if (text) blocks.push({ type: "text", text });
-  }
-
-  for (const { label, image } of numberedImages(input.attachments)) {
-    const bytes = readImage(image.path, image.expected);
-    const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
-    blocks.push({ type: "text", text: label });
-    blocks.push({ type: "image", data, mimeType: image.mime });
-  }
-
-  return blocks.length > 0 ? blocks : [{ type: "text", text: "" }];
+  return grokPromptCompiler.compile(
+    {
+      userText: input.text,
+      parts: input.text.length > 0 ? [{ kind: "text", text: input.text }] : [],
+      envelope: {
+        handoff: input.handoff,
+        sidePreface: options.sidePreface?.trim() ? [options.sidePreface] : undefined,
+        conflictReminder: input.conflictReminder,
+        attachments: input.attachments,
+      },
+    },
+    options,
+  );
 }
 
 interface ActiveTextBlock {

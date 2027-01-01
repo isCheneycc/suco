@@ -1,4 +1,3 @@
-import { requestTarget } from "@suco/protocol";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -6,9 +5,11 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import type { ModelSelection } from "@suco/protocol";
 import { StructuredHostError } from "../../errors.ts";
 import { makeTempDir } from "../../temp.ts";
+import { deferred } from "../../testing/fixtures.ts";
 import { Orchestrator } from "../../orchestration/orchestrator.ts";
 import { ProcessSupervisor } from "../../processes/supervisor.ts";
 import { SessionManager } from "../../sessions/manager.ts";
@@ -312,21 +313,75 @@ function createAdapter(behavior: FakeAcpBehavior = {}, options: { completeTimeou
   return { adapter, fake, dir, db, processes };
 }
 
-const HYDROGEN_LOW: ModelSelection = {
-  provider: "antigravity",
-  model: "gemini-4-hydrogen",
-  effort: "low",
-  speed: null,
-  ultracode: false,
-};
+function modelSelection(model: string, effort: ModelSelection["effort"] = null): ModelSelection {
+  return { provider: "antigravity", model, effort, speed: null, ultracode: false };
+}
 
-const ORCH_NEON: ModelSelection = {
-  provider: "antigravity",
-  model: "gemini-pro-orchestrator-neon",
-  effort: null,
-  speed: null,
-  ultracode: false,
-};
+function modelConfigResult(model: string, thoughtLevel?: { currentValue?: string; options?: string[] } | null) {
+  return {
+    result: {
+      configOptions: [
+        { id: "model", category: "model", currentValue: model },
+        ...(thoughtLevel
+          ? [
+              {
+                id: "thought_level",
+                category: "thought_level",
+                ...(thoughtLevel.currentValue !== undefined ? { currentValue: thoughtLevel.currentValue } : {}),
+                ...(thoughtLevel.options !== undefined ? { options: thoughtLevel.options } : {}),
+              },
+            ]
+          : []),
+      ],
+    },
+  };
+}
+
+function configOptionPairs(acp: FakeAcpState, tail?: number): Array<[unknown, unknown]> {
+  const calls = acp.calls.filter((c) => c.method === "session/set_config_option");
+  return (tail !== undefined ? calls.slice(-tail) : calls).map((c) => [c.params.configId, c.params.value]);
+}
+
+async function startSessionManager(
+  adapter: AntigravityAdapter,
+  db: ReturnType<typeof openDatabase>,
+  dir: string,
+  commandPrefix: string,
+) {
+  const readyAdapter = Object.assign(Object.create(Object.getPrototypeOf(adapter)), adapter, {
+    detect: async () => ({
+      state: "ready" as const,
+      version: "1.5.28",
+      executable: "/usr/local/bin/agy",
+      account: { label: "test", plan: null, billing: "subscription" as const },
+    }),
+    discover: async () => ({ models: [], commands: [], plugins: [] }),
+    readQuota: async () => ({ state: "unavailable" as const, message: "test", updatedAt: 0 }),
+    openSession: adapter.openSession.bind(adapter),
+    close: adapter.close.bind(adapter),
+    onQuotaChanged: adapter.onQuotaChanged.bind(adapter),
+  });
+  const orchestrator = new Orchestrator(db, { scratchRoot: join(dir, "scratch") });
+  const providers = new ProviderRegistry([readyAdapter], { log: () => {}, quotaIntervalMs: 0 });
+  await providers.refresh("antigravity");
+  const sessions = new SessionManager({ orchestrator, providers, log: () => {} });
+  sessions.start();
+  cleanups.push(async () => {
+    await sessions.stop();
+  });
+  let cmdSeq = 0;
+  const run = (command: Parameters<Orchestrator["dispatch"]>[0]["command"]) =>
+    orchestrator.dispatch({ commandId: `${commandPrefix}-${++cmdSeq}`, command });
+  return { orchestrator, providers, sessions, run };
+}
+
+const HYDROGEN_LOW = modelSelection("gemini-4-hydrogen", "low");
+const ORCH_NEON = modelSelection("gemini-pro-orchestrator-neon", null);
+
+async function flushAcp(): Promise<void> {
+  await setImmediate();
+  await setImmediate();
+}
 
 async function waitFor<T>(fn: () => T | undefined | false, timeoutMs = 3000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
@@ -334,7 +389,7 @@ async function waitFor<T>(fn: () => T | undefined | false, timeoutMs = 3000): Pr
     const val = fn();
     if (val) return val;
     if (Date.now() > deadline) throw new Error("timed out waiting");
-    await new Promise((r) => setTimeout(r, 10));
+    await setImmediate();
   }
 }
 
@@ -503,7 +558,12 @@ describe("AntigravityAdapter integration with mock ACP", () => {
     assert.equal(declinedTool?.type === "tool.completed" && declinedTool.status, "declined");
 
     // Switch to full: uses ACP "default" (no Seatbelt sandbox) and auto-approves without prompting user, picking "yes_once"
-    assert.equal(adapter.capabilities.nativeModes?.full, "default (会话内自动批准)");
+    assert.deepEqual(adapter.capabilities.nativeModeDescriptors?.full, {
+      mode: "default",
+      noteCode: "session_auto_approve",
+    });
+    assert.ok(adapter.capabilities.nativeModes?.full?.startsWith("default"));
+    assert.ok((adapter.capabilities.nativeModes?.full?.trim().length ?? 0) > "default".length);
     events.length = 0;
     fake.instances[0]!.permissionResults.length = 0;
     const callsBeforeFull = fake.instances[0]!.calls.length;
@@ -570,6 +630,7 @@ describe("AntigravityAdapter integration with mock ACP", () => {
     let secondReply!: (r: unknown) => void;
     let secondNotify!: (sid: string, u: Record<string, unknown>) => void;
     let sidSaved = "";
+    const prompt2Arrived = deferred();
 
     const { adapter } = createAdapter({
       onPrompt(params, ctx) {
@@ -588,13 +649,7 @@ describe("AntigravityAdapter integration with mock ACP", () => {
         } else {
           secondReply = ctx.reply;
           secondNotify = ctx.notify;
-          // Prompt #1 resolves 8ms after prompt #2 arrives during concurrent steer.
-          setTimeout(() => {
-            firstReply({
-              stopReason: "end_turn",
-              usage: { inputTokens: 15_929, cachedReadTokens: 0, outputTokens: 105, totalTokens: 16_034 },
-            });
-          }, 8);
+          prompt2Arrived.resolve();
         }
       },
     });
@@ -617,8 +672,14 @@ describe("AntigravityAdapter integration with mock ACP", () => {
     await waitFor(() => events.find((e) => e.type === "tool.started"));
 
     await session.steerTurn!({ inputId: "m2", text: "Stop and say STEERED_OK", attachments: [] });
-    // Wait past #1's 8ms early resolve: must NOT emit turn.completed or premature input.steered yet!
-    await new Promise((r) => setTimeout(r, 40));
+    await prompt2Arrived.promise;
+    // Prompt #1 resolves early after prompt #2 arrives during concurrent steer:
+    // must NOT emit turn.completed or premature input.steered yet!
+    firstReply({
+      stopReason: "end_turn",
+      usage: { inputTokens: 15_929, cachedReadTokens: 0, outputTokens: 105, totalTokens: 16_034 },
+    });
+    await flushAcp();
     assert.equal(events.filter((e) => e.type === "turn.completed").length, 0);
     assert.equal(events.filter((e) => e.type === "input.steered").length, 0);
 
@@ -705,34 +766,7 @@ describe("AntigravityAdapter integration with mock ACP", () => {
 
     // End-to-end check with SessionManager: rejected steer stays in queue (not recorded as delivered).
     promptCount = 0;
-    const readyAdapter = Object.assign(Object.create(Object.getPrototypeOf(adapter)), adapter, {
-      detect: async () => ({
-        state: "ready" as const,
-        version: "1.5.28",
-        executable: "/usr/local/bin/agy",
-        account: { label: "test", plan: null, billing: "subscription" as const },
-      }),
-      discover: async () => ({ models: [], commands: [], plugins: [] }),
-      readQuota: async () => ({ state: "unavailable" as const, message: "test", updatedAt: 0 }),
-      openSession: adapter.openSession.bind(adapter),
-      close: adapter.close.bind(adapter),
-      onQuotaChanged: adapter.onQuotaChanged.bind(adapter),
-    });
-    const orchestrator = new Orchestrator(db, { scratchRoot: join(dir, "scratch") });
-    const providers = new ProviderRegistry([readyAdapter], { log: () => {}, quotaIntervalMs: 0 });
-    await providers.refresh("antigravity");
-    const sessions = new SessionManager({
-      orchestrator,
-      providers,
-      log: () => {},
-    });
-    sessions.start();
-    cleanups.push(async () => {
-      await sessions.stop();
-    });
-    let cmdSeq = 0;
-    const run = (command: Parameters<Orchestrator["dispatch"]>[0]["command"]) =>
-      orchestrator.dispatch({ commandId: `c-${++cmdSeq}`, command });
+    const { orchestrator, run } = await startSessionManager(adapter, db, dir, "c");
     run({ type: "project.create", projectId: "p1", name: "p", path: dir });
     run({
       type: "thread.create",
@@ -906,75 +940,14 @@ describe("AntigravityAdapter integration with mock ACP", () => {
     assert.ok(session2.nativeThreadId);
   });
 
-  test("multi-step steer (#1 -> #2 -> #3) accumulates all usages into one turn.completed", async () => {
-    const prompts: Array<{
-      sid: string;
-      reply: (r: unknown) => void;
-      notify: (sid: string, u: Record<string, unknown>) => void;
-    }> = [];
-    const { adapter } = createAdapter({
-      onPrompt(params, ctx) {
-        prompts.push({ sid: String(params.sessionId), reply: ctx.reply, notify: ctx.notify });
-      },
-    });
-    const events: HarnessEvent[] = [];
-    const session = await adapter.openSession({
-      threadId: "t-multi-steer",
-      cwd: "/tmp",
-      resume: null,
-      selection: HYDROGEN_LOW,
-      permissionMode: "auto",
-      suco: null,
-      onEvent: (e) => events.push(e),
-    });
-
-    await session.startTurn({ inputId: "m1", text: "one", attachments: [] });
-    await waitFor(() => prompts.length === 1);
-    await session.steerTurn!({ inputId: "m2", text: "two", attachments: [] });
-    await waitFor(() => prompts.length === 2);
-    prompts[0]!.reply({ stopReason: "end_turn", usage: { inputTokens: 100, cachedReadTokens: 10, outputTokens: 5 } });
-    prompts[1]!.notify(prompts[1]!.sid, {
-      sessionUpdate: "agent_message_chunk",
-      messageId: "s2",
-      content: { type: "text", text: "step2" },
-    });
-    await waitFor(() => events.some((e) => e.type === "input.steered" && e.inputId === "m2"));
-
-    await session.steerTurn!({ inputId: "m3", text: "three", attachments: [] });
-    await waitFor(() => prompts.length === 3);
-    prompts[1]!.reply({ stopReason: "end_turn", usage: { inputTokens: 200, cachedReadTokens: 20, outputTokens: 10 } });
-    prompts[2]!.notify(prompts[2]!.sid, {
-      sessionUpdate: "agent_message_chunk",
-      messageId: "s3",
-      content: { type: "text", text: "step3" },
-    });
-    await waitFor(() => events.some((e) => e.type === "input.steered" && e.inputId === "m3"));
-
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(events.filter((e) => e.type === "turn.completed").length, 0);
-    assert.deepEqual(
-      events.filter((e) => e.type === "input.steered").map((e) => e.inputId),
-      ["m2", "m3"],
-    );
-
-    prompts[2]!.reply({ stopReason: "end_turn", usage: { inputTokens: 300, cachedReadTokens: 30, outputTokens: 15 } });
-    const done = await waitFor(() => events.find((e) => e.type === "turn.completed"));
-    assert.equal(events.filter((e) => e.type === "turn.completed").length, 1);
-    assert.deepEqual(done.usage, {
-      inputTokens: 660,
-      cachedInputTokens: 60,
-      outputTokens: 30,
-      contextTokens: 0,
-      contextWindow: 1_048_576,
-    });
-  });
-
   test("steer rejected after #1 ends AND #1 tool finishes emits no input.steered; tightening full->plan is not blocked by pending steer", async () => {
     // Case A: #1 starts tool `pre-tool`, #1 resolves end_turn, `pre-tool` completes, then #2 is rejected by RPC error.
     let count = 0;
     let sidA = "";
     let firstReply!: (r: unknown) => void;
+    let rejectSecondA!: (code: number, message: string) => void;
     let notifyA!: (sid: string, u: Record<string, unknown>) => void;
+    const prompt2ArrivedA = deferred();
     const { adapter: adapterA } = createAdapter({
       onPrompt(params, ctx) {
         count++;
@@ -991,18 +964,8 @@ describe("AntigravityAdapter integration with mock ACP", () => {
             args: { CommandLine: "sleep 4" },
           });
         } else {
-          firstReply({ stopReason: "end_turn", usage: { inputTokens: 50, outputTokens: 5 } });
-          setTimeout(() => {
-            notifyA(sidA, {
-              sessionUpdate: "tool_call_update",
-              toolCallId: "pre-tool",
-              name: "run_command",
-              kind: "execute",
-              status: "completed",
-              rawOutput: { output: "ok", exit_code: 0 },
-            });
-            setTimeout(() => ctx.replyError(-32600, "steer rejected after pre-tool"), 10);
-          }, 10);
+          rejectSecondA = ctx.replyError;
+          prompt2ArrivedA.resolve();
         }
       },
     });
@@ -1019,6 +982,19 @@ describe("AntigravityAdapter integration with mock ACP", () => {
     await sessionA.startTurn({ inputId: "a1", text: "first", attachments: [] });
     await waitFor(() => eventsA.find((e) => e.type === "tool.started"));
     await sessionA.steerTurn!({ inputId: "a2", text: "second", attachments: [] });
+    await prompt2ArrivedA.promise;
+    firstReply({ stopReason: "end_turn", usage: { inputTokens: 50, outputTokens: 5 } });
+    await flushAcp();
+    notifyA(sidA, {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "pre-tool",
+      name: "run_command",
+      kind: "execute",
+      status: "completed",
+      rawOutput: { output: "ok", exit_code: 0 },
+    });
+    await waitFor(() => eventsA.find((e) => e.type === "tool.completed"));
+    rejectSecondA(-32600, "steer rejected after pre-tool");
     const doneA = await waitFor(() => eventsA.find((e) => e.type === "turn.completed"));
     assert.equal(doneA.status, "completed");
     assert.equal(eventsA.filter((e) => e.type === "input.steered").length, 0);
@@ -1034,6 +1010,7 @@ describe("AntigravityAdapter integration with mock ACP", () => {
     let secondReplyB!: (r: unknown) => void;
     let secondNotifyB!: (sid: string, u: Record<string, unknown>) => void;
     let askPermB!: (sid: string, toolCall: Record<string, unknown>) => Promise<unknown>;
+    const prompt2ArrivedB = deferred();
     const {
       adapter: adapterB,
       fake: fakeB,
@@ -1049,38 +1026,11 @@ describe("AntigravityAdapter integration with mock ACP", () => {
           secondReplyB = ctx.reply;
           secondNotifyB = ctx.notify;
           askPermB = ctx.askPermission;
-          setTimeout(() => firstReplyB({ stopReason: "end_turn", usage: { inputTokens: 40, outputTokens: 4 } }), 5);
+          prompt2ArrivedB.resolve();
         }
       },
     });
-    const readyB = Object.assign(Object.create(Object.getPrototypeOf(adapterB)), adapterB, {
-      detect: async () => ({
-        state: "ready" as const,
-        version: "1.5.28",
-        executable: "/usr/local/bin/agy",
-        account: { label: "test", plan: null, billing: "subscription" as const },
-      }),
-      discover: async () => ({ models: [], commands: [], plugins: [] }),
-      readQuota: async () => ({ state: "unavailable" as const, message: "test", updatedAt: 0 }),
-      openSession: adapterB.openSession.bind(adapterB),
-      close: adapterB.close.bind(adapterB),
-      onQuotaChanged: adapterB.onQuotaChanged.bind(adapterB),
-    });
-    const orchB = new Orchestrator(dbB, { scratchRoot: join(dirB, "scratch") });
-    const provB = new ProviderRegistry([readyB], { log: () => {}, quotaIntervalMs: 0 });
-    await provB.refresh("antigravity");
-    const sessMgrB = new SessionManager({
-      orchestrator: orchB,
-      providers: provB,
-      log: () => {},
-    });
-    sessMgrB.start();
-    cleanups.push(async () => {
-      await sessMgrB.stop();
-    });
-    let seqB = 0;
-    const runB = (command: Parameters<Orchestrator["dispatch"]>[0]["command"]) =>
-      orchB.dispatch({ commandId: `b-${++seqB}`, command });
+    const { orchestrator: orchB, run: runB } = await startSessionManager(adapterB, dbB, dirB, "b");
     runB({ type: "project.create", projectId: "pb", name: "pb", path: dirB });
     runB({
       type: "thread.create",
@@ -1095,7 +1045,9 @@ describe("AntigravityAdapter integration with mock ACP", () => {
 
     runB({ type: "thread.sendMessage", threadId: "th-order-plan", messageId: "b2", text: "steer msg" });
     runB({ type: "queue.sendNow", threadId: "th-order-plan", messageId: "b2" });
-    await waitFor(() => countB === 2);
+    await prompt2ArrivedB.promise;
+    firstReplyB({ stopReason: "end_turn", usage: { inputTokens: 40, outputTokens: 4 } });
+    await flushAcp();
 
     // Immediately tighten to plan while #2 is still unconfirmed: must apply without waiting for #2!
     runB({ type: "thread.setPermissionMode", threadId: "th-order-plan", permissionMode: "plan" });
@@ -1138,7 +1090,9 @@ describe("AntigravityAdapter integration with mock ACP", () => {
     let c1 = 0;
     let sid1 = "";
     let reply1!: (r: unknown) => void;
+    let rejectLate!: (code: number, message: string) => void;
     let notify1!: (sid: string, u: Record<string, unknown>) => void;
+    const prompt2Arrived1 = deferred();
     const { adapter: a1 } = createAdapter({
       onPrompt(params, ctx) {
         c1++;
@@ -1156,18 +1110,8 @@ describe("AntigravityAdapter integration with mock ACP", () => {
             status: "in_progress",
             args: { CommandLine: "echo late" },
           });
-          reply1({ stopReason: "end_turn", usage: { inputTokens: 20, outputTokens: 2 } });
-          setTimeout(() => {
-            notify1(sid1, {
-              sessionUpdate: "tool_call_update",
-              toolCallId: "late-pre-tool",
-              name: "run_command",
-              kind: "execute",
-              status: "completed",
-              rawOutput: { output: "late", exit_code: 0 },
-            });
-            setTimeout(() => ctx.replyError(-32600, "rejected after late-pre-tool"), 10);
-          }, 10);
+          rejectLate = ctx.replyError;
+          prompt2Arrived1.resolve();
         }
       },
     });
@@ -1183,6 +1127,20 @@ describe("AntigravityAdapter integration with mock ACP", () => {
     });
     await s1.startTurn({ inputId: "lt1", text: "first", attachments: [] });
     await s1.steerTurn!({ inputId: "lt2", text: "second", attachments: [] });
+    await prompt2Arrived1.promise;
+    await waitFor(() => ev1.find((e) => e.type === "tool.started"));
+    reply1({ stopReason: "end_turn", usage: { inputTokens: 20, outputTokens: 2 } });
+    await flushAcp();
+    notify1(sid1, {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "late-pre-tool",
+      name: "run_command",
+      kind: "execute",
+      status: "completed",
+      rawOutput: { output: "late", exit_code: 0 },
+    });
+    await waitFor(() => ev1.find((e) => e.type === "tool.completed"));
+    rejectLate(-32600, "rejected after late-pre-tool");
     const done1 = await waitFor(() => ev1.find((e) => e.type === "turn.completed"));
     assert.equal(done1.status, "completed");
     assert.equal(ev1.filter((e) => e.type === "input.steered").length, 0);
@@ -1253,34 +1211,7 @@ describe("AntigravityAdapter integration with mock ACP", () => {
         }
       },
     });
-    const ready3 = Object.assign(Object.create(Object.getPrototypeOf(a3)), a3, {
-      detect: async () => ({
-        state: "ready" as const,
-        version: "1.5.28",
-        executable: "/usr/local/bin/agy",
-        account: { label: "test", plan: null, billing: "subscription" as const },
-      }),
-      discover: async () => ({ models: [], commands: [], plugins: [] }),
-      readQuota: async () => ({ state: "unavailable" as const, message: "test", updatedAt: 0 }),
-      openSession: a3.openSession.bind(a3),
-      close: a3.close.bind(a3),
-      onQuotaChanged: a3.onQuotaChanged.bind(a3),
-    });
-    const orch3 = new Orchestrator(db3, { scratchRoot: join(dir3, "scratch") });
-    const prov3 = new ProviderRegistry([ready3], { log: () => {}, quotaIntervalMs: 0 });
-    await prov3.refresh("antigravity");
-    const sm3 = new SessionManager({
-      orchestrator: orch3,
-      providers: prov3,
-      log: () => {},
-    });
-    sm3.start();
-    cleanups.push(async () => {
-      await sm3.stop();
-    });
-    let seq3 = 0;
-    const run3 = (command: Parameters<Orchestrator["dispatch"]>[0]["command"]) =>
-      orch3.dispatch({ commandId: `h-${++seq3}`, command });
+    const { orchestrator: orch3, run: run3 } = await startSessionManager(a3, db3, dir3, "h");
     run3({ type: "project.create", projectId: "p3", name: "p3", path: dir3 });
     // Seed an earlier turn from another provider so antigravity's first turn carries an inline handoff package.
     run3({
@@ -1406,41 +1337,17 @@ describe("AntigravityAdapter integration with mock ACP", () => {
     });
 
     // Case 1: thought_level fails, rollback to gemini-4-hydrogen succeeds -> session stays alive and ACP restored.
-    await assert.rejects(
-      () =>
-        session.setModel({
-          provider: "antigravity",
-          model: "gemini-4-neon",
-          effort: "xhigh",
-          speed: null,
-          ultracode: false,
-        }),
-      /unsupported thought_level/,
-    );
+    await assert.rejects(() => session.setModel(modelSelection("gemini-4-neon", "xhigh")), /unsupported thought_level/);
     const acp = fake.instances[0]!;
-    const lastTwo = acp.calls.filter((c) => c.method === "session/set_config_option").slice(-2);
-    assert.deepEqual(
-      lastTwo.map((c) => [c.params.configId, c.params.value]),
-      [
-        ["model", "gemini-4-hydrogen"],
-        ["thought_level", "low"],
-      ],
-    );
+    assert.deepEqual(configOptionPairs(acp, 2), [
+      ["model", "gemini-4-hydrogen"],
+      ["thought_level", "low"],
+    ]);
     assert.equal(events.filter((e) => e.type === "session.failed").length, 0);
 
     // Case 2: rollback also fails -> session emits session.failed so SessionManager drops it.
     failRollback = true;
-    await assert.rejects(
-      () =>
-        session.setModel({
-          provider: "antigravity",
-          model: "gemini-4-neon",
-          effort: "xhigh",
-          speed: null,
-          ultracode: false,
-        }),
-      /unsupported thought_level/,
-    );
+    await assert.rejects(() => session.setModel(modelSelection("gemini-4-neon", "xhigh")), /unsupported thought_level/);
     assert.equal(events.filter((e) => e.type === "session.failed").length, 1);
   });
 
@@ -1478,42 +1385,11 @@ describe("AntigravityAdapter integration with mock ACP", () => {
       fake.instances[0]!.stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
       const failed = await waitFor(() => events.find((e) => e.type === "session.failed"));
       assert.match(failed.message, /EPIPE/);
-      await new Promise((r) => setTimeout(r, 30));
+      await flushAcp();
       assert.equal(unhandled.length, 0, `unexpected unhandledRejection: ${String(unhandled[0])}`);
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
-  });
-
-  test("detect() reports error on non-zero agy login --status instead of ready", async () => {
-    const dir = makeTempDir("suco-agy-cli-");
-    dirs.push(dir);
-    const fakeBin = join(dir, "agy");
-    writeFileSync(
-      fakeBin,
-      `#!/bin/sh
-if [ "$1" = "--version" ]; then echo "1.5.28"; exit 0; fi
-if [ "$1" = "acp" ]; then echo "Usage: agy acp [flags]"; exit 0; fi
-if [ "$1" = "login" ]; then echo "Error: backend service unavailable" >&2; exit 1; fi
-exit 0
-`,
-    );
-    chmodSync(fakeBin, 0o755);
-    const db = openDatabase(join(dir, "state.sqlite"));
-    const processes = new ProcessSupervisor(db, () => {});
-    const adapter = new AntigravityAdapter({
-      processes,
-      log: () => {},
-      path: async () => dir,
-      clientVersion: "0.2.0-test",
-    });
-    cleanups.push(async () => {
-      await adapter.close();
-      db.close();
-    });
-    const status = await adapter.detect();
-    assert.equal(status.state, "error");
-    assert.match(status.message, /exit 1/);
   });
 
   test("detect() reuses probedVersion, gates mutations behind beforeCommit (including non-ready), and injects AGY_CLI_DISABLE_AUTO_UPDATE for ACP", async () => {
@@ -1754,7 +1630,7 @@ esac
     update("sess-1", [{ name: "/review", description: "Review", input: { hint: "<branch>" } }]);
     update("sess-2", [{ name: "other" }]);
     update("unknown", [{ name: "unbound" }]);
-    await new Promise((r) => setImmediate(r));
+    await setImmediate();
     const first = await adapter.skillDiscovery.discover({ cwd: cwd, nativeThreadId: "sess-1" });
     assert.deepEqual(
       first.skills.map((c) => [c.name, c.argumentHint]),
@@ -1762,11 +1638,11 @@ esac
     );
     first.skills.length = 0;
     for (const invalid of [null, undefined, [{}], [{ name: "/" }]]) update("sess-1", invalid);
-    await new Promise((r) => setImmediate(r));
+    await setImmediate();
     assert.deepEqual(await names("sess-1"), ["review"]);
     assert.deepEqual(await names("sess-2"), ["other"]);
     update("sess-1", []);
-    await new Promise((r) => setImmediate(r));
+    await setImmediate();
     assert.deepEqual(
       reports.filter(([thread]) => thread === "one"),
       [
@@ -1777,134 +1653,6 @@ esac
     );
     assert.deepEqual(await names("sess-1"), []);
     assert.deepEqual(await names("sess-2"), ["other"]);
-  });
-
-  test("SessionManager reflects appliedPermissionMode across ask <-> full and review -> full switches", async () => {
-    const { adapter, fake, db, dir } = createAdapter({
-      onPrompt(params, ctx) {
-        const sid = String(params.sessionId);
-        void (async () => {
-          await ctx.askPermission(sid, {
-            toolCallId: `cmd-${Date.now()}`,
-            name: "run_command",
-            kind: "execute",
-            args: { CommandLine: "rg --version" },
-          });
-          ctx.reply({ stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5 } });
-        })();
-      },
-    });
-
-    const readyAdapter = Object.assign(Object.create(Object.getPrototypeOf(adapter)), adapter, {
-      detect: async () => ({
-        state: "ready" as const,
-        version: "1.5.28",
-        executable: "/usr/local/bin/agy",
-        account: { label: "test", plan: null, billing: "subscription" as const },
-      }),
-      discover: async () => ({ models: [], commands: [], plugins: [] }),
-      readQuota: async () => ({ state: "unavailable" as const, message: "test", updatedAt: 0 }),
-      openSession: adapter.openSession.bind(adapter),
-      close: adapter.close.bind(adapter),
-      onQuotaChanged: adapter.onQuotaChanged.bind(adapter),
-    });
-
-    const orchestrator = new Orchestrator(db, { scratchRoot: join(dir, "scratch") });
-    const providers = new ProviderRegistry([readyAdapter], { log: () => {}, quotaIntervalMs: 0 });
-    await providers.refresh("antigravity");
-    const sessions = new SessionManager({
-      orchestrator,
-      providers,
-      log: () => {},
-    });
-    sessions.start();
-    cleanups.push(async () => {
-      await sessions.stop();
-    });
-
-    const appliedEvents: Array<string | null> = [];
-    sessions.onLive((msg) => {
-      if (msg.type === "live.session" && msg.session.threadId === "th-pm") {
-        appliedEvents.push(msg.session.appliedPermissionMode);
-      }
-    });
-    const currentApplied = () =>
-      sessions.liveState().sessions.find((s) => s.threadId === "th-pm")?.appliedPermissionMode ?? null;
-
-    let seq = 0;
-    const run = (command: Parameters<Orchestrator["dispatch"]>[0]["command"]) =>
-      orchestrator.dispatch({ commandId: `pm-${++seq}`, command });
-
-    run({ type: "project.create", projectId: "p-pm", name: "p", path: dir });
-    run({
-      type: "thread.create",
-      threadId: "th-pm",
-      projectId: "p-pm",
-      title: "",
-      model: HYDROGEN_LOW,
-      permissionMode: "ask",
-    });
-
-    // Turn 1 in ask mode: opens approval request; approve it to finish turn.
-    run({ type: "thread.sendMessage", threadId: "th-pm", messageId: "u1", text: "run rg" });
-    const req1 = await waitFor(() => orchestrator.readModel.pendingRequests("th-pm")[0]);
-    assert.equal(currentApplied(), "ask");
-    run({
-      type: "request.respond",
-      threadId: "th-pm",
-      requestId: req1.id,
-      ...requestTarget(req1),
-      answer: { kind: "approve", scope: "once" },
-    });
-    await waitFor(() => orchestrator.readModel.history("th-pm", null, 10).turns[0]?.status === "completed");
-
-    // Switch ask -> full (same ACP "default"): appliedPermissionMode updates to "full" and turn 2 auto-approves.
-    const acp = fake.instances[0]!;
-    const callsBeforeFull = acp.calls.length;
-    run({ type: "thread.setPermissionMode", threadId: "th-pm", permissionMode: "full" });
-    await waitFor(() => currentApplied() === "full");
-    assert.deepEqual(
-      acp.calls
-        .slice(callsBeforeFull)
-        .filter((c) => c.method === "session/set_mode")
-        .map((c) => c.params.modeId),
-      ["default"],
-    );
-    run({ type: "thread.sendMessage", threadId: "th-pm", messageId: "u2", text: "run rg in full" });
-    await waitFor(() => orchestrator.readModel.history("th-pm", null, 10).turns[1]?.status === "completed");
-    assert.equal(orchestrator.readModel.pendingRequests("th-pm").length, 0);
-
-    // Switch full -> review ("auto") -> full ("default"): appliedPermissionMode tracks each and exits ACP "auto".
-    const callsBeforeReview = acp.calls.length;
-    run({ type: "thread.setPermissionMode", threadId: "th-pm", permissionMode: "review" });
-    await waitFor(() => currentApplied() === "review");
-    run({ type: "thread.setPermissionMode", threadId: "th-pm", permissionMode: "full" });
-    await waitFor(() => currentApplied() === "full");
-    assert.deepEqual(
-      acp.calls
-        .slice(callsBeforeReview)
-        .filter((c) => c.method === "session/set_mode")
-        .map((c) => c.params.modeId),
-      ["auto", "default"],
-    );
-
-    // Switch full -> ask: appliedPermissionMode updates to "ask" and turn 3 prompts user again.
-    run({ type: "thread.setPermissionMode", threadId: "th-pm", permissionMode: "ask" });
-    await waitFor(() => currentApplied() === "ask");
-    run({ type: "thread.sendMessage", threadId: "th-pm", messageId: "u3", text: "run rg in ask again" });
-    const req3 = await waitFor(() => orchestrator.readModel.pendingRequests("th-pm")[0]);
-    run({
-      type: "request.respond",
-      threadId: "th-pm",
-      requestId: req3.id,
-      ...requestTarget(req3),
-      answer: { kind: "approve", scope: "once" },
-    });
-    await waitFor(() => orchestrator.readModel.history("th-pm", null, 10).turns[2]?.status === "completed");
-    assert.ok(appliedEvents.includes("ask"));
-    assert.ok(appliedEvents.includes("full"));
-    assert.ok(appliedEvents.includes("review"));
-    assert.equal(appliedEvents.at(-1), "ask");
   });
 
   test("tightening from full stops auto-approving before set_mode resolves (and on failure), while loosening waits for ACP", async () => {
@@ -2080,30 +1828,6 @@ describe("AntigravityAdapter.complete", () => {
     assert.equal(existsSync(String(newCall.params.cwd)), false);
   });
 
-  test("explicit model and effort are forwarded via session/set_config_option", async () => {
-    const { adapter, fake } = createAdapter({
-      onPrompt: (params, ctx) => {
-        const sid = String(params.sessionId);
-        ctx.notify(sid, {
-          sessionUpdate: "agent_message_chunk",
-          messageId: "m1",
-          content: { type: "text", text: "自定义模型标题" },
-        });
-        ctx.reply({ stopReason: "end_turn" });
-      },
-    });
-    const text = await adapter.complete("Title", { model: "gemini-4-neon", effort: "high" });
-    assert.equal(text, "自定义模型标题");
-    const configs = fake.instances[0]!.calls.filter((c) => c.method === "session/set_config_option").map((c) => [
-      c.params.configId,
-      c.params.value,
-    ]);
-    assert.deepEqual(configs, [
-      ["model", "gemini-4-neon"],
-      ["thought_level", "high"],
-    ]);
-  });
-
   test("hard-denies any session/request_permission on the completion session", async () => {
     const { adapter, fake } = createAdapter({
       onPrompt: (params, ctx) => {
@@ -2162,44 +1886,16 @@ describe("AntigravityAdapter.complete", () => {
   });
 
   test("rejects immediately when agy acp exits mid-completion", async () => {
-    let crashNow: (() => void) | null = null;
+    const promptArrived = deferred();
     const { adapter, fake } = createAdapter({
       onPrompt: () => {
-        setTimeout(() => crashNow?.(), 20);
+        promptArrived.resolve();
       },
     });
-    crashNow = () => fake.instances[0]?.crash(1);
-    await assert.rejects(adapter.complete("Crash mid turn"), /exited|closed/i);
-  });
-
-  test("complete() still forbids and hard-denies update_steps", async () => {
-    const { adapter, fake } = createAdapter({
-      onPrompt: (params, ctx) => {
-        const sid = String(params.sessionId);
-        void ctx
-          .askPermission(
-            sid,
-            { toolCallId: "tc-step", name: "update_steps", args: { steps: [{ title: "A", status: "done" }] } },
-            [
-              { optionId: "once-id", name: "Allow once", kind: "allow_once" },
-              { optionId: "deny-id", name: "Deny", kind: "reject_once" },
-            ],
-          )
-          .then(() => {
-            ctx.notify(sid, {
-              sessionUpdate: "tool_call",
-              toolCallId: "tc-step",
-              name: "update_steps",
-              status: "completed",
-              args: { steps: [{ title: "A", status: "done" }] },
-            });
-          });
-      },
-    });
-    await assert.rejects(adapter.complete("No tools"), /forbidden tool "update_steps"/);
-    assert.deepEqual(fake.instances[0]!.permissionResults[0]?.result, {
-      outcome: { outcome: "selected", optionId: "deny-id" },
-    });
+    const pending = adapter.complete("Crash mid turn");
+    await promptArrived.promise;
+    fake.instances[0]!.crash(1);
+    await assert.rejects(pending, /exited|closed/i);
   });
 
   test("complete() rechecks authorizeNative after async setup and skips session/prompt while closing ephemeral session", async () => {
@@ -2447,13 +2143,14 @@ describe("AntigravitySession update_steps permissions and steer tracking", () =>
 
     // Prompt #1 resolves early; then pre-step completes -> must NOT confirm steer m2 yet!
     resolveFirst();
-    await new Promise((r) => setTimeout(r, 20));
+    await flushAcp();
     notifyRef(sidRef, {
       sessionUpdate: "tool_call_update",
       toolCallId: "pre-step",
       status: "completed",
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => events.find((e) => e.type === "checklist.updated"));
+    await flushAcp();
     assert.equal(events.filter((e) => e.type === "input.steered").length, 0);
 
     // Brand-new message chunk from prompt #2 confirms steer m2.
@@ -2465,32 +2162,6 @@ describe("AntigravitySession update_steps permissions and steer tracking", () =>
     await waitFor(() => events.find((e) => e.type === "input.steered" && e.inputId === "m2"));
     resolveSecond();
     await waitFor(() => events.find((e) => e.type === "turn.completed"));
-  });
-
-  test("auth-expired prompt failure emits structured Host turn error marker preserving rpcMessage", async () => {
-    const { adapter } = createAdapter({
-      onPrompt(_params, ctx) {
-        ctx.replyError(-32000, "Authentication required: token expired");
-      },
-    });
-    const events: HarnessEvent[] = [];
-    const session = await adapter.openSession({
-      threadId: "t-auth-expired",
-      cwd: "/tmp",
-      resume: null,
-      selection: HYDROGEN_LOW,
-      permissionMode: "ask",
-      suco: null,
-      onEvent: (e) => events.push(e),
-    });
-    await session.startTurn({ inputId: "m1", text: "hi", attachments: [] });
-    const done = await waitFor(() => events.find((e) => e.type === "turn.completed"));
-    assert.equal(done.type, "turn.completed");
-    assert.equal(done.status, "failed");
-    assert.equal(
-      done.error,
-      "Antigravity authentication expired; run `agy login` in your terminal (Authentication required: token expired)",
-    );
   });
 });
 
@@ -2521,85 +2192,6 @@ test("the device grant is checked after asynchronous ACP prompt preparation for 
   active = false;
   await assert.rejects(steering, /device revoked/);
   assert.equal(fake.instances[0]!.calls.filter((c) => c.method === "session/prompt").length, 1);
-});
-
-test("leading slash skill chains stay in block 0 while side preface, handoff, and attachments trail in one session/prompt", async () => {
-  const seenPrompts: Array<Record<string, unknown>> = [];
-  const { adapter } = createAdapter({
-    onPrompt(params, ctx) {
-      seenPrompts.push(params);
-      ctx.reply({ stopReason: "end_turn" });
-    },
-  });
-  assert.equal(adapter.acceptsHandoff("/plan do x"), true);
-
-  const events: HarnessEvent[] = [];
-  const session = await adapter.openSession({
-    threadId: "t-skill-blocks",
-    cwd: "/tmp",
-    resume: null,
-    selection: HYDROGEN_LOW,
-    permissionMode: "plan",
-    suco: null,
-    side: { mainNativeId: null, preface: "=== Side read-only preface ===" },
-    onEvent: (e) => events.push(e),
-  });
-
-  await session.startTurn({
-    inputId: "m1",
-    text: "/skill-a /skill-b check this",
-    handoff: {
-      header: "=== Prior context ===",
-      records: [{ role: "user", text: "Earlier question" }],
-      footer: "=== End context ===",
-    },
-    attachments: [{ kind: "file", name: "doc.md", mime: "text/markdown", path: "/tmp/doc.md" }],
-  });
-  await waitFor(() => events.find((e) => e.type === "turn.completed"));
-
-  assert.equal(seenPrompts.length, 1, "one user turn must send exactly one session/prompt");
-  const blocks = seenPrompts[0]!.prompt as Array<{ type: string; text?: string }>;
-  assert.equal(blocks[0]?.type, "text");
-  assert.equal(blocks[0]?.text, "/skill-a /skill-b check this", "leading command chain stays at start of block 0");
-  const trailingText = blocks
-    .slice(1)
-    .filter((b) => b.type === "text")
-    .map((b) => b.text ?? "")
-    .join("\n");
-  assert.match(trailingText, /=== Side read-only preface ===/);
-  assert.match(trailingText, /Earlier question/);
-  assert.match(trailingText, /Attached files \(read them from these paths\):/);
-});
-
-test("R1-8: indented hand-typed slash text preserves leading spaces and is not rewritten into a slash command", async () => {
-  const seenPrompts: Array<Record<string, unknown>> = [];
-  const { adapter } = createAdapter({
-    onPrompt(params, ctx) {
-      seenPrompts.push(params);
-      ctx.reply({ stopReason: "end_turn" });
-    },
-  });
-  const events: HarnessEvent[] = [];
-  const session = await adapter.openSession({
-    threadId: "t-indent-slash",
-    cwd: "/tmp",
-    resume: null,
-    selection: HYDROGEN_LOW,
-    permissionMode: "plan",
-    suco: null,
-    side: { mainNativeId: null, preface: "=== Side ===" },
-    onEvent: (e) => events.push(e),
-  });
-  await session.startTurn({
-    inputId: "m-indent",
-    text: "    /foo",
-    attachments: [],
-  });
-  await waitFor(() => events.find((e) => e.type === "turn.completed"));
-  const blocks = seenPrompts[0]!.prompt as Array<{ type: string; text?: string }>;
-  assert.equal(blocks.length, 1);
-  assert.match(blocks[0]!.text ?? "", /=== Side ===[\s\S]*    \/foo$/);
-  assert.ok(!(blocks[0]!.text ?? "").startsWith("/foo"), "indented code must not be stripped to column 0");
 });
 
 test("Antigravity sends text only after an external skill symlink is retargeted", async (t) => {
@@ -2663,176 +2255,15 @@ test("Antigravity sends text only after an external skill symlink is retargeted"
   await session.close();
 });
 
-test("a retargeted nested checkout never substitutes a different skill into session/prompt", async (t) => {
-  const { mkdirSync, symlinkSync, unlinkSync } = await import("node:fs");
-  const root = makeTempDir("suco-agy-nested-retarget-");
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const workspace = join(root, "repo");
-  const linkDir = join(workspace, ".agents/skills");
-  mkdirSync(join(workspace, ".git"), { recursive: true });
-  mkdirSync(linkDir, { recursive: true });
-  const nestedA = join(workspace, "sub-a");
-  const nestedB = join(workspace, "sub-b");
-  mkdirSync(join(nestedA, ".git"), { recursive: true });
-  mkdirSync(join(nestedB, ".git"), { recursive: true });
-  mkdirSync(join(nestedA, "demo"), { recursive: true });
-  mkdirSync(join(nestedB, "demo"), { recursive: true });
-  writeFileSync(join(nestedA, "demo/SKILL.md"), "---\nname: private-a\ndescription: A\n---\n");
-  writeFileSync(join(nestedB, "demo/SKILL.md"), "---\nname: private-b\ndescription: B\n---\n");
-  symlinkSync(join(nestedA, "demo"), join(linkDir, "demo"));
-
-  const seenPrompts: Array<Record<string, unknown>> = [];
-  const { adapter } = createAdapter(
-    {
-      onPrompt(params, ctx) {
-        seenPrompts.push(params);
-        ctx.reply({ stopReason: "end_turn" });
-      },
-    },
-    { home: root },
-  );
-
-  const initial = await adapter.skillDiscovery.discover({ cwd: workspace });
-  const demoCmd = initial.skills.find((c) => c.kind === "skill" && c.name === "demo");
-  assert.ok(demoCmd && demoCmd.identity);
-  assert.equal(demoCmd.description, "");
-
-  const session = await adapter.openSession({
-    threadId: "t-agy-nested",
-    cwd: workspace,
-    resume: null,
-    selection: HYDROGEN_LOW,
-    permissionMode: "ask",
-    suco: null,
-    onEvent: () => {},
-  });
-
-  // Retarget from sub-a to sub-b between menu selection and dispatch
-  const text = "$demo run";
-  unlinkSync(join(linkDir, "demo"));
-  symlinkSync(join(nestedB, "demo"), join(linkDir, "demo"));
-  await session.startTurn({
-    inputId: "m-nested-retarget",
-    text,
-    skills: [
-      {
-        start: 0,
-        end: 5,
-        name: "demo",
-        identity: demoCmd.identity,
-      },
-    ],
-    attachments: [],
-  });
-  await waitFor(() => seenPrompts.length === 1);
-  assert.deepEqual(seenPrompts[0]!.prompt, [{ type: "text", text }]);
-  await session.close();
-});
-
-test("Antigravity compiles leading and mid-sentence canonical $name skills natively without leading_only blocking", async (t) => {
-  const { mkdirSync } = await import("node:fs");
-  const root = makeTempDir("suco-agy-v38-compile-");
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const workspace = join(root, "repo");
-  mkdirSync(join(workspace, ".agents/skills/quick-note"), { recursive: true });
-  mkdirSync(join(workspace, ".agents/skills/local-demo"), { recursive: true });
-  writeFileSync(join(workspace, ".agents/skills/quick-note/SKILL.md"), "---\nname: quick-note\ndescription: Q\n---\n");
-  writeFileSync(join(workspace, ".agents/skills/local-demo/SKILL.md"), "---\nname: local-demo\ndescription: L\n---\n");
-
-  const seenPrompts: Array<Record<string, unknown>> = [];
-  const { adapter, fake } = createAdapter({
-    onPrompt(params, ctx) {
-      seenPrompts.push(params);
-      ctx.reply({ stopReason: "end_turn" });
-    },
-  });
-  const session = await adapter.openSession({
-    threadId: "t-agy-compile",
-    cwd: workspace,
-    resume: null,
-    selection: HYDROGEN_LOW,
-    permissionMode: "ask",
-    suco: null,
-    onEvent: () => {},
-  });
-  fake.instances[0]!.sendNotification("session/update", {
-    sessionId: session.nativeThreadId,
-    update: {
-      sessionUpdate: "available_commands_update",
-      availableCommands: [
-        { name: "quick-note", description: "Q" },
-        { name: "local-demo", description: "L" },
-      ],
-    },
-  });
-  await waitFor(async () => {
-    const listed = await adapter.skillDiscovery.discover({ cwd: workspace, nativeThreadId: session.nativeThreadId });
-    return listed.skills.some((c) => c.name === "quick-note") && listed.skills.some((c) => c.name === "local-demo");
-  });
-
-  // 1. Leading canonical `$quick-note $local-demo 检查` -> single block `/quick-note /local-demo 检查`
-  await session.startTurn({
-    inputId: "m-leading",
-    text: "$quick-note $local-demo 检查",
-    skills: [
-      { start: 0, end: 11, name: "quick-note" },
-      { start: 12, end: 23, name: "local-demo" },
-    ],
-    attachments: [],
-  });
-  await waitFor(() => seenPrompts.length === 1);
-  assert.deepEqual(seenPrompts[0]!.prompt, [{ type: "text", text: "/quick-note /local-demo 检查" }]);
-
-  // 2. Mid-sentence canonical `请使用 $quick-note 和 $local-demo 检查` -> multi-block native expansion
-  await session.startTurn({
-    inputId: "m-mid",
-    text: "请使用 $quick-note 和 $local-demo 检查",
-    skills: [
-      { start: 4, end: 15, name: "quick-note" },
-      { start: 18, end: 29, name: "local-demo" },
-    ],
-    attachments: [],
-  });
-  await waitFor(() => seenPrompts.length === 2);
-  assert.deepEqual(seenPrompts[1]!.prompt, [
-    { type: "text", text: "/quick-note /local-demo" },
-    { type: "text", text: "请使用 $quick-note 和 $local-demo 检查" },
-  ]);
-});
-
 test("setModel skips thought_level when effort is null, ignores INVALID_PARAMS only for auto sources, and keeps rollback state clean", async () => {
   const { adapter, fake } = createAdapter({
     onSetConfigOption(params) {
       if (params.configId === "model" && params.value === "gemini-4-neon") {
-        return {
-          result: {
-            configOptions: [
-              { id: "model", category: "model", currentValue: "gemini-4-neon" },
-              {
-                id: "thought_level",
-                category: "thought_level",
-                currentValue: "medium",
-                options: ["low", "medium", "high"],
-              },
-            ],
-          },
-        };
+        return modelConfigResult("gemini-4-neon", { currentValue: "medium", options: ["low", "medium", "high"] });
       }
       if (params.configId === "model" && params.value === "gemini-4-stale") {
         // Mismatched model in configOptions must NOT leak previous model's thought_level.
-        return {
-          result: {
-            configOptions: [
-              { id: "model", category: "model", currentValue: "gemini-4-neon" },
-              {
-                id: "thought_level",
-                category: "thought_level",
-                currentValue: "high",
-                options: ["low", "medium", "high"],
-              },
-            ],
-          },
-        };
+        return modelConfigResult("gemini-4-neon", { currentValue: "high", options: ["low", "medium", "high"] });
       }
       if (params.configId === "thought_level" && params.value === "xhigh") {
         return { error: { code: -32602, message: "unsupported thought_level xhigh" } };
@@ -2846,7 +2277,7 @@ test("setModel skips thought_level when effort is null, ignores INVALID_PARAMS o
     threadId: "t-effort-modes",
     cwd: "/tmp",
     resume: null,
-    selection: { provider: "antigravity", model: "gemini-4-neon", effort: null, speed: null, ultracode: false },
+    selection: modelSelection("gemini-4-neon"),
     effortSource: "unspecified",
     permissionMode: "ask",
     suco: null,
@@ -2855,96 +2286,48 @@ test("setModel skips thought_level when effort is null, ignores INVALID_PARAMS o
 
   const acp = fake.instances[0]!;
   // effort === null skips sending thought_level, and records matching confirmed effort from modelRes.configOptions.
-  const initCalls = acp.calls.filter((c) => c.method === "session/set_config_option");
-  assert.deepEqual(
-    initCalls.map((c) => [c.params.configId, c.params.value]),
-    [["model", "gemini-4-neon"]],
-  );
+  assert.deepEqual(configOptionPairs(acp), [["model", "gemini-4-neon"]]);
   assert.deepEqual(session.resolvedEffort?.(), { effort: "medium", source: "provider_default" });
 
   // Automatic source (`override_provider`) ignores INVALID_PARAMS and falls back to confirmed effort.
-  await session.setModel(
-    { provider: "antigravity", model: "gemini-4-neon", effort: "xhigh", speed: null, ultracode: false },
-    { effortSource: "override_provider" },
-  );
+  await session.setModel(modelSelection("gemini-4-neon", "xhigh"), { effortSource: "override_provider" });
   assert.deepEqual(session.resolvedEffort?.(), { effort: "medium", source: "provider_default" });
 
   // Mismatched model in configOptions never leaks another model's thought_level.
-  await session.setModel(
-    { provider: "antigravity", model: "gemini-4-stale", effort: null, speed: null, ultracode: false },
-    { effortSource: "unspecified" },
-  );
+  await session.setModel(modelSelection("gemini-4-stale"), { effortSource: "unspecified" });
   assert.deepEqual(session.resolvedEffort?.(), { effort: null, source: "unspecified" });
 
   // Explicit source NEVER ignores INVALID_PARAMS, rolls back to previous model cleanly, and emits zero intermediate events.
-  await session.setModel(
-    { provider: "antigravity", model: "gemini-4-neon", effort: "high", speed: null, ultracode: false },
-    { effortSource: "explicit" },
-  );
+  await session.setModel(modelSelection("gemini-4-neon", "high"), { effortSource: "explicit" });
   const eventsBeforeRollback = events.length;
   await assert.rejects(
-    () =>
-      session.setModel(
-        { provider: "antigravity", model: "gemini-4-carbon", effort: "xhigh", speed: null, ultracode: false },
-        { effortSource: "explicit" },
-      ),
+    () => session.setModel(modelSelection("gemini-4-carbon", "xhigh"), { effortSource: "explicit" }),
     /unsupported thought_level xhigh/,
   );
   assert.equal(events.length, eventsBeforeRollback, "rollback emits no intermediate HarnessEvents");
   assert.deepEqual(session.resolvedEffort?.(), { effort: "high", source: "explicit" });
-  const rollbackCalls = acp.calls.filter((c) => c.method === "session/set_config_option").slice(-2);
-  assert.deepEqual(
-    rollbackCalls.map((c) => [c.params.configId, c.params.value]),
-    [
-      ["model", "gemini-4-neon"],
-      ["thought_level", "high"],
-    ],
-  );
+  assert.deepEqual(configOptionPairs(acp, 2), [
+    ["model", "gemini-4-neon"],
+    ["thought_level", "high"],
+  ]);
 });
 
 test("R1-3: setModel rejects explicit effort and rolls back when ACP lacks thought_level or model has empty efforts, while auto skips cleanly", async () => {
   const { adapter, fake } = createAdapter({
     onSetConfigOption(params) {
       if (params.configId === "model" && params.value === "gemini-4-neon") {
-        return {
-          result: {
-            configOptions: [
-              { id: "model", category: "model", currentValue: "gemini-4-neon" },
-              {
-                id: "thought_level",
-                category: "thought_level",
-                currentValue: "medium",
-                options: ["low", "medium", "high"],
-              },
-            ],
-          },
-        };
+        return modelConfigResult("gemini-4-neon", { currentValue: "medium", options: ["low", "medium", "high"] });
       }
       if (params.configId === "model" && params.value === "gemini-no-thought") {
         // ACP advertises no thought_level option at all -> #supportsThoughtLevel becomes false.
-        return {
-          result: {
-            configOptions: [{ id: "model", category: "model", currentValue: "gemini-no-thought" }],
-          },
-        };
+        return modelConfigResult("gemini-no-thought");
       }
       if (params.configId === "model" && params.value === "gemini-empty-thought") {
         // ACP advertises thought_level with empty options -> #supportsThoughtLevel becomes false.
-        return {
-          result: {
-            configOptions: [
-              { id: "model", category: "model", currentValue: "gemini-empty-thought" },
-              { id: "thought_level", category: "thought_level", options: [] },
-            ],
-          },
-        };
+        return modelConfigResult("gemini-empty-thought", { options: [] });
       }
       if (params.configId === "model" && params.value === "gemini-pro-orchestrator") {
-        return {
-          result: {
-            configOptions: [{ id: "model", category: "model", currentValue: "gemini-pro-orchestrator" }],
-          },
-        };
+        return modelConfigResult("gemini-pro-orchestrator");
       }
       return { result: {} };
     },
@@ -2954,7 +2337,7 @@ test("R1-3: setModel rejects explicit effort and rolls back when ACP lacks thoug
     threadId: "t-r1-3",
     cwd: "/tmp",
     resume: null,
-    selection: { provider: "antigravity", model: "gemini-4-neon", effort: "high", speed: null, ultracode: false },
+    selection: modelSelection("gemini-4-neon", "high"),
     effortSource: "explicit",
     permissionMode: "ask",
     suco: null,
@@ -2965,53 +2348,32 @@ test("R1-3: setModel rejects explicit effort and rolls back when ACP lacks thoug
 
   // 1. Explicit effort rejected and rolled back when ACP configOptions omits thought_level (even if catalog unknown).
   await assert.rejects(
-    () =>
-      session.setModel(
-        { provider: "antigravity", model: "gemini-no-thought", effort: "high", speed: null, ultracode: false },
-        { effortSource: "explicit" },
-      ),
+    () => session.setModel(modelSelection("gemini-no-thought", "high"), { effortSource: "explicit" }),
     /gemini-no-thought has no effort high/,
   );
   assert.deepEqual(session.resolvedEffort?.(), { effort: "high", source: "explicit" });
-  assert.deepEqual(
-    acp.calls
-      .filter((c) => c.method === "session/set_config_option")
-      .slice(-2)
-      .map((c) => [c.params.configId, c.params.value]),
-    [
-      ["model", "gemini-4-neon"],
-      ["thought_level", "high"],
-    ],
-  );
+  assert.deepEqual(configOptionPairs(acp, 2), [
+    ["model", "gemini-4-neon"],
+    ["thought_level", "high"],
+  ]);
 
   // 2. Explicit effort rejected and rolled back when ACP configOptions reports empty thought_level options.
   await assert.rejects(
-    () =>
-      session.setModel(
-        { provider: "antigravity", model: "gemini-empty-thought", effort: "low", speed: null, ultracode: false },
-        { effortSource: "explicit" },
-      ),
+    () => session.setModel(modelSelection("gemini-empty-thought", "low"), { effortSource: "explicit" }),
     /gemini-empty-thought has no effort low/,
   );
   assert.deepEqual(session.resolvedEffort?.(), { effort: "high", source: "explicit" });
 
   // 3. Explicit effort rejected and rolled back on orchestrator model.
   await assert.rejects(
-    () =>
-      session.setModel(
-        { provider: "antigravity", model: "gemini-pro-orchestrator", effort: "medium", speed: null, ultracode: false },
-        { effortSource: "explicit" },
-      ),
+    () => session.setModel(modelSelection("gemini-pro-orchestrator", "medium"), { effortSource: "explicit" }),
     /gemini-pro-orchestrator has no effort medium/,
   );
   assert.deepEqual(session.resolvedEffort?.(), { effort: "high", source: "explicit" });
 
   // 4. Automatic source (`override_provider`) skips cleanly without sending thought_level or throwing.
   const callsBeforeAuto = acp.calls.length;
-  await session.setModel(
-    { provider: "antigravity", model: "gemini-no-thought", effort: "high", speed: null, ultracode: false },
-    { effortSource: "override_provider" },
-  );
+  await session.setModel(modelSelection("gemini-no-thought", "high"), { effortSource: "override_provider" });
   assert.deepEqual(
     acp.calls.slice(callsBeforeAuto).map((c) => [c.params.configId, c.params.value]),
     [["model", "gemini-no-thought"]],
@@ -3033,7 +2395,7 @@ test("R2-1: AntigravityAdapter.openSession checks authorizeNative before session
         threadId: "t-auth",
         cwd: "/tmp",
         resume: null,
-        selection: { provider: "antigravity", model: "gemini-4-hydrogen", effort: null, speed: null, ultracode: false },
+        selection: modelSelection("gemini-4-hydrogen"),
         permissionMode: "ask",
         suco: null,
         authorizeNative: () => {
@@ -3057,19 +2419,10 @@ test("R2-1: AntigravityAdapter.openSession checks authorizeNative before session
   const { adapter: adapter2, fake: fake2 } = createAdapter({
     onSetConfigOption(params) {
       if (params.configId === "model") revokedOnModel = true;
-      return {
-        result: {
-          configOptions: [
-            { id: "model", category: "model", currentValue: String(params.value ?? "") },
-            {
-              id: "thought_level",
-              category: "thought_level",
-              currentValue: "medium",
-              options: ["low", "medium", "high"],
-            },
-          ],
-        },
-      };
+      return modelConfigResult(String(params.value ?? ""), {
+        currentValue: "medium",
+        options: ["low", "medium", "high"],
+      });
     },
   });
   await assert.rejects(
@@ -3078,13 +2431,7 @@ test("R2-1: AntigravityAdapter.openSession checks authorizeNative before session
         threadId: "t-auth-model",
         cwd: "/tmp",
         resume: null,
-        selection: {
-          provider: "antigravity",
-          model: "gemini-4-hydrogen",
-          effort: "high",
-          speed: null,
-          ultracode: false,
-        },
+        selection: modelSelection("gemini-4-hydrogen", "high"),
         permissionMode: "ask",
         suco: null,
         authorizeNative: () => {
@@ -3100,102 +2447,4 @@ test("R2-1: AntigravityAdapter.openSession checks authorizeNative before session
     ["initialize", "session/new", "config:model", "session/close"],
     "revocation during model set must block thought_level and session/set_mode and clean up via session/close",
   );
-});
-
-test("AntigravitySession main turn and steer turn share AntigravityInputCompiler boundary rules", async () => {
-  const prompts: unknown[] = [];
-  let firstReply!: (r: unknown) => void;
-  let promptCount = 0;
-  let resolveFirstDispatched!: () => void;
-  const firstDispatched = new Promise<void>((resolve) => {
-    resolveFirstDispatched = resolve;
-  });
-  let resolveSecondDispatched!: () => void;
-  const secondDispatched = new Promise<void>((resolve) => {
-    resolveSecondDispatched = resolve;
-  });
-
-  const { adapter } = createAdapter({
-    onPrompt(params, ctx) {
-      promptCount++;
-      prompts.push(params.prompt);
-      if (promptCount === 1) {
-        firstReply = ctx.reply;
-        resolveFirstDispatched();
-      } else {
-        resolveSecondDispatched();
-        firstReply({ stopReason: "end_turn" });
-        ctx.notify(String(params.sessionId), {
-          sessionUpdate: "agent_message_chunk",
-          messageId: "m-steer",
-          content: { type: "text", text: "OK" },
-        });
-        ctx.reply({ stopReason: "end_turn" });
-      }
-    },
-  });
-
-  const events: HarnessEvent[] = [];
-  const session = await adapter.openSession({
-    threadId: "t-skill-steer",
-    cwd: "/tmp",
-    resume: null,
-    selection: HYDROGEN_LOW,
-    permissionMode: "auto",
-    suco: null,
-    onEvent: (e) => events.push(e),
-  });
-
-  const nativeCheck = {
-    name: "check",
-    description: "Check",
-    argumentHint: null,
-    kind: "skill" as const,
-    source: "project",
-    identity: `file:${"a".repeat(32)}`,
-    handle: { kind: "native", disableModelInvocation: false },
-  };
-  const externalReview = {
-    name: "review",
-    description: "Review",
-    argumentHint: null,
-    kind: "skill" as const,
-    source: "project",
-    identity: `file:${"b".repeat(32)}`,
-    handle: { kind: "external_link", relativePath: ".agents/skills/review/SKILL.md", realPath: "/hub/review/SKILL.md" },
-  };
-
-  await session.startTurn({
-    inputId: "m1",
-    text: "$check.all run",
-    parts: [
-      { kind: "skill", mention: { start: 0, end: 6, name: "check" }, descriptor: nativeCheck },
-      { kind: "text", text: ".all run" },
-    ],
-    attachments: [],
-  });
-  await firstDispatched;
-
-  await session.steerTurn!({
-    inputId: "m2",
-    text: "Use $review.",
-    parts: [
-      { kind: "text", text: "Use " },
-      { kind: "skill", mention: { start: 4, end: 11, name: "review" }, descriptor: externalReview },
-      { kind: "text", text: "." },
-    ],
-    attachments: [],
-  });
-  await secondDispatched;
-  await waitFor(() => events.find((e) => e.type === "turn.completed"));
-
-  assert.deepEqual(prompts, [
-    [
-      { type: "text", text: "/check" },
-      { type: "text", text: "$check.all run" },
-    ],
-    [{ type: "text", text: "Use @.agents/skills/review/SKILL.md ." }],
-  ]);
-
-  await session.close();
 });

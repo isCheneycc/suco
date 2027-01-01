@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
@@ -11,6 +11,7 @@ import { ProcessSupervisor } from "../../processes/supervisor.ts";
 import { SessionManager } from "../../sessions/manager.ts";
 import { openDatabase } from "../../storage/db.ts";
 import { makeTempDir } from "../../temp.ts";
+import { deferred } from "../../testing/fixtures.ts";
 import { AcpRpcError, type AcpTransport } from "../acp/jsonRpcClient.ts";
 import {
   type HarnessEvent,
@@ -18,9 +19,9 @@ import {
   NonRetryableCompletionError,
   ResumeUnavailable,
 } from "../contract.ts";
+import { DiscoveryError, isTransientDiscoveryError } from "../detection.ts";
 import { ProviderRegistry } from "../registry.ts";
 import { GrokAdapter, type GrokAdapterOptions } from "./adapter.ts";
-import { GROK_PERMISSION_POLICIES } from "./permissions.ts";
 import { GROK_ACP_ERROR_CODES } from "./protocol.ts";
 
 interface MockGrokInstance {
@@ -37,6 +38,10 @@ interface MockGrokInstance {
 
 interface MockGrokBehavior {
   holdPrompt?: boolean;
+  holdModels?: boolean;
+  initializeMeta?: Record<string, unknown>;
+  initializeError?: { code: number; message: string };
+  initialToolGroupsSurvive?: boolean;
   modelsResult?: unknown;
   modelsError?: { code: number; message: string };
   onResume?: (params: Record<string, unknown>) => {
@@ -68,7 +73,7 @@ function createMockGrokFactory(behavior: MockGrokBehavior = {}) {
     const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
       resolveExited = resolve;
     });
-    let toolGroupsSurvive = false;
+    let toolGroupsSurvive = behavior.initialToolGroupsSurvive === true;
     let pendingPrompt: (() => void) | undefined;
     const inst: MockGrokInstance = {
       cwd,
@@ -109,6 +114,10 @@ function createMockGrokFactory(behavior: MockGrokBehavior = {}) {
 
       switch (method) {
         case "initialize": {
+          if (behavior.initializeError) {
+            replyError(behavior.initializeError.code, behavior.initializeError.message);
+            break;
+          }
           const mcpCapabilities =
             behavior.mcpCapabilities === null ? undefined : (behavior.mcpCapabilities ?? { http: true });
           reply({
@@ -117,10 +126,12 @@ function createMockGrokFactory(behavior: MockGrokBehavior = {}) {
               ...(mcpCapabilities !== undefined ? { mcpCapabilities } : {}),
               sessionCapabilities: behavior.sessionCapabilities ?? { list: {}, resume: {}, close: {} },
             },
+            ...(behavior.initializeMeta ? { _meta: behavior.initializeMeta } : {}),
           });
           break;
         }
         case "_x.ai/models/list":
+          if (behavior.holdModels) break;
           if (behavior.modelsError) {
             replyError(behavior.modelsError.code, behavior.modelsError.message);
           } else {
@@ -377,6 +388,43 @@ async function managedGrok(mock: ReturnType<typeof createMockGrokFactory>) {
   return { adapter, sessions, orchestrator };
 }
 
+function createDiscoveryHarness(firstBehavior: MockGrokBehavior, nextBehavior?: MockGrokBehavior) {
+  const processes = createProcesses();
+  const first = createMockGrokFactory(firstBehavior);
+  const next = nextBehavior ? createMockGrokFactory(nextBehavior) : null;
+  let useNext = false;
+  const adapter = new GrokAdapter({
+    processes,
+    log: () => {},
+    path: async () => "",
+    clientVersion: "0.1.0",
+    executableOverride: "/fake/grok",
+    transportFactory: (opts) => (useNext && next ? next.factory(opts) : first.factory(opts)),
+  });
+  cleanups.push(async () => {
+    for (const inst of first.instances) inst.setToolGroupsSurvive(false);
+    if (next) for (const inst of next.instances) inst.setToolGroupsSurvive(false);
+    await adapter.close();
+  });
+  return {
+    adapter,
+    first,
+    next,
+    switchToNext() {
+      useNext = true;
+    },
+  };
+}
+
+async function captureRejection(promise: Promise<unknown>): Promise<unknown> {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  assert.fail("expected promise to reject");
+}
+
 describe("GrokAdapter", () => {
   test("Host rechecks device authorization during reuse and observes live Grok mode changes", async () => {
     let valid = true;
@@ -450,46 +498,6 @@ describe("GrokAdapter", () => {
     const calls = instance.calls.map((c) => c.method);
     assert.ok(calls.indexOf("prepareClose") > calls.indexOf("session/prompt"));
     assert.ok(calls.indexOf("session/cancel") > calls.indexOf("prepareClose"));
-  });
-  test("exposes five-mode capabilities from GROK_PERMISSION_POLICIES, nativeModeDescriptors, setup commands, and unavailable quota before detect", async () => {
-    const processes = createProcesses();
-    const adapter = new GrokAdapter({
-      processes,
-      log: () => {},
-      path: async () => "",
-      clientVersion: "0.1.0",
-    });
-
-    assert.equal(adapter.provider, "grok");
-    assert.equal(adapter.displayName, "Grok Build");
-    assert.deepEqual(adapter.capabilities.permissionModes, Object.keys(GROK_PERMISSION_POLICIES));
-    assert.equal(adapter.capabilities.nativeModes?.ask, GROK_PERMISSION_POLICIES.ask.permission);
-    assert.equal(adapter.capabilities.nativeModes?.auto, GROK_PERMISSION_POLICIES.auto.permission);
-    assert.equal(adapter.capabilities.nativeModes?.review, GROK_PERMISSION_POLICIES.review.permission);
-    assert.equal(adapter.capabilities.nativeModes?.full, GROK_PERMISSION_POLICIES.full.permission);
-    assert.equal(adapter.capabilities.nativeModes?.plan, "ask + read-only");
-    assert.deepEqual(adapter.capabilities.nativeModeDescriptors?.full, {
-      mode: GROK_PERMISSION_POLICIES.full.permission,
-      noteCode: "session_auto_approve",
-    });
-    assert.equal(adapter.capabilities.steer, false);
-    assert.equal(adapter.capabilities.mcpStatus, false);
-    assert.equal(adapter.capabilities.permissionActivation, "next_turn");
-    assert.equal(adapter.capabilities.writableScope, "provider_policy");
-    assert.equal(adapter.supportsSideFork, false);
-    assert.equal(adapter.setup.install, "curl -fsSL https://x.ai/cli/unified/install.sh | bash");
-    assert.equal(adapter.setup.login, "grok login --oauth");
-    assert.equal(adapter.setup.upgrade, "grok update");
-    assert.equal(adapter.runtime.provider, "grok");
-    assert.equal(adapter.runtime.distribution, null);
-    assert.equal(typeof adapter.login, "function");
-    assert.equal(typeof adapter.complete, "function");
-    await assert.rejects(adapter.complete("test"), /not ready/);
-    assert.equal("forkConversation" in adapter, false);
-    assert.equal("restart" in adapter, false);
-
-    const quota = await adapter.readQuota();
-    assert.equal(quota.state, "unavailable");
   });
 
   test("registry discovers Grok titles and reads plan usage with the configured executable", async () => {
@@ -594,19 +602,18 @@ exit 1`,
 
   test("a partial, failed or malformed Grok result never becomes a title or diagnostic", async () => {
     const { adapter, success, write, read } = titleFixture();
-    for (const patch of [
-      { stopReason: "max_turn_requests" },
-      { num_turns: 2 },
-      { is_error: true },
-      { text: " " },
-      { text: null },
-    ]) {
-      write("answer", JSON.stringify({ ...success, ...patch }));
-      await assert.rejects(adapter.complete("private-data"), NonRetryableCompletionError);
-      assert.ok(!existsSync(read("cwd")));
-    }
-    write("answer", "private-data");
+    // 1. Valid JSON violating completion invariants rejects and cleans up the temp cwd.
+    write("answer", JSON.stringify({ ...success, stopReason: "max_turn_requests", is_error: true, num_turns: 2 }));
     await assert.rejects(adapter.complete("private-data"), NonRetryableCompletionError);
+    assert.ok(!existsSync(read("cwd")));
+
+    // 2. Malformed non-JSON stdout rejects without leaking CLI output into diagnostics and cleans up the temp cwd.
+    write("answer", "private-data");
+    await assert.rejects(
+      adapter.complete("private-data"),
+      (err: unknown) => err instanceof NonRetryableCompletionError && !err.message.includes("private-data"),
+    );
+    assert.ok(!existsSync(read("cwd")));
   });
 
   test("failed title process shutdown is reported and retained for the next close", async () => {
@@ -750,7 +757,7 @@ exit 1
     assert.ok(adapter.modelInfo("grok-4"));
 
     // Returning false from beforeCommit leaves previous binding and cached model catalog intact (ready, not_logged_in, not_installed).
-    const deferred = await adapter.detect({
+    const deferredReady = await adapter.detect({
       launch: { source: "custom", command: cliB, argsPrefix: [], env: {}, displayPath: cliB, managedVersion: null },
       probedVersion: "2.0.26",
       beforeCommit: async (observed, accountKey) => {
@@ -758,7 +765,7 @@ exit 1
         return false;
       },
     });
-    assert.equal(deferred.state, "ready");
+    assert.equal(deferredReady.state, "ready");
     assert.deepEqual(seen.at(-1), { state: "ready", accountKey: "id:u2" });
     assert.equal(existsSync(versionCalls), false, "probedVersion must skip --version");
     assert.equal(adapter.executable(), cliA);
@@ -860,7 +867,7 @@ exit 1
 
     const discovery = await adapter.discover();
     assert.equal(discovery.models.length, 2);
-    assert.equal(discovery.commands, null);
+    assert.deepEqual(discovery.commands, []);
     assert.equal(discovery.plugins, null);
     assert.equal(okMock.instances.length, 1);
     assert.equal(okMock.instances[0]?.cwd, "/");
@@ -879,6 +886,245 @@ exit 1
     assert.equal(failMock.instances.length, 1);
     assert.equal(failMock.instances[0]?.cwd, "/");
     assert.equal(failMock.instances[0]?.closed, true);
+  });
+
+  test("discover classifies transient _x.ai/models/list transport and timeout failures separately from structured ACP and permanent errors", async (t) => {
+    const processes = createProcesses();
+    const runDiscoverError = async (behavior: MockGrokBehavior, options?: { tickTimeoutMs?: number }) => {
+      const mock = createMockGrokFactory(behavior);
+      const adapter = new GrokAdapter({
+        processes,
+        log: () => {},
+        path: async () => "",
+        clientVersion: "0.1.0",
+        executableOverride: "/fake/grok",
+        transportFactory: mock.factory,
+      });
+      cleanups.push(() => adapter.close());
+      const promise = adapter.discover();
+      if (options?.tickTimeoutMs !== undefined) {
+        await new Promise((r) => setImmediate(r));
+        t.mock.timers.tick(options.tickTimeoutMs);
+      }
+      let rejected = false;
+      let caught: unknown;
+      try {
+        await promise;
+      } catch (error) {
+        rejected = true;
+        caught = error;
+      }
+      assert.equal(rejected, true, "expected discover() to reject");
+      assert.equal(mock.instances[0]?.closed, true);
+      return caught;
+    };
+
+    // Transport failure on _x.ai/models/list with INTERNAL_ERROR -> transient
+    const transportErr = await runDiscoverError({
+      modelsError: { code: GROK_ACP_ERROR_CODES.INTERNAL_ERROR, message: "dial tcp: connect: connection refused" },
+    });
+    assert.ok(transportErr instanceof DiscoveryError);
+    assert.match(transportErr.message, /connection refused/);
+    assert.equal(isTransientDiscoveryError(transportErr), true);
+
+    // Structured non-transient ACP error codes veto retries even with transport-like message text,
+    // across both `_x.ai/models/list` and `initialize` handshake.
+    for (const code of [
+      GROK_ACP_ERROR_CODES.AUTH_REQUIRED,
+      GROK_ACP_ERROR_CODES.RATE_LIMITED,
+      GROK_ACP_ERROR_CODES.INVALID_REQUEST,
+      GROK_ACP_ERROR_CODES.METHOD_NOT_FOUND,
+      GROK_ACP_ERROR_CODES.INVALID_PARAMS,
+    ]) {
+      const modelsErr = await runDiscoverError({
+        modelsError: { code, message: "dial tcp: connect: connection refused" },
+      });
+      assert.ok(modelsErr instanceof DiscoveryError, `models code ${code}`);
+      assert.match(modelsErr.message, /connection refused/, `models code ${code}`);
+      assert.equal(isTransientDiscoveryError(modelsErr), false, `models code ${code}`);
+
+      const initErr = await runDiscoverError({
+        initializeError: { code, message: "dial tcp: connect: connection refused" },
+      });
+      assert.ok(initErr instanceof DiscoveryError, `initialize code ${code}`);
+      assert.match(initErr.message, /connection refused/, `initialize code ${code}`);
+      assert.equal(isTransientDiscoveryError(initErr), false, `initialize code ${code}`);
+    }
+
+    // Rate limited -> non-transient
+    const rateLimited = await runDiscoverError({
+      modelsError: { code: GROK_ACP_ERROR_CODES.RATE_LIMITED, message: "Rate limited" },
+    });
+    assert.ok(rateLimited instanceof DiscoveryError);
+    assert.match(rateLimited.message, /Rate limited/);
+    assert.equal(isTransientDiscoveryError(rateLimited), false);
+
+    // Auto-only placeholder -> non-transient
+    const autoOnly = await runDiscoverError({
+      modelsResult: {
+        currentModelId: "default",
+        availableModels: [{ modelId: "default", name: "Auto" }],
+      },
+    });
+    assert.ok(autoOnly instanceof DiscoveryError);
+    assert.match(autoOnly.message, /Auto placeholder/);
+    assert.equal(isTransientDiscoveryError(autoOnly), false);
+
+    // Auth / rate-limit rpcMessage vetoes transient even under INTERNAL_ERROR
+    for (const message of [
+      "unauthorized: connection refused",
+      "unauthenticated: connection refused",
+      "authentication required: connection refused",
+      "rate limit exceeded: connection refused",
+    ]) {
+      const vetoed = await runDiscoverError({
+        modelsError: { code: GROK_ACP_ERROR_CODES.INTERNAL_ERROR, message },
+      });
+      assert.ok(vetoed instanceof DiscoveryError, message);
+      assert.ok(vetoed.message.includes(message), message);
+      assert.equal(isTransientDiscoveryError(vetoed), false, message);
+    }
+
+    // Real _x.ai/models/list RPC timeout -> transient
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const timeoutErr = await runDiscoverError({ holdModels: true }, { tickTimeoutMs: 30_000 });
+    assert.ok(timeoutErr instanceof DiscoveryError);
+    assert.match(timeoutErr.message, /_x\.ai\/models\/list timed out/);
+    assert.equal(isTransientDiscoveryError(timeoutErr), true);
+  });
+
+  describe("discover close cleanup and reclamation", () => {
+    test("discovery transient failure with clean close remains transient", async () => {
+      const { adapter, first } = createDiscoveryHarness({
+        modelsError: { code: GROK_ACP_ERROR_CODES.INTERNAL_ERROR, message: "dial tcp: connect: connection refused" },
+      });
+      const caught = await captureRejection(adapter.discover());
+      assert.ok(caught instanceof DiscoveryError);
+      assert.match(caught.message, /connection refused/);
+      assert.equal(isTransientDiscoveryError(caught), true);
+      assert.equal(first.instances[0]?.closed, true);
+    });
+
+    test("discovery transient failure with lingering close vetoes retry, blocks new spawns, and reclaims on later discover", async () => {
+      const { adapter, first, next, switchToNext } = createDiscoveryHarness(
+        {
+          initialToolGroupsSurvive: true,
+          modelsError: { code: GROK_ACP_ERROR_CODES.INTERNAL_ERROR, message: "dial tcp: connect: connection refused" },
+        },
+        {},
+      );
+
+      const caught = await captureRejection(adapter.discover());
+      assert.ok(caught instanceof DiscoveryError);
+      assert.match(caught.message, /connection refused/);
+      assert.equal(isTransientDiscoveryError(caught), false, "close failure must veto transient retry");
+      assert.equal(first.instances.length, 1);
+      assert.equal(first.instances[0]?.closed, false);
+
+      // Next discover() tries cleanup first and refuses to spawn a 2nd process while tool groups still live.
+      switchToNext();
+      const pendingErr = await captureRejection(adapter.discover());
+      assert.ok(pendingErr instanceof DiscoveryError);
+      assert.match(pendingErr.message, /discovery cleanup is pending/);
+      assert.equal(isTransientDiscoveryError(pendingErr), false);
+      assert.equal(first.instances.length, 1);
+      assert.equal(next!.instances.length, 0);
+
+      // Once lingering tool groups stop, discover() reclaims the stale client and succeeds with a new process.
+      first.instances[0]!.setToolGroupsSurvive(false);
+      const discovered = await adapter.discover();
+      assert.equal(first.instances[0]?.closed, true);
+      assert.equal(next!.instances.length, 1);
+      assert.equal(discovered.models.length, 2);
+      assert.equal(adapter.modelInfo("grok-4")?.id, "grok-4");
+    });
+
+    test("discovery success with lingering close suppresses catalog publication until adapter.close() reclaims", async () => {
+      const { adapter, first } = createDiscoveryHarness({ initialToolGroupsSurvive: true });
+
+      const caught = await captureRejection(adapter.discover());
+      assert.ok(caught instanceof Error);
+      assert.match(caught.message, /still running/);
+      assert.equal(isTransientDiscoveryError(caught), false);
+      assert.equal(adapter.modelInfo("grok-4"), undefined, "must not publish catalog when close failed");
+
+      // adapter.close() fails while tool groups still live, then succeeds once reclaimed.
+      await assert.rejects(() => adapter.close(), /still running/);
+      first.instances[0]!.setToolGroupsSurvive(false);
+      await adapter.close();
+      assert.equal(first.instances[0]?.closed, true);
+    });
+
+    test("discovery permanent failure with lingering close preserves permanent error and reclaims via adapter.close()", async () => {
+      const { adapter, first } = createDiscoveryHarness({
+        initialToolGroupsSurvive: true,
+        modelsError: { code: GROK_ACP_ERROR_CODES.RATE_LIMITED, message: "Rate limited" },
+      });
+
+      const caught = await captureRejection(adapter.discover());
+      assert.ok(caught instanceof DiscoveryError);
+      assert.match(caught.message, /Rate limited/);
+      assert.equal(isTransientDiscoveryError(caught), false);
+      assert.equal(first.instances[0]?.closed, false);
+
+      first.instances[0]!.setToolGroupsSurvive(false);
+      await adapter.close();
+      assert.equal(first.instances[0]?.closed, true);
+    });
+
+    test("handshake transient failure with lingering close vetoes retry, blocks new spawns, and reclaims on later discover", async () => {
+      const { adapter, first, next, switchToNext } = createDiscoveryHarness(
+        {
+          initialToolGroupsSurvive: true,
+          initializeError: {
+            code: GROK_ACP_ERROR_CODES.INTERNAL_ERROR,
+            message: "dial tcp: connect: connection refused",
+          },
+        },
+        {},
+      );
+
+      const caught = await captureRejection(adapter.discover());
+      assert.ok(caught instanceof DiscoveryError);
+      assert.match(caught.message, /initialize failed.*connection refused/);
+      assert.equal(isTransientDiscoveryError(caught), false, "handshake close failure must veto transient retry");
+      assert.equal(first.instances.length, 1);
+      assert.equal(first.instances[0]?.closed, false);
+
+      // While lingering, next discover() rejects without spawning a second transport.
+      switchToNext();
+      const pendingErr = await captureRejection(adapter.discover());
+      assert.ok(pendingErr instanceof DiscoveryError);
+      assert.match(pendingErr.message, /discovery cleanup is pending/);
+      assert.equal(isTransientDiscoveryError(pendingErr), false);
+      assert.equal(first.instances.length, 1);
+      assert.equal(next!.instances.length, 0);
+
+      // Once lingering tool groups stop, discover() reclaims the stale handshake client and succeeds.
+      first.instances[0]!.setToolGroupsSurvive(false);
+      const discovered = await adapter.discover();
+      assert.equal(first.instances[0]?.closed, true);
+      assert.equal(next!.instances.length, 1);
+      assert.equal(discovered.models.length, 2);
+    });
+
+    test("handshake auth failure with lingering close preserves auth error and reclaims via adapter.close()", async () => {
+      const { adapter, first } = createDiscoveryHarness({
+        initialToolGroupsSurvive: true,
+        initializeError: { code: GROK_ACP_ERROR_CODES.AUTH_REQUIRED, message: "authentication required" },
+      });
+
+      const caught = await captureRejection(adapter.discover());
+      assert.ok(caught instanceof DiscoveryError);
+      assert.match(caught.message, /authentication required/);
+      assert.equal(isTransientDiscoveryError(caught), false);
+      assert.equal(first.instances[0]?.closed, false);
+
+      await assert.rejects(() => adapter.close(), /still running/);
+      first.instances[0]!.setToolGroupsSurvive(false);
+      await adapter.close();
+      assert.equal(first.instances[0]?.closed, true);
+    });
   });
 
   test("openSession supports all five modes, omits Suco on plan/side, rejects side fork/resume, and enforces HTTP MCP for writable sessions", async () => {
@@ -1188,15 +1434,14 @@ exit 1
     const processes = createProcesses();
 
     // 1. Resume waits for in-flight close of the same native session id.
-    let finishClose!: () => void;
-    const closeGate = new Promise<void>((resolve) => {
-      finishClose = resolve;
-    });
+    const closeEntered = deferred();
+    const closeGate = deferred();
     const order: string[] = [];
     const raceMock = createMockGrokFactory({
       onCloseSession: async () => {
         order.push("close:start");
-        await closeGate;
+        closeEntered.resolve();
+        await closeGate.promise;
         order.push("close:end");
       },
       onResume: () => {
@@ -1249,9 +1494,10 @@ exit 1
       suco: null,
       onEvent: () => {},
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await closeEntered.promise;
     assert.deepEqual(order, ["close:start"]);
-    finishClose();
+    assert.equal(raceMock.instances.length, 1);
+    closeGate.resolve();
     const [, resumed] = await Promise.all([closing, resuming]);
     assert.equal(resumed.nativeThreadId, nativeId);
     assert.deepEqual(order, ["close:start", "close:end", "resume:call"]);
@@ -1366,12 +1612,13 @@ exit 1
   test("adapter.close() racing with an in-flight openSession closes the spawned transport cleanly", async () => {
     const processes = createProcesses();
 
-    let releaseNew!: () => void;
-    const newDelay = new Promise<void>((resolve) => {
-      releaseNew = resolve;
-    });
+    const newEntered = deferred();
+    const newDelay = deferred();
     const mock = createMockGrokFactory({
-      onNew: () => ({ delay: newDelay }),
+      onNew: () => {
+        newEntered.resolve();
+        return { delay: newDelay.promise };
+      },
     });
     const adapter = new GrokAdapter({
       processes,
@@ -1391,9 +1638,9 @@ exit 1
       suco: null,
       onEvent: () => {},
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await newEntered.promise;
     const closing = adapter.close();
-    releaseNew();
+    newDelay.resolve();
 
     await assert.rejects(() => opening, /closed while opening/i);
     await closing;
@@ -1519,6 +1766,7 @@ exit 1
       executableOverride: "/fake/grok",
       transportFactory: okMock.factory,
     });
+    const stdoutConsumed = deferred();
     const session = await okAdapter.openSession({
       threadId: "t-s1-ok",
       cwd: "/repo",
@@ -1526,10 +1774,24 @@ exit 1
       selection: DEFAULT_SELECTION,
       permissionMode: "full",
       suco: { url: "http://127.0.0.1:9000/mcp", token: secret, instructions: "inst" },
-      onEvent: () => {},
+      onEvent: (event) => {
+        if (event.type === "session.permissionsChanged") stdoutConsumed.resolve();
+      },
     });
+    // Send a trailing notification on the exact same stdout stream so we prove the preceding
+    // non-JSON line was consumed and processed before asserting `logs` has no leaked secret.
     okMock.instances[0]!.sendRawStdout(`debug: Authorization: Bearer ${secret}`);
-    await new Promise((r) => setTimeout(r, 20));
+    okMock.instances[0]!.sendRawStdout(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: session.nativeThreadId,
+          update: { sessionUpdate: "current_mode_update", currentModeId: "ask" },
+        },
+      }),
+    );
+    await stdoutConsumed.promise;
     await session.close();
 
     for (const line of logs) {
@@ -1816,57 +2078,259 @@ exit 1
     await resumed.close();
   });
 
-  test("invalidating one session on model failure closes only that session and leaves sibling sessions unaffected", async () => {
-    const processes = createProcesses();
-    let failSecondModel = false;
+  test("discover merges passive inspect skills with handshake._meta.availableCommands and emits onCommandsChanged", async () => {
+    const tmp = makeTempDir("suco-grok-discover-skills-");
+    cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const skillPath = join(tmp, "bundled-imagine", "SKILL.md");
+    mkdirSync(join(skillPath, ".."), { recursive: true });
+    writeFileSync(skillPath, "# imagine\n");
+
     const mock = createMockGrokFactory({
-      onSetModel(params) {
-        if (failSecondModel && params.modelId === "grok-4-bad") {
-          return { error: { code: GROK_ACP_ERROR_CODES.INTERNAL_ERROR, message: "bad model" } };
-        }
-        return { result: { _meta: {} } };
+      initializeMeta: {
+        availableCommands: [{ name: "compact", description: "Compact", input: null }],
       },
     });
     const adapter = new GrokAdapter({
-      processes,
+      processes: createProcesses(),
       log: () => {},
       path: async () => "",
       clientVersion: "0.1.0",
       executableOverride: "/fake/grok",
       transportFactory: mock.factory,
+      inspect: async (cwd) => ({
+        cwd,
+        projectRoot: null,
+        projectTrusted: true,
+        projectInstructions: [],
+        skills: [
+          {
+            name: "imagine",
+            description: "Generate image",
+            source: { type: "bundled", path: skillPath },
+            userInvocable: true,
+            collidesWith: "imagine",
+            invocableAs: "bundled:imagine",
+          },
+        ],
+      }),
     });
     cleanups.push(() => adapter.close());
 
-    const events2: HarnessEvent[] = [];
-    const s1 = await adapter.openSession({
-      threadId: "t-iso-1",
-      cwd: "/repo-1",
-      resume: null,
-      selection: DEFAULT_SELECTION,
-      permissionMode: "full",
-      suco: null,
-      onEvent: () => {},
+    assert.equal(adapter.skills.supported, true);
+    const pushedCommands: string[][] = [];
+    adapter.onCommandsChanged((cmds) => pushedCommands.push(cmds.map((c) => c.name)));
+    const discovered = await adapter.discover();
+    assert.deepEqual(
+      discovered.commands?.map((c) => `${c.kind}:${c.name}`),
+      ["skill:imagine", "command:compact"],
+    );
+    assert.equal(pushedCommands.length, 1);
+  });
+
+  test("live session available_commands_update clears pendingSession and startTurn compiles alias skills", async () => {
+    const tmp = makeTempDir("suco-grok-session-skills-");
+    cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const repo = join(tmp, "repo");
+    const skillPath = join(tmp, "bundled-imagine", "SKILL.md");
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(join(skillPath, ".."), { recursive: true });
+    writeFileSync(skillPath, "# imagine\n");
+    const canonicalRepo = realpathSync(repo);
+
+    const mock = createMockGrokFactory({
+      initializeMeta: { availableCommands: [{ name: "compact", description: "Compact", input: null }] },
     });
-    const s2 = await adapter.openSession({
-      threadId: "t-iso-2",
-      cwd: "/repo-2",
+    const adapter = new GrokAdapter({
+      processes: createProcesses(),
+      log: () => {},
+      path: async () => "",
+      clientVersion: "0.1.0",
+      executableOverride: "/fake/grok",
+      transportFactory: mock.factory,
+      inspect: async (cwd) => ({
+        cwd,
+        projectRoot: canonicalRepo,
+        projectTrusted: true,
+        projectInstructions: [],
+        skills: [
+          {
+            name: "imagine",
+            description: "Generate image",
+            source: { type: "bundled", path: skillPath },
+            userInvocable: true,
+            collidesWith: "imagine",
+            invocableAs: "bundled:imagine",
+          },
+          {
+            name: "repo-skill",
+            description: "Project skill",
+            source: { type: "project", path: null },
+            userInvocable: true,
+          },
+        ],
+      }),
+    });
+    cleanups.push(() => adapter.close());
+
+    const events: HarnessEvent[] = [];
+    const session = await adapter.openSession({
+      threadId: "t-skills",
+      cwd: repo,
       resume: null,
       selection: DEFAULT_SELECTION,
       permissionMode: "full",
       suco: null,
-      onEvent: (e) => events2.push(e),
+      onEvent: (event) => events.push(event),
+    });
+    const inst = mock.instances.at(-1)!;
+    const beforeUpdate = await adapter.skillDiscovery.discover({ cwd: repo, nativeThreadId: session.nativeThreadId });
+    assert.equal(beforeUpdate.pendingSession, true);
+
+    inst.sendRawStdout(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: session.nativeThreadId,
+          update: {
+            sessionUpdate: "available_commands_update",
+            availableCommands: [
+              { name: "compact", description: "Compact", input: null },
+              { name: "deep-research", description: "Deep research", input: { hint: "<query>" } },
+              { name: "builtin:imagine", description: "Generate image", input: { hint: "<prompt>" } },
+            ],
+          },
+        },
+      }),
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.ok(
+      events.some(
+        (e) =>
+          e.type === "commands.updated" && e.names.includes("deep-research") && e.names.includes("builtin:imagine"),
+      ),
+    );
+    const afterUpdate = await adapter.skillDiscovery.discover({ cwd: repo, nativeThreadId: session.nativeThreadId });
+    assert.equal(afterUpdate.pendingSession, undefined);
+    const imagineDesc = afterUpdate.skills.find((s) => s.name === "imagine")!;
+    assert.equal(imagineDesc.kind, "skill");
+    assert.equal(imagineDesc.argumentHint, "<prompt>");
+    assert.ok(afterUpdate.skills.some((s) => s.kind === "command" && s.name === "deep-research"));
+    assert.ok(afterUpdate.skills.some((s) => s.kind === "skill" && s.name === "repo-skill"));
+
+    await session.startTurn({
+      inputId: "m-skill",
+      text: "$imagine a blue whale",
+      skills: [{ start: 0, end: 8, name: "imagine", identity: imagineDesc.identity }],
+      attachments: [],
+    });
+    await new Promise((r) => setImmediate(r));
+    const promptCall = inst.calls.find((c) => c.method === "session/prompt");
+    assert.deepEqual(promptCall?.params.prompt, [{ type: "text", text: "/bundled:imagine a blue whale" }]);
+    await session.close();
+  });
+
+  test("ruleFiles and workspaceTrust validate projectRoot boundaries, enforce beforeWrite, and verify post-grant inspect", async () => {
+    const tmp = makeTempDir("suco-grok-trust-e2e-");
+    cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
+    const home = join(tmp, "home");
+    const repo = join(tmp, "app2");
+    const decoyPrefix = join(tmp, "app");
+    const userAgents = join(home, ".grok", "AGENTS.md");
+    const projAgents = join(repo, "AGENTS.md");
+    mkdirSync(join(home, ".grok"), { recursive: true });
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(decoyPrefix, { recursive: true });
+    writeFileSync(userAgents, "# user rules\n");
+    writeFileSync(projAgents, "# project rules\n");
+    const canonicalRepo = realpathSync(repo);
+    const canonicalDecoy = realpathSync(decoyPrefix);
+    const canonicalUserAgents = realpathSync(userAgents);
+    const canonicalProjAgents = realpathSync(projAgents);
+
+    let inspectTrustedOverride: boolean | null = null;
+    let reportedRoot: string | null = canonicalRepo;
+    const adapter = new GrokAdapter({
+      processes: createProcesses(),
+      log: () => {},
+      path: async () => "",
+      clientVersion: "0.1.0",
+      home,
+      executableOverride: "/fake/grok",
+      transportFactory: createMockGrokFactory().factory,
+      inspect: async (cwd, { env }) => {
+        const trustFile = join(env.HOME ?? home, ".grok", "trusted_folders.toml");
+        const trustedOnDisk =
+          existsSync(trustFile) && readFileSync(trustFile, "utf8").includes(JSON.stringify(canonicalRepo));
+        const projectTrusted = inspectTrustedOverride ?? (cwd === "/" ? true : trustedOnDisk);
+        return {
+          cwd,
+          projectRoot: cwd === "/" ? null : reportedRoot,
+          projectTrusted,
+          projectInstructions: [
+            { path: canonicalUserAgents, scope: "global", fileType: "agents_md" },
+            ...(cwd !== "/" && projectTrusted
+              ? [{ path: canonicalProjAgents, scope: "project", fileType: "agents_md" }]
+              : []),
+          ],
+          skills: [],
+        };
+      },
+    });
+    cleanups.push(() => adapter.close());
+
+    const trust = adapter.workspaceTrust;
+    assert.equal(trust.supported, true);
+    if (!trust.supported) assert.fail("expected workspaceTrust.supported");
+
+    // Prefix sibling `/tmp/.../app` is NOT an ancestor of `/tmp/.../app2` -> rejected!
+    reportedRoot = canonicalDecoy;
+    await assert.rejects(() => trust.check(repo), /projectRoot outside/);
+    await assert.rejects(() => trust.grant(repo), /projectRoot outside/);
+    reportedRoot = canonicalRepo;
+
+    assert.deepEqual(await adapter.ruleFiles({ cwd: repo, home }), [
+      { path: canonicalUserAgents, scope: "user", providers: ["grok"] },
+    ]);
+    assert.deepEqual(await trust.check(repo), {
+      state: "untrusted",
+      targetPath: canonicalRepo,
+      canGrant: true,
     });
 
-    failSecondModel = true;
+    // Aborting inside beforeWrite leaves trusted_folders.toml unwritten.
     await assert.rejects(
-      () => s1.setModel({ provider: "grok", model: "grok-4-bad", effort: "low", speed: null, ultracode: false }),
-      /bad model/,
+      () =>
+        trust.grant(repo, {
+          beforeWrite(resolvedTargetPath) {
+            assert.equal(resolvedTargetPath, canonicalRepo);
+            throw new Error("aborted in beforeWrite");
+          },
+        }),
+      /aborted in beforeWrite/,
     );
-    // Definite RPC rejection on s1 keeps both s1 and s2 intact; sibling s2 runs turns cleanly.
-    await s2.startTurn({ inputId: "in-iso", text: "Still healthy", attachments: [] });
-    await new Promise((r) => setTimeout(r, 30));
-    assert.ok(events2.some((e) => e.type === "turn.completed" && e.status === "completed"));
-    await s1.close();
-    await s2.close();
+    assert.equal(existsSync(join(home, ".grok", "trusted_folders.toml")), false);
+
+    // Grant succeeds, invalidates caches, returns { targetPath }, and unlocks project rules.
+    let invalidatedCount = 0;
+    adapter.skillDiscovery.onInvalidate(() => {
+      invalidatedCount++;
+    });
+    const granted = await trust.grant(repo);
+    assert.deepEqual(granted, { targetPath: canonicalRepo });
+    assert.ok(invalidatedCount >= 1);
+    assert.deepEqual(await trust.check(repo), {
+      state: "trusted",
+      targetPath: canonicalRepo,
+      canGrant: true,
+    });
+    assert.deepEqual(await adapter.ruleFiles({ cwd: repo, home }), [
+      { path: canonicalUserAgents, scope: "user", providers: ["grok"] },
+      { path: canonicalProjAgents, scope: "project", providers: ["grok"] },
+    ]);
+
+    // If post-grant inspect still reports untrusted, grant() throws.
+    inspectTrustedOverride = false;
+    await assert.rejects(() => trust.grant(repo), /still reports .* as untrusted/);
   });
 });

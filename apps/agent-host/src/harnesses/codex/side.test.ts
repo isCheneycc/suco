@@ -6,28 +6,20 @@ import { CodexSession, codexSideRequest } from "./adapter.ts";
 // A side chat on Codex: a temporary fork of the main thread on the same app-server, which Codex takes
 // only with `excludeTurns` beside `ephemeral` (-32600 otherwise), read-only through the sandbox like any thread.
 
-const COMMON = {
-  cwd: "/w",
-  model: "gpt-6-luna",
-  serviceTier: "default",
-  approvalPolicy: "on-request",
-  approvalsReviewer: "user",
-  sandbox: "read-only",
-  config: { model_reasoning_effort: "low" },
-};
+const SIDE_COMMON = { cwd: "/w", model: "gpt-6-luna", sandbox: "read-only" };
 
-test("forks the main thread as a temporary thread: ephemeral with excludeTurns, the thread's settings passed", () => {
-  assert.deepEqual(codexSideRequest({ mainNativeId: "main-1", preface: null }, COMMON), {
+test("codexSideRequest forks with ephemeral + excludeTurns when mainNativeId is present", () => {
+  assert.deepEqual(codexSideRequest({ mainNativeId: "main-1", preface: null }, SIDE_COMMON), {
     method: "thread/fork",
-    params: { threadId: "main-1", ...COMMON, ephemeral: true, excludeTurns: true },
+    params: { threadId: "main-1", ...SIDE_COMMON, ephemeral: true, excludeTurns: true },
   });
 });
 
-test("with nothing to fork: a new temporary thread", () => {
-  assert.deepEqual(codexSideRequest({ mainNativeId: null, preface: "P" }, COMMON), {
-    method: "thread/start",
-    params: { ...COMMON, ephemeral: true },
-  });
+test("codexSideRequest starts a fresh ephemeral thread without threadId or excludeTurns when mainNativeId is null", () => {
+  const req = codexSideRequest({ mainNativeId: null, preface: "P" }, SIDE_COMMON);
+  assert.deepEqual(req, { method: "thread/start", params: { ...SIDE_COMMON, ephemeral: true } });
+  assert.equal("excludeTurns" in req.params, false);
+  assert.equal("threadId" in req.params, false);
 });
 
 test("the preface goes before the first message only, not before /compact", async () => {

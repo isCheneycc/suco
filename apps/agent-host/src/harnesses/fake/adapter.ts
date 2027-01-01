@@ -22,12 +22,15 @@ import {
   type HarnessEvent,
   type OpenSessionInput,
   type ProviderDiscovery,
+  type ProviderSkillSupport,
+  type ProviderWorkspaceTrustSupport,
   ResumeUnavailable,
   type RuleFileInput,
   type SessionRuntime,
   SteerRejected,
   type TurnInput,
 } from "../contract.ts";
+import type { SkillDiscovery } from "../../skills/contract.ts";
 
 // A scripted adapter for Host integration tests (AGENTS.md: no real CLI in `pnpm test`). Tests drive each turn
 // through a FakeSession: emit events, wait for answers to requests, end the turn.
@@ -37,6 +40,9 @@ export interface FakeAdapterOptions {
   displayName?: string;
   setup?: ProviderSetup;
   ruleFiles?: (input: RuleFileInput) => Promise<RuleFile[]>;
+  skills?: ProviderSkillSupport;
+  skillDiscovery?: SkillDiscovery<unknown>;
+  workspaceTrust?: ProviderWorkspaceTrustSupport;
   status?: DetectionResult;
   discovery?: ProviderDiscovery;
   quota?: Quota;
@@ -107,7 +113,9 @@ export class FakeAdapter implements HarnessAdapter {
   readonly setup?: ProviderSetup;
   readonly supportsSideFork: boolean;
   readonly capabilities: HarnessCapabilities;
-  readonly ruleFiles?: (input: RuleFileInput) => Promise<RuleFile[]>;
+  readonly ruleFiles: (input: RuleFileInput) => Promise<RuleFile[]>;
+  readonly skills: ProviderSkillSupport;
+  readonly workspaceTrust: ProviderWorkspaceTrustSupport;
   readonly sessions: FakeSession[] = [];
   readonly #options: FakeAdapterOptions;
   readonly #quotaListeners = new Set<(quota: Quota) => void>();
@@ -124,7 +132,13 @@ export class FakeAdapter implements HarnessAdapter {
   constructor(options: FakeAdapterOptions = {}) {
     this.#options = options;
     if (options.sharedProcess) this.restart = () => this.#restart();
-    if (options.ruleFiles) this.ruleFiles = options.ruleFiles;
+    this.ruleFiles = options.ruleFiles ?? (async () => []);
+    this.skills = options.skills
+      ? options.skills
+      : options.skillDiscovery
+        ? { supported: true, discovery: options.skillDiscovery }
+        : { supported: false, reason: "Fake adapter has no skill discovery" };
+    this.workspaceTrust = options.workspaceTrust ?? { supported: false };
     if (options.fork) this.forkConversation = (input) => this.#forkConversation(input);
     this.supportsSideFork = options.supportsSideFork ?? true;
     this.provider = options.provider ?? "claude";

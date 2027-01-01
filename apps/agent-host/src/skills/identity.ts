@@ -2,16 +2,6 @@ import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 
-export type SkillIdentityTier = "file" | "native" | "session";
-
-const TIER_RANK: Readonly<Record<SkillIdentityTier, number>> = {
-  file: 3,
-  native: 2,
-  session: 1,
-};
-
-const OPAQUE_IDENTITY_RE = /^(file|native|session):([a-f0-9]{16,64})$/;
-
 /** Computes an opaque `file:<32hex>` identity from a canonical `SKILL.md` realpath (never leaks host paths). */
 export function hashSkillRealPath(realPath: string): string {
   return `file:${createHash("sha256").update(realPath).digest("hex").slice(0, 32)}`;
@@ -23,12 +13,6 @@ export function hashNativeSkillIdentity(provider: string, source: string | null,
   return `native:${createHash("sha256").update(payload).digest("hex").slice(0, 32)}`;
 }
 
-/** Computes an opaque `session:<32hex>` identity for a session-scoped dynamic command without a verified disk path. */
-export function hashSessionSkillIdentity(provider: string, sessionId: string, name: string): string {
-  const payload = `session\0${provider}\0${sessionId}\0${name}`;
-  return `session:${createHash("sha256").update(payload).digest("hex").slice(0, 32)}`;
-}
-
 /** Resolves symlinks when the file exists on disk; falls back to normalized path for virtual/test paths. */
 export async function skillFileIdentity(filePath: string): Promise<string> {
   try {
@@ -36,29 +20,6 @@ export async function skillFileIdentity(filePath: string): Promise<string> {
   } catch {
     return hashSkillRealPath(resolve(filePath));
   }
-}
-
-/** Parses the tier (`file`, `native`, or `session`) of an opaque skill identity, or `null` if malformed. */
-export function parseSkillIdentityTier(identity: string | null | undefined): SkillIdentityTier | null {
-  if (!identity) return null;
-  const match = OPAQUE_IDENTITY_RE.exec(identity);
-  return match ? (match[1] as SkillIdentityTier) : null;
-}
-
-/**
- * Prevents silent evidence downgrade: a stronger identity tier (`file` > `native` > `session`) must never be
- * silently matched or replaced by a weaker tier (for example, matching a `file:` selection to a `native:` or
- * `session:` entry without disk confirmation).
- */
-export function isIdentityDowngrade(
-  expected: string | null | undefined,
-  candidate: string | null | undefined,
-): boolean {
-  const expectedTier = parseSkillIdentityTier(expected);
-  if (!expectedTier) return false;
-  const candidateTier = parseSkillIdentityTier(candidate);
-  if (!candidateTier) return true;
-  return TIER_RANK[candidateTier] < TIER_RANK[expectedTier];
 }
 
 // Redacts quoted absolute paths per matching delimiter (allowing internal other-quote chars like O'Brien, spaces,

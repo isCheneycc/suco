@@ -1,12 +1,26 @@
 // Grok Build harness adapter over per-session `grok --no-auto-update agent --no-leader stdio` processes.
 import { randomBytes } from "node:crypto";
-import { stat } from "node:fs/promises";
-import { automaticTitleModel, type ModelInfo, type PermissionMode, type Quota } from "@suco/protocol";
+import { realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import {
+  automaticTitleModel,
+  type MessageSkillMention,
+  type ModelInfo,
+  type NativeCommand,
+  type PermissionMode,
+  type Quota,
+  type RuleFile,
+} from "@suco/protocol";
 import { StructuredHostError } from "../../errors.ts";
 import type { Log } from "../../log.ts";
 import type { ProcessSupervisor } from "../../processes/supervisor.ts";
 import type { RuntimeLaunchSpec } from "../../runtimes/contract.ts";
-import { type AcpNotification, AcpRpcError, type AcpTransport } from "../acp/jsonRpcClient.ts";
+import { type InputPart, toNativeCommand } from "../../skills/contract.ts";
+import { resolveMentionsWithDiscovery } from "../../skills/resolver.ts";
+import { contains } from "../../workspaces/checkoutIdentity.ts";
+import { parseAcpAvailableCommands } from "../acp/commands.ts";
+import { type AcpJsonRpcClient, type AcpNotification, AcpRpcError, type AcpTransport } from "../acp/jsonRpcClient.ts";
 import {
   type CliDetectionOptions,
   type CliVersionProbe,
@@ -18,19 +32,34 @@ import {
   NonRetryableCompletionError,
   type OpenSessionInput,
   type ProviderDiscovery,
+  type ProviderSkillSupport,
+  type ProviderWorkspaceTrustSupport,
   ResumeUnavailable,
+  type RuleFileInput,
   type SessionRuntime,
+  type WorkspaceTrustGrantOptions,
+  WorkspaceTrustVerificationError,
 } from "../contract.ts";
-import type { DetectionResult } from "../detection.ts";
+import { DiscoveryError, discoveryCheckError, type DetectionResult } from "../detection.ts";
 import { createCliLogin } from "../login.ts";
 import { grokRuntime } from "../runtimeSpecs.ts";
+import { resolveCanonicalDirectory } from "../workspaceTrustPath.ts";
 import { detectGrok, discoverGrokModels, grokEnv, grokQuota, probeGrokVersion } from "./cli.ts";
 import { completeGrok } from "./complete.ts";
 import { connectGrok, type GrokProcessOptions } from "./connection.ts";
 import { isGrokResumeUnavailableError, sanitizeGrokError, sanitizeGrokLog } from "./mapping.ts";
 import { GROK_PERMISSION_POLICIES } from "./permissions.ts";
-import type { GrokMcpServerHttp, GrokSessionOpenResult } from "./protocol.ts";
+import { GROK_ACP_ERROR_CODES, type GrokMcpServerHttp, type GrokSessionOpenResult } from "./protocol.ts";
 import { GrokSession, type GrokSessionHost } from "./session.ts";
+import {
+  GrokInputCompiler,
+  GrokSkillDiscovery,
+  grokRuleFilesFromInspect,
+  parseGrokInspectJson,
+  type GrokInspectResult,
+  type GrokSkillHandle,
+} from "./skills.ts";
+import { grantGrokFolderTrust } from "./trust.ts";
 
 const GROK_PERMISSION_MODES = Object.keys(GROK_PERMISSION_POLICIES) as PermissionMode[];
 const GROK_NATIVE_MODES = Object.fromEntries(
@@ -53,9 +82,34 @@ function assertOpenGrant(permissionMode: PermissionMode, currentPermissionMode?:
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+const NON_TRANSIENT_GROK_DISCOVERY_CODES = new Set<number>([
+  GROK_ACP_ERROR_CODES.AUTH_REQUIRED,
+  GROK_ACP_ERROR_CODES.RATE_LIMITED,
+  GROK_ACP_ERROR_CODES.INVALID_REQUEST,
+  GROK_ACP_ERROR_CODES.METHOD_NOT_FOUND,
+  GROK_ACP_ERROR_CODES.INVALID_PARAMS,
+]);
+const NON_TRANSIENT_GROK_RPC_MESSAGE = /\b(?:unauthenticated|auth(?:entication)?\s+required|rate\s*limit(?:ed)?)\b/i;
+
+function classifyGrokDiscoveryError(error: unknown): DiscoveryError {
+  if (error instanceof DiscoveryError) return error;
+  const msg = errorMessage(error);
+  if (
+    error instanceof AcpRpcError &&
+    (NON_TRANSIENT_GROK_DISCOVERY_CODES.has(error.code) || NON_TRANSIENT_GROK_RPC_MESSAGE.test(error.rpcMessage))
+  ) {
+    return new DiscoveryError(msg, { transient: false, cause: error });
+  }
+  return discoveryCheckError(msg, msg, /\b_x\.ai\/models\/list timed out\b/i.test(msg), error);
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
+
+const INSPECT_CACHE_TTL_MS = 5_000;
+const INSPECT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
+const INSPECT_TIMEOUT_MS = 15_000;
 
 async function isExistingDirectory(path: string): Promise<boolean> {
   try {
@@ -65,12 +119,38 @@ async function isExistingDirectory(path: string): Promise<boolean> {
   }
 }
 
+async function fallbackGrokUserRuleFiles(home: string): Promise<RuleFile[]> {
+  for (const name of ["AGENTS.md", "Agents.md"]) {
+    const candidate = join(home, ".grok", name);
+    try {
+      const info = await stat(candidate);
+      if (info.isFile()) {
+        const canonical = await realpath(candidate).catch(() => candidate);
+        return [{ path: canonical, scope: "user", providers: ["grok"] }];
+      }
+    } catch {
+      // absent
+    }
+  }
+  return [];
+}
+
+interface InspectCacheSlot {
+  home: string;
+  cached?: { value: GrokInspectResult; expires: number };
+  pending?: { fresh: boolean; promise: Promise<GrokInspectResult> };
+}
+
 export interface GrokAdapterOptions {
   processes: ProcessSupervisor;
   log: Log;
   path: () => Promise<string>;
   clientVersion: string;
   now?: () => number;
+  /** Override user home directory for isolated tests (affects `inspect`, `ruleFiles`, and `workspaceTrust`). */
+  home?: string;
+  /** Optional injectable `grok inspect --json` stub for tests. */
+  inspect?: (cwd: string, options: { env: NodeJS.ProcessEnv; signal?: AbortSignal }) => Promise<GrokInspectResult>;
   /** Optional injectable ACP transport factory for unit/integration tests. */
   transportFactory?: (options: { cwd: string; permissionMode: PermissionMode | null }) => AcpTransport;
   /** Optional executable override for tests that bypass `detect()`. */
@@ -107,6 +187,11 @@ export class GrokAdapter implements HarnessAdapter, GrokSessionHost {
     },
   };
 
+  readonly skillDiscovery: GrokSkillDiscovery;
+  readonly skills: ProviderSkillSupport;
+  readonly workspaceTrust: ProviderWorkspaceTrustSupport;
+  readonly inputCompiler = new GrokInputCompiler();
+
   readonly #options: GrokAdapterOptions;
   readonly #now: () => number;
   readonly #sessions = new Set<GrokSession>();
@@ -115,11 +200,15 @@ export class GrokAdapter implements HarnessAdapter, GrokSessionHost {
   readonly #opening = new Set<Promise<void>>();
   readonly #openingResumes = new Set<string>();
   readonly #commands = new Map<AbortController, Promise<unknown>>();
+  readonly #commandListeners = new Set<(commands: NativeCommand[]) => void>();
+  readonly #inspectCache = new Map<string, InspectCacheSlot>();
   readonly #failedTitleStops = new Set<AcpTransport>();
+  readonly #failedDiscoveryStops = new Set<AcpJsonRpcClient>();
   #executable: string | null;
   #launch: RuntimeLaunchSpec | null | undefined;
   #ready: boolean;
   #models: ModelInfo[] | null = null;
+  #initCommands: NativeCommand[] | null = null;
   #catalogEpoch = 0;
   #detectSeq = 0;
   #closeGeneration = 0;
@@ -135,6 +224,196 @@ export class GrokAdapter implements HarnessAdapter, GrokSessionHost {
     });
     this.#executable = options.executableOverride ?? null;
     this.#ready = Boolean(options.executableOverride);
+    this.skillDiscovery = new GrokSkillDiscovery({
+      home: options.home,
+      runInspect: (cwd, opts) => this.#inspect(cwd, opts),
+      readSessionCommands: (cwd, nativeThreadId) => {
+        const session = this.#sessionsByNativeId.get(nativeThreadId);
+        if (!session || session.cwd !== cwd) return null;
+        return { commands: session.commands, confirmed: session.hasSessionCommands };
+      },
+      readInitCommands: () => this.#initCommands,
+    });
+    this.skills = { supported: true, discovery: this.skillDiscovery };
+    this.workspaceTrust = {
+      supported: true,
+      check: (cwd, opts) => this.#checkWorkspaceTrust(cwd, opts),
+      grant: (cwd, opts) => this.#grantWorkspaceTrust(cwd, opts),
+    };
+  }
+
+  #resolveHome(override?: string): string {
+    return override ?? this.#launch?.env?.HOME ?? this.#options.home ?? homedir();
+  }
+
+  #invalidateInspectCache(home?: string): void {
+    if (home === undefined) {
+      this.#inspectCache.clear();
+      return;
+    }
+    for (const [key, slot] of this.#inspectCache) {
+      if (slot.home === home) this.#inspectCache.delete(key);
+    }
+  }
+
+  async #inspect(cwd: string | null, options: { fresh?: boolean; home?: string } = {}): Promise<GrokInspectResult> {
+    const inspectCwd = cwd === null ? "/" : await realpath(cwd).catch(() => cwd);
+    const home = this.#resolveHome(options.home);
+    const fresh = Boolean(options.fresh);
+    const key = JSON.stringify([inspectCwd, home]);
+    const now = this.#now();
+    const slot: InspectCacheSlot = this.#inspectCache.get(key) ?? { home };
+    if (slot.pending && (!fresh || slot.pending.fresh)) return slot.pending.promise;
+    if (!fresh && slot.cached && slot.cached.expires > now) return slot.cached.value;
+    for (const [k, v] of this.#inspectCache) {
+      if (!v.pending && (!v.cached || v.cached.expires <= now)) this.#inspectCache.delete(k);
+    }
+    const generation = this.#closeGeneration;
+    const promise = this.#runInspect(inspectCwd, home);
+    delete slot.cached;
+    slot.pending = { fresh, promise };
+    this.#inspectCache.set(key, slot);
+    try {
+      const value = await promise;
+      if (slot.pending?.promise === promise && generation === this.#closeGeneration) {
+        slot.cached = { value, expires: this.#now() + INSPECT_CACHE_TTL_MS };
+      }
+      return value;
+    } finally {
+      if (slot.pending?.promise === promise) {
+        delete slot.pending;
+        if (!slot.cached && this.#inspectCache.get(key) === slot) this.#inspectCache.delete(key);
+      }
+    }
+  }
+
+  async #runInspect(inspectCwd: string, home: string): Promise<GrokInspectResult> {
+    if (this.#options.inspect) {
+      const path = await this.#options.path();
+      const env = { ...grokEnv(path), ...this.#launch?.env, HOME: home };
+      return this.#options.inspect(inspectCwd, { env });
+    }
+    return this.#command(async ({ processes, executable, env }, signal) => {
+      const result = await processes.run({
+        command: executable,
+        args: ["--no-auto-update", "inspect", "--json"],
+        cwd: inspectCwd,
+        env: { ...env, HOME: home },
+        signal,
+        label: "grok inspect",
+        timeoutMs: INSPECT_TIMEOUT_MS,
+        maxOutputBytes: INSPECT_MAX_OUTPUT_BYTES,
+      });
+      if (result.timedOut) throw new Error("grok inspect timed out");
+      if (result.code !== 0) {
+        const stderr = result.stderr.trim();
+        throw new Error(stderr ? `grok inspect failed: ${stderr}` : `grok inspect exited with code ${result.code}`);
+      }
+      return parseGrokInspectJson(result.stdout);
+    });
+  }
+
+  async #resolveValidatedTrustTarget(canonicalCwd: string, projectRoot: string | null): Promise<string> {
+    if (!projectRoot) return canonicalCwd;
+    const canonicalRoot = await resolveCanonicalDirectory(projectRoot);
+    if (!contains(canonicalRoot, canonicalCwd)) {
+      throw new Error("Grok inspect reported a projectRoot outside the active workspace hierarchy");
+    }
+    return canonicalRoot;
+  }
+
+  async #checkWorkspaceTrust(cwd: string, options?: { fresh?: boolean; home?: string }) {
+    const canonicalCwd = await resolveCanonicalDirectory(cwd);
+    const home = this.#resolveHome(options?.home);
+    const inspected = await this.#inspect(canonicalCwd, { fresh: options?.fresh, home });
+    let targetPath: string;
+    try {
+      targetPath = await this.#resolveValidatedTrustTarget(canonicalCwd, inspected.projectRoot);
+    } catch (error) {
+      this.#invalidateInspectCache(home);
+      throw error;
+    }
+    return {
+      state: inspected.projectTrusted ? ("trusted" as const) : ("untrusted" as const),
+      targetPath,
+      canGrant: true,
+    };
+  }
+
+  async #grantWorkspaceTrust(cwd: string, options?: WorkspaceTrustGrantOptions): Promise<{ targetPath: string }> {
+    const canonicalCwd = await resolveCanonicalDirectory(cwd);
+    const home = this.#resolveHome(options?.home);
+    const before = await this.#inspect(canonicalCwd, { fresh: true, home });
+    let targetPath: string;
+    try {
+      targetPath = await this.#resolveValidatedTrustTarget(canonicalCwd, before.projectRoot);
+    } catch (error) {
+      this.#invalidateInspectCache(home);
+      throw error;
+    }
+    const savedTargetPath = await grantGrokFolderTrust(targetPath, {
+      home,
+      now: this.#now,
+      beforeWrite: options?.beforeWrite,
+    });
+    this.#invalidateInspectCache(home);
+    this.skillDiscovery.notifyInvalidated();
+    let after: GrokInspectResult;
+    try {
+      after = await this.#inspect(canonicalCwd, { fresh: true, home });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new WorkspaceTrustVerificationError(
+        `Grok folder trust was saved for "${savedTargetPath}", but post-write verification failed: ${detail}`,
+        savedTargetPath,
+        { cause: error },
+      );
+    }
+    if (!after.projectTrusted) {
+      throw new WorkspaceTrustVerificationError(
+        `Grok Build still reports "${savedTargetPath}" as untrusted after updating trusted_folders.toml`,
+        savedTargetPath,
+      );
+    }
+    return { targetPath: savedTargetPath };
+  }
+
+  async ruleFiles(input: RuleFileInput): Promise<RuleFile[]> {
+    const home = input.home;
+    const canInspect = Boolean((this.#ready && this.#executable) || this.#options.inspect);
+    if (!canInspect) {
+      return fallbackGrokUserRuleFiles(home);
+    }
+    try {
+      const inspected = await this.#inspect(input.cwd, { home });
+      return await grokRuleFilesFromInspect(inspected, input.cwd);
+    } catch (error) {
+      this.#options.log("grok: reading ruleFiles via inspect failed, falling back to ~/.grok/AGENTS.md", error);
+      return fallbackGrokUserRuleFiles(home);
+    }
+  }
+
+  onCommandsChanged(listener: (commands: NativeCommand[]) => void): () => void {
+    this.#commandListeners.add(listener);
+    return () => this.#commandListeners.delete(listener);
+  }
+
+  notifySessionCommandsChanged(cwd: string, nativeThreadId: string): void {
+    this.skillDiscovery.notifyInvalidated({ cwd, nativeThreadId });
+  }
+
+  resolveTurnParts(
+    cwd: string,
+    nativeThreadId: string,
+    text: string,
+    mentions: readonly MessageSkillMention[] | undefined,
+  ): Promise<InputPart<GrokSkillHandle>[]> {
+    return resolveMentionsWithDiscovery<GrokSkillHandle>(
+      this.skillDiscovery,
+      { cwd, nativeThreadId, home: this.#resolveHome(), fresh: true },
+      text,
+      mentions,
+    );
   }
 
   executable(): string | null {
@@ -197,6 +476,8 @@ export class GrokAdapter implements HarnessAdapter, GrokSessionHost {
 
     this.#catalogEpoch++;
     this.#models = null;
+    this.#initCommands = null;
+    this.#inspectCache.clear();
     this.#launch = options?.launch;
     this.#ready = status.state === "ready";
     this.#executable = executable;
@@ -207,36 +488,105 @@ export class GrokAdapter implements HarnessAdapter, GrokSessionHost {
     if (!this.#ready) throw new Error("Grok Build is not ready (run detect first)");
     const executable = this.#executable ?? (this.#options.transportFactory ? "grok" : null);
     if (!executable) throw new Error("Grok Build is not available (run detect first)");
+    let pendingCleanupError: unknown;
+    for (const stale of this.#failedDiscoveryStops) {
+      try {
+        await stale.close();
+        this.#failedDiscoveryStops.delete(stale);
+      } catch (closeErr) {
+        this.#options.log("grok: closing retained discovery connection failed", closeErr);
+        pendingCleanupError ??= closeErr;
+      }
+    }
+    if (this.#failedDiscoveryStops.size > 0) {
+      throw new DiscoveryError("Grok discovery cleanup is pending", {
+        transient: false,
+        cause: pendingCleanupError,
+      });
+    }
     const epoch = ++this.#catalogEpoch;
     const path = await this.#options.path();
     const env = { ...grokEnv(path), ...this.#launch?.env };
-    const { client } = await connectGrok({
-      processes: this.#options.processes,
-      log: this.#options.log,
-      executable,
-      env,
-      cwd: "/",
-      permissionMode: null,
-      clientVersion: this.#options.clientVersion,
-      ...(this.#options.transportFactory
-        ? { transportFactory: () => this.#options.transportFactory!({ cwd: "/", permissionMode: null }) }
-        : {}),
-    });
-    let discoveryError: unknown;
+    let client: AcpJsonRpcClient;
+    let initCommands: NativeCommand[] | null = null;
+    let connectCloseError: unknown;
+    try {
+      const connected = await connectGrok({
+        processes: this.#options.processes,
+        log: this.#options.log,
+        executable,
+        env,
+        cwd: "/",
+        permissionMode: null,
+        clientVersion: this.#options.clientVersion,
+        ...(this.#options.transportFactory
+          ? { transportFactory: () => this.#options.transportFactory!({ cwd: "/", permissionMode: null }) }
+          : {}),
+        onCloseFailure: (failedClient, closeErr) => {
+          this.#options.log("grok: closing discovery connection failed", closeErr);
+          this.#failedDiscoveryStops.add(failedClient);
+          connectCloseError = closeErr;
+        },
+      });
+      client = connected.client;
+      initCommands = parseAcpAvailableCommands(connected.handshake._meta?.availableCommands, "grok");
+      if (this.#catalogEpoch === epoch) this.#initCommands = initCommands;
+    } catch (error) {
+      const classified = classifyGrokDiscoveryError(error);
+      if (connectCloseError !== undefined && classified.transient) {
+        throw new DiscoveryError(classified.message, { transient: false, cause: connectCloseError });
+      }
+      throw classified;
+    }
+    const passiveCommandsPromise = this.skillDiscovery
+      .discover({ cwd: null, fresh: true })
+      .then(({ skills }) => {
+        const commands = skills.map(toNativeCommand);
+        if (this.#catalogEpoch === epoch) {
+          for (const listener of this.#commandListeners) listener(commands);
+        }
+        return commands;
+      })
+      .catch((err: unknown) => {
+        if (!this.#options.transportFactory || this.#options.inspect) {
+          this.#options.log("grok: global skill preview failed", err);
+        }
+        const fallback = initCommands ?? [];
+        if (this.#catalogEpoch === epoch && fallback.length > 0) {
+          for (const listener of this.#commandListeners) listener(fallback);
+        }
+        return fallback;
+      });
+    let discoveryError: DiscoveryError | undefined;
+    let closeError: unknown;
     let models: ModelInfo[] = [];
     try {
       models = await discoverGrokModels(client);
     } catch (error) {
-      discoveryError = error;
-      throw error;
+      discoveryError = classifyGrokDiscoveryError(error);
     } finally {
-      await client.close().catch((closeErr: unknown) => {
+      try {
+        await client.close();
+      } catch (closeErr) {
         this.#options.log("grok: closing discovery connection failed", closeErr);
-        if (!discoveryError) throw closeErr;
-      });
+        this.#failedDiscoveryStops.add(client);
+        closeError = closeErr;
+      }
     }
+    if (discoveryError) {
+      await passiveCommandsPromise.catch(() => {});
+      if (closeError !== undefined && discoveryError.transient) {
+        throw new DiscoveryError(discoveryError.message, { transient: false, cause: closeError });
+      }
+      throw discoveryError;
+    }
+    if (closeError !== undefined) {
+      await passiveCommandsPromise.catch(() => {});
+      throw closeError;
+    }
+    const commands = await passiveCommandsPromise;
     if (this.#catalogEpoch === epoch) this.#models = models;
-    return { models, commands: null, plugins: null };
+    return { models, commands, plugins: null };
   }
 
   async #command<T>(run: (launch: Omit<GrokProcessOptions, "cwd">, signal: AbortSignal) => Promise<T>): Promise<T> {
@@ -500,6 +850,7 @@ export class GrokAdapter implements HarnessAdapter, GrokSessionHost {
           input,
           openResult: typedOpen,
           sucoServerName,
+          initialCommands: parseAcpAvailableCommands(handshake._meta?.availableCommands, "grok"),
         });
         session.attachClientListeners(earlyNotifications);
         this.#sessions.add(session);
@@ -555,10 +906,12 @@ export class GrokAdapter implements HarnessAdapter, GrokSessionHost {
 
   async close(): Promise<void> {
     this.#closeGeneration++;
+    this.#inspectCache.clear();
     const commands = Promise.allSettled(this.#commands.values());
     for (const controller of this.#commands.keys())
       controller.abort(new NonRetryableCompletionError("Grok adapter closed"));
     const retained = [...this.#failedTitleStops];
+    const retainedDiscovery = [...this.#failedDiscoveryStops];
     const inFlight = [...this.#opening];
     const sessions = [...this.#sessions];
     const closingWaits = [...this.#closing.values()];
@@ -567,6 +920,10 @@ export class GrokAdapter implements HarnessAdapter, GrokSessionHost {
       ...retained.map(async (proc) => {
         await proc.close();
         this.#failedTitleStops.delete(proc);
+      }),
+      ...retainedDiscovery.map(async (client) => {
+        await client.close();
+        this.#failedDiscoveryStops.delete(client);
       }),
       ...sessions.map((session) => session.close()),
       ...inFlight,
@@ -580,6 +937,7 @@ export class GrokAdapter implements HarnessAdapter, GrokSessionHost {
     const firstFailure = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
     if (firstFailure) throw firstFailure.reason;
     if (this.#failedTitleStops.size) throw new Error("Grok title process cleanup failed");
+    if (this.#failedDiscoveryStops.size) throw new Error("Grok discovery process cleanup failed");
   }
 
   modelInfo(modelId: string): ModelInfo | undefined {

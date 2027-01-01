@@ -64,27 +64,262 @@ test("Grok usage never turns a CLI failure into a zero quota or exposes raw diag
   }
 });
 
-const whoami = (stdout: string, code = 0) =>
-  accountStatus({ stdout, code, stderr: "", signal: null, timedOut: false }, "/bin/grok", "2.0.25");
+const whoami = (stdout: string, code = 0, stderr = "", timedOut = false) =>
+  accountStatus({ stdout, code, stderr, signal: null, timedOut }, "/bin/grok", "2.0.25");
 
 test("Grok sign-out, broken probes and a known account stay distinct without exposing auth diagnostics", () => {
   const signedOut = whoami('{"isAuthenticated":false}', 1);
   assert.equal(signedOut.status.state, "not_logged_in");
+  const signedOutZero = whoami(
+    JSON.stringify({
+      status: "unauthenticated",
+      isAuthenticated: false,
+      hasAccessToken: false,
+      hasRefreshToken: false,
+      message: "Not logged in (private-marker)",
+    }),
+    0,
+    "private-marker",
+  );
+  assert.equal(signedOutZero.status.state, "not_logged_in");
+  assert.doesNotMatch(JSON.stringify(signedOutZero), /private-marker/);
+
   for (const raw of ["private-data", '{"isAuthenticated":true}', '{"isAuthenticated":"false"}']) {
-    const { status } = whoami(raw);
-    assert.equal(status.state, "error");
-    assert.ok(!JSON.stringify(status).includes(raw));
+    const result = whoami(raw, 0, "private-marker");
+    assert.equal(result.status.state, "error");
+    assert.equal(result.status.transient, undefined);
+    assert.ok(!JSON.stringify(result).includes(raw));
+    assert.doesNotMatch(JSON.stringify(result), /private-marker/);
   }
-  const signedIn = whoami('{"isAuthenticated":true,"userInfo":{"userId":"abc","email":"user@example.org"}}');
+  const signedIn = whoami(
+    '{"status":"authenticated","isAuthenticated":true,"message":"warning private-marker","userInfo":{"userId":"abc","email":"user@example.org"}}',
+    0,
+    "stderr private-marker",
+  );
   assert.equal(signedIn.identity, "abc");
   assert.equal(signedIn.accountKey, "id:abc");
   assert.equal(signedIn.status.state, "ready");
   assert.equal(signedIn.status.account.label, "user@example.org");
+  assert.doesNotMatch(JSON.stringify(signedIn), /private-marker/);
   const emailOnly = whoami('{"isAuthenticated":true,"userInfo":{"email":"User@Example.ORG"}}');
   assert.equal(emailOnly.accountKey, "email:user@example.org");
   const nonEmailLabel = whoami('{"isAuthenticated":true,"userInfo":{"email":"opaque-handle"}}');
   assert.equal(nonEmailLabel.accountKey, null);
   assert.equal(whoami('{"isAuthenticated":true,"userInfo":{"userId":"abc"}}', 1).status.state, "error");
+});
+
+test("Grok whoami classifies offline and transient account probe failures while keeping diagnostics private", () => {
+  // 1. Signed-in offline: code 0, isAuthenticated true, unable to fetch user details, no userInfo -> transient error.
+  const offlineDetails = whoami(
+    JSON.stringify({
+      status: "authenticated",
+      isAuthenticated: true,
+      hasAccessToken: true,
+      hasRefreshToken: true,
+      message: "Logged in (unable to fetch user details) private-marker",
+    }),
+    0,
+    "private-marker",
+  );
+  assert.equal(offlineDetails.identity, null);
+  assert.equal(offlineDetails.accountKey, null);
+  assert.equal(offlineDetails.status.state, "error");
+  assert.equal(offlineDetails.status.transient, true);
+  assert.doesNotMatch(JSON.stringify(offlineDetails), /private-marker/);
+
+  // 2. status: "error" (without isAuthenticated or with isAuthenticated: false) is never misclassified as not_logged_in.
+  for (const extra of [{}, { isAuthenticated: false }]) {
+    for (const [message, expectedTransient] of [
+      [
+        "Status check error: auth refresh failed: couldn't exchange the Cursor API key: error sending request: client error (Connect): tunnel error: failed to create underlying connection: tcp connect error: Connection refused (os error 61) private-marker",
+        true,
+      ],
+      ["Status check error: auth refresh failed: context deadline exceeded private-marker", true],
+      ["Status check error: unexpected response format private-marker", false],
+      ["Status check error: invalid_grant: tcp connect error: Connection refused private-marker", false],
+    ] as const) {
+      const res = whoami(JSON.stringify({ status: "error", ...extra, message }), 0, "private-marker");
+      assert.equal(res.identity, null);
+      assert.equal(res.accountKey, null);
+      assert.equal(res.status.state, "error", message);
+      assert.equal(res.status.transient === true, expectedTransient, message);
+      assert.doesNotMatch(JSON.stringify(res), /private-marker/);
+    }
+  }
+
+  // 3. unable to fetch user details paired with AUTH_FAILURE in stderr or message must not be transient.
+  for (const [message, stderr] of [
+    ["Logged in (unable to fetch user details) private-marker", "unauthorized private-marker"],
+    ["Logged in (unable to fetch user details): invalid_grant private-marker", "private-marker"],
+  ] as const) {
+    const res = whoami(JSON.stringify({ status: "authenticated", isAuthenticated: true, message }), 0, stderr);
+    assert.equal(res.identity, null);
+    assert.equal(res.accountKey, null);
+    assert.equal(res.status.state, "error");
+    assert.equal(res.status.transient, undefined);
+    assert.doesNotMatch(JSON.stringify(res), /private-marker/);
+  }
+
+  // 4. "user details not available" and missing userInfo without fetch failure are non-transient errors.
+  for (const payload of [
+    {
+      status: "authenticated",
+      isAuthenticated: true,
+      message: "Logged in (user details not available) private-marker",
+    },
+    { status: "authenticated", isAuthenticated: true },
+  ]) {
+    const res = whoami(JSON.stringify(payload), 0, "private-marker");
+    assert.equal(res.identity, null);
+    assert.equal(res.accountKey, null);
+    assert.equal(res.status.state, "error");
+    assert.equal(res.status.transient, undefined);
+    assert.doesNotMatch(JSON.stringify(res), /private-marker/);
+  }
+
+  // 5. Contradictory status and isAuthenticated combinations are errors, never ready or not_logged_in.
+  for (const payload of [
+    {
+      status: "unauthenticated",
+      isAuthenticated: true,
+      message: "private-marker",
+      userInfo: { userId: "abc", email: "user@example.org" },
+    },
+    {
+      status: "authenticated",
+      isAuthenticated: false,
+      message: "private-marker",
+    },
+  ]) {
+    const res = whoami(JSON.stringify(payload), 0, "private-marker");
+    assert.equal(res.identity, null);
+    assert.equal(res.accountKey, null);
+    assert.equal(res.status.state, "error");
+    assert.doesNotMatch(JSON.stringify(res), /private-marker/);
+  }
+
+  // 6. Timeouts reuse top-level JSON message for auth veto and never return ready even with valid userInfo.
+  const timedOutAuth = whoami(
+    JSON.stringify({ status: "error", message: "invalid_grant private-marker" }),
+    0,
+    "private-marker",
+    true,
+  );
+  assert.equal(timedOutAuth.identity, null);
+  assert.equal(timedOutAuth.accountKey, null);
+  assert.equal(timedOutAuth.status.state, "error");
+  assert.equal(timedOutAuth.status.message, "grok whoami timed out");
+  assert.equal(timedOutAuth.status.transient, undefined);
+  assert.doesNotMatch(JSON.stringify(timedOutAuth), /private-marker/);
+
+  for (const stdout of [
+    "",
+    '{"status":"error","message":"partial private-marker',
+    JSON.stringify({
+      status: "authenticated",
+      isAuthenticated: true,
+      message: "private-marker",
+      userInfo: { userId: "abc", email: "user@example.org" },
+    }),
+  ]) {
+    const res = whoami(stdout, 0, "private-marker", true);
+    assert.equal(res.identity, null);
+    assert.equal(res.accountKey, null);
+    assert.equal(res.status.state, "error");
+    assert.equal(res.status.message, "grok whoami timed out");
+    assert.equal(res.status.transient, true);
+    assert.doesNotMatch(JSON.stringify(res), /private-marker/);
+  }
+
+  // 7. Unknown status strings are rejected as invalid account responses while preserving top-level message diagnostics.
+  const unknownSignedIn = whoami(
+    JSON.stringify({
+      status: "unknown",
+      isAuthenticated: true,
+      message: "private-marker",
+      userInfo: { userId: "abc", email: "user@example.org" },
+    }),
+    0,
+    "private-marker",
+  );
+  assert.equal(unknownSignedIn.identity, null);
+  assert.equal(unknownSignedIn.accountKey, null);
+  assert.equal(unknownSignedIn.status.state, "error");
+  assert.equal(unknownSignedIn.status.transient, undefined);
+  assert.doesNotMatch(JSON.stringify(unknownSignedIn), /private-marker/);
+
+  const unknownSignedOutOffline = whoami(
+    JSON.stringify({
+      status: "unknown",
+      isAuthenticated: false,
+      message: "Connection refused private-marker",
+    }),
+    0,
+    "private-marker",
+  );
+  assert.equal(unknownSignedOutOffline.identity, null);
+  assert.equal(unknownSignedOutOffline.accountKey, null);
+  assert.equal(unknownSignedOutOffline.status.state, "error");
+  assert.equal(unknownSignedOutOffline.status.transient, true);
+  assert.doesNotMatch(JSON.stringify(unknownSignedOutOffline), /private-marker/);
+
+  // 8. JSON null, malformed message types, and malformed userInfo safely fail without leaking diagnostics.
+  for (const [stdout, stderr, expectedTransient] of [
+    ["null", "private-marker", false],
+    ["null", "tcp connect error: Connection refused private-marker", true],
+    [
+      JSON.stringify({
+        status: "authenticated",
+        isAuthenticated: true,
+        message: null,
+        userInfo: { userId: "abc" },
+      }),
+      "private-marker",
+      false,
+    ],
+    [
+      JSON.stringify({
+        status: "error",
+        message: 42,
+      }),
+      "private-marker",
+      false,
+    ],
+    [
+      JSON.stringify({
+        status: "authenticated",
+        isAuthenticated: true,
+        message: "private-marker",
+        userInfo: [],
+      }),
+      "private-marker",
+      false,
+    ],
+  ] as const) {
+    const res = whoami(stdout, 0, stderr);
+    assert.equal(res.identity, null);
+    assert.equal(res.accountKey, null);
+    assert.equal(res.status.state, "error");
+    assert.equal(res.status.transient === true, expectedTransient);
+    assert.doesNotMatch(JSON.stringify(res), /private-marker/);
+  }
+
+  // 9. status: "error" still fails even if isAuthenticated: true and valid userInfo are present.
+  const errorWithUser = whoami(
+    JSON.stringify({
+      status: "error",
+      isAuthenticated: true,
+      message: "Status check error: Connection refused private-marker",
+      userInfo: { userId: "abc", email: "user@example.org" },
+    }),
+    0,
+    "private-marker",
+  );
+  assert.equal(errorWithUser.identity, null);
+  assert.equal(errorWithUser.accountKey, null);
+  assert.equal(errorWithUser.status.state, "error");
+  assert.equal(errorWithUser.status.transient, true);
+  assert.doesNotMatch(JSON.stringify(errorWithUser), /private-marker/);
 });
 
 test("the Grok catalog uses declared reasoning levels and distinguishes a placeholder from a usable model", () => {

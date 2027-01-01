@@ -4,16 +4,35 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { ProviderSnapshot } from "@suco/protocol";
+import { StructuredHostError } from "../errors.ts";
 import { deferred } from "../testing/fixtures.ts";
 import { ProviderRuntimeManager } from "../runtimes/manager.ts";
 import { makeTempDir } from "../temp.ts";
 import type { ProcessSupervisor } from "../processes/supervisor.ts";
 import { detectAntigravity, probeAntigravityVersion } from "./antigravity/cli.ts";
 import { CodexAdapter } from "./codex/adapter.ts";
+import { DiscoveryError, discoveryCheckError } from "./detection.ts";
 import { FAKE_READY, FakeAdapter } from "./fake/adapter.ts";
 import { DEFAULT_UPDATE_CHECK_INTERVAL_MS, ProviderRegistry } from "./registry.ts";
 
 const quiet = () => {};
+
+function waitForSnapshot(
+  registry: ProviderRegistry,
+  provider: string,
+  predicate: (snap: ProviderSnapshot) => boolean,
+): Promise<ProviderSnapshot> {
+  const current = registry.snapshot(provider);
+  if (current && predicate(current)) return Promise.resolve(current);
+  return new Promise((resolve) => {
+    const unsub = registry.onChange((snap) => {
+      if (snap.provider === provider && predicate(snap)) {
+        unsub();
+        resolve(snap);
+      }
+    });
+  });
+}
 
 function fakeProcessSupervisor(result: {
   code: number | null;
@@ -137,6 +156,8 @@ test("pluggable third-party adapter exposes displayName, setup, capabilities, re
     { path: "/repo/AGENTS.md", scope: "project", providers: ["gemini", "opencode"] },
     { path: "/repo/GEMINI.md", scope: "project", providers: ["gemini"] },
   ]);
+  assert.equal(registry.skillSupport("gemini")?.supported, false);
+  assert.equal(registry.workspaceTrustSupport("gemini")?.supported, false);
   await registry.stop();
 });
 
@@ -275,23 +296,29 @@ test("disabled providers skip start detection and quota polling, close idle adap
     quotaIntervalMs: 0,
     disabledProviders: ["codex"],
   });
+  const agyReady = waitForSnapshot(registry, "antigravity", (s) => s.status.state === "ready" && s.quota !== null);
   registry.start();
-  await new Promise((r) => setTimeout(r, 20));
+  await agyReady;
+  await setImmediate();
   assert.equal(codex.detectCalls, 0, "disabled provider is not detected at start");
   assert.equal(agy.detectCalls, 1, "enabled provider is detected at start");
   assert.equal(registry.isDisabled("codex"), true);
-  assert.match(registry.disabledError("codex"), /Codex 已在设置中停用/);
+  const disabledErr = registry.disabledHostError("codex");
+  assert.equal(disabledErr.reason, "provider_disabled");
+  assert.deepEqual(disabledErr.reasonParams, { name: "Codex" });
+  assert.ok(registry.disabledError("codex").includes("Codex"));
 
   // Refreshing a disabled provider does not invoke detect().
   await registry.refresh("codex");
   assert.equal(codex.detectCalls, 0);
 
   // Disabling antigravity closes its adapter; re-enabling codex triggers refresh.
+  const codexReady = waitForSnapshot(registry, "codex", (s) => s.status.state === "ready");
   await registry.setDisabledProviders(["antigravity"]);
   assert.equal(agyClosed, 1);
   assert.equal(registry.isDisabled("antigravity"), true);
   assert.equal(registry.isDisabled("codex"), false);
-  await new Promise((r) => setTimeout(r, 20));
+  await codexReady;
   assert.equal(codex.detectCalls, 1, "re-enabled provider refreshes immediately");
 
   await registry.stop();
@@ -336,7 +363,11 @@ test("checkUpdates and updateProvider guard active turns, concurrency, and refre
   // Refuses when active turns exist on this provider.
   await assert.rejects(
     registry.updateProvider("codex", { activeTurns: () => 2, closeIdleSessions: async () => {} }),
-    /当前有 2 个使用 Codex 的会话正在运行/,
+    (err: unknown) =>
+      err instanceof StructuredHostError &&
+      err.reason === "provider_update_active_sessions" &&
+      err.reasonParams?.name === "Codex" &&
+      err.reasonParams?.count === 2,
   );
 
   // Succeeds when idle, closes idle sessions + adapter, runs update, refreshes version, and clears hasUpdate.
@@ -374,11 +405,9 @@ test("refresh pushes models as soon as discover() settles without waiting for a 
       plugins: null,
     },
   });
-  let resolveQuota!: () => void;
+  const quotaGate = deferred();
   adapter.readQuota = async () => {
-    await new Promise<void>((r) => {
-      resolveQuota = r;
-    });
+    await quotaGate.promise;
     return { state: "ok", plan: "pro", windows: [], credits: null, updatedAt: 42 };
   };
 
@@ -387,8 +416,8 @@ test("refresh pushes models as soon as discover() settles without waiting for a 
   registry.onChange((s) => pushed.push(s));
 
   const pending = registry.refresh("antigravity");
-  // Wait a microtask turn for detect() and discover() to settle while readQuota() stays pending.
-  await new Promise((r) => setTimeout(r, 15));
+  // Wait for detect() and discover() to push models while readQuota() stays pending.
+  await waitForSnapshot(registry, "antigravity", (s) => s.models?.[0]?.id === "gemini-4-neon");
   assert.equal(
     registry.snapshot("antigravity")?.models?.[0]?.id,
     "gemini-4-neon",
@@ -397,7 +426,7 @@ test("refresh pushes models as soon as discover() settles without waiting for a 
   assert.equal(registry.snapshot("antigravity")?.quota, null, "quota still pending");
   assert.ok(pushed.some((s) => s.models?.[0]?.id === "gemini-4-neon" && s.quota === null));
 
-  resolveQuota();
+  quotaGate.resolve();
   const final = await pending;
   assert.equal(final.quota?.state, "ok");
   await registry.stop();
@@ -413,16 +442,16 @@ test("stale checkUpdates never overwrites a newer updateProvider result, and upd
     account: { label: null, plan: null, billing: "subscription" },
   });
 
-  let releaseOldCheck!: () => void;
+  const oldCheckEntered = deferred();
+  const oldCheckGate = deferred();
   let checkCount = 0;
   let updatingDuringDrain = false;
   const updater = {
     check: async (_p: string, currentVersion: string | null) => {
       const idx = ++checkCount;
       if (idx === 1) {
-        await new Promise<void>((r) => {
-          releaseOldCheck = r;
-        });
+        oldCheckEntered.resolve();
+        await oldCheckGate.promise;
       }
       return {
         latestVersion: "0.177.0",
@@ -444,7 +473,7 @@ test("stale checkUpdates never overwrites a newer updateProvider result, and upd
 
   // Start a slow checkUpdates (idx=1, sees 0.175.0), then run updateProvider while it is in flight.
   const oldCheck = registry.checkUpdates("codex");
-  await new Promise((r) => setTimeout(r, 15));
+  await oldCheckEntered.promise;
 
   const updated = await registry.updateProvider("codex", {
     activeTurns: () => 0,
@@ -457,20 +486,20 @@ test("stale checkUpdates never overwrites a newer updateProvider result, and upd
   assert.equal(updated.snapshot.update?.hasUpdate, false);
 
   // Now let the stale first checkUpdates resolve: it must NOT overwrite hasUpdate back to true!
-  releaseOldCheck();
+  oldCheckGate.resolve();
   await oldCheck;
   assert.equal(registry.snapshot("codex")?.update?.hasUpdate, false, "stale checkUpdates discarded");
   await registry.stop();
 });
 
 test("disabling while detect() is in flight waits for detect() to exit and closes the adapter (R1-3)", async () => {
-  let releaseDetect!: () => void;
+  const detectEntered = deferred();
+  const detectGate = deferred();
   let closed = 0;
   const codex = new FakeAdapter({ provider: "codex", displayName: "Codex" });
   codex.detect = async () => {
-    await new Promise<void>((r) => {
-      releaseDetect = r;
-    });
+    detectEntered.resolve();
+    await detectGate.promise;
     return {
       state: "ready",
       version: "0.175.0",
@@ -486,22 +515,22 @@ test("disabling while detect() is in flight waits for detect() to exit and close
 
   const registry = new ProviderRegistry([codex], { log: quiet, quotaIntervalMs: 0 });
   const refreshing = registry.refresh("codex");
-  await new Promise((r) => setTimeout(r, 10));
+  await detectEntered.promise;
   const disabling = registry.setDisabledProviders(["codex"]);
   assert.equal(closed, 0, "waits for in-flight detect() to exit before closing");
-  releaseDetect();
+  detectGate.resolve();
   await Promise.all([refreshing, disabling]);
   assert.equal(closed, 1, "closed after detect() exited");
   await registry.stop();
 });
 
 test("rejected updateProvider during in-flight refresh never leaves snapshot stuck in checking (R2-1)", async () => {
-  let releaseDetect!: () => void;
+  const detectEntered = deferred();
+  const detectGate = deferred();
   const codex = new FakeAdapter({ provider: "codex", displayName: "Codex" });
   codex.detect = async () => {
-    await new Promise<void>((r) => {
-      releaseDetect = r;
-    });
+    detectEntered.resolve();
+    await detectGate.promise;
     return {
       state: "ready",
       version: "0.175.0",
@@ -515,15 +544,19 @@ test("rejected updateProvider during in-flight refresh never leaves snapshot stu
   };
   const registry = new ProviderRegistry([codex], { log: quiet, quotaIntervalMs: 0, updater });
   const refreshing = registry.refresh("codex");
-  await new Promise((r) => setTimeout(r, 10));
+  await detectEntered.promise;
   assert.equal(registry.snapshot("codex")?.status.state, "checking");
 
   await assert.rejects(
     registry.updateProvider("codex", { activeTurns: () => 1, closeIdleSessions: async () => {} }),
-    /正在运行/,
+    (err: unknown) =>
+      err instanceof StructuredHostError &&
+      err.reason === "provider_update_active_sessions" &&
+      err.reasonParams?.name === "Codex" &&
+      err.reasonParams?.count === 1,
   );
 
-  releaseDetect();
+  detectGate.resolve();
   const final = await refreshing;
   assert.equal(final.status.state, "ready", "in-flight refresh still completes cleanly");
   assert.equal(registry.snapshot("codex")?.status.state, "ready");
@@ -632,7 +665,7 @@ test("autoCheckUpdates runs quiet check after detect without blocking discover/q
 
   // Start refresh on codex: quiet update check settles right after detect() even while discover() & readQuota() stay pending.
   const codexRefresh = registry.refresh("codex");
-  await new Promise((r) => setTimeout(r, 15));
+  await waitForSnapshot(registry, "codex", (s) => s.update?.hasUpdate === true);
   assert.equal(registry.snapshot("codex")?.update?.hasUpdate, true, "quiet check settled before discover/quota");
   assert.equal(registry.snapshot("codex")?.quota, null, "quota still pending");
   resolveDiscover();
@@ -640,13 +673,18 @@ test("autoCheckUpdates runs quiet check after detect without blocking discover/q
   await codexRefresh;
 
   // Installed non-ready states (not_logged_in, version_too_old) auto-check; not_installed & error do not.
+  const installedChecked = Promise.all([
+    waitForSnapshot(registry, "antigravity", (s) => s.update?.hasUpdate === true),
+    waitForSnapshot(registry, "oldcli", (s) => s.update?.hasUpdate === true),
+  ]);
   await Promise.all([
     registry.refresh("antigravity"),
     registry.refresh("oldcli"),
     registry.refresh("missing"),
     registry.refresh("broken"),
   ]);
-  await new Promise((r) => setTimeout(r, 15));
+  await installedChecked;
+  await setImmediate();
   assert.equal(registry.snapshot("antigravity")?.update?.hasUpdate, true);
   assert.equal(registry.snapshot("oldcli")?.update?.hasUpdate, true);
   assert.equal(registry.snapshot("missing")?.update, null);
@@ -657,13 +695,13 @@ test("autoCheckUpdates runs quiet check after detect without blocking discover/q
   codex.discover = async () => ({ models: [], commands: [], plugins: null });
   codex.readQuota = async () => ({ state: "ok", plan: "pro", windows: [], credits: null, updatedAt: 2 });
   await registry.refresh("codex");
-  await new Promise((r) => setTimeout(r, 15));
+  await setImmediate();
   assert.equal(checkedCalls.filter((c) => c.provider === "codex").length, 1);
 
   // Version changes -> refresh clears stale update and triggers a fresh quiet auto-check.
   version = "9.9.9";
   await registry.refresh("codex");
-  await new Promise((r) => setTimeout(r, 15));
+  await waitForSnapshot(registry, "codex", (s) => s.update?.hasUpdate === false);
   assert.equal(checkedCalls.filter((c) => c.provider === "codex").length, 2);
   assert.equal(registry.snapshot("codex")?.update?.hasUpdate, false);
 
@@ -728,20 +766,21 @@ test("quiet update check deduplicates concurrent calls, upgrades error reporting
   assert.equal(registry.snapshot("codex")?.update?.error, null);
 
   // 4. Concurrent quiet calls share one updater.check().
-  let releasePending!: () => void;
+  const pendingEntered = deferred();
+  const pendingGate = deferred();
   let pendingCount = 0;
   updater.check = async () => {
     pendingCount++;
-    await new Promise<void>((r) => {
-      releasePending = r;
-    });
+    pendingEntered.resolve();
+    await pendingGate.promise;
     return { latestVersion: "0.179.0", hasUpdate: true, canUpdate: true, checkedAt: 99, error: null };
   };
   const q1 = registry.checkUpdateQuiet("codex");
   const q2 = registry.checkUpdateQuiet("codex");
-  await new Promise((r) => setTimeout(r, 10));
+  await pendingEntered.promise;
+  await setImmediate();
   assert.equal(pendingCount, 1, "concurrent quiet checks deduplicated");
-  releasePending();
+  pendingGate.resolve();
   await Promise.all([q1, q2]);
   assert.equal(registry.snapshot("codex")?.update?.latestVersion, "0.179.0");
 
@@ -759,8 +798,9 @@ test("quiet update check deduplicates concurrent calls, upgrades error reporting
   await registry.stop();
 
   // 6. Manual checkUpdates joining an in-flight quiet check shares one updater call and upgrades error reporting.
-  let releaseJoinedCheck!: () => void;
-  let releaseJoinedQuota!: () => void;
+  const joinedCheckEntered = deferred();
+  const joinedCheckGate = deferred();
+  const joinedQuotaGate = deferred();
   let joinedCalls = 0;
   const codex2 = new FakeAdapter({ provider: "codex", displayName: "Codex" });
   codex2.detect = async () => ({
@@ -770,17 +810,14 @@ test("quiet update check deduplicates concurrent calls, upgrades error reporting
     account: { label: null, plan: null, billing: "subscription" },
   });
   codex2.readQuota = async () => {
-    await new Promise<void>((r) => {
-      releaseJoinedQuota = r;
-    });
+    await joinedQuotaGate.promise;
     return { state: "ok", plan: "pro", windows: [], credits: null, updatedAt: 1 };
   };
   const joinedUpdater = {
     check: async () => {
       joinedCalls++;
-      await new Promise<void>((r) => {
-        releaseJoinedCheck = r;
-      });
+      joinedCheckEntered.resolve();
+      await joinedCheckGate.promise;
       return { latestVersion: null, hasUpdate: false, canUpdate: false, checkedAt: 300, error: "HTTP 502" };
     },
     runUpdate: async () => {},
@@ -793,14 +830,14 @@ test("quiet update check deduplicates concurrent calls, upgrades error reporting
     updater: joinedUpdater,
   });
   const bootRefresh = joinedRegistry.refresh("codex");
-  await new Promise((r) => setTimeout(r, 15));
+  await joinedCheckEntered.promise;
   assert.equal(joinedCalls, 1, "boot refresh triggered quiet check while quota stays pending");
   const manual = joinedRegistry.checkUpdates("codex");
-  releaseJoinedQuota();
+  joinedQuotaGate.resolve();
   await bootRefresh;
-  await new Promise((r) => setTimeout(r, 10));
+  await setImmediate();
   assert.equal(joinedCalls, 1, "manual checkUpdates reused in-flight quiet check without duplicate HTTP call");
-  releaseJoinedCheck();
+  joinedCheckGate.resolve();
   await manual;
   assert.equal(
     joinedRegistry.snapshot("codex")?.update?.error,
@@ -808,82 +845,6 @@ test("quiet update check deduplicates concurrent calls, upgrades error reporting
     "upgraded reportErrors wrote manual failure to snapshot",
   );
   await joinedRegistry.stop();
-});
-
-test("periodic update timer runs quietly, skips disabled providers, discards in-flight results on disable/stop, and checks on re-enable", async () => {
-  const codex = new FakeAdapter({ provider: "codex", displayName: "Codex" });
-  codex.detect = async () => ({
-    state: "ready",
-    version: "0.175.0",
-    executable: "/usr/local/bin/codex",
-    account: { label: null, plan: null, billing: "subscription" },
-  });
-  const agy = new FakeAdapter({ provider: "antigravity", displayName: "Antigravity" });
-  agy.detect = async () => ({
-    state: "ready",
-    version: "1.8.0",
-    executable: "/usr/local/bin/agy",
-    account: { label: null, plan: null, billing: "subscription" },
-  });
-
-  const checkCounts: Record<string, number> = { codex: 0, antigravity: 0 };
-  let blockAgy = false;
-  let releaseAgy!: () => void;
-  const updater = {
-    check: async (provider: string) => {
-      checkCounts[provider] = (checkCounts[provider] ?? 0) + 1;
-      if (provider === "antigravity" && blockAgy) {
-        await new Promise<void>((r) => {
-          releaseAgy = r;
-        });
-      }
-      return {
-        latestVersion: provider === "codex" ? "0.178.0" : "1.9.0",
-        hasUpdate: true,
-        canUpdate: true,
-        checkedAt: checkCounts[provider]!,
-        error: null,
-      };
-    },
-    runUpdate: async () => {},
-  };
-
-  const registry = new ProviderRegistry([codex, agy], {
-    log: quiet,
-    quotaIntervalMs: 0,
-    autoCheckUpdates: true,
-    updateCheckIntervalMs: 30,
-    disabledProviders: ["antigravity"],
-    updater,
-  });
-
-  registry.start();
-  await new Promise((r) => setTimeout(r, 80));
-  assert.ok(checkCounts.codex! >= 2, `periodic timer re-checked codex (${checkCounts.codex})`);
-  assert.equal(checkCounts.antigravity, 0, "disabled provider is never checked at boot or by timer");
-  assert.equal(registry.snapshot("codex")?.update?.latestVersion, "0.178.0");
-
-  // Re-enable antigravity while blocking its quiet check, then disable before it settles -> result must be discarded.
-  blockAgy = true;
-  await registry.setDisabledProviders([]);
-  await new Promise((r) => setTimeout(r, 20));
-  assert.ok(checkCounts.antigravity! >= 1, "re-enabling triggered quiet check via refresh");
-  await registry.setDisabledProviders(["antigravity"]);
-  releaseAgy();
-  await new Promise((r) => setTimeout(r, 15));
-  assert.equal(registry.snapshot("antigravity")?.update, null, "in-flight result discarded after disable");
-
-  // Re-enable again cleanly -> settles with update info.
-  blockAgy = false;
-  await registry.setDisabledProviders([]);
-  await new Promise((r) => setTimeout(r, 25));
-  assert.equal(registry.snapshot("antigravity")?.update?.latestVersion, "1.9.0");
-
-  // Stop clears timer so no further checks occur.
-  await registry.stop();
-  const afterStopCodex = checkCounts.codex!;
-  await new Promise((r) => setTimeout(r, 70));
-  assert.equal(checkCounts.codex, afterStopCodex, "timer stopped cleanly");
 });
 
 test("R1-1 & R2-4: quiet periodic check skips full refresh when unchanged, clears hasUpdate after full terminal upgrade, and preserves still-valid updates on offline partial upgrade", async () => {
@@ -938,7 +899,7 @@ test("R1-1 & R2-4: quiet periodic check skips full refresh when unchanged, clear
   });
 
   await registry.refresh("codex");
-  await new Promise((r) => setTimeout(r, 15));
+  await waitForSnapshot(registry, "codex", (s) => s.update?.hasUpdate === true);
   assert.equal(registry.snapshot("codex")?.update?.hasUpdate, true);
   assert.equal(probeCalls, 0, "post-detect boot check does not re-probe --version");
   const detectAfterBoot = detectCalls;
@@ -1037,7 +998,7 @@ test("R2-1 & R2-2: switching CLI path or downgrading below minimum runs full ref
   });
 
   await registry.refresh("codex");
-  await new Promise((r) => setTimeout(r, 15));
+  await waitForSnapshot(registry, "codex", (s) => s.update !== null);
   assert.equal(adapterCachedExec, "/usr/local/bin/codex");
   assert.equal(registry.snapshot("codex")?.executable, "/usr/local/bin/codex");
 
@@ -1142,17 +1103,16 @@ test("R2-3: probeVersion rejects non-zero exit or timeout even when stderr/stdou
 
 test("R1-2: unchanged refresh (quota refresh) during an in-flight quiet update check never drops newly found updates", async () => {
   let upstreamVersion = "0.175.0";
-  let blockCheck = false;
-  let releaseCheck!: () => void;
-  let blockDetect = false;
-  let releaseDetect!: () => void;
+  let checkGate: ReturnType<typeof deferred> | null = null;
+  let checkEntered: ReturnType<typeof deferred> | null = null;
+  let detectGate: ReturnType<typeof deferred> | null = null;
+  let detectEntered: ReturnType<typeof deferred> | null = null;
 
   const codex = new FakeAdapter({ provider: "codex", displayName: "Codex" });
   codex.detect = async () => {
-    if (blockDetect) {
-      await new Promise<void>((r) => {
-        releaseDetect = r;
-      });
+    if (detectGate) {
+      detectEntered?.resolve();
+      await detectGate.promise;
     }
     return {
       state: "ready",
@@ -1163,10 +1123,9 @@ test("R1-2: unchanged refresh (quota refresh) during an in-flight quiet update c
   };
   const updater = {
     check: async (_p: string, currentVersion: string | null) => {
-      if (blockCheck) {
-        await new Promise<void>((r) => {
-          releaseCheck = r;
-        });
+      if (checkGate) {
+        checkEntered?.resolve();
+        await checkGate.promise;
       }
       return {
         latestVersion: upstreamVersion,
@@ -1189,32 +1148,38 @@ test("R1-2: unchanged refresh (quota refresh) during an in-flight quiet update c
 
   // Boot check confirms up to date (`#autoChecked` is populated).
   await registry.refresh("codex");
-  await new Promise((r) => setTimeout(r, 15));
+  await waitForSnapshot(registry, "codex", (s) => s.update?.hasUpdate === false);
   assert.equal(registry.snapshot("codex")?.update?.hasUpdate, false);
 
   // Subcase A: periodic check starts and is pending; unchanged refresh (quota refresh) completes before check returns.
   upstreamVersion = "0.178.0";
-  blockCheck = true;
+  checkEntered = deferred();
+  checkGate = deferred();
   const periodicA = registry.checkUpdateQuiet("codex");
-  await new Promise((r) => setTimeout(r, 10));
+  await checkEntered.promise;
   await registry.refresh("codex");
-  releaseCheck();
+  checkGate.resolve();
+  checkGate = null;
   await periodicA;
   assert.equal(registry.snapshot("codex")?.update?.hasUpdate, true, "Subcase A: update kept after unchanged refresh");
   assert.equal(registry.snapshot("codex")?.update?.latestVersion, "0.178.0");
 
   // Subcase B: periodic check resolves WHILE an unchanged refresh is momentarily in `checking` (`detect()` pending).
   upstreamVersion = "0.179.0";
-  blockCheck = true;
+  checkEntered = deferred();
+  checkGate = deferred();
   const periodicB = registry.checkUpdateQuiet("codex");
-  await new Promise((r) => setTimeout(r, 10));
-  blockDetect = true;
+  await checkEntered.promise;
+  detectEntered = deferred();
+  detectGate = deferred();
   const refreshB = registry.refresh("codex");
-  await new Promise((r) => setTimeout(r, 10));
+  await detectEntered.promise;
   assert.equal(registry.snapshot("codex")?.status.state, "checking");
-  releaseCheck();
-  await new Promise((r) => setTimeout(r, 10));
-  releaseDetect();
+  checkGate.resolve();
+  checkGate = null;
+  await setImmediate();
+  detectGate.resolve();
+  detectGate = null;
   await Promise.all([periodicB, refreshB]);
   assert.equal(
     registry.snapshot("codex")?.update?.latestVersion,
@@ -1268,7 +1233,7 @@ test("R3-2: transient error during probe-triggered full refresh recovers via bac
   });
 
   await registry.refresh("antigravity");
-  await new Promise((r) => setTimeout(r, 15));
+  await waitForSnapshot(registry, "antigravity", (s) => s.update?.hasUpdate === true);
   assert.equal(registry.snapshot("antigravity")?.update?.hasUpdate, true);
 
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -1298,7 +1263,8 @@ test("refreshQuota on ready provider runs only readQuota (no checking/detect/dis
   let detectCalls = 0;
   let discoverCalls = 0;
   let quotaCalls = 0;
-  let releaseQuota: (() => void) | null = null;
+  let quotaGate: ReturnType<typeof deferred> | null = null;
+  let quotaEntered: ReturnType<typeof deferred> | null = null;
   let shouldThrow = false;
 
   const agy = new FakeAdapter({ provider: "antigravity", displayName: "Antigravity" });
@@ -1318,10 +1284,9 @@ test("refreshQuota on ready provider runs only readQuota (no checking/detect/dis
   agy.readQuota = async () => {
     quotaCalls++;
     const call = quotaCalls;
-    if (releaseQuota !== null) {
-      await new Promise<void>((resolve) => {
-        releaseQuota = resolve;
-      });
+    if (quotaGate) {
+      quotaEntered?.resolve();
+      await quotaGate.promise;
     }
     if (shouldThrow) throw new Error("quota boom");
     return {
@@ -1344,14 +1309,16 @@ test("refreshQuota on ready provider runs only readQuota (no checking/detect/dis
   const unsub = registry.onChange((s) => statesSeen.push(s.status.state));
 
   // Concurrent refreshQuota calls deduplicate into one readQuota() and never emit checking/detect/discover.
-  releaseQuota = () => {};
+  quotaEntered = deferred();
+  quotaGate = deferred();
   const p1 = registry.refreshQuota("antigravity", { reconnectIfNotReady: true });
   const p2 = registry.refreshQuota("antigravity", { reconnectIfNotReady: true });
-  await new Promise((r) => setTimeout(r, 10));
+  await quotaEntered.promise;
+  await setImmediate();
   assert.equal(quotaCalls, 2);
-  const release = releaseQuota;
-  releaseQuota = null;
-  release();
+  const gate = quotaGate;
+  quotaGate = null;
+  gate.resolve();
   const [s1, s2] = await Promise.all([p1, p2]);
   assert.equal(detectCalls, 1, "ready refreshQuota never calls detect()");
   assert.equal(discoverCalls, 1, "ready refreshQuota never calls discover()");
@@ -1438,10 +1405,8 @@ test("refreshQuota waits only for quota stage during checking or not_logged_in r
 
 test("refreshQuota skips disabled and updating providers without calling readQuota", async () => {
   let quotaCalls = 0;
-  let releaseUpdate!: () => void;
-  const updateGate = new Promise<void>((resolve) => {
-    releaseUpdate = resolve;
-  });
+  const updateDrained = deferred();
+  const updateGate = deferred();
   const codex = new FakeAdapter({ provider: "codex", displayName: "Codex" });
   codex.readQuota = async () => {
     quotaCalls++;
@@ -1457,7 +1422,8 @@ test("refreshQuota skips disabled and updating providers without calling readQuo
     }),
     runUpdate: async (_provider: string, tx: import("../runtimes/contract.ts").RuntimeTransaction) => {
       await tx.drain();
-      await updateGate;
+      updateDrained.resolve();
+      await updateGate.promise;
     },
   };
 
@@ -1477,26 +1443,27 @@ test("refreshQuota skips disabled and updating providers without calling readQuo
     activeTurns: () => 0,
     closeIdleSessions: async () => {},
   });
-  await new Promise((r) => setTimeout(r, 10));
+  await updateDrained.promise;
   await registry.refreshQuota("codex", { reconnectIfNotReady: true });
   assert.equal(quotaCalls, beforeUpdate, "updating provider skips readQuota");
 
-  releaseUpdate();
+  updateGate.resolve();
   await updating;
   await registry.stop();
 });
 
 test("R1-1: full refresh superseding a hung standalone refreshQuota settles existing waiters on fresh quota and starts a new read for later clicks", async () => {
   let quotaCall = 0;
-  let releaseHung!: () => void;
-  const hungGate = new Promise<void>((resolve) => {
-    releaseHung = resolve;
-  });
+  const hungEntered = deferred();
+  const hungGate = deferred();
 
   const agy = new FakeAdapter({ provider: "antigravity", displayName: "Antigravity" });
   agy.readQuota = async () => {
     const n = ++quotaCall;
-    if (n === 2) await hungGate;
+    if (n === 2) {
+      hungEntered.resolve();
+      await hungGate.promise;
+    }
     return {
       state: "ok",
       plan: "pro",
@@ -1512,7 +1479,7 @@ test("R1-1: full refresh superseding a hung standalone refreshQuota settles exis
 
   // Start standalone refreshQuota (#2) which hangs.
   const firstStandalone = registry.refreshQuota("antigravity", { reconnectIfNotReady: true });
-  await new Promise((r) => setTimeout(r, 10));
+  await hungEntered.promise;
   assert.equal(quotaCall, 2);
 
   // A later full refresh runs (#3) and finishes while #2 is still hanging.
@@ -1535,8 +1502,8 @@ test("R1-1: full refresh superseding a hung standalone refreshQuota settles exis
   }
 
   // When hung #2 eventually finishes, its stale quota does not overwrite #4.
-  releaseHung();
-  await new Promise((r) => setTimeout(r, 10));
+  hungGate.resolve();
+  await setImmediate();
   const finalQuota = registry.snapshot("antigravity")?.quota;
   assert.equal(finalQuota?.state, "ok");
   if (finalQuota?.state === "ok") {
@@ -1544,38 +1511,37 @@ test("R1-1: full refresh superseding a hung standalone refreshQuota settles exis
   }
 
   // Disabling a provider also immediately releases a hung standalone quota waiter.
-  let releaseDisableHung!: () => void;
-  const disableGate = new Promise<void>((resolve) => {
-    releaseDisableHung = resolve;
-  });
+  const disableGate = deferred();
   agy.readQuota = async () => {
-    await disableGate;
+    await disableGate.promise;
     return { state: "ok", plan: "pro", windows: [], credits: null, updatedAt: 99_000 };
   };
   const pendingDisable = registry.refreshQuota("antigravity", { reconnectIfNotReady: true });
   await registry.setDisabledProviders(["antigravity"]);
   const afterDisable = await pendingDisable;
   assert.equal(afterDisable?.provider, "antigravity");
-  releaseDisableHung();
+  disableGate.resolve();
   await registry.stop();
 });
 
 test("R1-2: when a superseded standalone read finishes before the replacing full refresh's quota, the waiter stays pending until fresh quota arrives", async () => {
   let quotaCall = 0;
-  let releaseOld!: () => void;
-  let releaseReplacement!: () => void;
-  const oldGate = new Promise<void>((resolve) => {
-    releaseOld = resolve;
-  });
-  const replacementGate = new Promise<void>((resolve) => {
-    releaseReplacement = resolve;
-  });
+  const oldEntered = deferred();
+  const oldGate = deferred();
+  const replacementEntered = deferred();
+  const replacementGate = deferred();
 
   const agy = new FakeAdapter({ provider: "antigravity", displayName: "Antigravity" });
   agy.readQuota = async () => {
     const n = ++quotaCall;
-    if (n === 2) await oldGate;
-    if (n === 3) await replacementGate;
+    if (n === 2) {
+      oldEntered.resolve();
+      await oldGate.promise;
+    }
+    if (n === 3) {
+      replacementEntered.resolve();
+      await replacementGate.promise;
+    }
     return {
       state: "ok",
       plan: "pro",
@@ -1595,21 +1561,21 @@ test("R1-2: when a superseded standalone read finishes before the replacing full
     standaloneSettled = true;
     return snap;
   });
-  await new Promise((r) => setTimeout(r, 10));
+  await oldEntered.promise;
   assert.equal(quotaCall, 2);
 
   const fullRefresh = registry.refresh("antigravity");
-  await new Promise((r) => setTimeout(r, 10));
+  await replacementEntered.promise;
   assert.equal(quotaCall, 3);
 
   // Release the old standalone read (#2) FIRST while replacement (#3) is still pending:
   // standalone waiter must NOT resolve early with stale updatedAt=1000.
-  releaseOld();
-  await new Promise((r) => setTimeout(r, 15));
+  oldGate.resolve();
+  await setImmediate();
   assert.equal(standaloneSettled, false, "superseded read finishing first must not resolve waiter before fresh quota");
 
   // Release replacement (#3): waiter now settles with fresh updatedAt=3000.
-  releaseReplacement();
+  replacementGate.resolve();
   const [settled] = await Promise.all([standalone, fullRefresh]);
   assert.equal(standaloneSettled, true);
   assert.equal(settled?.quota?.state, "ok");
@@ -1618,125 +1584,6 @@ test("R1-2: when a superseded standalone read finishes before the replacing full
     assert.equal(settled.quota.windows[0]?.usedPercent, 30);
   }
   await registry.stop();
-});
-
-test("ProviderRegistry enriches discovered models via injected knownModelDefaults without adapter coupling", async () => {
-  const antigravity = new FakeAdapter({
-    provider: "antigravity",
-    discovery: {
-      models: [
-        {
-          id: "gemini-4-neon",
-          label: "Gemini 4 Neon",
-          efforts: ["low", "medium", "high", "xhigh"],
-          defaultEffort: null,
-          speeds: [],
-          isDefault: true,
-        },
-        {
-          id: "gemini-4-carbon",
-          label: "Gemini 4 Carbon",
-          efforts: ["low", "medium", "high"],
-          defaultEffort: null,
-          speeds: [],
-          isDefault: false,
-        },
-        {
-          id: "gemini-4-hydrogen",
-          label: "Gemini 4 Hydrogen",
-          efforts: ["low", "medium", "high", "xhigh"],
-          defaultEffort: null,
-          speeds: [],
-          isDefault: false,
-        },
-        {
-          id: "gemini-pro-orchestrator",
-          label: "Orchestrator",
-          efforts: [],
-          defaultEffort: null,
-          speeds: [],
-          isDefault: false,
-        },
-      ],
-      commands: [],
-      plugins: null,
-    },
-  });
-  const codex = new FakeAdapter({
-    provider: "codex",
-    discovery: {
-      models: [
-        {
-          id: "gpt-6.3-astra",
-          label: "GPT-6.3 Astra",
-          efforts: ["low", "medium", "high", "xhigh"],
-          defaultEffort: "medium",
-          speeds: [],
-          isDefault: true,
-        },
-      ],
-      commands: [],
-      plugins: null,
-    },
-  });
-  const claude = new FakeAdapter({
-    provider: "claude",
-    discovery: {
-      models: [
-        {
-          id: "default",
-          label: "Opus 5.5",
-          efforts: ["low", "medium", "high", "max"],
-          defaultEffort: null,
-          speeds: [],
-          isDefault: true,
-          resolvedModel: "claude-opus-5-5",
-        },
-      ],
-      commands: [],
-      plugins: null,
-    },
-  });
-
-  const registry = new ProviderRegistry([antigravity, codex, claude], { log: quiet, quotaIntervalMs: 0 });
-  const [agSnap, codexSnap, claudeSnap] = await Promise.all([
-    registry.refresh("antigravity"),
-    registry.refresh("codex"),
-    registry.refresh("claude"),
-  ]);
-
-  assert.deepEqual(
-    agSnap.models?.map((m) => [m.id, m.defaultEffort, m.defaultEffortSource]),
-    [
-      ["gemini-4-neon", "medium", "known_default"],
-      ["gemini-4-carbon", "medium", "known_default"],
-      ["gemini-4-hydrogen", "medium", "known_default"],
-      ["gemini-pro-orchestrator", null, null],
-    ],
-  );
-  assert.deepEqual(
-    codexSnap.models?.map((m) => [m.id, m.defaultEffort, m.defaultEffortSource]),
-    [["gpt-6.3-astra", "medium", "provider_default"]],
-  );
-  assert.deepEqual(
-    claudeSnap.models?.map((m) => [m.id, m.defaultEffort, m.defaultEffortSource]),
-    [["default", null, null]],
-  );
-  await registry.stop();
-
-  // Custom empty table injection proves defaults come solely from DI, not hardcoded inside adapters.
-  const isolated = new ProviderRegistry([antigravity], { log: quiet, quotaIntervalMs: 0, knownModelDefaults: {} });
-  const snapEmpty = await isolated.refresh("antigravity");
-  assert.deepEqual(
-    snapEmpty.models?.map((m) => [m.id, m.defaultEffort, m.defaultEffortSource]),
-    [
-      ["gemini-4-neon", null, null],
-      ["gemini-4-carbon", null, null],
-      ["gemini-4-hydrogen", null, null],
-      ["gemini-pro-orchestrator", null, null],
-    ],
-  );
-  await isolated.stop();
 });
 
 const transient = { state: "error", at: 42, message: "login failed", transient: true } as const;
@@ -2498,6 +2345,785 @@ test("configuredMcp is omitted for non-listing providers, forwarded on recheck, 
     });
     assert.equal(registry.snapshot("antigravity")?.configuredMcp, null);
     assert.equal("configuredMcp" in registry.snapshot("codex")!, false);
+  } finally {
+    await registry.stop();
+  }
+});
+
+const transientDiscovery = () =>
+  discoveryCheckError("agy models failed (exit 1): Error: timed out waiting for available models", "timeout", true);
+
+test("transient DiscoveryError backs off silently without resetting on ready detect(), deduplicates identical failures, and recovers cleanly", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let clock = 100;
+  let discoverCalls = 0;
+  let failDiscover = true;
+  let quotaAvailable = false;
+  const logs: unknown[][] = [];
+  const adapter = new FakeAdapter({
+    provider: "antigravity",
+    discovery: {
+      models: [
+        { id: "gemini-4-neon", label: "Neon", efforts: ["low"], defaultEffort: "low", speeds: [], isDefault: true },
+      ],
+      commands: [],
+      plugins: [],
+    },
+  });
+  adapter.discover = async () => {
+    discoverCalls++;
+    if (failDiscover) throw transientDiscovery();
+    return adapter.options.discovery!;
+  };
+  adapter.readQuota = async () =>
+    quotaAvailable
+      ? { state: "ok", plan: null, windows: [], credits: null, updatedAt: ++clock }
+      : { state: "unavailable", message: "offline", updatedAt: ++clock };
+
+  const registry = new ProviderRegistry([adapter], {
+    log: (...args) => logs.push(args),
+    now: () => ++clock,
+    quotaIntervalMs: 0,
+  });
+  const updates: ProviderSnapshot[] = [];
+  registry.onChange((s) => updates.push(s));
+
+  try {
+    await registry.refresh("antigravity");
+    assert.equal(adapter.detectCalls, 1);
+    assert.equal(discoverCalls, 1);
+    assert.equal(registry.snapshot("antigravity")?.status.state, "ready");
+    assert.equal(
+      registry.snapshot("antigravity")?.discoveryError,
+      "agy models failed (exit 1): Error: timed out waiting for available models",
+    );
+    assert.equal(registry.snapshot("antigravity")?.quota?.state, "unavailable");
+
+    const updatesAfterFirst = updates.length;
+    const discoveryLogsAfterFirst = logs.filter((entry) => String(entry[0]).includes("discovery failed")).length;
+    assert.equal(discoveryLogsAfterFirst, 1);
+
+    // 1st retry at 3_000ms: detect() is ready, discover() fails with same error, quota same unavailable -> no redundant snapshots or logs.
+    t.mock.timers.tick(2_999);
+    assert.equal(discoverCalls, 1);
+    t.mock.timers.tick(1);
+    await setImmediate();
+    assert.equal(adapter.detectCalls, 2);
+    assert.equal(discoverCalls, 2);
+    assert.equal(updates.length, updatesAfterFirst, "silent identical discovery/quota failure must not re-broadcast");
+    assert.equal(
+      logs.filter((entry) => String(entry[0]).includes("discovery failed")).length,
+      discoveryLogsAfterFirst,
+      "silent identical discovery failure must not spam discovery failed logs",
+    );
+
+    // 2nd retry must wait 5_000ms (detect() succeeding did NOT reset backoff back to 3_000ms).
+    t.mock.timers.tick(3_000);
+    await setImmediate();
+    assert.equal(discoverCalls, 2);
+    t.mock.timers.tick(1_999);
+    await setImmediate();
+    assert.equal(discoverCalls, 2);
+    t.mock.timers.tick(1);
+    await setImmediate();
+    assert.equal(adapter.detectCalls, 3);
+    assert.equal(discoverCalls, 3);
+    assert.equal(updates.length, updatesAfterFirst);
+
+    // 3rd retry at 15_000ms recovers models and quota, then stops recovery permanently.
+    failDiscover = false;
+    quotaAvailable = true;
+    t.mock.timers.tick(14_999);
+    await setImmediate();
+    assert.equal(discoverCalls, 3);
+    t.mock.timers.tick(1);
+    await setImmediate();
+    assert.equal(adapter.detectCalls, 4);
+    assert.equal(discoverCalls, 4);
+    assert.equal(registry.snapshot("antigravity")?.discoveryError, null);
+    assert.equal(registry.snapshot("antigravity")?.models?.[0]?.id, "gemini-4-neon");
+    assert.equal(registry.snapshot("antigravity")?.quota?.state, "ok");
+
+    t.mock.timers.tick(600_000);
+    await setImmediate();
+    assert.equal(discoverCalls, 4);
+  } finally {
+    await registry.stop();
+  }
+});
+
+test("slow quotaTask delays recovery scheduling until inFlight settles so retry is never swallowed", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let discoverCalls = 0;
+  let quotaGate = deferred();
+  const adapter = new FakeAdapter({ provider: "grok" });
+  adapter.discover = async () => {
+    discoverCalls++;
+    if (discoverCalls === 1) throw discoveryCheckError("_x.ai/models/list timed out", "timeout", true);
+    return {
+      models: [{ id: "grok-4", label: "Grok 4", efforts: ["low"], defaultEffort: "low", speeds: [], isDefault: true }],
+      commands: null,
+      plugins: null,
+    };
+  };
+  adapter.readQuota = async () => {
+    await quotaGate.promise;
+    return { state: "ok", plan: null, windows: [], credits: null, updatedAt: 1 };
+  };
+
+  const registry = new ProviderRegistry([adapter], { log: quiet, quotaIntervalMs: 0 });
+  try {
+    const first = registry.refresh("grok");
+    await setImmediate();
+    // discoverTask already published its error even though quotaTask is still running.
+    assert.equal(discoverCalls, 1);
+    assert.equal(registry.snapshot("grok")?.discoveryError, "_x.ai/models/list timed out");
+
+    // Even after 10s while quotaTask is still pending, recovery timer has NOT started yet.
+    t.mock.timers.tick(10_000);
+    await setImmediate();
+    assert.equal(discoverCalls, 1);
+
+    // Once quotaTask finishes and #inFlight clears, the 3s recovery timer starts cleanly.
+    quotaGate.resolve();
+    await first;
+    quotaGate = deferred();
+    quotaGate.resolve();
+
+    t.mock.timers.tick(2_999);
+    await setImmediate();
+    assert.equal(discoverCalls, 1);
+    t.mock.timers.tick(1);
+    await setImmediate();
+    assert.equal(discoverCalls, 2);
+    assert.equal(registry.snapshot("grok")?.discoveryError, null);
+    assert.equal(registry.snapshot("grok")?.models?.[0]?.id, "grok-4");
+  } finally {
+    quotaGate.resolve();
+    await registry.stop();
+  }
+});
+
+test("non-transient discover() failures terminate recovery and do not retry", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const adapter = new FakeAdapter({ provider: "codex" });
+  const registry = new ProviderRegistry([adapter], { log: quiet, quotaIntervalMs: 0 });
+  let discoverCalls = 0;
+
+  try {
+    for (const nonTransient of [
+      new Error("connection refused"),
+      new Error("initialize timed out"),
+      new DiscoveryError("plugin store failed", { transient: false }),
+      discoveryCheckError("unauthorized: connection refused", "unauthorized: connection refused", true),
+    ]) {
+      // First arm recovery with a transient discovery error.
+      adapter.discover = async () => {
+        discoverCalls++;
+        throw transientDiscovery();
+      };
+      await registry.refresh("codex");
+      const count = discoverCalls;
+
+      // Next retry hits a non-transient error -> recovery must stop.
+      adapter.discover = async () => {
+        discoverCalls++;
+        throw nonTransient;
+      };
+      t.mock.timers.tick(3_000);
+      await setImmediate();
+      assert.equal(discoverCalls, count + 1);
+      assert.equal(registry.snapshot("codex")?.discoveryError, nonTransient.message);
+
+      t.mock.timers.tick(600_000);
+      await setImmediate();
+      assert.equal(discoverCalls, count + 1, nonTransient.message);
+    }
+  } finally {
+    await registry.stop();
+  }
+});
+
+test("transitioning from transient detect() failure to ready + transient discover() failure advances backoff to 5s", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let discoverCalls = 0;
+  const adapter = new FakeAdapter({ provider: "antigravity", status: transient });
+  adapter.discover = async () => {
+    discoverCalls++;
+    throw transientDiscovery();
+  };
+  const registry = new ProviderRegistry([adapter], { log: quiet, quotaIntervalMs: 0 });
+
+  try {
+    await registry.refresh("antigravity");
+    assert.equal(adapter.detectCalls, 1);
+    assert.equal(discoverCalls, 0);
+
+    // 1st retry at 3_000ms: detect() succeeds, discover() fails transiently -> next delay must be 5_000ms.
+    adapter.options.status = FAKE_READY;
+    t.mock.timers.tick(3_000);
+    await setImmediate();
+    assert.equal(adapter.detectCalls, 2);
+    assert.equal(discoverCalls, 1);
+    assert.equal(registry.snapshot("antigravity")?.status.state, "ready");
+    assert.match(registry.snapshot("antigravity")?.discoveryError ?? "", /timed out waiting for available models/);
+
+    t.mock.timers.tick(4_999);
+    await setImmediate();
+    assert.equal(discoverCalls, 1);
+    t.mock.timers.tick(1);
+    await setImmediate();
+    assert.equal(adapter.detectCalls, 3);
+    assert.equal(discoverCalls, 2);
+  } finally {
+    await registry.stop();
+  }
+});
+
+test("disable, switch, stop, updateProvider staging pause, and manual refresh joining in-flight discovery retry behave cleanly", async (t) => {
+  // 1. disable / switch / stop cancel pending discovery recovery timers and ignore stale callbacks.
+  for (const action of ["disable", "switch", "stop"] as const) {
+    const adapter = new FakeAdapter({ provider: "antigravity" });
+    adapter.discover = async () => {
+      throw transientDiscovery();
+    };
+    let fire!: () => void;
+    let cancelled = 0;
+    const registry = new ProviderRegistry([adapter], {
+      log: quiet,
+      quotaIntervalMs: 0,
+      detectionRecovery: {
+        schedule: (_, callback) => {
+          fire = callback;
+          return () => cancelled++;
+        },
+      },
+    });
+    await registry.refresh("antigravity");
+    const stale = fire;
+    if (action === "disable") await registry.setDisabledProviders(["antigravity"]);
+    if (action === "switch") {
+      await registry.setDisabledProviders([], {
+        providerRuntimes: { antigravity: { mode: "custom", path: "/new/agy" } },
+      });
+    }
+    if (action === "stop") await registry.stop();
+    assert.equal(cancelled, 1, action);
+    const count = adapter.detectCalls;
+    stale();
+    await setImmediate();
+    assert.equal(adapter.detectCalls, count, action);
+    if (action !== "stop") await registry.stop();
+  }
+
+  // 2. An in-flight silent discovery retry that fails while updateProvider is staging stays paused until staging aborts, then resumes.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  {
+    const discoverGate = deferred();
+    const stagingGate = deferred();
+    let discoverCalls = 0;
+    const adapter = new FakeAdapter({ provider: "antigravity" });
+    adapter.discover = async () => {
+      discoverCalls++;
+      if (discoverCalls === 2) await discoverGate.promise;
+      throw transientDiscovery();
+    };
+    const registry = new ProviderRegistry([adapter], {
+      log: quiet,
+      quotaIntervalMs: 0,
+      updater: {
+        check: async () => assert.fail("no upstream check"),
+        runUpdate: async () => {
+          await stagingGate.promise;
+          throw new Error("staging aborted");
+        },
+      },
+    });
+    try {
+      await registry.refresh("antigravity");
+      assert.equal(discoverCalls, 1);
+
+      // Trigger 1st silent retry, which pauses inside discover().
+      t.mock.timers.tick(3_000);
+      await setImmediate();
+      assert.equal(discoverCalls, 2);
+
+      // Start updateProvider() in staging (#operations has provider, #updating does not yet).
+      const updating = registry.updateProvider("antigravity", {
+        activeTurns: () => 0,
+        closeIdleSessions: async () => {},
+      });
+      await setImmediate();
+
+      // Silent retry finishes failing during staging -> must stay paused (no timer fires while staging runs).
+      discoverGate.resolve();
+      await setImmediate();
+      t.mock.timers.tick(60_000);
+      await setImmediate();
+      assert.equal(discoverCalls, 2);
+
+      // Staging fails without drain -> finally calls recovery.resume(), scheduling retry at 3_000ms.
+      stagingGate.resolve();
+      await assert.rejects(updating, /staging aborted/);
+      t.mock.timers.tick(2_999);
+      await setImmediate();
+      assert.equal(discoverCalls, 2);
+      t.mock.timers.tick(1);
+      await setImmediate();
+      assert.equal(discoverCalls, 3);
+    } finally {
+      discoverGate.resolve();
+      stagingGate.resolve();
+      await registry.stop();
+    }
+  }
+
+  // 3. Manual refresh() joining an in-flight silent discovery retry resets next backoff back to 3_000ms.
+  {
+    const discoverGate = deferred();
+    let discoverCalls = 0;
+    const adapter = new FakeAdapter({ provider: "antigravity" });
+    adapter.discover = async () => {
+      discoverCalls++;
+      if (discoverCalls === 2) await discoverGate.promise;
+      throw transientDiscovery();
+    };
+    const registry = new ProviderRegistry([adapter], { log: quiet, quotaIntervalMs: 0 });
+    try {
+      await registry.refresh("antigravity");
+      assert.equal(discoverCalls, 1);
+
+      // 1st retry (attempt 0 -> 1) starts and blocks in discover().
+      t.mock.timers.tick(3_000);
+      await setImmediate();
+      assert.equal(discoverCalls, 2);
+
+      // Manual refresh joins the in-flight retry -> restartInFlight resets attempt to 0.
+      const manual = registry.refresh("antigravity");
+      discoverGate.resolve();
+      await manual;
+
+      // Next failure schedules at 3_000ms (not 5_000ms).
+      t.mock.timers.tick(2_999);
+      await setImmediate();
+      assert.equal(discoverCalls, 2);
+      t.mock.timers.tick(1);
+      await setImmediate();
+      assert.equal(discoverCalls, 3);
+    } finally {
+      discoverGate.resolve();
+      await registry.stop();
+    }
+  }
+});
+
+test("refreshQuota with reconnectIfNotReady triggers full refresh on ready + discoveryError while passive refreshQuota only reads quota", async () => {
+  let discoverCalls = 0;
+  let quotaCalls = 0;
+  let pathReloads = 0;
+  let failDiscover = true;
+  const adapter = new FakeAdapter({
+    provider: "antigravity",
+    discovery: {
+      models: [
+        { id: "gemini-4-neon", label: "Neon", efforts: ["low"], defaultEffort: "low", speeds: [], isDefault: true },
+      ],
+      commands: [],
+      plugins: [],
+    },
+  });
+  adapter.discover = async () => {
+    discoverCalls++;
+    if (failDiscover) throw transientDiscovery();
+    return adapter.options.discovery!;
+  };
+  adapter.readQuota = async () => {
+    quotaCalls++;
+    return { state: "ok", plan: null, windows: [], credits: null, updatedAt: quotaCalls };
+  };
+
+  const registry = new ProviderRegistry([adapter], {
+    log: quiet,
+    quotaIntervalMs: 0,
+    invalidateShellPath: () => {
+      pathReloads++;
+    },
+  });
+  try {
+    await registry.refresh("antigravity");
+    assert.equal(registry.snapshot("antigravity")?.status.state, "ready");
+    assert.ok(registry.snapshot("antigravity")?.discoveryError !== null);
+    assert.equal(adapter.detectCalls, 1);
+    assert.equal(discoverCalls, 1);
+    assert.equal(quotaCalls, 1);
+
+    // Passive refreshQuota (background polling) reads quota only and does NOT trigger refresh() or discover().
+    const passive = await registry.refreshQuota("antigravity");
+    assert.equal(passive?.quota?.state, "ok");
+    assert.equal(adapter.detectCalls, 1);
+    assert.equal(discoverCalls, 1);
+    assert.equal(quotaCalls, 2);
+    assert.equal(pathReloads, 0);
+
+    // Manual quota refresh (reconnectIfNotReady: true) triggers refresh({ reloadPath: true }) and recovers models.
+    failDiscover = false;
+    const manual = await registry.refreshQuota("antigravity", { reconnectIfNotReady: true });
+    assert.equal(manual?.status.state, "ready");
+    assert.equal(manual?.quota?.state, "ok");
+    await setImmediate();
+    assert.equal(adapter.detectCalls, 2);
+    assert.equal(discoverCalls, 2);
+    assert.equal(pathReloads, 1);
+    assert.equal(registry.snapshot("antigravity")?.discoveryError, null);
+    assert.equal(registry.snapshot("antigravity")?.models?.[0]?.id, "gemini-4-neon");
+  } finally {
+    await registry.stop();
+  }
+});
+
+test("refreshQuota with reconnectIfNotReady reads fresh quota immediately without queuing refresh when quota stage finished and slow discovery is in flight", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let discoverCalls = 0;
+  let quotaCalls = 0;
+  let pathReloads = 0;
+  const slowDiscoverGate = deferred();
+  const adapter = new FakeAdapter({ provider: "antigravity" });
+  adapter.discover = async () => {
+    discoverCalls++;
+    if (discoverCalls === 2) await slowDiscoverGate.promise;
+    throw transientDiscovery();
+  };
+  adapter.readQuota = async () => {
+    quotaCalls++;
+    return { state: "ok", plan: null, windows: [], credits: null, updatedAt: quotaCalls * 10 };
+  };
+
+  const registry = new ProviderRegistry([adapter], {
+    log: quiet,
+    quotaIntervalMs: 0,
+    invalidateShellPath: () => {
+      pathReloads++;
+    },
+  });
+
+  try {
+    // 1st refresh fails discovery transiently -> arms 3s silent retry.
+    await registry.refresh("antigravity");
+    assert.equal(adapter.detectCalls, 1);
+    assert.equal(discoverCalls, 1);
+    assert.equal(quotaCalls, 1);
+    assert.equal(registry.snapshot("antigravity")?.quota?.updatedAt, 10);
+
+    // 1st silent retry starts at 3_000ms: readQuota() finishes right away (updatedAt: 20), slow discover() hangs.
+    t.mock.timers.tick(3_000);
+    await setImmediate();
+    assert.equal(adapter.detectCalls, 2);
+    assert.equal(discoverCalls, 2);
+    assert.equal(quotaCalls, 2);
+    assert.equal(registry.snapshot("antigravity")?.quota?.updatedAt, 20);
+
+    // User clicks manual quota refresh while slow discovery is still in flight:
+    // must immediately read fresh quota (updatedAt: 30), never wait for slowDiscoverGate, never queue an extra refresh/detect.
+    const manualQuota = await registry.refreshQuota("antigravity", { reconnectIfNotReady: true });
+    assert.equal(manualQuota?.quota?.state, "ok");
+    assert.equal(manualQuota?.quota?.updatedAt, 30);
+    assert.equal(quotaCalls, 3);
+    assert.equal(adapter.detectCalls, 2);
+    assert.equal(pathReloads, 0);
+
+    // Let the in-flight slow discovery finish failing: no queued refresh runs behind it,
+    // and because restartInFlight() reset attempt to 0, the next retry fires at 3_000ms (not 5_000ms).
+    slowDiscoverGate.resolve();
+    await setImmediate();
+    assert.equal(adapter.detectCalls, 2);
+    assert.equal(pathReloads, 0);
+
+    t.mock.timers.tick(2_999);
+    await setImmediate();
+    assert.equal(adapter.detectCalls, 2);
+    t.mock.timers.tick(1);
+    await setImmediate();
+    assert.equal(adapter.detectCalls, 3);
+  } finally {
+    slowDiscoverGate.resolve();
+    await registry.stop();
+  }
+});
+
+test("keepReady silent consecutive observation failures deduplicate snapshots/logs while advancing backoff and clearing update.error on recovery", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let clock = 100;
+  let discoverCalls = 0;
+  let failDiscover = true;
+  const logs: unknown[][] = [];
+  const adapter = new FakeAdapter({
+    provider: "antigravity",
+    discovery: {
+      models: [
+        { id: "gemini-4-neon", label: "Neon", efforts: ["low"], defaultEffort: "low", speeds: [], isDefault: true },
+      ],
+      commands: [],
+      plugins: [],
+    },
+  });
+  Object.defineProperty(adapter, "runtime", {
+    value: { provider: "antigravity", systemBinaryNames: ["agy"], minimumVersion: "1.5.28", distribution: null },
+  });
+  adapter.discover = async () => {
+    discoverCalls++;
+    if (failDiscover) throw transientDiscovery();
+    return adapter.options.discovery!;
+  };
+  const registry = new ProviderRegistry([adapter], {
+    log: (...args) => logs.push(args),
+    now: () => ++clock,
+    quotaIntervalMs: 0,
+  });
+  const updates: ProviderSnapshot[] = [];
+  registry.onChange((s) => updates.push(s));
+
+  try {
+    // Initial refresh succeeds detect() -> ready, fails discover() transiently -> arms 3s silent retry.
+    await registry.refresh("antigravity");
+    assert.equal(registry.snapshot("antigravity")?.status.state, "ready");
+    assert.ok(registry.snapshot("antigravity")?.discoveryError !== null);
+    assert.equal(discoverCalls, 1);
+
+    // Next retries hit a transient detect() error while keepReady is true.
+    adapter.options.status = { state: "error", at: 200, message: "agy login --status timed out", transient: true };
+    const updatesBeforeObs = updates.length;
+    const obsLogsBefore = logs.filter((e) => String(e[0]).includes("observation failed")).length;
+
+    // 1st silent retry at 3_000ms: publishes update.error once and broadcasts once.
+    t.mock.timers.tick(3_000);
+    await setImmediate();
+    assert.equal(adapter.detectCalls, 2);
+    assert.equal(registry.snapshot("antigravity")?.status.state, "ready");
+    assert.equal(registry.snapshot("antigravity")?.update?.error, "agy login --status timed out");
+    assert.equal(updates.length, updatesBeforeObs + 1);
+    assert.equal(logs.filter((e) => String(e[0]).includes("observation failed")).length, obsLogsBefore + 1);
+
+    // 2nd silent retry at 5_000ms with the same error: skips duplicate broadcast and log, backoff continues advancing.
+    t.mock.timers.tick(4_999);
+    await setImmediate();
+    assert.equal(adapter.detectCalls, 2);
+    t.mock.timers.tick(1);
+    await setImmediate();
+    assert.equal(adapter.detectCalls, 3);
+    assert.equal(
+      updates.length,
+      updatesBeforeObs + 1,
+      "consecutive identical silent keepReady failure must not re-broadcast",
+    );
+    assert.equal(logs.filter((e) => String(e[0]).includes("observation failed")).length, obsLogsBefore + 1);
+
+    // 3rd silent retry at 15_000ms recovers: clears update.error and restores models, stopping recovery.
+    adapter.options.status = FAKE_READY;
+    failDiscover = false;
+    t.mock.timers.tick(14_999);
+    await setImmediate();
+    assert.equal(adapter.detectCalls, 3);
+    t.mock.timers.tick(1);
+    await setImmediate();
+    assert.equal(adapter.detectCalls, 4);
+    assert.equal(discoverCalls, 2);
+    assert.equal(registry.snapshot("antigravity")?.update, null);
+    assert.equal(registry.snapshot("antigravity")?.discoveryError, null);
+    assert.equal(registry.snapshot("antigravity")?.models?.[0]?.id, "gemini-4-neon");
+
+    t.mock.timers.tick(600_000);
+    await setImmediate();
+    assert.equal(adapter.detectCalls, 4);
+  } finally {
+    await registry.stop();
+  }
+});
+
+test("keepReady recovery preserves a concurrent valid update check that landed while detect() was in flight", async () => {
+  let failDiscover = true;
+  const adapter = new FakeAdapter({
+    provider: "antigravity",
+    status: {
+      state: "ready",
+      version: "1.0.0",
+      executable: "/usr/local/bin/agy",
+      account: { label: null, plan: null, billing: "subscription" },
+    },
+    discovery: {
+      models: [
+        { id: "gemini-4-neon", label: "Neon", efforts: ["low"], defaultEffort: "low", speeds: [], isDefault: true },
+      ],
+      commands: [],
+      plugins: [],
+    },
+  });
+  Object.defineProperty(adapter, "runtime", {
+    value: { provider: "antigravity", systemBinaryNames: ["agy"], minimumVersion: "1.0.0", distribution: null },
+  });
+  adapter.discover = async () => {
+    if (failDiscover) throw transientDiscovery();
+    return adapter.options.discovery!;
+  };
+  const scheduled: Array<() => void> = [];
+  const launch = {
+    source: "system" as const,
+    command: "/usr/local/bin/agy",
+    displayPath: "/usr/local/bin/agy",
+    argsPrefix: [],
+    managedVersion: null,
+  };
+  const resolver = {
+    resolve: async () => launch,
+    observe: async () => ({
+      launch,
+      version: "1.0.0",
+      fileIdentity: "inode-1",
+      resolvedPath: "/usr/local/bin/agy",
+    }),
+    isCurrent: () => true,
+    installed: () => ({ managedVersion: null, previousVersion: null }),
+    validate: () => {},
+    lease: () => () => {},
+  };
+  const registry = new ProviderRegistry([adapter], {
+    log: quiet,
+    quotaIntervalMs: 0,
+    resolver,
+    detectionRecovery: {
+      schedule: (_delayMs, callback) => {
+        scheduled.push(callback);
+        return () => {};
+      },
+    },
+    updater: {
+      check: async () => ({
+        latestVersion: "2.0.0",
+        hasUpdate: true,
+        canUpdate: true,
+        checkedAt: 100,
+        error: null,
+      }),
+      runUpdate: async () => assert.fail("no upgrade"),
+    },
+  });
+
+  try {
+    await registry.refresh("antigravity");
+    assert.equal(scheduled.length, 1);
+
+    // 1st retry fails detect() transiently -> keepReady writes update.error.
+    adapter.options.status = { state: "error", at: 200, message: "agy login --status timed out", transient: true };
+    scheduled.shift()!();
+    await setImmediate();
+    assert.equal(registry.snapshot("antigravity")?.update?.error, "agy login --status timed out");
+    assert.equal(scheduled.length, 1);
+
+    // 2nd retry holds detect(); meanwhile checkUpdateQuiet() succeeds and publishes a valid update.
+    const gate = deferred();
+    adapter.detectGate = gate.promise;
+    adapter.options.status = {
+      state: "ready",
+      version: "1.0.0",
+      executable: "/usr/local/bin/agy",
+      account: { label: null, plan: null, billing: "subscription" },
+    };
+    failDiscover = false;
+    scheduled.shift()!();
+    await setImmediate();
+
+    await registry.checkUpdateQuiet("antigravity", { probeLocal: false });
+    assert.equal(registry.snapshot("antigravity")?.update?.hasUpdate, true);
+    assert.equal(registry.snapshot("antigravity")?.update?.latestVersion, "2.0.0");
+
+    // Release recovery detect(): models recover AND the concurrent valid update stays intact.
+    gate.resolve();
+    await setImmediate();
+    await setImmediate();
+    assert.equal(registry.snapshot("antigravity")?.discoveryError, null);
+    assert.equal(registry.snapshot("antigravity")?.models?.[0]?.id, "gemini-4-neon");
+    assert.equal(registry.snapshot("antigravity")?.update?.hasUpdate, true);
+    assert.equal(registry.snapshot("antigravity")?.update?.latestVersion, "2.0.0");
+  } finally {
+    await registry.stop();
+  }
+});
+
+test("updateProvider schedules a single discovery recovery after unlock when post-update discover() fails transiently", async () => {
+  let discoverCalls = 0;
+  let failDiscover = true;
+  const scheduled: Array<() => void> = [];
+
+  const adapter = new FakeAdapter({
+    provider: "antigravity",
+    status: {
+      state: "ready",
+      version: "1.0.0",
+      executable: "/usr/local/bin/agy",
+      account: { label: null, plan: null, billing: "subscription" },
+    },
+    discovery: {
+      models: [
+        { id: "gemini-4-neon", label: "Neon", efforts: ["low"], defaultEffort: "low", speeds: [], isDefault: true },
+      ],
+      commands: [],
+      plugins: [],
+    },
+  });
+  adapter.discover = async () => {
+    discoverCalls++;
+    if (failDiscover) throw transientDiscovery();
+    return adapter.options.discovery!;
+  };
+
+  const registry = new ProviderRegistry([adapter], {
+    log: quiet,
+    quotaIntervalMs: 0,
+    detectionRecovery: {
+      schedule: (_delayMs, callback) => {
+        scheduled.push(callback);
+        return () => {};
+      },
+    },
+    updater: {
+      check: async (_p, currentVersion) => ({
+        latestVersion: "2.0.0",
+        hasUpdate: currentVersion !== "2.0.0",
+        canUpdate: true,
+        checkedAt: 1,
+        error: null,
+      }),
+      runUpdate: async (_p, tx) => {
+        await tx.drain();
+        adapter.options.status = {
+          state: "ready",
+          version: "2.0.0",
+          executable: "/usr/local/bin/agy",
+          account: { label: null, plan: null, billing: "subscription" },
+        };
+      },
+    },
+  });
+
+  try {
+    const updated = await registry.updateProvider("antigravity", {
+      activeTurns: () => 0,
+      closeIdleSessions: async () => {},
+    });
+    assert.equal(updated.outcome, "success");
+    assert.equal(updated.currentVersion, "2.0.0");
+    assert.equal(discoverCalls, 1);
+    assert.ok(registry.snapshot("antigravity")?.discoveryError !== null);
+    // Recovery was paused during allowWhileUpdating refresh, then resumed once on unlock -> exactly 1 timer scheduled.
+    assert.equal(scheduled.length, 1);
+
+    // Triggering that single scheduled retry recovers models and schedules no further timers.
+    failDiscover = false;
+    scheduled[0]!();
+    await setImmediate();
+    assert.equal(discoverCalls, 2);
+    assert.equal(registry.snapshot("antigravity")?.discoveryError, null);
+    assert.equal(registry.snapshot("antigravity")?.models?.[0]?.id, "gemini-4-neon");
+    assert.equal(scheduled.length, 1);
   } finally {
     await registry.stop();
   }

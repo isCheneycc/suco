@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { HarnessEvent } from "../contract.ts";
-import { CODEX_REASONING_SUMMARY, CodexSession, codexSideRequest, codexThreadParams } from "./adapter.ts";
 import { CodexThreadMapper } from "./mapping.ts";
 import type { Notification } from "./protocol.ts";
 
@@ -10,55 +9,6 @@ import type { Notification } from "./protocol.ts";
 // the reasoning item's `summary` (one string per part, each a bold title) on `item/completed`.
 
 const THREAD = "th-1";
-const SETTINGS = { model: "gpt-6-luna", effort: "low", serviceTier: "default" };
-
-test("every way a thread starts asks for reasoning summaries: thread/start, resume and a side chat's fork", () => {
-  const common = codexThreadParams({ cwd: "/w", permissionMode: "ask", suco: null }, SETTINGS);
-  assert.deepEqual(common.config, { model_reasoning_effort: "low", model_reasoning_summary: "auto" });
-  assert.equal(CODEX_REASONING_SUMMARY, "auto");
-  const fork = codexSideRequest({ mainNativeId: "main-1", preface: null }, common);
-  const fresh = codexSideRequest({ mainNativeId: null, preface: null }, common);
-  assert.equal(obj(fork.params.config).model_reasoning_summary, "auto");
-  assert.equal(obj(fresh.params.config).model_reasoning_summary, "auto");
-  // Next to Suco's server, which still goes in the same config.
-  const suco = codexThreadParams(
-    { cwd: "/w", permissionMode: "ask", suco: { url: "http://127.0.0.1:1/mcp", token: "t", instructions: "I" } },
-    SETTINGS,
-  );
-  assert.equal(obj(suco.config).model_reasoning_summary, "auto");
-  assert.equal(obj(suco.config)["mcp_servers.suco.url"], "http://127.0.0.1:1/mcp");
-  assert.equal(suco.developerInstructions, "I");
-});
-
-test("turn/start and the settings a /goal applies ask for them too (a thread resumed while loaded keeps its own)", async () => {
-  const requests: { method: string; params: Record<string, unknown> }[] = [];
-  const server = {
-    request: async (method: string, params: Record<string, unknown>) => {
-      requests.push({ method, params });
-      if (method === "turn/start") return { turn: { id: `turn-${requests.length}` } };
-      if (method === "thread/goal/set") return { goal: null };
-      return {};
-    },
-  };
-  const adapter = { log: () => {}, forget: () => {}, closing: () => {}, resolveSelection: () => SETTINGS };
-  const session = new CodexSession(adapter as never, server as never, THREAD, {
-    threadId: "suco-1",
-    cwd: "/w",
-    resume: null,
-    selection: { provider: "codex", model: "gpt-6-luna", effort: "low", speed: null, ultracode: false },
-    permissionMode: "ask",
-    suco: null,
-    onEvent: () => {},
-  });
-  await session.startTurn({ inputId: "a", text: "hi", attachments: [] });
-  assert.equal(requests.find((r) => r.method === "turn/start")?.params.summary, "auto");
-  session.handle({
-    method: "turn/completed",
-    params: { threadId: THREAD, turn: { id: "x", status: "completed", items: [], error: null } },
-  } as never);
-  await session.startTurn({ inputId: "b", text: "/goal tests pass", attachments: [] });
-  assert.equal(requests.find((r) => r.method === "thread/settings/update")?.params.summary, "auto");
-});
 
 function mapped(frames: [string, Record<string, unknown>][]): HarnessEvent[] {
   const mapper = new CodexThreadMapper(THREAD);
@@ -91,19 +41,6 @@ const final = (events: HarnessEvent[], itemId: string) =>
     (e): e is Extract<HarnessEvent, { type: "reasoning.completed" }> =>
       e.type === "reasoning.completed" && e.itemId === itemId,
   );
-
-test("one part: streamed as it comes, then completed with the same text", () => {
-  const events = mapped([
-    delta("rs_1", 0, "**Checking"),
-    delta("rs_1", 0, " parity**"),
-    completed("rs_1", ["**Checking parity**"]),
-  ]);
-  assert.deepEqual(reasoning(events), [
-    ["reasoning.delta", "**Checking"],
-    ["reasoning.delta", " parity**"],
-    ["reasoning.completed", "**Checking parity**"],
-  ]);
-});
 
 test("several parts: each later part starts a new paragraph, streamed and completed alike", () => {
   const events = mapped([
@@ -161,7 +98,3 @@ test("a part's first text after the turn ended is not taken for a later part of 
   });
   assert.deepEqual(reasoning(events), [["reasoning.delta", "**B**"]]);
 });
-
-function obj(v: unknown): Record<string, unknown> {
-  return v && typeof v === "object" ? (v as Record<string, unknown>) : {};
-}

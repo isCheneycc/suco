@@ -1,4 +1,5 @@
 import { assetIdentityOf, formatAssetUri, resourceName, type ResourceRef } from "@suco/protocol";
+import { isSupportedImageMime } from "@suco/shared";
 import type { AuthorizedAsset } from "../resources/assets.ts";
 import { IMAGE_MAX_BYTES } from "../resources/files.ts";
 import type { ResourceStore } from "../resources/store.ts";
@@ -12,7 +13,7 @@ export class SucoMcpToolOutput {
 }
 type Context = { threadId: string; nativeThreadId: string; images?: boolean };
 function inline(mime: string, size: number) {
-  return ["image/png", "image/gif", "image/jpeg", "image/webp"].includes(mime) && size <= IMAGE_MAX_BYTES;
+  return isSupportedImageMime(mime) && size <= IMAGE_MAX_BYTES;
 }
 export class VisualDelivery {
   readonly #store: ResourceStore;
@@ -29,13 +30,19 @@ export class VisualDelivery {
     };
   }
   view({ ref, mime }: AuthorizedAsset, ctx: Context) {
-    const uri = formatAssetUri(ref);
+    const handle = this.#store.formatShortRef(ref) ?? formatAssetUri(ref);
     const key = JSON.stringify([ctx.threadId, ctx.nativeThreadId, assetIdentityOf(ref)]);
-    if (this.#sent.has(key)) return { uri, status: "already_in_context" };
+    if (this.#sent.has(key)) return { ref: handle, uri: handle, status: "already_in_context" };
     const file = this.#store.content({ ref, purpose: "image" });
     if (!inline(mime, file.bytes.length) || ctx.images === false) {
-      const localPath = this.#store.pathOf(ref);
-      return { uri, status: "file", localPath };
+      return {
+        ref: handle,
+        uri: handle,
+        status: "file",
+        mime,
+        size: file.bytes.length,
+        reason: ctx.images === false ? "images_unsupported" : "cannot_inline_image",
+      };
     }
     if (this.#sent.size >= 2048) this.#sent.delete(this.#sent.values().next().value!);
     this.#sent.add(key);

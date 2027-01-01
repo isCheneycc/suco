@@ -45,6 +45,7 @@ import {
   type OpenSessionInput,
   pickLightweightModel,
   type ProviderDiscovery,
+  type ProviderSkillSupport,
   ResumeUnavailable,
   type RuleFileInput,
   type SessionRuntime,
@@ -193,6 +194,8 @@ export class AntigravityAdapter implements HarnessAdapter {
     },
   };
   readonly skillDiscovery: AntigravitySkillDiscovery;
+  readonly skills: ProviderSkillSupport;
+  readonly workspaceTrust = { supported: false } as const;
   readonly inputCompiler = new AntigravityInputCompiler();
 
   readonly #options: AntigravityAdapterOptions;
@@ -232,6 +235,7 @@ export class AntigravityAdapter implements HarnessAdapter {
         return session && session.cwd === cwd ? session.commands : null;
       },
     });
+    this.skills = { supported: true, discovery: this.skillDiscovery };
   }
 
   notifySessionCommandsChanged(cwd: string, nativeThreadId: string): void {
