@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
-import { parseListeners } from "../../processes/listeners.ts";
+import { listenersFor, parseListeners } from "../../processes/listeners.ts";
 import { ProcessSupervisor } from "../../processes/supervisor.ts";
 import { openDatabase } from "../../storage/db.ts";
 import { CodexTerminals } from "./terminals.ts";
@@ -20,6 +20,13 @@ test("only loopback and wildcard TCP listeners count", () => {
       [2, "node", 8080],
     ],
   );
+});
+
+test("lsof status 1 preserves partial results only without a diagnostic", async () => {
+  const result = { code: 1, signal: null, timedOut: false, stdout: "p42\ncnode\nf12\nn127.0.0.1:5173\n" };
+  const scan = (stderr: string) => listenersFor({ run: async () => ({ ...result, stderr }) }, [42, 43]);
+  assert.deepEqual(await scan(""), [{ pid: 42, name: "node", port: 5173 }]);
+  await assert.rejects(scan("permission denied"), /permission denied/);
 });
 
 test(

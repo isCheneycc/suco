@@ -186,7 +186,10 @@ const SLOW_ROLLBACK_LOG_MS = 150;
 export interface RpcCallContext {
   /** Cancels disposable reads when the socket closes or its authorization expires. */
   connectionSignal?: AbortSignal;
-  setGitWatch?: (threadId: string, subscribe?: (notify: (top: string) => void) => () => void) => void;
+  setGitWatch?: (
+    threadId: string,
+    subscribe?: (notify: (top: string, lostWatchId?: string) => void) => () => void,
+  ) => void;
   localDesktop?: boolean;
   connectionId: string;
   /** Bound by the gateway. Direct in-process unit tests do not have a device. */
@@ -221,6 +224,7 @@ export function createRpcHandlers(
     };
     pickPreviewFile?: (title?: string) => Promise<PreviewFile | null>;
     files?: FileIndex;
+    storageInfo?: () => RpcResult<"storage.info">;
 
     checkpoints?: Checkpoints;
     restoreHook?: RestoreHook;
@@ -434,8 +438,9 @@ export function createRpcHandlers(
     const thread = read.thread(threadId);
     if (!thread || thread.projectId === null || thread.workspaceId !== workspaceId)
       throw new InvalidRequest("the conversation is not bound to this project workspace");
-    const workspace = read.requireWorkspace(workspaceId);
+    const workspace = read.workspace(workspaceId);
     if (
+      !workspace ||
       workspace.environmentId !== resources.environmentId ||
       workspace.projectId !== thread.projectId ||
       workspace.kind === "scratch" ||
@@ -458,8 +463,12 @@ export function createRpcHandlers(
     workspaceId: string,
     read: (checkout: ReturnType<typeof gitWorkspace>) => Promise<T>,
     paths: readonly string[] = [],
+    ctx?: RpcCallContext,
   ) {
-    return readCheckout(() => gitWorkspace(threadId, workspaceId, paths), read);
+    return readCheckout(() => {
+      ctx?.authorize?.();
+      return gitWorkspace(threadId, workspaceId, paths);
+    }, read);
   }
   async function readCheckout<T>(
     resolve: () => ReturnType<typeof gitWorkspace>,
@@ -633,6 +642,11 @@ export function createRpcHandlers(
         threads: orchestrator.readModel.threads().length,
         projects: orchestrator.readModel.projects().length,
       };
+    },
+    "storage.info": async (_, ctx) => {
+      ctx?.authorize?.(["admin"]);
+      if (!extras.storageInfo) throw new InvalidRequest("storage info unavailable");
+      return extras.storageInfo();
     },
     "restore.frozen": async ({ threadId }, ctx) => {
       ctx?.authorize?.(["read"]);
@@ -1086,6 +1100,13 @@ export function createRpcHandlers(
     "git.branchInfo": async (params, ctx) => {
       if (!git) throw new InvalidRequest("git status is not available on this Host");
       const model = orchestrator.readModel;
+      if ("threadId" in params) {
+        ctx?.authorize?.();
+        const thread = model.thread(params.threadId);
+        if (!thread) throw new InvalidRequest(`thread ${params.threadId} not found`);
+        if (thread.projectId === null) return null;
+        return readGit(thread.id, thread.workspaceId, (identity) => git.branchInfo(identity), [], ctx);
+      }
       const projectId = params.projectId;
       const id = model.project(projectId)?.defaultWorkspaceId;
       if (!id) throw new InvalidRequest("unknown project");
@@ -1117,26 +1138,26 @@ export function createRpcHandlers(
         throw new InvalidRequest(`cannot read git status: ${error instanceof Error ? error.message : String(error)}`);
       }
     },
-    "git.watchChanges": async ({ threadId, workspaceId, enabled }, ctx) => {
+    "git.watchChanges": async ({ threadId, workspaceId, enabled, watchId }, ctx) => {
       if (!git || !ctx?.setGitWatch) throw new InvalidRequest("Git subscriptions are unavailable");
       if (!enabled) {
         ctx.setGitWatch(threadId);
-        return { top: null };
+        return { top: null, checkoutId: null };
       }
       const identity = gitWorkspace(threadId, workspaceId);
       if (identity.kind !== "git") {
         ctx.setGitWatch(threadId);
-        return { top: null };
+        return { top: null, checkoutId: null };
       }
       const top = identity.root.realpath;
       ctx.setGitWatch(threadId, (notify) =>
-        git.watchChanges(identity, () => {
+        git.watchChanges(identity, (watchLost?: boolean) => {
           files?.invalidate(identity.root.realpath);
           files?.invalidate(identity.workspaceRoot.realpath);
-          notify(top);
+          notify(top, watchLost ? (watchId ?? threadId) : undefined);
         }),
       );
-      return { top };
+      return { top, checkoutId: identity.checkoutId };
     },
     "git.fileChange": async ({ threadId, workspaceId, path }) => {
       if (!gitChanges) throw new InvalidRequest("git changes are not available on this Host");
@@ -1145,8 +1166,8 @@ export function createRpcHandlers(
           threadId,
           workspaceId,
           (identity) =>
-            gitChanges.fileChange(identity, path, (paths, keys) =>
-              orchestrator.readModel.changeOwners(threadId, paths, keys),
+            gitChanges.fileChange(identity, path, (endpoints) =>
+              orchestrator.readModel.changeOwners(threadId, endpoints),
             ),
           [path],
         );
@@ -1163,7 +1184,7 @@ export function createRpcHandlers(
       if (projectId === null) return { state: "noProject" };
       try {
         return await readGit(threadId, thread.workspaceId, (identity) =>
-          gitChanges.changes(identity, (paths, keys) => read.changeOwners(threadId, paths, keys)),
+          gitChanges.changes(identity, (endpoints) => read.changeOwners(threadId, endpoints)),
         );
       } catch (error) {
         throw new InvalidRequest(`cannot read git changes: ${error instanceof Error ? error.message : String(error)}`);

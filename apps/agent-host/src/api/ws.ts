@@ -353,9 +353,15 @@ export class WsGateway {
           connection.gitWatches.delete(threadId);
           if (!subscribe) return;
           if (!connection.watchesLive) throw new InvalidRequest("subscribe to live before watching Git changes");
-          const stop = subscribe((top) => {
+          const stop = subscribe((top, lostWatchId) => {
+            if (connection.gitWatches.get(threadId) !== stop) return;
+            if (lostWatchId) connection.gitWatches.delete(threadId);
             if (connection.watchesLive && this.#sessionAlive(connection) && this.#canRead(connection))
-              this.#sendOrClose(connection, { type: "live.gitChanged", top });
+              this.#sendOrClose(connection, {
+                type: "live.gitChanged",
+                top,
+                ...(lostWatchId ? { lostWatchId } : {}),
+              });
           });
           connection.gitWatches.set(threadId, stop);
         },

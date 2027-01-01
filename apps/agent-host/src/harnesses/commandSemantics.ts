@@ -1,12 +1,10 @@
-import type { CommandAction } from "@suco/protocol";
 import { unwrapShellCommand } from "@suco/shared";
+import { clipCodePoints, COMMAND_TITLE_LIMIT, type ReadOnlyCommandAction } from "./contract.ts";
 
 // Shared provider-agnostic shell command semantic normalizer used by Host harnesses
 // (e.g. Antigravity) that do not emit structured `commandActions`.
 // Strictly conservative: any write, redirection, command substitution, or unrecognized command
 // returns `undefined` so the caller falls back to a plain `command` tool call.
-
-const MAX_COMMAND_TITLE_LENGTH = 160;
 
 const READ_COMMANDS = new Set(["cat", "head", "tail", "nl"]);
 const SEARCH_COMMANDS = new Set(["grep", "egrep", "fgrep", "rg", "ripgrep", "ag"]);
@@ -65,10 +63,7 @@ export function extractCommandTitle(
     const clean = candidate.replace(/\s+/g, " ").trim();
     if (clean === "") continue;
     if (clean === rawCommand || (normalizedCommand !== "" && clean === normalizedCommand)) continue;
-    const chars = [...clean];
-    return chars.length <= MAX_COMMAND_TITLE_LENGTH
-      ? clean
-      : `${chars.slice(0, MAX_COMMAND_TITLE_LENGTH - 1).join("")}…`;
+    return clipCodePoints(clean, COMMAND_TITLE_LIMIT);
   }
   return undefined;
 }
@@ -192,7 +187,7 @@ function isPureSedPrintScript(script: string): boolean {
   return hasPrint;
 }
 
-function parseReadCommand(cmd: string, args: readonly string[]): CommandAction[] | null {
+function parseReadCommand(cmd: string, args: readonly string[]): ReadOnlyCommandAction[] | null {
   const paths: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
@@ -211,7 +206,7 @@ function parseReadCommand(cmd: string, args: readonly string[]): CommandAction[]
   return paths.map((path) => ({ type: "read", name: baseName(path), path }));
 }
 
-function parseSedPrintCommand(args: readonly string[], requireFile: boolean): CommandAction[] | null {
+function parseSedPrintCommand(args: readonly string[], requireFile: boolean): ReadOnlyCommandAction[] | null {
   let quiet = false;
   const scripts: string[] = [];
   const paths: string[] = [];
@@ -261,7 +256,7 @@ function parseSedPrintCommand(args: readonly string[], requireFile: boolean): Co
   return paths.length === 0 ? [] : null;
 }
 
-function parseLsCommand(args: readonly string[]): CommandAction[] {
+function parseLsCommand(args: readonly string[]): ReadOnlyCommandAction[] {
   const paths: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
@@ -276,7 +271,7 @@ function parseLsCommand(args: readonly string[]): CommandAction[] {
   return paths.map((path) => ({ type: "list", path }));
 }
 
-function parseTreeCommand(args: readonly string[]): CommandAction[] | null {
+function parseTreeCommand(args: readonly string[]): ReadOnlyCommandAction[] | null {
   const paths: string[] = [];
   let endOfFlags = false;
   for (let i = 0; i < args.length; i++) {
@@ -298,7 +293,7 @@ function parseTreeCommand(args: readonly string[]): CommandAction[] | null {
   return paths.map((path) => ({ type: "list", path }));
 }
 
-function parseFindCommand(args: readonly string[]): CommandAction[] | null {
+function parseFindCommand(args: readonly string[]): ReadOnlyCommandAction[] | null {
   const paths: string[] = [];
   let pattern: string | null = null;
   let seenExpr = false;
@@ -323,7 +318,7 @@ function parseFindCommand(args: readonly string[]): CommandAction[] | null {
   return [{ type: "list", path: firstPath }];
 }
 
-function parseSearchCommand(cmd: string, args: readonly string[]): CommandAction[] | null {
+function parseSearchCommand(cmd: string, args: readonly string[]): ReadOnlyCommandAction[] | null {
   let query: string | null = null;
   let glob: string | null = null;
   let filesMode = false;
@@ -370,7 +365,7 @@ function parseSearchCommand(cmd: string, args: readonly string[]): CommandAction
   return [{ type: "search", query, path: firstPath }];
 }
 
-function parseSimpleReadOnlyCommand(rawArgv: readonly string[]): CommandAction[] | null {
+function parseSimpleReadOnlyCommand(rawArgv: readonly string[]): ReadOnlyCommandAction[] | null {
   const argv = stripEnvPrefix(rawArgv);
   if (argv.length === 0) return null;
   const cmd = baseName(argv[0]!);
@@ -473,7 +468,7 @@ function parsePipeStage(
   return null;
 }
 
-function parsePipeline(stages: readonly (readonly string[])[]): CommandAction[] | null {
+function parsePipeline(stages: readonly (readonly string[])[]): ReadOnlyCommandAction[] | null {
   if (stages.length === 0) return null;
   let actions = parseSimpleReadOnlyCommand(stages[0]!);
   if (!actions) return null;
@@ -492,7 +487,7 @@ function parsePipeline(stages: readonly (readonly string[])[]): CommandAction[] 
  * Conservatively infers provider-agnostic `CommandAction[]` (`read` / `list` / `search`) from a shell command string.
  * Returns `undefined` when any segment is unknown, mutating, redirected, or ambiguous.
  */
-export function inferCommandActions(command: string): CommandAction[] | undefined {
+export function inferCommandActions(command: string): ReadOnlyCommandAction[] | undefined {
   const unwrapped = unwrapShellCommand(command);
   if (unwrapped === "") return undefined;
   const tokens = tokenizeShell(unwrapped);
@@ -531,7 +526,7 @@ export function inferCommandActions(command: string): CommandAction[] | undefine
     return undefined;
   }
 
-  const actions: CommandAction[] = [];
+  const actions: ReadOnlyCommandAction[] = [];
   for (const pipeline of pipelines) {
     const parsed = parsePipeline(pipeline);
     if (!parsed) return undefined;

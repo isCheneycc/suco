@@ -39,6 +39,7 @@ import { CommandRejected } from "../orchestration/types.ts";
 import { SessionManager } from "../sessions/manager.ts";
 import { openDatabase } from "../storage/db.ts";
 import { deferred, THREAD_DEFAULTS } from "../testing/fixtures.ts";
+import { resolveCheckout } from "../workspaces/checkoutIdentity.ts";
 import { createRpcHandlers, finishClear, InvalidRequest } from "./rpc.ts";
 import { LocalAuth } from "./auth.ts";
 import { Forbidden } from "./view.ts";
@@ -455,8 +456,10 @@ test("git changes: no project, a folder in no repository, and paths leading out 
   const orchestrator = new Orchestrator(db, { scratchRoot: scratch });
   const providers = new ProviderRegistry([], { log: () => {}, quotaIntervalMs: 0 });
   const sessions = new SessionManager({ orchestrator, providers, log: () => {} });
-  const changes = new GitChangesReader({ supervisor: new ProcessSupervisor(openDatabase(":memory:"), () => {}) });
-  const handlers = createRpcHandlers(orchestrator, providers, sessions, { changes });
+  const supervisor = new ProcessSupervisor(db, () => {});
+  const changes = new GitChangesReader({ supervisor });
+  const git = new GitStatusReader({ supervisor, log: () => {} });
+  const handlers = createRpcHandlers(orchestrator, providers, sessions, { changes, git });
   let n = 0;
   const run = (command: Command) => orchestrator.dispatch({ commandId: `c${++n}`, command });
   const folder = realpathSync(mkdtempSync(join(scratch, "plain-")));
@@ -465,7 +468,17 @@ test("git changes: no project, a folder in no repository, and paths leading out 
   run({ type: "thread.create", threadId: "t", projectId: "p", title: "", ...THREAD_DEFAULTS });
   assert.deepEqual(await handlers["git.changes"]({ threadId: "loose" }), { state: "noProject" });
   assert.deepEqual(await handlers["git.changes"]({ threadId: "t" }), { state: "notRepo" });
+  assert.equal(await handlers["git.branchInfo"]({ threadId: "loose" }), null);
+  assert.equal(await handlers["git.branchInfo"]({ threadId: "t" }), null);
   const workspaceId = orchestrator.readModel.thread("t")!.workspaceId;
+  assert.deepEqual(
+    await handlers["git.watchChanges"](
+      { threadId: "t", workspaceId, enabled: true },
+      { connectionId: "test", setGitWatch: () => {} },
+    ),
+    { top: null, checkoutId: null },
+  );
+  git.close();
   for (const method of ["git.fileDiff", "git.fileChange"] as const) {
     for (const threadId of ["t", "loose"])
       await assert.rejects(handlers[method]({ threadId, workspaceId, path: "a.txt" }), InvalidRequest);
@@ -518,11 +531,48 @@ test("Git reads and watches refuse a project root redirected into another checko
   const workspaceId = orchestrator.readModel.thread(threadId)!.workspaceId;
   const query = { threadId, workspaceId, path: "x" };
   assert.equal((await handlers["git.branchInfo"]({ projectId: "p" }))?.atRoot, true);
+  assert.equal((await handlers["git.branchInfo"]({ threadId }))?.atRoot, true);
   await assert.rejects(handlers["git.branchInfo"]({ projectId: "unknown" }), InvalidRequest);
+  await assert.rejects(handlers["git.branchInfo"]({ threadId: "unknown" }), InvalidRequest);
+  const expectedCheckout = resolveCheckout({ environmentId: orchestrator.environmentId, path: root, kind: "local" });
+  let stopWatch: (() => void) | undefined;
+  const watchCtx = {
+    connectionId: "test",
+    setGitWatch: (_id: string, subscribe?: (notify: (top: string) => void) => () => void) => {
+      stopWatch?.();
+      stopWatch = subscribe?.(() => {});
+    },
+  };
+  assert.deepEqual(await handlers["git.watchChanges"]({ threadId, workspaceId, enabled: true }, watchCtx), {
+    top: root,
+    checkoutId: expectedCheckout.checkoutId,
+  });
+  assert.deepEqual(await handlers["git.watchChanges"]({ threadId, workspaceId, enabled: false }, watchCtx), {
+    top: null,
+    checkoutId: null,
+  });
   // Redirect either the root itself or its parent after Host authorization, then restore
   // it before the RPC sees the result. Moving a parent leaves the root's own ctime intact.
   writeFileSync(join(other, "x"), "foreign content");
   const run = supervisor.run.bind(supervisor);
+  let revoked = false;
+  const revokeOnRun = t.mock.method(supervisor, "run", async (request: Parameters<typeof run>[0]) => {
+    revoked = true;
+    return run(request);
+  });
+  await assert.rejects(
+    handlers["git.branchInfo"](
+      { threadId },
+      {
+        connectionId: "test",
+        authorize: () => {
+          if (revoked) throw new Forbidden("revoked mid-read");
+        },
+      },
+    ),
+    Forbidden,
+  );
+  revokeOnRun.mock.restore();
   for (const [from, to] of [
     [parent, redirect],
     [root, other],
@@ -544,6 +594,7 @@ test("Git reads and watches refuse a project root redirected into another checko
       () => handlers["git.changes"]({ threadId }),
       () => handlers["git.status"]({ threadId }),
       () => handlers["git.branchInfo"]({ projectId: "p" }),
+      () => handlers["git.branchInfo"]({ threadId }),
       () => handlers["git.fileChange"](query),
       () => handlers["git.fileDiff"](query),
     ]) {
@@ -573,6 +624,7 @@ test("Git reads and watches refuse a project root redirected into another checko
   renameSync(other, root);
   for (const read of [
     () => handlers["git.changes"]({ threadId }),
+    () => handlers["git.branchInfo"]({ threadId }),
     () => handlers["git.fileDiff"](query),
     () => handlers["git.fileChange"](query),
     () => handlers["files.search"]({ threadId, projectId: null, query: "x", limit: 10 }),

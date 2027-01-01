@@ -5,6 +5,7 @@ import type {
   AssistantMessagePhase,
   RpcResult,
   ChecklistStep,
+  CommandAction,
   ConfiguredMcp,
   ContentBlockEnvelope,
   Effort,
@@ -669,3 +670,32 @@ export type HarnessGoal = Omit<ThreadGoal, "provider">;
 export const TOOL_OUTPUT_LIMIT = 2000;
 export const tail = (text: string, limit = TOOL_OUTPUT_LIMIT) =>
   text.length > limit ? `…${text.slice(text.length - limit)}` : text;
+
+/** Parsed read-only command actions (`read` / `list` / `search`), excluding `unknown`. */
+export type ReadOnlyCommandAction = Exclude<CommandAction, { type: "unknown" }>;
+
+/** Host JSON UTF-16 length cap for stored tool inputs before preview fallback. */
+export const TOOL_INPUT_LIMIT = 8 * 1024;
+/** Target budget for provider-structured sub-agent payloads so they stay safely below `TOOL_INPUT_LIMIT`. */
+export const TOOL_STRUCTURED_INPUT_BUDGET = 7 * 1024;
+/** Unicode code point cap for human-readable command titles. */
+export const COMMAND_TITLE_LIMIT = 160;
+
+/** Clips `text` to at most `maxCodePoints` Unicode code points with a trailing `…`, scanning only the bounded prefix. */
+export function clipCodePoints(text: string, maxCodePoints: number): string {
+  if (text.length <= maxCodePoints) return text;
+  if (maxCodePoints <= 0) return "";
+  let count = 0;
+  let prefixEnd = 0;
+  const keep = maxCodePoints === 1 ? 1 : maxCodePoints - 1;
+  for (let i = 0; i < text.length;) {
+    const step = text.codePointAt(i)! > 0xffff ? 2 : 1;
+    count++;
+    if (count === keep) prefixEnd = i + step;
+    if (count > maxCodePoints) {
+      return maxCodePoints === 1 ? text.slice(0, prefixEnd) : `${text.slice(0, prefixEnd)}…`;
+    }
+    i += step;
+  }
+  return text;
+}

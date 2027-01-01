@@ -768,29 +768,25 @@ describe("session manager", () => {
     assert.ok(placeholder?.kind === "assistant_message" && placeholder.phase === "commentary");
   });
 
-  test("command tool calls exceeding 32 actions omit actions instead of truncating a mixed tail", async () => {
+  test("command tool persistence preserves valid read-only actions and omits mixed unknown actions", async () => {
     const h = await setup();
     await h.send("m1");
     const turnId = h.session().turnId!;
-    const reads32 = Array.from({ length: 32 }, (_, i) => ({
-      type: "read" as const,
-      name: `f${i}.ts`,
-      path: `src/f${i}.ts`,
-    }));
-    const mixed33 = [...reads32, { type: "unknown" as const, command: "rm -rf /tmp/x" }];
+    const readOnly = [{ type: "read" as const, name: "a.ts", path: "src/a.ts" }];
+    const mixed = [...readOnly, { type: "unknown" as const, command: "rm -rf /tmp/x" }];
     h.session().emit({
       type: "tool.completed",
       turnId,
       itemId: "t-ok",
-      tool: { kind: "command", command: "cat 32 files", cwd: null, actions: reads32 },
+      tool: { kind: "command", command: "cat src/a.ts", cwd: null, actions: readOnly },
       status: "completed",
       output: null,
     });
     h.session().emit({
       type: "tool.completed",
       turnId,
-      itemId: "t-over",
-      tool: { kind: "command", command: "cat 32 files && rm", cwd: null, actions: mixed33 },
+      itemId: "t-mixed",
+      tool: { kind: "command", command: "cat src/a.ts && rm -rf /tmp/x", cwd: null, actions: mixed },
       status: "completed",
       output: null,
     });
@@ -800,8 +796,10 @@ describe("session manager", () => {
       .items()
       .filter((i): i is Extract<typeof i, { kind: "tool_call" }> => i.kind === "tool_call")
       .map((i) => i.tool);
-    assert.ok(tools[0]?.kind === "command" && tools[0].actions?.length === 32);
-    assert.ok(tools[1]?.kind === "command" && tools[1].actions === undefined);
+    assert.ok(tools[0]?.kind === "command");
+    assert.deepEqual(tools[0].actions, readOnly);
+    assert.ok(tools[1]?.kind === "command");
+    assert.equal("actions" in tools[1], false);
   });
 
   test("a part that kept only its end says so, and parts of different items stay apart", async () => {
@@ -1252,6 +1250,50 @@ describe("session manager", () => {
     }
   });
 
+  test("completed file_change with oversize path records omission sentinel without physical file identities", async () => {
+    const h = await setup();
+    await h.send("m1");
+    const cwd = await h.sessions.workingDirectory(h.read.thread("t1")!);
+    writeFileSync(join(cwd, "ok.txt"), "ok");
+    // Decoy matching the sentinel verifies the guard skips realpathSync rather than merely catching ENOENT.
+    writeFileSync(join(cwd, "… 1 more"), "decoy");
+    const s = h.session();
+    s.emit({
+      type: "tool.completed",
+      turnId: s.turnId!,
+      itemId: "fc-oversize",
+      tool: {
+        kind: "file_change",
+        changes: [
+          { path: "ok.txt", change: "modify" },
+          { path: "x".repeat(5000), change: "modify" },
+        ],
+      },
+      status: "completed",
+      output: null,
+    });
+    await h.sessions.idle();
+
+    const item = h.items().find((i) => i.kind === "tool_call");
+    assert.ok(item?.kind === "tool_call" && item.tool.kind === "file_change");
+    assert.deepEqual(item.tool.changes, [
+      { path: "ok.txt", change: "modify" },
+      { path: "… 1 more", change: "modify" },
+    ]);
+
+    const head = h.orchestrator.events.headSequence();
+    const recorded = h.orchestrator.events
+      .readAfter(0, head)
+      .find((e) => e.type === "item.recorded" && e.payload.item.id === item.id);
+    assert.ok(recorded?.type === "item.recorded");
+    assert.equal(recorded.payload.physicalKeys, undefined);
+    assert.equal(recorded.payload.fileVersions, undefined);
+    assert.equal(
+      h.logs.some((line) => line.includes("unable to establish tool file identities")),
+      false,
+    );
+  });
+
   test("a permission change superseded before it runs is never sent", async () => {
     let release!: () => void;
     const h = await setup({ beforeSetModel: () => new Promise<void>((resolve) => (release = resolve)) });
@@ -1312,7 +1354,12 @@ describe("session manager", () => {
     let answer: Promise<unknown> | undefined;
     const request: RuntimeRequest = {
       kind: "tool_approval",
-      tool: { kind: "command", command: "rm -rf build", cwd: null },
+      tool: {
+        kind: "command",
+        command: "rm -rf build",
+        cwd: null,
+        actions: [{ type: "unknown", command: "rm -rf build" }],
+      },
       reason: null,
       allowForSession: false,
     };
@@ -1324,7 +1371,11 @@ describe("session manager", () => {
     await h.send("m1");
     const [pending] = h.read.pendingRequests("t1");
     assert.ok(pending);
-    assert.deepEqual(pending.request, { ...request, effectivePermissionMode: "ask" });
+    assert.deepEqual(pending.request, {
+      ...request,
+      tool: { kind: "command", command: "rm -rf build", cwd: null },
+      effectivePermissionMode: "ask",
+    });
     h.run({ type: "thread.setPermissionMode", threadId: "t1", permissionMode: "full" });
     await h.sessions.idle();
     assert.deepEqual(h.read.request(pending.id)?.request, pending.request);

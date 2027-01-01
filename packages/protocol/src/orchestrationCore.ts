@@ -485,7 +485,15 @@ export const eventSchemaFactories = {
     ),
   "files.turnCaptured": () => event("files.turnCaptured", TurnCapture),
   /** Read projection only. Neither paths nor internal capture evidence leave the Host. */
-  "files.ownershipChanged": () => event("files.ownershipChanged", z.object({ turnId: Id })),
+  "files.ownershipChanged": () =>
+    event(
+      "files.ownershipChanged",
+      z.object({
+        turnId: Id,
+        workspaceId: Id.optional(),
+        checkoutId: Id.nullable().optional(),
+      }),
+    ),
   /** Creates or replaces the item with this id. */
   "artifact.published": () => event("artifact.published", ArtifactPublication),
   "annotation.recorded": () => event("annotation.recorded", z.object({ annotation: Annotation })),

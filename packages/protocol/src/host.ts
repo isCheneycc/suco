@@ -4,9 +4,15 @@ import { z } from "zod";
 export const LAUNCH_PROTOCOL_VERSION = 1;
 /** The launcher must not repeatedly restart an incompatible binary. */
 export const LAUNCH_MISMATCH_EXIT_CODE = 78;
-export const MIN_PROTOCOL_VERSION = 58;
-export const MAX_PROTOCOL_VERSION = 58;
+export const MIN_PROTOCOL_VERSION = 60;
+export const MAX_PROTOCOL_VERSION = 60;
 export const PROTOCOL_VERSION = MAX_PROTOCOL_VERSION;
+
+/** CLI flag passed to the Host entrypoint to execute one-shot exclusive database compaction. */
+export const MAINTENANCE_COMPACT_FLAG = "--maintenance=compact-db";
+
+export const StorageAutoVacuum = z.enum(["none", "full", "incremental"]);
+export type StorageAutoVacuum = z.infer<typeof StorageAutoVacuum>;
 
 export const HostMode = z.enum(["hosted", "daemon"]);
 export type HostMode = z.infer<typeof HostMode>;
@@ -81,14 +87,67 @@ export const HostReady = HostIdentity.extend({
 }).refine(validRange);
 export type HostReady = z.infer<typeof HostReady>;
 
-/** Parses one stdout line from the Host; anything that is not a valid ready message yields `null`. */
-export function parseHostReadyLine(line: string): HostReady | null {
+function parseJsonLine<T>(line: string, schema: z.ZodType<T>): T | null {
   let json: unknown;
   try {
     json = JSON.parse(line);
   } catch {
     return null;
   }
-  const result = HostReady.safeParse(json);
+  const result = schema.safeParse(json);
   return result.success ? result.data : null;
+}
+
+/** Parses one stdout line from the Host; anything that is not a valid ready message yields `null`. */
+export function parseHostReadyLine(line: string): HostReady | null {
+  return parseJsonLine(line, HostReady);
+}
+
+/**
+ * Stdin JSON line sent by the desktop launcher to the Host entrypoint invoked with `MAINTENANCE_COMPACT_FLAG`.
+ * Carries `dataDir` and `expectedEnvironmentId` over stdin rather than CLI arguments.
+ */
+export const MaintenanceCompactRequest = z.object({
+  launchProtocolVersion: z.literal(LAUNCH_PROTOCOL_VERSION),
+  action: z.literal("compact_database"),
+  dataDir: z.string().min(1),
+  expectedEnvironmentId: EnvironmentId,
+});
+export type MaintenanceCompactRequest = z.infer<typeof MaintenanceCompactRequest>;
+
+export const MaintenanceCompactErrorCode = z.enum([
+  "data_dir_locked",
+  "environment_mismatch",
+  "insufficient_disk_space",
+  "database_invalid",
+  "failed",
+]);
+export type MaintenanceCompactErrorCode = z.infer<typeof MaintenanceCompactErrorCode>;
+
+/** Single stdout JSON line written by the exclusive maintenance process upon completion or structured refusal. */
+export const MaintenanceCompactResult = z.discriminatedUnion("ok", [
+  z.object({
+    ok: z.literal(true),
+    beforeBytes: z.number().int().nonnegative(),
+    afterBytes: z.number().int().nonnegative(),
+    reclaimedBytes: z.number().int(),
+    autoVacuum: StorageAutoVacuum,
+    prunedEvents: z.number().int().nonnegative(),
+    prunedOutbox: z.number().int().nonnegative(),
+    prunedReceipts: z.number().int().nonnegative(),
+    ftsRebuildScheduled: z.boolean(),
+  }),
+  z.object({
+    ok: z.literal(false),
+    code: MaintenanceCompactErrorCode,
+    message: z.string(),
+    requiredBytes: z.number().int().nonnegative().optional(),
+    availableBytes: z.number().int().nonnegative().optional(),
+  }),
+]);
+export type MaintenanceCompactResult = z.infer<typeof MaintenanceCompactResult>;
+
+/** Parses one stdout line from the maintenance process; non-matching or invalid lines yield `null`. */
+export function parseMaintenanceCompactResultLine(line: string): MaintenanceCompactResult | null {
+  return parseJsonLine(line, MaintenanceCompactResult);
 }

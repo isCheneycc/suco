@@ -13,6 +13,7 @@ import {
   type AssistantMessagePhase,
   CONTENT_BLOCKS_MAX_PER_MESSAGE,
   type ContentBlockEnvelope,
+  cutText,
   type Effort,
   type EffortSource,
   formatAssetUri,
@@ -67,6 +68,7 @@ import {
   type SucoServer,
   type TurnAttachment,
   SteerRejected,
+  TOOL_INPUT_LIMIT,
   TurnDeliveryUnknown,
   type ToolImage,
   tail,
@@ -111,6 +113,7 @@ import {
 import { describeProviderStatus } from "../harnesses/detection.ts";
 import { isRebindRequiredError } from "./providerAdmission.ts";
 import { sidePreface } from "./side.ts";
+import { capText, hasOmittedFileChanges, NAME_LIMIT, prepareTool, REQUEST_TEXT_LIMIT } from "./toolPolicy.ts";
 
 type HandoffPlan = Selection & { mode: "full" | "delta"; after: number; through: number; fromParent: boolean };
 /**
@@ -196,19 +199,8 @@ const STOP_WAIT_GRACE_MS = 2000;
 const DEFAULT_STEER_SETTLE_MS = 10_000;
 /** Native turn ids of dropped sessions remembered per thread, so their late events are not misfiled. */
 const ABANDONED_TURNS_KEPT = 50;
-/** Tool input kept on an item (file writes and MCP calls can be large). */
-const TOOL_INPUT_LIMIT = 8 * 1024;
-const COMMAND_TEXT_LIMIT = 64 * 1024;
-/** A request's message or reason; an elicitation form's schema. */
-const REQUEST_TEXT_LIMIT = 64 * 1024;
 /** A form schema kept whole up to this size (forms are small; this keeps every request far below a frame). */
 const REQUEST_SCHEMA_BYTES = 1024 * 1024;
-const NAME_LIMIT = 1024;
-const PATH_LIMIT = 4096;
-const FILE_CHANGES_KEPT = 500;
-/** Encoded size of a stored file list's entries (the array syntax and the "… N more" entry come on top). */
-const FILE_LIST_BYTES = 512 * 1024;
-/** A turn the provider did not confirm stopping in time, which the Host then stopped by force. */
 /** Maximum permission-driven session reopens during one open or turn-preparation cycle. */
 const MAX_PERMISSION_REOPENS = 3;
 /** A conversation to resume whose context would pass this share of its window with the handoff starts anew. */
@@ -3842,7 +3834,7 @@ export class SessionManager {
         if (this.#handleAsyncSubAgentTerminal(state, event.turnId, event.tool, false)) return;
         return this.#record(state, event.turnId, event.itemId, {
           kind: "tool_call",
-          tool: capTool(event.tool),
+          tool: prepareTool(event.tool),
           status: "running",
           output: null,
         });
@@ -3863,7 +3855,7 @@ export class SessionManager {
             : [];
         return this.#record(state, event.turnId, event.itemId, {
           kind: "tool_call",
-          tool: capTool(event.tool),
+          tool: prepareTool(event.tool),
           status: event.status,
           output: event.output === null ? null : tail(event.output),
           ...(images.length > 0 ? { resources: images } : {}),
@@ -4121,7 +4113,7 @@ export class SessionManager {
         itemId: item.id,
         content: {
           kind: "tool_call",
-          tool: capTool(updatedTool),
+          tool: prepareTool(updatedTool),
           status: item.status,
           output: item.output,
           ...(item.resources ? { resources: item.resources } : {}),
@@ -4262,7 +4254,8 @@ export class SessionManager {
       content.kind === "tool_call" &&
       content.status === "completed" &&
       content.tool.kind === "file_change" &&
-      content.tool.changes.length <= FILE_TOUCHES_MAX
+      content.tool.changes.length <= FILE_TOUCHES_MAX &&
+      !hasOmittedFileChanges(content.tool.changes)
     ) {
       try {
         const read = this.#orchestrator.readModel;
@@ -4934,7 +4927,7 @@ function capRequest(request: RuntimeRequest, effectivePermissionMode: Permission
         ...request,
         effectivePermissionMode:
           request.effectivePermissionMode === undefined ? effectivePermissionMode : request.effectivePermissionMode,
-        tool: capTool(request.tool),
+        tool: prepareTool(request.tool),
         reason: request.reason && capText(request.reason, REQUEST_TEXT_LIMIT),
       };
     case "plan_approval":
@@ -4946,7 +4939,7 @@ function capRequest(request: RuntimeRequest, effectivePermissionMode: Permission
         ...request,
         server: capText(request.server, NAME_LIMIT),
         message: capText(request.message, REQUEST_TEXT_LIMIT),
-        schema: truncated ? { preview: schema.slice(0, TOOL_INPUT_LIMIT) } : request.schema,
+        schema: truncated ? { preview: cutText(schema, TOOL_INPUT_LIMIT) } : request.schema,
         schemaTruncated: truncated,
         url: request.url && capText(request.url, REQUEST_TEXT_LIMIT),
       };
@@ -4958,12 +4951,6 @@ function capRequest(request: RuntimeRequest, effectivePermissionMode: Permission
   }
 }
 
-const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value) ?? "null");
-
-/**
- * At most `limit` characters and about 2 × `limit` bytes once JSON-encoded (plus the cut marker): escaping can
- * make a character take 6 bytes on the wire, and every stored field must keep its event within one frame.
- */
 const TRUNCATED_START = "[truncated]…\n";
 
 /** What streamed into a live item, for its record: one that kept only its end (over the limit) says so first. */
@@ -4972,93 +4959,6 @@ function streamedText(item: LiveItem): string {
   return (
     TRUNCATED_START + capText(item.text.slice(TRUNCATED_START.length), ITEM_TEXT_MAX_LENGTH - TRUNCATED_START.length)
   );
-}
-
-function capText(text: string, limit = ITEM_TEXT_MAX_LENGTH): string {
-  const maxBytes = 2 * limit;
-  if (text.length <= limit && jsonBytes(text) <= maxBytes) return text;
-  let cut = Math.min(text.length, limit);
-  while (cut > 0 && jsonBytes(text.slice(0, cut)) > maxBytes) cut = Math.floor(cut * 0.75);
-  const code = text.charCodeAt(cut - 1);
-  if (code >= 0xd800 && code <= 0xdbff) cut--; // do not split a surrogate pair
-  return `${text.slice(0, cut)}\n…[truncated]`;
-}
-
-/** Keeps stored tool calls small: long commands are cut, large inputs become a preview. */
-function capInput(input: unknown): unknown {
-  const json = JSON.stringify(input) ?? "null";
-  return json.length > TOOL_INPUT_LIMIT ? { truncated: true, preview: json.slice(0, TOOL_INPUT_LIMIT) } : input;
-}
-
-function capCommandAction(action: NonNullable<Extract<ToolCall, { kind: "command" }>["actions"]>[number]) {
-  switch (action.type) {
-    case "read":
-      return { type: "read" as const, name: capText(action.name, NAME_LIMIT), path: capText(action.path, PATH_LIMIT) };
-    case "list":
-      return { type: "list" as const, path: action.path === null ? null : capText(action.path, PATH_LIMIT) };
-    case "search":
-      return {
-        type: "search" as const,
-        query: action.query === null ? null : capText(action.query, REQUEST_TEXT_LIMIT),
-        path: action.path === null ? null : capText(action.path, PATH_LIMIT),
-      };
-    case "unknown":
-      return { type: "unknown" as const, command: capText(action.command, COMMAND_TEXT_LIMIT) };
-  }
-}
-
-const COMMAND_ACTIONS_KEPT = 32;
-
-function capTool(tool: ToolCall): ToolCall {
-  switch (tool.kind) {
-    case "command": {
-      const { actions: rawActions, ...rest } = tool;
-      return {
-        ...rest,
-        command: capText(tool.command, COMMAND_TEXT_LIMIT),
-        cwd: tool.cwd && capText(tool.cwd, PATH_LIMIT),
-        ...(tool.title !== undefined ? { title: capText(tool.title, REQUEST_TEXT_LIMIT) } : {}),
-        // Omit `actions` when exceeding the cap rather than truncating silently, so a mixed command with an `unknown`
-        // tail action is never misclassified as pure read/search by the client.
-        ...(rawActions !== undefined && rawActions.length <= COMMAND_ACTIONS_KEPT
-          ? { actions: rawActions.map(capCommandAction) }
-          : {}),
-      };
-    }
-    case "file_change": {
-      const changes: typeof tool.changes = [];
-      let bytes = 0;
-      for (const change of tool.changes) {
-        if (changes.length >= FILE_CHANGES_KEPT) break;
-        const capped = { ...change, path: capText(change.path, PATH_LIMIT) };
-        bytes += jsonBytes(capped);
-        if (bytes > FILE_LIST_BYTES) break;
-        changes.push(capped);
-      }
-      const more = tool.changes.length - changes.length;
-      // The approval still covers every file; the list shown says how many were left out.
-      if (more > 0) changes.push({ path: `… ${more} more`, change: "modify" });
-      return { ...tool, changes };
-    }
-    case "mcp":
-      return {
-        ...tool,
-        server: capText(tool.server, NAME_LIMIT),
-        tool: capText(tool.tool, NAME_LIMIT),
-        input: capInput(tool.input),
-      };
-    case "web_search":
-      return { ...tool, query: capText(tool.query, REQUEST_TEXT_LIMIT) };
-    case "other":
-      return {
-        ...tool,
-        name: capText(tool.name, NAME_LIMIT),
-        input: capInput(tool.input),
-        ...(tool.title !== undefined ? { title: capText(tool.title, REQUEST_TEXT_LIMIT) } : {}),
-      };
-    default:
-      return tool;
-  }
 }
 
 const CAP_BLOCK_MAX_DEPTH = 33; // 1 for ContentBlockEnvelope root + 32 for protocol payload depth limit

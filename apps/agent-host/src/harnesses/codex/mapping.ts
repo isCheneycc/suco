@@ -2,13 +2,15 @@ import {
   CHECKLIST_EXPLANATION_MAX_LENGTH,
   CHECKLIST_STEP_TITLE_MAX_LENGTH,
   CHECKLIST_STEPS_MAX,
+  cutText,
+  formatHostTurnError,
+  HOST_TURN_ERROR_CODES,
   isWellFormedText,
   MessageQuestions,
   RuntimeRequest,
   type AssistantMessagePhase,
   type ChecklistStep,
   type ChecklistStepStatus,
-  type CommandAction,
   type GoalStatus,
   type McpServer,
   type MessageQuestion,
@@ -18,8 +20,16 @@ import {
   type UserInputQuestion,
   USER_INPUT_QUESTIONS_MAX,
 } from "@suco/protocol";
-import type { CodexCollabPayload } from "@suco/shared";
-import { type HarnessEvent, type HarnessGoal, tail, type ToolImage, toolImages } from "../contract.ts";
+import { type CodexCollabPayload, unwrapShellCommand } from "@suco/shared";
+import {
+  type HarnessEvent,
+  type HarnessGoal,
+  type ReadOnlyCommandAction,
+  tail,
+  TOOL_STRUCTURED_INPUT_BUDGET,
+  type ToolImage,
+  toolImages,
+} from "../contract.ts";
 import type {
   CodexToolItem,
   CodexToolItemType,
@@ -41,6 +51,23 @@ type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj => (v && typeof v === "object" ? (v as Obj) : {});
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+const CODEX_NETWORK_ERROR_VARIANTS = new Set([
+  "httpConnectionFailed",
+  "responseStreamConnectionFailed",
+  "responseStreamDisconnected",
+]);
+
+const isRecord = (v: unknown): v is Obj => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+
+/** Matches direct Codex 0.180.0 network `codexErrorInfo` object variants only when no HTTP status code is set. */
+function isDirectCodexNetworkError(raw: unknown): boolean {
+  if (!isRecord(raw)) return false;
+  const keys = Object.keys(raw);
+  if (keys.length !== 1 || !CODEX_NETWORK_ERROR_VARIANTS.has(keys[0]!)) return false;
+  const payload = raw[keys[0]!];
+  return isRecord(payload) && (payload.httpStatusCode === undefined || payload.httpStatusCode === null);
+}
 
 const FILE_CHANGE_KINDS = new Set(["add", "modify", "delete", "rename"]);
 const EMPTY_APPROVAL_SCHEMA_KEYS = new Set([
@@ -82,16 +109,15 @@ function isPlainMcpToolApproval(p: Obj): boolean {
 
 /**
  * Codex agent calls are stored with their agents' states, which the overview reads, under the stored input's limit
- * (`TOOL_INPUT_LIMIT` in the session manager, 8 KiB: past it the input becomes a text preview and the states are
- * lost). Every agent's id and status are kept first; the prompt and the state messages share what is left, cut
- * until the whole input, as JSON, fits.
+ * (`TOOL_INPUT_LIMIT`, 8 KiB: past it the input becomes a text preview and the states are lost). Every agent's id and
+ * status are kept first; the prompt and the state messages share what is left, cut until the whole input, as JSON,
+ * fits within `TOOL_STRUCTURED_INPUT_BUDGET`.
  */
-const INPUT_BUDGET = 7 * 1024;
 const MAX_AGENTS = 64;
 
 function clip(text: string | null, limit: number): string | null {
   if (text === null || text.length <= limit) return text;
-  return limit <= 1 ? null : `${text.slice(0, limit - 1)}…`;
+  return limit <= 1 ? null : cutText(text, limit, "…");
 }
 
 export function collabInput(item: Obj): CodexCollabPayload {
@@ -113,7 +139,7 @@ export function collabInput(item: Obj): CodexCollabPayload {
   });
   for (let limit = 1000; limit > 1; limit = Math.floor(limit / 2)) {
     const input = build(limit);
-    if (JSON.stringify(input).length <= INPUT_BUDGET) return input;
+    if (JSON.stringify(input).length <= TOOL_STRUCTURED_INPUT_BUDGET) return input;
   }
   return build(0);
 }
@@ -149,18 +175,23 @@ export function subAgentActivityInput(item: Obj): CodexCollabPayload {
   };
 }
 
-/** Normalizes Codex `commandActions` into provider-agnostic `CommandAction[]`; returns `undefined` when absent or empty. */
-export function commandActionsOf(raw: unknown): CommandAction[] | undefined {
+const isActionObject = (v: unknown): v is Obj => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+
+/**
+ * Normalizes pure read-only Codex `commandActions` into provider-agnostic `ReadOnlyCommandAction[]`.
+ * Returns `undefined` when absent, empty, or containing any non-object, `unknown`, or unrecognized entry so a mixed
+ * command is never downgraded into a misleading read-only subset.
+ */
+function commandActionsOf(raw: unknown): ReadOnlyCommandAction[] | undefined {
   if (!Array.isArray(raw) || raw.length === 0) return undefined;
-  const out: CommandAction[] = [];
+  const out: ReadOnlyCommandAction[] = [];
   for (const entry of raw) {
-    if (!entry || typeof entry !== "object") continue;
-    const a = entry as Obj;
-    switch (str(a.type)) {
+    if (!isActionObject(entry)) return undefined;
+    switch (str(entry.type)) {
       case "read": {
-        const path = str(a.path) ?? "";
+        const path = str(entry.path) ?? "";
         const name =
-          str(a.name) ??
+          str(entry.name) ??
           (path
             .split(/[\\/]+/)
             .filter(Boolean)
@@ -170,20 +201,50 @@ export function commandActionsOf(raw: unknown): CommandAction[] | undefined {
         break;
       }
       case "listFiles":
-        out.push({ type: "list", path: str(a.path) });
+        out.push({ type: "list", path: str(entry.path) });
         break;
       case "search":
-        out.push({ type: "search", query: str(a.query), path: str(a.path) });
+        out.push({ type: "search", query: str(entry.query), path: str(entry.path) });
         break;
       case "unknown":
-        out.push({ type: "unknown", command: str(a.command) ?? "" });
-        break;
       default:
-        out.push({ type: "unknown", command: str(a.command) ?? "" });
-        break;
+        return undefined;
     }
   }
-  return out.length > 0 ? out : undefined;
+  return out;
+}
+
+/**
+ * Builds a normalized `command` tool call for both `commandExecution` items and approval requests.
+ * Promotes a lone `unknown` action's command when the primary command is empty (including wrapped empty shells such
+ * as `/bin/zsh -lc ''`), and omits `actions` whenever the array is empty, mixed, or contains non-read-only entries.
+ */
+function commandToolOf(
+  rawCommand: unknown,
+  rawCwd: unknown,
+  rawActions: unknown,
+): Extract<ToolCall, { kind: "command" }> {
+  const primary = str(rawCommand) ?? "";
+  const cwd = str(rawCwd);
+  if (
+    Array.isArray(rawActions) &&
+    rawActions.length === 1 &&
+    isActionObject(rawActions[0]) &&
+    str(rawActions[0].type) === "unknown" &&
+    unwrapShellCommand(primary) === ""
+  ) {
+    const fallbackCmd = str(rawActions[0].command) ?? "";
+    if (unwrapShellCommand(fallbackCmd) !== "") {
+      return { kind: "command", command: fallbackCmd, cwd };
+    }
+  }
+  const actions = commandActionsOf(rawActions);
+  return {
+    kind: "command",
+    command: primary,
+    cwd,
+    ...(actions ? { actions } : {}),
+  };
 }
 
 /** Normalizes Codex `agentMessage.phase` into Suco's `AssistantMessagePhase`, omitting unrecognized values. */
@@ -289,13 +350,7 @@ function mapCodexStatus(
 export const CODEX_TOOL_CODECS: CodexToolCodecRegistry = {
   commandExecution: {
     toTool(item) {
-      const actions = commandActionsOf(item.commandActions);
-      return {
-        kind: "command",
-        command: str(item.command) ?? "",
-        cwd: str(item.cwd),
-        ...(actions ? { actions } : {}),
-      };
+      return commandToolOf(item.command, item.cwd, item.commandActions);
     },
     toStatus(item, ctx) {
       const parsed = parseCodexStatus(item.status);
@@ -451,13 +506,6 @@ export const CODEX_TOOL_CODECS: CodexToolCodecRegistry = {
 
 export function isCodexToolItemType(type: unknown): type is CodexToolItemType {
   return typeof type === "string" && Object.hasOwn(CODEX_TOOL_CODECS, type);
-}
-
-/** The tool call an item stands for, or `null` for items that are not tools (messages, reasoning…). */
-export function toolOf(item: Obj): ToolCall | null {
-  if (!isCodexToolItemType(item.type)) return null;
-  const codec = CODEX_TOOL_CODECS[item.type] as CodexToolCodec<CodexToolItemType>;
-  return codec.toTool(item as CodexToolItem);
 }
 
 function completeCodexTool(
@@ -620,6 +668,8 @@ export class CodexThreadMapper {
   readonly #messagePhases = new Map<string, AssistantMessagePhase>();
   #usage: TokenUsage | null = null;
   #goal: HarnessGoal | null = null;
+  /** Latest `additionalDetails` from a `willRetry: true` direct network `error` notification in the active turn. */
+  #lastRetryNetworkDetail: string | null = null;
 
   constructor(
     threadId: string,
@@ -760,6 +810,7 @@ export class CodexThreadMapper {
         this.#userMessagesInTurn = 0;
         this.#targetedSteers.clear();
         this.#usage = null;
+        this.#lastRetryNetworkDetail = null;
         const inputIds = this.#pendingInputIds;
         this.#pendingInputIds = [];
         const events: HarnessEvent[] = [{ type: "turn.started", turnId, inputIds }];
@@ -770,6 +821,8 @@ export class CodexThreadMapper {
         }
         return events;
       }
+      case "error":
+        return this.#errorNotification(p);
       case "item/started":
         return this.#itemStarted(obj(p.item), str(p.turnId));
       case "item/agentMessage/delta":
@@ -826,20 +879,13 @@ export class CodexThreadMapper {
   ): RuntimeRequest | null {
     const p = request.params;
     switch (request.method) {
-      case "item/commandExecution/requestApproval": {
-        const actions = commandActionsOf(p.commandActions);
+      case "item/commandExecution/requestApproval":
         return {
           kind: "tool_approval",
-          tool: {
-            kind: "command",
-            command: str(p.command) ?? "",
-            cwd: str(p.cwd),
-            ...(actions ? { actions } : {}),
-          },
+          tool: commandToolOf(p.command, p.cwd, p.commandActions),
           reason: str(p.reason),
           allowForSession: true,
         };
-      }
       case "item/fileChange/requestApproval":
         return {
           kind: "tool_approval",
@@ -1115,8 +1161,20 @@ export class CodexThreadMapper {
     return [{ type: "checklist.updated", turnId, steps, explanation }];
   }
 
+  #errorNotification(p: Obj): HarnessEvent[] {
+    if (p.willRetry !== true) return [];
+    const turnId = str(p.turnId);
+    if (!turnId || turnId !== this.#turnId) return [];
+    const err = obj(p.error);
+    const detail = isDirectCodexNetworkError(err.codexErrorInfo) ? str(err.additionalDetails) : null;
+    this.#lastRetryNetworkDetail = detail?.trim() ? detail : null;
+    return [];
+  }
+
   #turnCompleted(turn: Obj): HarnessEvent[] {
     const turnId = str(turn.id) ?? this.#turnId ?? "";
+    const retryNetworkDetail = this.#lastRetryNetworkDetail;
+    this.#lastRetryNetworkDetail = null;
     // A successful turn can hand a unified exec terminal back to the user. Its launch
     // is complete even though Codex sends item/completed only when the process exits.
     const events: HarnessEvent[] = [...this.#openTools.entries()].map(([itemId, open]) => ({
@@ -1132,7 +1190,18 @@ export class CodexThreadMapper {
     this.#summaryParts.clear();
     this.#messagePhases.clear();
     const status = turn.status === "completed" ? "completed" : turn.status === "interrupted" ? "interrupted" : "failed";
-    const error = turn.error ? (str(obj(turn.error).message) ?? JSON.stringify(turn.error)) : null;
+    let error: string | null = null;
+    if (turn.error) {
+      const err = obj(turn.error);
+      const rawMessage = str(err.message);
+      const isNetwork =
+        turn.status === "failed" &&
+        (isDirectCodexNetworkError(err.codexErrorInfo) ||
+          (err.codexErrorInfo === "other" && retryNetworkDetail !== null && rawMessage === retryNetworkDetail));
+      error = isNetwork
+        ? formatHostTurnError(HOST_TURN_ERROR_CODES.network, rawMessage || str(err.additionalDetails) || "")
+        : (rawMessage ?? JSON.stringify(turn.error));
+    }
     events.push({ type: "turn.completed", turnId, status, error, usage: this.#usage });
     this.#turnId = null;
     this.#steeredInputIds = [];

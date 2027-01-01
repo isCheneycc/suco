@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { McpServer } from "@suco/protocol";
+import { HOST_TURN_ERROR_CODES, McpServer, parseHostTurnError } from "@suco/protocol";
 import type { HarnessEvent } from "../contract.ts";
 import { CODEX_TOOL_CODECS, CodexThreadMapper, collabInput } from "./mapping.ts";
 import type { CodexToolItem, CodexToolItemType, Notification, ServerRequest } from "./protocol.ts";
@@ -717,49 +717,119 @@ test("agentMessage preserves commentary and final_answer phases and omits unknow
   assert.equal("phase" in legacy!, false);
 });
 
-test("commandExecution normalizes commandActions and omits empty or absent arrays", () => {
+test("commandExecution normalizes pure read-only commandActions, degrades mixed/unknown, and promotes lone unknown fallback", () => {
   const mapper = new CodexThreadMapper("t1");
   mapper.expectTurn("in-1");
   mapper.map({ method: "turn/started", params: { threadId: "t1", turn: { id: "turn-1" } } } as never);
 
-  const started = mapper.map({
-    method: "item/started",
-    params: {
-      threadId: "t1",
-      turnId: "turn-1",
-      item: {
-        type: "commandExecution",
-        id: "cmd-1",
-        command: "/bin/zsh -lc 'rg foo src && cat src/a.ts && ls src'",
-        cwd: "/repo",
-        commandActions: [
-          { type: "read", name: "a.ts", path: "src/a.ts" },
-          { type: "listFiles", path: "src" },
-          { type: "search", query: "foo", path: "src" },
-          { type: "unknown", command: "echo hi" },
-        ],
-      },
-    },
-  } as never)[0];
+  const startCmd = (id: string, item: Record<string, unknown>) => {
+    const ev = mapper.map({
+      method: "item/started",
+      params: { threadId: "t1", turnId: "turn-1", item: { type: "commandExecution", id, cwd: "/repo", ...item } },
+    } as never)[0];
+    assert.ok(ev?.type === "tool.started" && ev.tool.kind === "command");
+    return ev.tool;
+  };
 
-  assert.ok(started?.type === "tool.started" && started.tool.kind === "command");
-  assert.deepEqual(started.tool.actions, [
+  // Pure read-only combo is preserved.
+  const readOnly = startCmd("cmd-ro", {
+    command: "/bin/zsh -lc 'rg foo src && cat src/a.ts && ls src'",
+    commandActions: [
+      { type: "read", name: "a.ts", path: "src/a.ts" },
+      { type: "listFiles", path: "src" },
+      { type: "search", query: "foo", path: "src" },
+    ],
+  });
+  assert.deepEqual(readOnly.actions, [
     { type: "read", name: "a.ts", path: "src/a.ts" },
     { type: "list", path: "src" },
     { type: "search", query: "foo", path: "src" },
-    { type: "unknown", command: "echo hi" },
   ]);
 
-  const empty = mapper.map({
-    method: "item/started",
+  // Empty, absent, mixed, pure unknown, unrecognized type, or non-object entries omit the entire actions array
+  // and keep a non-empty primary command unchanged.
+  for (const [id, commandActions] of [
+    ["cmd-empty", []],
+    ["cmd-absent", undefined],
+    [
+      "cmd-mixed",
+      [
+        { type: "read", path: "src/a.ts" },
+        { type: "unknown", command: "echo hi" },
+      ],
+    ],
+    ["cmd-unknown", [{ type: "unknown", command: "echo different" }]],
+    [
+      "cmd-unrecognized",
+      [
+        { type: "read", path: "src/a.ts" },
+        { type: "write", path: "src/b.ts" },
+      ],
+    ],
+    ["cmd-null-entry", [{ type: "read", path: "src/a.ts" }, null]],
+  ] as const) {
+    const tool = startCmd(id, {
+      command: "pwd",
+      ...(commandActions !== undefined ? { commandActions } : {}),
+    });
+    assert.equal(tool.command, "pwd", id);
+    assert.equal("actions" in tool, false, id);
+  }
+
+  // Missing/blank/wrapped-empty primary command with a lone unknown action promotes unknown.command and omits actions.
+  const promotedItem = startCmd("cmd-promote", {
+    command: "   ",
+    commandActions: [{ type: "unknown", command: "git status" }],
+  });
+  assert.equal(promotedItem.command, "git status");
+  assert.equal("actions" in promotedItem, false);
+
+  const promotedWrapped = startCmd("cmd-promote-wrapped", {
+    command: "/bin/zsh -lc ''",
+    commandActions: [{ type: "unknown", command: "git status" }],
+  });
+  assert.equal(promotedWrapped.command, "git status");
+  assert.equal("actions" in promotedWrapped, false);
+
+  const promotedApproval = mapper.request({
+    id: 8,
+    method: "item/commandExecution/requestApproval",
     params: {
-      threadId: "t1",
-      turnId: "turn-1",
-      item: { type: "commandExecution", id: "cmd-2", command: "pwd", cwd: "/repo", commandActions: [] },
+      command: "",
+      cwd: "/repo",
+      reason: null,
+      commandActions: [{ type: "unknown", command: "rm -rf dist" }],
     },
-  } as never)[0];
-  assert.ok(empty?.type === "tool.started" && empty.tool.kind === "command");
-  assert.equal("actions" in empty.tool, false);
+  });
+  assert.ok(promotedApproval?.kind === "tool_approval" && promotedApproval.tool.kind === "command");
+  assert.equal(promotedApproval.tool.command, "rm -rf dist");
+  assert.equal("actions" in promotedApproval.tool, false);
+
+  // Blank/wrapped-empty primary command with empty fallback, mixed [read, unknown], or multiple unknowns does NOT promote.
+  for (const [id, command, commandActions] of [
+    ["cmd-wrapped-empty-fallback", "sh -c '  '", [{ type: "unknown", command: "/bin/zsh -lc '  '" }]],
+    ["cmd-blank-empty-unknown", "", [{ type: "unknown", command: "   " }]],
+    [
+      "cmd-blank-mixed",
+      "",
+      [
+        { type: "read", path: "src/a.ts" },
+        { type: "unknown", command: "rm src/a.ts" },
+      ],
+    ],
+    [
+      "cmd-blank-multi",
+      "",
+      [
+        { type: "unknown", command: "echo a" },
+        { type: "unknown", command: "echo b" },
+      ],
+    ],
+  ] as const) {
+    const tool = startCmd(id, { command, commandActions });
+    assert.equal(tool.command, command, id);
+    assert.equal("actions" in tool, false, id);
+  }
 
   const approval = mapper.request({
     id: 9,
@@ -773,6 +843,22 @@ test("commandExecution normalizes commandActions and omits empty or absent array
   });
   assert.ok(approval?.kind === "tool_approval" && approval.tool.kind === "command");
   assert.deepEqual(approval.tool.actions, [{ type: "read", name: "README.md", path: "README.md" }]);
+
+  const mixedApproval = mapper.request({
+    id: 10,
+    method: "item/commandExecution/requestApproval",
+    params: {
+      command: "cat README.md && rm tmp",
+      cwd: "/repo",
+      reason: null,
+      commandActions: [
+        { type: "read", path: "README.md" },
+        { type: "unknown", command: "rm tmp" },
+      ],
+    },
+  });
+  assert.ok(mixedApproval?.kind === "tool_approval" && mixedApproval.tool.kind === "command");
+  assert.equal("actions" in mixedApproval.tool, false);
 });
 
 test("agentMessage propagates phase from item/started to message.delta and clears it on completion", () => {
@@ -1732,4 +1818,75 @@ test("unexpected wire status logs a diagnostic warning without turning unknown s
     turnEnd.some((e) => e.type === "tool.completed" && e.itemId === "w-collide" && e.status === "interrupted"),
     "unrecognized item/completed must not falsely complete or evict the open webSearch item",
   );
+});
+
+test("Codex turn/completed classifies direct network variants and matched retry->other SSE drops", () => {
+  const mapper = new CodexThreadMapper("t-net");
+  const start = (id: string) => mapper.map({ method: "turn/started", params: { threadId: "t-net", turn: { id } } });
+  const err = (turnId: string, willRetry: boolean, error: Record<string, unknown>) =>
+    mapper.map({ method: "error", params: { threadId: "t-net", turnId, willRetry, error } });
+  const finish = (id: string, status: string, error: Record<string, unknown> | null) => {
+    const ev = mapper
+      .map({ method: "turn/completed", params: { threadId: "t-net", turn: { id, status, error } } })
+      .find((e) => e.type === "turn.completed");
+    assert.ok(ev?.type === "turn.completed");
+    return ev;
+  };
+  const sseDetail = "stream disconnected before completion: stream closed before response.completed";
+  const netRetry = {
+    message: "Reconnecting... 1/1",
+    codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
+    additionalDetails: sseDetail,
+  };
+
+  // Direct schema network object variant with null httpStatusCode.
+  start("t1");
+  const direct = finish("t1", "failed", {
+    message: "error sending request",
+    codexErrorInfo: { httpConnectionFailed: { httpStatusCode: null } },
+  });
+  assert.deepEqual(parseHostTurnError(direct.error), {
+    code: HOST_TURN_ERROR_CODES.network,
+    detail: "error sending request",
+  });
+
+  // Real codex 0.180.0 loopback SSE drop: willRetry network -> willRetry:false "other" -> turn/completed "other".
+  start("t2");
+  assert.deepEqual(err("t2", true, netRetry), []);
+  assert.deepEqual(err("t2", false, { message: sseDetail, codexErrorInfo: "other", additionalDetails: null }), []);
+  const sse = finish("t2", "failed", { message: sseDetail, codexErrorInfo: "other", additionalDetails: null });
+  assert.deepEqual(parseHostTurnError(sse.error), { code: HOST_TURN_ERROR_CODES.network, detail: sseDetail });
+
+  // Non-network retry (502) overwrites prior network retry; mismatched "other" / 502 / 429 stay raw.
+  start("t3");
+  err("t3", true, netRetry);
+  err("t3", true, {
+    codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 502 } },
+    additionalDetails: "502",
+  });
+  assert.equal(finish("t3", "failed", { message: sseDetail, codexErrorInfo: "other" }).error, sseDetail);
+  start("t3b");
+  err("t3b", true, netRetry);
+  assert.equal(
+    finish("t3b", "failed", { message: "unrelated failure", codexErrorInfo: "other" }).error,
+    "unrelated failure",
+  );
+  const http502 = { message: "502", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 502 } } };
+  start("t4");
+  assert.equal(finish("t4", "failed", http502).error, "502");
+  const http429 = { message: "429", codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } } };
+  start("t5");
+  assert.equal(finish("t5", "failed", http429).error, "429");
+
+  // Completed/interrupted never classify and clear state; wrong-turn error cannot attach to active turn.
+  start("t6");
+  err("t6", true, netRetry);
+  assert.equal(finish("t6", "completed", null).error, null);
+  start("t7");
+  err("t6", true, netRetry);
+  assert.equal(finish("t7", "failed", { message: sseDetail, codexErrorInfo: "other" }).error, sseDetail);
+  start("t8");
+  err("t8", true, netRetry);
+  const stopped = { message: "stopped", codexErrorInfo: { httpConnectionFailed: { httpStatusCode: null } } };
+  assert.equal(finish("t8", "interrupted", stopped).error, "stopped");
 });

@@ -256,6 +256,11 @@ export const RpcMethods = {
     params: z.object({}),
     result: getRpcResultSchema("data.clearPreview"),
   },
+  "storage.info": {
+    scope: "admin",
+    params: z.object({}),
+    result: getRpcResultSchema("storage.info"),
+  },
   "orchestration.dispatch": {
     scope: "command",
     params: CommandEnvelope,
@@ -548,10 +553,10 @@ export const RpcMethods = {
     params: z.object({ taskId: Id }),
     result: getRpcResultSchema("task.changes"),
   },
-  /** Default checkout for a new session. The Host resolves the project, never a client-supplied path. */
+  /** Lightweight branch/head info for a project's default checkout or a bound conversation workspace. The Host resolves the target, never a client-supplied path. */
   "git.branchInfo": {
     scope: "read",
-    params: z.strictObject({ projectId: Id }),
+    params: z.union([z.strictObject({ projectId: Id }), z.strictObject({ threadId: Id })]),
     result: getRpcResultSchema("git.branchInfo"),
   },
   /** The overview's Git section, null outside a repository. This read does not subscribe. */
@@ -573,7 +578,7 @@ export const RpcMethods = {
   /** Idempotent per live socket and thread. Disable or close the stream to release the lease. */
   "git.watchChanges": {
     scope: "read",
-    params: z.strictObject({ threadId: Id, workspaceId: Id, enabled: z.boolean() }),
+    params: z.strictObject({ threadId: Id, workspaceId: Id, enabled: z.boolean(), watchId: Id.optional() }),
     result: getRpcResultSchema("git.watchChanges"),
   },
   /** Exact current path, regardless of list truncation. Null only for an unchanged file. */

@@ -25,7 +25,7 @@ export function parseListeners(output: string): Listener[] {
   return listeners;
 }
 
-export async function listenersFor(processes: ProcessSupervisor, pids: number[]): Promise<Listener[]> {
+export async function listenersFor(processes: Pick<ProcessSupervisor, "run">, pids: number[]): Promise<Listener[]> {
   if (!pids.length) return [];
   const result = await processes.run({
     command: "/usr/sbin/lsof",
@@ -33,7 +33,9 @@ export async function listenersFor(processes: ProcessSupervisor, pids: number[])
     timeoutMs: 3000,
     label: "local TCP listeners",
   });
-  if (result.code === 1 && !result.stderr && !result.stdout) return [];
-  if (result.code !== 0) throw new Error(`lsof failed (${result.code ?? result.signal}): ${result.stderr.trim()}`);
+  // On macOS a vanished PID can yield status 1 alongside valid listeners for the remaining PIDs.
+  if (result.timedOut) throw new Error("lsof timed out");
+  if (result.code !== 0 && !(result.code === 1 && !result.stderr))
+    throw new Error(`lsof failed (${result.code ?? result.signal}): ${result.stderr.trim()}`);
   return parseListeners(result.stdout);
 }

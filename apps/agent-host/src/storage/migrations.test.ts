@@ -300,3 +300,74 @@ test("migration 56 reconciles pre-final v55 databases missing failed_assets or c
     true,
   );
 });
+
+test("migration 58 backfills live tasks and surviving task events without fabricating pruned history or resurrecting deleted tasks", (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec("PRAGMA foreign_keys = ON;");
+  migrate(db, MIGRATIONS.slice(0, 57));
+
+  const target = JSON.stringify({ provider: "codex", model: "gpt-6", effort: null, speed: null, ultracode: false });
+  const insertTask = db.prepare(
+    `INSERT INTO tasks (
+       id, requester_thread_id, child_thread_id, title, task, context, project_id, target, context_mode,
+       permission_mode, source, generation, status, summary, error, outer_task_id, outer_generation,
+       started_at, result_turn_id, ordinal, created_at, updated_at, completed_at, number, wave_id, wave_title,
+       wave_started_at, work_ms
+     ) VALUES (?, 'req', ?, ?, 'work', NULL, NULL, ?, 'task_only', 'ask', 'agent', ?, 'completed', NULL, NULL, ?, ?, 100, NULL, ?, 100, 200, 200, ?, ?, ?, 100, 50)`,
+  );
+  const addTask = (id: string, gen: number, outerId: string | null, outerGen: number | null, ord: number) =>
+    insertTask.run(id, `child-${id}`, id, target, gen, outerId, outerGen, ord, ord, id, id);
+
+  let seq = 0;
+  const addEvent = (type: "task.created" | "task.changed", task: Record<string, unknown>) =>
+    db
+      .prepare("INSERT INTO events (event_id, type, payload, occurred_at, command_id) VALUES (?, ?, ?, ?, NULL)")
+      .run(`ev-${++seq}`, type, JSON.stringify({ task }), 100 + seq);
+
+  addTask("t-single", 1, null, null, 1);
+  addTask("t-full", 3, "t-outer", 2, 2);
+  addTask("t-partial", 3, null, null, 3);
+  addTask("t-pruned", 4, "t-deleted-outer", 1, 4);
+  addTask("t-reused", 2, null, null, 5);
+
+  // Deleted task, malformed JSON, full multi-gen + corrupt half-pair, partially pruned gen 1, and old ID incarnation.
+  addEvent("task.created", { id: "t-deleted", generation: 1, outerTaskId: "t-outer", outerGeneration: 1 });
+  addEvent("task.changed", { id: "t-deleted", generation: 2, outerTaskId: null, outerGeneration: null });
+  db.prepare(
+    "INSERT INTO events (event_id, type, payload, occurred_at, command_id) VALUES ('ev-bad', 'task.changed', '{bad', 150, NULL)",
+  ).run();
+  addEvent("task.created", { id: "t-full", generation: 1, outerTaskId: "t-outer", outerGeneration: 1 });
+  addEvent("task.changed", { id: "t-full", generation: 2, outerTaskId: null, outerGeneration: null });
+  addEvent("task.changed", { id: "t-full", generation: 2, outerTaskId: "bad-half", outerGeneration: null });
+  addEvent("task.changed", { id: "t-full", generation: 3, outerTaskId: "t-outer", outerGeneration: 2 });
+  addEvent("task.changed", { id: "t-partial", generation: 2, outerTaskId: "t-deleted-outer", outerGeneration: 1 });
+  addEvent("task.changed", { id: "t-partial", generation: 3, outerTaskId: null, outerGeneration: null });
+  addEvent("task.created", { id: "t-reused", generation: 1, outerTaskId: "old-outer", outerGeneration: 1 });
+  addEvent("task.changed", { id: "t-reused", generation: 2, outerTaskId: "old-outer", outerGeneration: 2 });
+  addEvent("task.created", { id: "t-reused", generation: 1, outerTaskId: "new-outer", outerGeneration: 1 });
+  addEvent("task.changed", { id: "t-reused", generation: 2, outerTaskId: null, outerGeneration: null });
+
+  migrate(db, MIGRATIONS);
+
+  const rows = (
+    db
+      .prepare(
+        "SELECT task_id, generation, outer_task_id, outer_generation FROM task_generations ORDER BY task_id, generation",
+      )
+      .all() as Array<Record<string, unknown>>
+  ).map((r) => ({ ...r }));
+
+  assert.deepEqual(rows, [
+    { task_id: "t-full", generation: 1, outer_task_id: "t-outer", outer_generation: 1 },
+    { task_id: "t-full", generation: 2, outer_task_id: null, outer_generation: null },
+    { task_id: "t-full", generation: 3, outer_task_id: "t-outer", outer_generation: 2 },
+    { task_id: "t-partial", generation: 2, outer_task_id: "t-deleted-outer", outer_generation: 1 },
+    { task_id: "t-partial", generation: 3, outer_task_id: null, outer_generation: null },
+    { task_id: "t-pruned", generation: 4, outer_task_id: "t-deleted-outer", outer_generation: 1 },
+    { task_id: "t-reused", generation: 1, outer_task_id: "new-outer", outer_generation: 1 },
+    { task_id: "t-reused", generation: 2, outer_task_id: null, outer_generation: null },
+    { task_id: "t-single", generation: 1, outer_task_id: null, outer_generation: null },
+  ]);
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+});

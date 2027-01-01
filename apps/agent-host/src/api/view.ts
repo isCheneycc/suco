@@ -62,7 +62,15 @@ export class ViewAuthorizer {
       case "item.recorded":
         return { ...event, payload: { item: event.payload.item, physicalKeys: event.payload.physicalKeys } };
       case "files.turnCaptured":
-        return { ...event, type: "files.ownershipChanged" as const, payload: { turnId: event.payload.set.turnId } };
+        return {
+          ...event,
+          type: "files.ownershipChanged" as const,
+          payload: {
+            turnId: event.payload.set.turnId,
+            workspaceId: event.payload.set.workspaceId,
+            checkoutId: event.payload.set.checkoutId,
+          },
+        };
       case "thread.nativeBound":
         return null;
       case "thread.forked":

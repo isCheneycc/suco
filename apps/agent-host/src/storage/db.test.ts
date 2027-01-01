@@ -2209,7 +2209,8 @@ test("openDatabase enables auto_vacuum = INCREMENTAL (2) on brand-new file DBs a
     seed
       .prepare("INSERT INTO host_meta(key, value) VALUES ('environment_id', ?)")
       .run("55555555-5555-4555-8555-555555555555");
-    // Create a gap in items.rowid that a full VACUUM would collapse; preserving rowids proves no VACUUM ran.
+    // Create a gap in items.rowid; below, PRAGMA auto_vacuum === 0 proves upgrade did not run a mode-switching
+    // VACUUM, while rowid === 2 only confirms existing items.rowid values remain stable across migration.
     seed
       .prepare(
         "INSERT INTO items(id,thread_id,turn_id,ordinal,kind,content,created_at,updated_at) VALUES ('i1','t','u',1,'user_message','{\"text\":\"one\"}',1,1)",

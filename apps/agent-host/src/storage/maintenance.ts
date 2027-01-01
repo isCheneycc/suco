@@ -1,144 +1,42 @@
-import { isFileEvidenceReady, outboxTargetIdExpr, validOutboxCaptureSql } from "../checkpoints/fileEvidence.ts";
-import { TOOL_TOUCHES_EFFECT, TURN_TOUCHES_EFFECT } from "../git/touches.ts";
+import { prunableFileOutboxExclusionSql } from "../checkpoints/fileEffectRules.ts";
+import { isFileEvidenceReady } from "../checkpoints/fileEvidence.ts";
 import type { Log } from "../log.ts";
 import { CODEX_ARCHIVE } from "../orchestration/codexArchives.ts";
 import { EventStore } from "../orchestration/eventStore.ts";
 import { type Database, transaction } from "./db.ts";
 
 /** Default total events retained in the tail replay window (well above WS `replayLimit = 5_000`). */
-export const DEFAULT_RETAIN_EVENTS = 10_000;
+const DEFAULT_RETAIN_EVENTS = 10_000;
 /**
  * Default minimum visible (non-`settings.changed`) events retained so hidden settings updates
  * can never push a restricted non-admin subscriber out of its 5,000-event replay budget.
  */
-export const DEFAULT_MIN_VISIBLE_EVENTS = 5_500;
-export const DEFAULT_EVENT_PRUNE_BATCH_SIZE = 1_500;
-export const DEFAULT_REARCHIVE_BACKLOG_WARN_THRESHOLD = 50_000;
+const DEFAULT_MIN_VISIBLE_EVENTS = 5_500;
+const DEFAULT_EVENT_PRUNE_BATCH_SIZE = 1_500;
+const DEFAULT_REARCHIVE_BACKLOG_WARN_THRESHOLD = 50_000;
 
-export const DEFAULT_OUTBOX_RETAIN_DONE_MS = 24 * 60 * 60 * 1000;
-export const DEFAULT_OUTBOX_PRUNE_BATCH_SIZE = 1_000;
+const DEFAULT_OUTBOX_RETAIN_DONE_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_OUTBOX_PRUNE_BATCH_SIZE = 1_000;
 
-export const DEFAULT_LEGACY_RECEIPT_PRUNE_BATCH_SIZE = 2_000;
+const DEFAULT_LEGACY_RECEIPT_PRUNE_BATCH_SIZE = 2_000;
 
 /** Default freelist surplus thresholds (~16 MiB absolute AND >= 10% of DB pages) before reclaiming. */
-export const DEFAULT_VACUUM_MIN_FREE_PAGES = 4_096;
-export const DEFAULT_VACUUM_MIN_FREE_RATIO = 0.1;
+const DEFAULT_VACUUM_MIN_FREE_PAGES = 4_096;
+const DEFAULT_VACUUM_MIN_FREE_RATIO = 0.1;
 /** Pages reclaimed per incremental vacuum step (~1 MiB at 4 KiB page size). */
-export const DEFAULT_VACUUM_PAGES_PER_STEP = 256;
+const DEFAULT_VACUUM_PAGES_PER_STEP = 256;
 
-export const DEFAULT_OPTIMIZE_INTERVAL_MS = 60 * 60 * 1000;
-export const DEFAULT_MAINTENANCE_INITIAL_DELAY_MS = 10_000;
-export const DEFAULT_MAINTENANCE_INTERVAL_MS = 60 * 60 * 1000;
-export const DEFAULT_MAINTENANCE_CHUNK_DELAY_MS = 15;
-export const DEFAULT_MAINTENANCE_BUSY_RETRY_DELAY_MS = 60_000;
+const DEFAULT_OPTIMIZE_INTERVAL_MS = 60 * 60 * 1000;
+const DEFAULT_MAINTENANCE_INITIAL_DELAY_MS = 10_000;
+const DEFAULT_MAINTENANCE_INTERVAL_MS = 60 * 60 * 1000;
+const DEFAULT_MAINTENANCE_CHUNK_DELAY_MS = 15;
+const DEFAULT_MAINTENANCE_BUSY_RETRY_DELAY_MS = 60_000;
 
 const HIDDEN_EVENT_TYPE = "settings.changed";
 const WARN_COOLDOWN_MS = 60 * 60 * 1000;
 
-const OUTBOX_TURN_ID = outboxTargetIdExpr("outbox", "turnId");
-const OUTBOX_ITEM_ID = outboxTargetIdExpr("outbox", "itemId");
-const SIB_TURN_ID = outboxTargetIdExpr("sib", "turnId");
-const SIB_ITEM_ID = outboxTargetIdExpr("sib", "itemId");
-
 const PRUNABLE_OUTBOX_WHERE = `status = 'done' AND updated_at <= ?
-  AND NOT (
-    kind = '${TURN_TOUCHES_EFFECT}'
-    AND (
-      ${OUTBOX_TURN_ID} IS NULL
-      OR ${OUTBOX_TURN_ID} IS ''
-      OR (
-        outbox.source_sequence IS NOT NULL
-        AND (
-          EXISTS (
-            SELECT 1 FROM file_turn_evidence t
-            WHERE t.end_sequence = outbox.source_sequence AND ${OUTBOX_TURN_ID} IS NOT t.turn_id
-          )
-          OR EXISTS (
-            SELECT 1 FROM outbox sib
-            WHERE sib.kind = '${TURN_TOUCHES_EFFECT}'
-              AND sib.source_sequence = outbox.source_sequence
-              AND sib.status <> 'done'
-          )
-          OR EXISTS (
-            SELECT 1 FROM file_turn_evidence t
-            WHERE t.end_sequence = outbox.source_sequence AND t.capture_settled = 0
-          )
-        )
-      )
-      OR EXISTS (
-        SELECT 1 FROM outbox sib
-        WHERE sib.kind = '${TURN_TOUCHES_EFFECT}'
-          AND ${SIB_TURN_ID} = ${OUTBOX_TURN_ID}
-          AND sib.status <> 'done'
-      )
-      OR EXISTS (
-        SELECT 1 FROM file_turn_evidence t
-        WHERE t.turn_id = ${OUTBOX_TURN_ID} AND t.capture_settled = 0
-      )
-      OR EXISTS (
-        SELECT 1 FROM file_turn_evidence t
-        WHERE t.capture_effect_id = outbox.id AND t.capture_settled = 0
-      )
-      OR (
-        ${validOutboxCaptureSql("outbox")}
-        AND EXISTS (
-          SELECT 1 FROM turn_change_sets s
-          WHERE s.turn_id = ${OUTBOX_TURN_ID}
-            AND s.capture_version = outbox.id
-            AND NOT EXISTS (
-              SELECT 1 FROM file_turn_evidence t
-              WHERE t.turn_id = s.turn_id
-                AND t.capture_settled = 1
-                AND t.settled_capture_version >= s.capture_version
-            )
-        )
-      )
-    )
-  )
-  AND NOT (
-    kind = '${TOOL_TOUCHES_EFFECT}'
-    AND (
-      ${OUTBOX_ITEM_ID} IS NULL
-      OR ${OUTBOX_ITEM_ID} IS ''
-      OR (
-        outbox.source_sequence IS NOT NULL
-        AND (
-          EXISTS (
-            SELECT 1 FROM file_activity_evidence a
-            WHERE a.sequence = outbox.source_sequence
-              AND a.kind = 'file_change'
-              AND ${OUTBOX_ITEM_ID} IS NOT a.item_id
-          )
-          OR EXISTS (
-            SELECT 1 FROM outbox sib
-            WHERE sib.kind = '${TOOL_TOUCHES_EFFECT}'
-              AND sib.source_sequence = outbox.source_sequence
-              AND sib.status <> 'done'
-          )
-          OR EXISTS (
-            SELECT 1 FROM file_activity_evidence a
-            WHERE a.sequence = outbox.source_sequence
-              AND a.kind = 'file_change'
-              AND a.settled = 0
-          )
-        )
-      )
-      OR EXISTS (
-        SELECT 1 FROM outbox sib
-        WHERE sib.kind = '${TOOL_TOUCHES_EFFECT}'
-          AND ${SIB_ITEM_ID} = ${OUTBOX_ITEM_ID}
-          AND sib.status <> 'done'
-      )
-      OR EXISTS (
-        SELECT 1 FROM file_activity_evidence a
-        WHERE a.kind = 'file_change' AND a.item_id = ${OUTBOX_ITEM_ID} AND a.settled = 0
-      )
-      OR EXISTS (
-        SELECT 1 FROM file_activity_evidence a
-        WHERE a.effect_id = outbox.id AND a.kind = 'file_change' AND a.settled = 0
-      )
-    )
-  )`;
+  ${prunableFileOutboxExclusionSql()}`;
 
 const LEGACY_RECEIPT_WHERE = `command_id GLOB 'suco:session:*'
   AND command_id > ?
@@ -147,14 +45,14 @@ const LEGACY_RECEIPT_WHERE = `command_id GLOB 'suco:session:*'
   AND delivery_status IS NULL
   AND result_json IS NULL`;
 
-export interface PruneEventsOptions {
+interface PruneEventsOptions {
   retainEvents?: number;
   minVisibleEvents?: number;
   batchSize?: number;
   rearchiveBacklogWarnThreshold?: number;
 }
 
-export interface PruneEventsResult {
+interface PruneEventsResult {
   deleted: number;
   more: boolean;
   replayFloor: number | "corrupt";
@@ -164,50 +62,44 @@ export interface PruneEventsResult {
   repairedCorruptFloor?: boolean;
 }
 
-export interface PruneOutboxOptions {
+interface PruneOutboxOptions {
   retainDoneMs?: number;
   batchSize?: number;
   now?: number;
 }
 
-export interface PruneOutboxResult {
+interface PruneOutboxResult {
   deleted: number;
   more: boolean;
   skipped?: "file_evidence_not_ready";
 }
 
-export interface PruneLegacyReceiptsOptions {
+interface PruneLegacyReceiptsOptions {
   batchSize?: number;
   /** Exclusive `command_id` resume cursor for O(N) multi-batch sweeps. */
   afterCommandId?: string;
 }
 
-export interface PruneLegacyReceiptsResult {
+interface PruneLegacyReceiptsResult {
   deleted: number;
   more: boolean;
   lastCommandId: string | null;
 }
 
-export interface IncrementalVacuumOptions {
+interface IncrementalVacuumOptions {
   minFreePages?: number;
   minFreeRatio?: number;
   pagesPerStep?: number;
-  force?: boolean;
 }
 
-export interface IncrementalVacuumResult {
+interface IncrementalVacuumResult {
   autoVacuum: number;
-  pageSize: number;
-  pageCountBefore: number;
-  pageCountAfter: number;
-  freelistBefore: number;
-  freelistAfter: number;
   reclaimedPages: number;
   more: boolean;
   skipped?: "not_incremental" | "below_threshold";
 }
 
-export interface StorageMaintenanceOptions {
+interface StorageMaintenanceOptions {
   /** Returns true when a turn or file restore is active; maintenance yields to hot paths. */
   isBusy: () => boolean;
   log: Log;
@@ -223,7 +115,7 @@ export interface StorageMaintenanceOptions {
   vacuum?: IncrementalVacuumOptions;
 }
 
-export interface StorageMaintenanceHandle {
+interface StorageMaintenanceHandle {
   /** Schedules a maintenance pass if idle and not stopped. */
   schedule(delayMs?: number): void;
   /** Stops all pending maintenance timers. Safe to call repeatedly. */
@@ -475,57 +367,41 @@ export function pruneLegacyEphemeralReceiptsStep(
   });
 }
 
-function pragmaInt(db: Database, name: "auto_vacuum" | "page_size" | "page_count" | "freelist_count"): number {
+function pragmaInt(db: Database, name: "auto_vacuum" | "page_count" | "freelist_count"): number {
   return Number((db.prepare(`PRAGMA ${name}`).get() as Record<string, number>)[name]);
 }
 
 /**
  * Reclaims one small batch of freelist pages when `PRAGMA auto_vacuum = INCREMENTAL` (2) is active and
- * freelist surplus exceeds both absolute and ratio thresholds (or `force: true`). Never runs full `VACUUM`
- * and never alters any table's `rowid`.
+ * freelist surplus exceeds both absolute and ratio thresholds. Never runs full `VACUUM` and never alters
+ * any table's `rowid`.
  */
 export function runIncrementalVacuumStep(
   db: Database,
   options: IncrementalVacuumOptions = {},
 ): IncrementalVacuumResult {
   const autoVacuum = pragmaInt(db, "auto_vacuum");
-  const pageSize = pragmaInt(db, "page_size");
-  const pageCountBefore = pragmaInt(db, "page_count");
-  const freelistBefore = pragmaInt(db, "freelist_count");
-
   if (autoVacuum !== 2) {
     return {
       autoVacuum,
-      pageSize,
-      pageCountBefore,
-      pageCountAfter: pageCountBefore,
-      freelistBefore,
-      freelistAfter: freelistBefore,
       reclaimedPages: 0,
       more: false,
       skipped: "not_incremental",
     };
   }
 
+  const pageCountBefore = pragmaInt(db, "page_count");
+  const freelistBefore = pragmaInt(db, "freelist_count");
   const minFreePages = Math.max(1, Math.floor(options.minFreePages ?? DEFAULT_VACUUM_MIN_FREE_PAGES));
   const minFreeRatio = Math.max(0, Math.min(1, options.minFreeRatio ?? DEFAULT_VACUUM_MIN_FREE_RATIO));
   const pagesPerStep = Math.max(1, Math.floor(options.pagesPerStep ?? DEFAULT_VACUUM_PAGES_PER_STEP));
-  const force = options.force === true;
 
-  const meetsThreshold = (pageCount: number, freelist: number): boolean => {
-    if (freelist <= 0 || pageCount <= 0) return false;
-    if (force) return true;
-    return freelist >= minFreePages && freelist / pageCount >= minFreeRatio;
-  };
+  const meetsThreshold = (pageCount: number, freelist: number): boolean =>
+    freelist > 0 && pageCount > 0 && freelist >= minFreePages && freelist / pageCount >= minFreeRatio;
 
   if (!meetsThreshold(pageCountBefore, freelistBefore)) {
     return {
       autoVacuum,
-      pageSize,
-      pageCountBefore,
-      pageCountAfter: pageCountBefore,
-      freelistBefore,
-      freelistAfter: freelistBefore,
       reclaimedPages: 0,
       more: false,
       skipped: "below_threshold",
@@ -541,11 +417,6 @@ export function runIncrementalVacuumStep(
 
   return {
     autoVacuum,
-    pageSize,
-    pageCountBefore,
-    pageCountAfter,
-    freelistBefore,
-    freelistAfter,
     reclaimedPages,
     more,
   };
@@ -594,12 +465,6 @@ export function startStorageMaintenance(db: Database, options: StorageMaintenanc
     stepTimer = null;
     if (stopped) return;
     try {
-      if (options.isBusy()) {
-        phase = null;
-        receiptCursor = undefined;
-        if (busyRetryDelayMs > 0) scheduleStep(busyRetryDelayMs);
-        return;
-      }
       if (phase === null) {
         phase = "events";
         receiptCursor = undefined;

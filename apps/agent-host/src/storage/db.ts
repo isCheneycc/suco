@@ -62,6 +62,7 @@ const PERSISTED_DATA_TABLES = [
   "queue_entries",
   "runtime_requests",
   "tasks",
+  "task_generations",
   "task_numbers",
   "provider_threads",
   "guest_threads",
@@ -127,6 +128,29 @@ export function openDatabase(path: string, scratchRoot?: string): Database {
   return openDatabaseWithInfo(path, scratchRoot).db;
 }
 
+/**
+ * Read-only header validation for an existing Host database: rejects newer schemas, uninitialized
+ * (`user_version = 0`) files, legacy environments below v35, and databases missing core tables.
+ */
+export function validateExistingDatabaseHeader(db: Database, path: string): number {
+  const current = schemaVersion(db, MIGRATIONS);
+  if (current === 0) {
+    throw new Error(`existing database file ${path} has user_version = 0; refusing to migrate or overwrite`);
+  }
+  if (current < 35) {
+    // v28 starts with a separate environment, including for a daemon explicitly pointed at an old directory.
+    // Refuse before changing journal mode, schema or environment identity, even when there is no conversation yet.
+    throw new Error("legacy environment requires a separate data directory for protocol 28");
+  }
+  const coreTables = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('host_meta', 'events')")
+    .all() as { name: string }[];
+  if (coreTables.length !== 2) {
+    throw new Error(`database at schema v${current} is missing core tables (host_meta/events)`);
+  }
+  return current;
+}
+
 /** Only the checked, pre-migration version distinguishes a new environment from an upgrade. */
 export function openDatabaseWithInfo(path: string, scratchRoot?: string): { db: Database; created: boolean } {
   let existedBefore = false;
@@ -153,29 +177,19 @@ export function openDatabaseWithInfo(path: string, scratchRoot?: string): { db: 
   const db = new DatabaseSync(path);
   try {
     // Check before changing even the journal mode of a database owned by a newer Host.
-    const current = schemaVersion(db, MIGRATIONS);
-    if (current === 0) {
-      if (existedBefore) {
-        throw new Error(`existing database file ${path} has user_version = 0; refusing to migrate or overwrite`);
-      }
-      const unexpectedTable = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1")
-        .get() as { name: string } | undefined;
-      if (unexpectedTable) {
-        throw new Error(
-          `database has existing table ${unexpectedTable.name} while user_version = 0; refusing to migrate`,
-        );
-      }
-    } else if (current < 35) {
-      // v28 starts with a separate environment, including for a daemon explicitly pointed at an old directory.
-      // Refuse before changing journal mode, schema or environment identity, even when there is no conversation yet.
-      throw new Error("legacy environment requires a separate data directory for protocol 28");
-    } else {
-      const coreTables = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('host_meta', 'events')")
-        .all() as { name: string }[];
-      if (coreTables.length !== 2) {
-        throw new Error(`database at schema v${current} is missing core tables (host_meta/events)`);
+    const current = existedBefore ? validateExistingDatabaseHeader(db, path) : schemaVersion(db, MIGRATIONS);
+    if (!existedBefore) {
+      if (current > 0) {
+        validateExistingDatabaseHeader(db, path);
+      } else {
+        const unexpectedTable = db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1")
+          .get() as { name: string } | undefined;
+        if (unexpectedTable) {
+          throw new Error(
+            `database has existing table ${unexpectedTable.name} while user_version = 0; refusing to migrate`,
+          );
+        }
       }
     }
     if (current === 0) {

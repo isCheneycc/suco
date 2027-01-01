@@ -55,6 +55,7 @@ import { SessionManager } from "./sessions/manager.ts";
 import { startItemsFtsBackfill } from "./search/ftsBackfill.ts";
 import { type Database, environmentId, openDatabaseWithInfo } from "./storage/db.ts";
 import { acquireDataDirLock, canonicalFilePath } from "./storage/lock.ts";
+import { readStorageInfo } from "./storage/compact.ts";
 import { startStorageMaintenance } from "./storage/maintenance.ts";
 import { makeTempDir } from "./temp.ts";
 
@@ -211,7 +212,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
     return await wire(
       options,
       db,
-      { scratchRoot, resourcesRoot, draftsRoot, dataDir, isFileDb: databasePath !== null, created: opened.created },
+      { scratchRoot, resourcesRoot, draftsRoot, dataDir, databasePath, created: opened.created },
       release,
     );
   } catch (error) {
@@ -232,7 +233,7 @@ async function wire(
     resourcesRoot,
     draftsRoot,
     dataDir,
-    isFileDb,
+    databasePath,
     created,
   }: {
     created: boolean;
@@ -240,7 +241,7 @@ async function wire(
     resourcesRoot: string;
     draftsRoot: string;
     dataDir: string;
-    isFileDb: boolean;
+    databasePath: string | null;
   },
   release: () => void,
 ): Promise<RunningHost> {
@@ -252,7 +253,7 @@ async function wire(
   };
   assertDirectoryEnvironment(join(resourcesRoot, "blobs"), identity.environmentId, "resources/blobs");
   assertDirectoryEnvironment(draftsRoot, identity.environmentId, "drafts");
-  if (isFileDb) {
+  if (databasePath !== null) {
     assertDirectoryEnvironment(join(dataDir, "worktrees"), identity.environmentId, "worktrees");
   }
   const processes = new ProcessSupervisor(db, log);
@@ -468,6 +469,12 @@ async function wire(
       worktrees,
       restoreHook: options.restoreHook,
       files,
+      storageInfo: () =>
+        readStorageInfo(db, databasePath, {
+          environmentId: identity.environmentId,
+          activeTurns: orchestrator.readModel.activeTurns().length,
+          restoring: sessions.restoreGate.restoring,
+        }),
       checkpoints,
       git,
       changes: new GitChangesReader({ supervisor: processes }),
@@ -566,7 +573,6 @@ async function wire(
     isBusy: () => orchestrator.readModel.activeTurns().length > 0 || sessions.restoreGate.restoring,
     log,
     now: options.now,
-    intervalMs: RETENTION_INTERVAL_MS,
   });
   const stopFileEvidenceBackfill = startFileEvidenceBackfill(db, log, {
     onComplete: () => {

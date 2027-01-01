@@ -1,6 +1,6 @@
 import { ResolvedAssetItem } from "./assets.ts";
 import { z } from "zod";
-import { EnvironmentId, HostCapabilities, HostIdentity } from "./host.ts";
+import { EnvironmentId, HostCapabilities, HostIdentity, StorageAutoVacuum } from "./host.ts";
 import { DeviceSession } from "./auth.ts";
 import { Id, Timestamp } from "./ids.ts";
 import { LiveDelta, LiveItem, LiveSession, McpLoginResult, McpLoginStart, ThreadGoal } from "./live.ts";
@@ -314,6 +314,19 @@ export const rpcResultFactories = {
       threads: z.number().int().nonnegative(),
       projects: z.number().int().nonnegative(),
     }),
+  "storage.info": () =>
+    z.object({
+      environmentId: EnvironmentId,
+      dbBytes: z.number().int().nonnegative(),
+      walBytes: z.number().int().nonnegative(),
+      freelistBytes: z.number().int().nonnegative(),
+      autoVacuum: StorageAutoVacuum,
+      ftsBackfillPending: z.boolean(),
+      freeDiskBytes: z.number().int().nonnegative().nullable(),
+      requiredCompactBytes: z.number().int().nonnegative(),
+      activeTurns: z.number().int().nonnegative(),
+      restoring: z.boolean(),
+    }),
   "orchestration.dispatch": () => getDispatchResultSchema(),
   "orchestration.snapshot": () => getViewSnapshotSchema(),
   "threads.deletionPreview": () =>
@@ -424,7 +437,7 @@ export const rpcResultFactories = {
     }),
   "localServices.stop": () => z.strictObject({}),
   "git.status": () => getGitStatusSchema().nullable(),
-  "git.watchChanges": () => z.strictObject({ top: z.string().nullable() }),
+  "git.watchChanges": () => z.strictObject({ top: z.string().nullable(), checkoutId: Id.nullable().optional() }),
   "git.fileChange": () => ChangedFile.nullable(),
   "git.changes": () => GitChanges,
   "git.fileDiff": () => GitFileDiff,
@@ -605,7 +618,8 @@ export const hostMessageVariantFactories = {
   "live.delta": () => z.object({ type: z.literal("live.delta"), delta: LiveDelta }),
   "live.mcpLogin": () => z.object({ type: z.literal("live.mcpLogin"), result: McpLoginResult }),
   /** A subscribed workspace or its Git metadata changed. Refetch the inventory. */
-  "live.gitChanged": () => z.object({ type: z.literal("live.gitChanged"), top: z.string() }),
+  "live.gitChanged": () =>
+    z.object({ type: z.literal("live.gitChanged"), top: z.string(), lostWatchId: Id.optional() }),
   /** Connection-level problem not tied to a request. */
   error: () => z.object({ type: z.literal("error"), error: RpcError }),
 } as const;

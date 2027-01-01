@@ -5,6 +5,7 @@ export { utf8ByteLength } from "./boundedJson.ts";
 export * from "./fuzzy.ts";
 export * from "./image.ts";
 export * from "./legacyUiReadOnly.ts";
+export * from "./questionReply.ts";
 export * from "./shell.ts";
 export * from "./staticFlowchart.ts";
 export * from "./subagent.ts";

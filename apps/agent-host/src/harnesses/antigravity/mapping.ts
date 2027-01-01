@@ -3,6 +3,7 @@ import {
   CHECKLIST_EXPLANATION_MAX_LENGTH,
   CHECKLIST_STEP_TITLE_MAX_LENGTH,
   CHECKLIST_STEPS_MAX,
+  cutText,
   isWellFormedText,
   RuntimeRequest,
   type ChecklistStep,
@@ -24,7 +25,7 @@ import {
 } from "@suco/protocol";
 import { parseAcpAvailableCommands } from "../acp/commands.ts";
 import { extractCommandTitle, inferCommandActions } from "../commandSemantics.ts";
-import { type HarnessEvent, tail, type ToolImage, toolImages } from "../contract.ts";
+import { type HarnessEvent, tail, TOOL_STRUCTURED_INPUT_BUDGET, type ToolImage, toolImages } from "../contract.ts";
 import {
   ACP_ERROR_CODES,
   type AcpPermissionModeId,
@@ -533,17 +534,7 @@ function categoryFromAcpKind(kind: string | null): ToolCategory | undefined {
   }
 }
 
-const SUBAGENT_INPUT_BUDGET = 7 * 1024;
 const SUBAGENT_BATCH_MAX = 16;
-
-function clipUtf16(text: string, limit: number): string {
-  if (text.length <= limit) return text;
-  if (limit <= 1) return text.slice(0, Math.max(0, limit));
-  let cut = limit - 1;
-  const code = text.charCodeAt(cut - 1);
-  if (code >= 0xd800 && code <= 0xdbff) cut--;
-  return `${text.slice(0, cut)}…`;
-}
 
 /** Filters generic ACP placeholder titles like `"Run invoke_subagent"` so structured `Role`/`Description` wins. */
 function nonGenericAgentTitle(raw: string | null, toolName: string): string | null {
@@ -557,20 +548,20 @@ function nonGenericAgentTitle(raw: string | null, toolName: string): string | nu
 }
 
 /**
- * Keeps Antigravity `invoke_subagent` input safely below Host's 8192-char `capInput()` threshold without losing
- * structured metadata (`TypeName`, `Role`, `Model`, `Description`, `Workspace`) when `Prompt` is very long.
- * Short inputs pass through untouched.
+ * Keeps Antigravity `invoke_subagent` input within `TOOL_STRUCTURED_INPUT_BUDGET` (safely below Host's 8192-char
+ * `TOOL_INPUT_LIMIT` / `capInput()` threshold) without losing structured metadata (`TypeName`, `Role`, `Model`,
+ * `Description`, `Workspace`) when `Prompt` is very long. Short inputs pass through untouched.
  */
 export function capSubagentInput(args: Obj): Obj {
-  if ((JSON.stringify(args)?.length ?? 0) <= SUBAGENT_INPUT_BUDGET) return args;
+  if ((JSON.stringify(args)?.length ?? 0) <= TOOL_STRUCTURED_INPUT_BUDGET) return args;
 
   const compactEntry = (entry: Obj, promptLimit: number): Obj => {
     const out: Obj = {};
     for (const [k, v] of Object.entries(entry)) {
       if ((k === "Prompt" || k === "prompt") && typeof v === "string") {
-        if (promptLimit > 0) out[k] = clipUtf16(v, promptLimit);
+        if (promptLimit > 0) out[k] = cutText(v, promptLimit, "…");
       } else if (typeof v === "string") {
-        out[k] = clipUtf16(v, Math.min(256, Math.max(64, promptLimit)));
+        out[k] = cutText(v, Math.min(256, Math.max(64, promptLimit)), "…");
       } else if (typeof v === "boolean" || typeof v === "number" || v === null) {
         out[k] = v;
       }
@@ -583,9 +574,9 @@ export function capSubagentInput(args: Obj): Obj {
     const model = str(entry.Model) ?? str(entry.model);
     const typeName = str(entry.TypeName) ?? str(entry.typeName);
     return {
-      ...(typeName ? { TypeName: clipUtf16(typeName, 64) } : {}),
-      ...(role ? { Role: clipUtf16(role, 128) } : {}),
-      ...(model ? { Model: clipUtf16(model, 128) } : {}),
+      ...(typeName ? { TypeName: cutText(typeName, 64, "…") } : {}),
+      ...(role ? { Role: cutText(role, 128, "…") } : {}),
+      ...(model ? { Model: cutText(model, 128, "…") } : {}),
     };
   };
 
@@ -599,10 +590,10 @@ export function capSubagentInput(args: Obj): Obj {
 
   for (let limit = 4096; limit >= 64; limit = Math.floor(limit / 2)) {
     const candidate = build(limit);
-    if ((JSON.stringify(candidate)?.length ?? 0) <= SUBAGENT_INPUT_BUDGET) return candidate;
+    if ((JSON.stringify(candidate)?.length ?? 0) <= TOOL_STRUCTURED_INPUT_BUDGET) return candidate;
   }
   const minimal = build(0);
-  if ((JSON.stringify(minimal)?.length ?? 0) <= SUBAGENT_INPUT_BUDGET) return minimal;
+  if ((JSON.stringify(minimal)?.length ?? 0) <= TOOL_STRUCTURED_INPUT_BUDGET) return minimal;
   if (Array.isArray(args.Subagents)) {
     return { Subagents: args.Subagents.slice(0, SUBAGENT_BATCH_MAX).map((e) => minimalEntry(obj(e))) };
   }

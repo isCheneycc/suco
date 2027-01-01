@@ -2,6 +2,7 @@
 // already have run (a shipped one, or one a development database ran): add a new one. `PRAGMA user_version`
 // records how many have been applied. An entry is SQL, or a function for a change that depends on what is there.
 import type { DatabaseSync } from "node:sqlite";
+import { migrateTaskGenerations } from "./taskGenerations.ts";
 import { backfillTaskNumbersAndWaves } from "./taskWaves.ts";
 import { backfillTaskWorkMs } from "./taskWorkMs.ts";
 
@@ -1620,6 +1621,11 @@ export const MIGRATIONS: readonly Migration[] = [
        ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
     ).run(JSON.stringify({ cursor: 0, target: maxRow.m }));
   },
+  // 58: Per-generation outer-task projection (`task_generations`) so `task_followup` rewriting `tasks.outer_task_id`
+  // / `outer_generation` never erases or mixes historical delegation ownership across generations. Backfills each live
+  // task's current generation from `tasks` plus surviving earlier generations from `task.created` / `task.changed`
+  // events without fabricating pruned history or resurrecting deleted tasks.
+  migrateTaskGenerations,
 ];
 
 import { migrateWorkspaces } from "./workspaces.ts";

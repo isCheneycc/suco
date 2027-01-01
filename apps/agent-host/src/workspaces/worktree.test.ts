@@ -180,6 +180,11 @@ test("named Worktree pins the chosen commit, replays its receipt and leaves unco
   assert.equal((await h.list()).length, 1);
   h.thread("bound", first.workspace.id);
   assert.equal(h.read.thread("bound")?.workspaceId, first.workspace.id);
+  const socket = await TestSocket.open(h.host.port, h.secret);
+  t.after(() => socket.close());
+  const branch = await socket.request("git.branchInfo", { threadId: "bound" });
+  assert.equal(branch.type, "response");
+  assert.equal(RpcMethods["git.branchInfo"].result.parse(branch.result)?.branch, args.branch);
 });
 
 test("invalid isolation never binds a default, including delegate_task and cross-project requests", async (t) => {

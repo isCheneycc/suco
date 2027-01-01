@@ -59,6 +59,7 @@ export const HOST_STOP_REASONS = {
 export const HOST_TURN_ERROR_CODES = {
   antigravityAuthExpired: "antigravity_auth_expired",
   mcpLoginPending: "mcp_login_pending",
+  network: "network",
 } as const;
 export type HostTurnErrorCode = (typeof HOST_TURN_ERROR_CODES)[keyof typeof HOST_TURN_ERROR_CODES];
 
@@ -67,13 +68,17 @@ const ANTIGRAVITY_AUTH_EXPIRED_LEGACY_ZH = /^Antigravity 登录状态已失效�
 
 const MCP_LOGIN_PENDING_SUFFIX = " is waiting for MCP sign-in. Complete it in your browser, then try again.";
 
+const NETWORK_ERROR_EN_PREFIX = `[suco:${HOST_TURN_ERROR_CODES.network}] Network connection to the provider failed`;
+
 export function formatHostTurnError(code: HostTurnErrorCode, detail?: string | null): string {
   if (code === HOST_TURN_ERROR_CODES.mcpLoginPending) return (detail || "The provider") + MCP_LOGIN_PENDING_SUFFIX;
-  if (code === HOST_TURN_ERROR_CODES.antigravityAuthExpired) {
-    return detail !== undefined && detail !== null && detail.length > 0
-      ? `${ANTIGRAVITY_AUTH_EXPIRED_EN_PREFIX} (${detail})`
-      : ANTIGRAVITY_AUTH_EXPIRED_EN_PREFIX;
-  }
+  const prefix =
+    code === HOST_TURN_ERROR_CODES.antigravityAuthExpired
+      ? ANTIGRAVITY_AUTH_EXPIRED_EN_PREFIX
+      : code === HOST_TURN_ERROR_CODES.network
+        ? NETWORK_ERROR_EN_PREFIX
+        : null;
+  if (prefix) return detail ? `${prefix} (${detail})` : prefix;
   return detail && detail.length > 0 ? detail : code;
 }
 
@@ -91,6 +96,19 @@ export function parseHostTurnError(
     return {
       code: HOST_TURN_ERROR_CODES.antigravityAuthExpired,
       detail: error.slice(ANTIGRAVITY_AUTH_EXPIRED_EN_PREFIX.length + 2, -1),
+    };
+  }
+  if (error === NETWORK_ERROR_EN_PREFIX) {
+    return { code: HOST_TURN_ERROR_CODES.network, detail: "" };
+  }
+  if (
+    error.startsWith(`${NETWORK_ERROR_EN_PREFIX} (`) &&
+    error.endsWith(")") &&
+    error.length > NETWORK_ERROR_EN_PREFIX.length + 3
+  ) {
+    return {
+      code: HOST_TURN_ERROR_CODES.network,
+      detail: error.slice(NETWORK_ERROR_EN_PREFIX.length + 2, -1),
     };
   }
   const legacy = ANTIGRAVITY_AUTH_EXPIRED_LEGACY_ZH.exec(error);
@@ -842,6 +860,11 @@ export const QueueEntry = z.object({
   createdAt: Timestamp,
 });
 export type QueueEntry = z.infer<typeof QueueEntry>;
+
+/** A targeted question reply must never be scheduled as an ordinary queued follow-up. */
+export function isQuestionReplyEntry(entry: QueueEntry): entry is QueueEntry & { questionReply: QuestionReplyRef } {
+  return entry.questionReply !== undefined;
+}
 
 /**
  * `answered`: the user replied. `cancelled`: the provider withdrew it (turn interrupted, tool timed out).
