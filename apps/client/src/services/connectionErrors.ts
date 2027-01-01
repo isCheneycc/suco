@@ -17,6 +17,7 @@ export type ConnectionErrorDescriptor =
   | { kind: "closed" }
   | { kind: "not_connected" }
   | { kind: "replaced" }
+  | { kind: "maintenance" }
   | { kind: "version_mismatch" }
   | { kind: "request_timeout"; method: string; seconds: number }
   | { kind: "pending_failed"; method: string; cause: ConnectionErrorDescriptor }
@@ -58,6 +59,7 @@ export function isConnectionErrorDescriptor(value: unknown): value is Connection
     case "closed":
     case "not_connected":
     case "replaced":
+    case "maintenance":
     case "version_mismatch":
       return true;
     case "request_timeout":
@@ -104,6 +106,8 @@ export function formatConnectionError(detail: ConnectionErrorDescriptor): string
       return tr("connection.notConnected");
     case "replaced":
       return tr("connection.replaced");
+    case "maintenance":
+      return tr("connection.maintenanceInProgress");
     case "version_mismatch":
       return tr("connection.versionMismatchTitle");
     case "request_timeout":

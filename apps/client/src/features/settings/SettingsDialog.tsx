@@ -35,7 +35,7 @@ import {
   type ViewRef,
 } from "nsh";
 import { Button as BaseButton, Dialog, Input } from "nsh/base";
-import { Application, FileDialog } from "nsh/desktop";
+import { Application } from "nsh/desktop";
 import {
   PROTOCOL_VERSION,
   type Editor,
@@ -43,6 +43,7 @@ import {
   type PermissionMode,
   type ProviderId,
   type ProviderSnapshot,
+  type RpcResult,
 } from "@suco/protocol/client";
 import {
   Button,
@@ -86,8 +87,10 @@ import {
 } from "../../platform/updates.ts";
 import { APP_BUILD, APP_ENVIRONMENT, APP_VERSION, NSH_RUNTIME_VERSION } from "../../platform/version.ts";
 import { aboutProductTitle, formatDiagnosticVersionInfo } from "../../stores/version.ts";
+import type { ConnectionPhase } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { resolveHostCommand } from "../../services/hostCommand.ts";
+import { describeStorageHint } from "../../stores/storageFormatting.ts";
 import { orchestration, providers } from "../../stores/host.ts";
 import type { NotificationPrefs } from "../../stores/notifications.ts";
 import {
@@ -135,6 +138,7 @@ import {
   fontAntialiased,
   hiddenModels,
   languageChoice,
+  messageBubbleStyle,
   readThemeFile,
   resetAccent,
   resetAppearancePreference,
@@ -148,6 +152,7 @@ import {
   setConversationWidth,
   setFontAntialiased,
   setLanguage,
+  setMessageBubbleStyle,
   setSidebarDensity,
   setTextStyle,
   sidebarDensityChoice,
@@ -195,10 +200,12 @@ import {
   titleModelDisabledHint,
 } from "../../stores/titleModel.ts";
 import {
+  activeDataOperation,
   clearEnvironment,
   closeSettings,
+  compactDatabase,
   consumeProviderUpdateFocus,
-  exportAll,
+  exportAllToFolder,
   openSettings,
   pendingProviderUpdateFocus,
   replayOnboarding,
@@ -764,13 +771,13 @@ function CustomThemeEditor(props: {
   );
 }
 
-function densityOrWidthSaveFailed(error: unknown) {
+function switchedUnsaved(error: unknown) {
   showToast(t("settings.switchedUnsaved", { error: error instanceof Error ? error.message : String(error) }), {
     tone: "error",
   });
 }
 
-/** Theme, accent, conversation width, sidebar density and typography. */
+/** Theme, accent, conversation width, message bubble style, sidebar density and typography. */
 function Appearance(props: {
   dialogAlive: { current: boolean };
   themeDraft: Signal<CustomThemeDraftState>;
@@ -837,7 +844,19 @@ function Appearance(props: {
               { value: "wide", label: t("settings.appearance.widthWide") },
               { value: "full", label: t("settings.appearance.widthFull") },
             ]}
-            onChange={(value) => void setConversationWidth(value).catch(densityOrWidthSaveFailed)}
+            onChange={(value) => void setConversationWidth(value).catch(switchedUnsaved)}
+          />
+        </Row>
+        <Row label={t("settings.appearance.messageBubbleStyle")}>
+          <Segmented
+            label={t("settings.appearance.messageBubbleStyle")}
+            allowReselect
+            value={messageBubbleStyle()}
+            options={[
+              { value: "imessage", label: t("common.default") },
+              { value: "ink", label: t("settings.appearance.bubbleInk") },
+            ]}
+            onChange={(value) => void setMessageBubbleStyle(value).catch(switchedUnsaved)}
           />
         </Row>
         <Row label={t("settings.appearance.sidebarDensity")}>
@@ -848,7 +867,7 @@ function Appearance(props: {
               { value: "default", label: t("common.default") },
               { value: "compact", label: t("settings.appearance.densityCompact") },
             ]}
-            onChange={(value) => void setSidebarDensity(value).catch(densityOrWidthSaveFailed)}
+            onChange={(value) => void setSidebarDensity(value).catch(switchedUnsaved)}
           />
         </Row>
       </Group>
@@ -1615,6 +1634,21 @@ function Permissions() {
   );
 }
 
+type StorageInfoState =
+  | { kind: "loading" }
+  | { kind: "ready"; info: RpcResult<"storage.info"> }
+  | { kind: "error"; error: unknown };
+
+const STORAGE_FTS_POLL_MS = 3_000;
+
+const isMaintenance = () => connection.status().phase === "maintenance";
+const canCompactLocal = () => {
+  const session = connection.resourceSession();
+  return session?.sameMachine === true && session.scopes.includes("admin");
+};
+const isDataActionBusy = () => activeDataOperation() !== null || connection.status().phase !== "ready";
+const isCompactDisabled = () => isDataActionBusy() || !canCompactLocal();
+
 function Data() {
   const dataDir = (() => {
     try {
@@ -1623,27 +1657,94 @@ function Data() {
       return null;
     }
   })();
-  const exporting = signal(false);
+  const storageState = signal<StorageInfoState>({ kind: "loading" });
   let alive = true;
-  cleanup(() => (alive = false));
-  const exportTo = async () => {
-    let folder: string | null;
+  let requestSeq = 0;
+  let lastPhase: ConnectionPhase | null = null;
+  let ftsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearFtsRefreshTimer = () => {
+    if (ftsRefreshTimer !== null) {
+      clearTimeout(ftsRefreshTimer);
+      ftsRefreshTimer = null;
+    }
+  };
+  cleanup(() => {
+    alive = false;
+    requestSeq++;
+    clearFtsRefreshTimer();
+  });
+
+  const canRefreshFts = (seq: number): boolean => {
+    if (!alive || seq !== requestSeq || untracked(connection.status).phase !== "ready") return false;
+    const current = untracked(storageState);
+    return current.kind === "ready" && current.info.ftsBackfillPending;
+  };
+
+  const scheduleFtsRefresh = (seq: number, delayMs: number = STORAGE_FTS_POLL_MS) => {
+    clearFtsRefreshTimer();
+    if (!canRefreshFts(seq)) return;
+    ftsRefreshTimer = setTimeout(() => {
+      ftsRefreshTimer = null;
+      if (!canRefreshFts(seq)) return;
+      void loadStorageInfo({ silent: true });
+    }, delayMs);
+  };
+
+  const loadStorageInfo = async (options?: { silent?: boolean }) => {
+    const silent = options?.silent === true;
+    clearFtsRefreshTimer();
+    const seq = ++requestSeq;
+    if (!silent) storageState.set({ kind: "loading" });
     try {
-      folder = await FileDialog.openFolder({
-        title: t("settings.data.exportDialogTitle"),
-        buttonLabel: t("common.export"),
-      });
+      const info = await connection.request("storage.info", {});
+      if (!alive || seq !== requestSeq) return;
+      storageState.set({ kind: "ready", info });
+      if (info.ftsBackfillPending) scheduleFtsRefresh(seq);
     } catch (error) {
-      showToast(t("settings.data.pickerFailed", { error: error instanceof Error ? error.message : String(error) }), {
-        tone: "error",
-      });
+      if (!alive || seq !== requestSeq) return;
+      if (silent) {
+        scheduleFtsRefresh(seq, STORAGE_FTS_POLL_MS * 2);
+      } else {
+        storageState.set({ kind: "error", error });
+      }
+    }
+  };
+
+  effect(() => {
+    const status = connection.status();
+    const prevPhase = lastPhase;
+    lastPhase = status.phase;
+    if (status.phase === "ready") {
+      if (prevPhase !== "ready") untracked(() => void loadStorageInfo());
       return;
     }
-    if (!folder) return;
-    exporting.set(true);
-    await exportAll(folder);
-    if (alive) exporting.set(false);
+    requestSeq++;
+    clearFtsRefreshTimer();
+    if (status.phase === "maintenance") {
+      storageState.set({ kind: "loading" });
+    } else if (status.phase === "incompatible") {
+      const error = status.errorDetail
+        ? { detail: status.errorDetail, message: status.error ?? "" }
+        : new Error(status.error ?? "");
+      storageState.set({ kind: "error", error });
+    } else if (untracked(storageState).kind !== "ready") {
+      storageState.set({ kind: "loading" });
+    }
+  });
+
+  const storageHint = () => {
+    if (isMaintenance()) return t("connection.maintenanceBanner");
+    const state = storageState();
+    switch (state.kind) {
+      case "loading":
+        return t("settings.data.storageLoading");
+      case "ready":
+        return describeStorageHint(state.info);
+      case "error":
+        return t("settings.data.storageLoadFailed", { error: describeFailure(state.error) });
+    }
   };
+
   return (
     <>
       <Group>
@@ -1667,13 +1768,38 @@ function Data() {
           />
         </Row>
         <Row label={t("settings.data.exportAll")} hint={t("settings.data.exportAllHint")}>
-          <Button label={t("common.exportEllipsis")} busy={exporting()} onPress={() => void exportTo()} />
+          <Button
+            label={t("common.exportEllipsis")}
+            busy={activeDataOperation() === "export"}
+            disabled={isDataActionBusy()}
+            onPress={() => {
+              if (!isDataActionBusy()) void exportAllToFolder();
+            }}
+          />
+        </Row>
+        <Row
+          label={t("settings.data.compactDb")}
+          hint={storageHint()}
+          error={storageState().kind === "error" && !isMaintenance()}
+        >
+          <Button
+            label={t("settings.data.compactEllipsis")}
+            busy={activeDataOperation() === "compact" || isMaintenance()}
+            disabled={isCompactDisabled()}
+            onPress={() => {
+              if (!isCompactDisabled()) void compactDatabase();
+            }}
+          />
         </Row>
         <Row label={t("settings.data.clearEnv")} hint={t("settings.data.clearEnvHint")}>
           <Button
             label={t("common.clearEllipsis")}
             variant="destructive-outline"
-            onPress={() => void clearEnvironment()}
+            busy={activeDataOperation() === "clear"}
+            disabled={isDataActionBusy()}
+            onPress={() => {
+              if (!isDataActionBusy()) void clearEnvironment();
+            }}
           />
         </Row>
       </Group>

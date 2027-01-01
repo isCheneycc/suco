@@ -101,7 +101,7 @@ registerManagedCache({
   estimatedBytes: () => liveItemStore.estimatedBytes(),
 });
 
-type EventListener = (event: OrchestrationEvent | UnknownEvent) => void;
+type EventListener = (event: OrchestrationEvent | UnknownEvent, prevState: OrchestrationState) => void;
 const eventListeners = new Set<EventListener>();
 const resetListeners = new Set<() => void>();
 /** Every orchestration event, in order, after the read model applied it (thread history follows it). */
@@ -121,9 +121,8 @@ export function onMcpLogin(listener: (result: McpLoginResult) => void): () => vo
   return () => mcpLoginListeners.delete(listener);
 }
 
-const gitListeners = new Set<(top: string) => void>();
-/** A repository's `.git` changed: an overview showing it refetches its status. */
-export function onGitChanged(listener: (top: string) => void): () => void {
+const gitListeners = new Set<(top: string, lostWatchId?: string) => void>();
+export function onGitChanged(listener: (top: string, lostWatchId?: string) => void): () => void {
   gitListeners.add(listener);
   return () => gitListeners.delete(listener);
 }
@@ -176,7 +175,7 @@ function applyLocal(event: OrchestrationEvent | UnknownEvent) {
     messageQuestionSessions.onThreadRolledBack(event.payload.threadId, event.payload.fromOrdinal);
   }
   if (changed) orchestration.set(state);
-  for (const listener of eventListeners) listener(event);
+  for (const listener of eventListeners) listener(event, prevState);
   touchLiveThreads(liveItemStore.applyOrchestrationEvent(event));
   if (event.type === "thread.deleted") notifyThreadDeleted(event.payload.threadId);
 }
@@ -300,8 +299,8 @@ export const streamHandlers: StreamHandlers = {
     mcpLogin(result) {
       for (const listener of mcpLoginListeners) listener(result);
     },
-    gitChanged(top) {
-      for (const listener of gitListeners) listener(top);
+    gitChanged(top, lostWatchId) {
+      for (const listener of gitListeners) listener(top, lostWatchId);
     },
   },
 };

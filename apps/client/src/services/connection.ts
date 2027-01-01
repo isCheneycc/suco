@@ -23,9 +23,13 @@ import {
   HttpError,
   type LiveDelta,
   type LiveSession,
+  MAINTENANCE_COMPACT_FLAG,
+  type MaintenanceCompactRequest,
+  type MaintenanceCompactResult,
   type McpLoginResult,
   parseHostMessage,
   parseHostReadyLine,
+  parseMaintenanceCompactResultLine,
   parseRpcResult,
   LAUNCH_PROTOCOL_VERSION,
   LAUNCH_MISMATCH_EXIT_CODE,
@@ -63,10 +67,11 @@ import {
 
 /**
  * `starting`: first launch, not connected yet. `ready`: connected and subscribed. `reconnecting`: the Host or the
- * socket went away and is coming back (`error` says why). `incompatible`: the launch, environment or network contract
- * failed validation. Retrying automatically would be unsafe.
+ * socket went away and is coming back (`error` says why). `maintenance`: the Host is intentionally stopped for
+ * exclusive local database maintenance and will restart automatically once finished. `incompatible`: the launch,
+ * environment or network contract failed validation. Retrying automatically would be unsafe.
  */
-export type ConnectionPhase = "starting" | "ready" | "reconnecting" | "incompatible";
+export type ConnectionPhase = "starting" | "ready" | "reconnecting" | "maintenance" | "incompatible";
 
 export interface ConnectionStatus {
   phase: ConnectionPhase;
@@ -89,8 +94,8 @@ export interface StreamHandlers {
     session(session: LiveSession): void;
     delta(delta: LiveDelta): void;
     mcpLogin(result: McpLoginResult): void;
-    /** A repository's `.git` changed (its top folder). */
-    gitChanged(top: string): void;
+    /** A disk change or terminal failure of a specific watch registration. */
+    gitChanged(top: string, lostWatchId?: string): void;
   };
 }
 
@@ -136,6 +141,10 @@ const REQUEST_TIMEOUT_MS = 120_000;
 const QUIET_BEFORE_PING_MS = 15_000;
 const PING_TIMEOUT_MS = 10_000;
 const HEARTBEAT_CHECK_MS = 5_000;
+/** Grace period for the active Host to exit cleanly on stdin EOF before forcing kill during maintenance. */
+const MAINTENANCE_SHUTDOWN_TIMEOUT_MS = 5_000;
+/** Hard ceiling for one exclusive database compaction run. */
+const MAINTENANCE_COMPACT_TIMEOUT_MS = 5 * 60_000;
 
 const hmacHex = (key: string, message: string) => createHmac("sha256", key).update(message).digest("hex");
 const log = (...parts: unknown[]) => console.log("[client]", ...parts);
@@ -166,6 +175,7 @@ interface HostRun {
   ready: HostReady | null;
   session: SessionResponse | null;
   exited: boolean;
+  onExit: (() => void) | null;
   /** Why this app ended the run, kept for the error shown once it exits. */
   failure: ConnectionErrorDescriptor | null;
 }
@@ -221,6 +231,9 @@ export class HostConnection {
   #connecting: Attempt | null = null;
   #lastMessageAt = 0;
   #pinging = false;
+  #maintenance = false;
+  #stoppingChild: ChildProcess | null = null;
+  #maintenanceChild: ChildProcess | null = null;
 
   constructor(
     command: HostCommand,
@@ -247,13 +260,25 @@ export class HostConnection {
     this.#closeSocket(1000, "client stopping");
     this.#run?.child.kill();
     this.#run = null;
+    try {
+      this.#stoppingChild?.kill();
+    } catch {
+      // Already exited or disposed.
+    }
+    this.#stoppingChild = null;
+    try {
+      this.#maintenanceChild?.kill();
+    } catch {
+      // Already exited or disposed.
+    }
+    this.#maintenanceChild = null;
     this.#failPending("connection_lost", { kind: "closed" });
     this.#settleWaiters(connectionRequestError("connection_lost", { kind: "closed" }));
   }
 
   /** Skips the backoff wait and tries again now. */
   retryNow(): void {
-    if (this.#stopped || this.status().phase === "incompatible") return;
+    if (this.#stopped || this.#maintenance || this.status().phase === "incompatible") return;
     if (this.status().phase === "ready") return;
     this.#restarts = 0;
     this.#clearTimer();
@@ -272,7 +297,7 @@ export class HostConnection {
 
   /** Immediately probes Host liveness (e.g. after system sleep/wake when sockets or timers may have gone stale). */
   probeHealth(): void {
-    if (this.#stopped || this.status().phase === "incompatible") return;
+    if (this.#stopped || this.#maintenance || this.status().phase === "incompatible") return;
     if (this.status().phase !== "ready") {
       if (this.#timer !== null) this.retryNow();
       return;
@@ -280,6 +305,149 @@ export class HostConnection {
     const run = this.#run;
     if (!run || this.#pinging) return;
     this.#pingHost(run, PING_TIMEOUT_MS / 1000);
+  }
+
+  /**
+   * Cleanly stops the hosted Host, runs a one-shot exclusive database compaction process on the same binary,
+   * and restarts the Host afterward.
+   */
+  async compactDatabase(): Promise<MaintenanceCompactResult> {
+    if (this.#stopped) {
+      throw connectionRequestError("connection_lost", { kind: "closed" });
+    }
+    if (this.#maintenance) {
+      throw connectionRequestError("connection_lost", { kind: "maintenance" });
+    }
+    if (this.status().phase !== "ready" || !this.#socket || !this.#welcome()) {
+      throw connectionRequestError("connection_lost", { kind: "not_connected" });
+    }
+    const expectedEnvironmentId = this.environmentId;
+    const session = this.resourceSession();
+    if (!expectedEnvironmentId || !session || session.environmentId !== expectedEnvironmentId) {
+      throw connectionRequestError("connection_lost", { kind: "not_connected" });
+    }
+    if (!session.sameMachine || !session.scopes.includes("admin")) {
+      throw new RequestError("forbidden", "compact_database requires a local hosted admin session");
+    }
+
+    this.#maintenance = true;
+    this.#clearTimer();
+    this.#endAttempt();
+    this.#stopHeartbeat();
+    this.#pinging = false;
+    const oldRun = this.#run;
+    // Detach before closing so the old Host's exit does not schedule an automatic restart.
+    this.#run = null;
+    batch(() => {
+      this.status.set({ phase: "maintenance", error: null, errorDetail: null, retryAt: null });
+      this.#closeSocket(1000, "database maintenance");
+    });
+    this.#failPending("connection_lost", { kind: "maintenance" });
+    this.#settleWaiters(connectionRequestError("connection_lost", { kind: "maintenance" }));
+
+    try {
+      if (oldRun) await this.#waitForHostExit(oldRun);
+      if (this.#stopped) {
+        throw connectionRequestError("connection_lost", { kind: "closed" });
+      }
+
+      const { executable, args, dataDir, mode } = this.#command;
+      let maintenanceChild: ChildProcess;
+      try {
+        maintenanceChild = spawn(executable, [...args, MAINTENANCE_COMPACT_FLAG], { stdin: "pipe", lines: true });
+      } catch (error) {
+        return { ok: false, code: "failed", message: describe(error) };
+      }
+      this.#maintenanceChild = maintenanceChild;
+      log(`started Host maintenance compact pid=${maintenanceChild.pid} (${mode})`);
+
+      const payload: MaintenanceCompactRequest = {
+        launchProtocolVersion: LAUNCH_PROTOCOL_VERSION,
+        action: "compact_database",
+        dataDir,
+        expectedEnvironmentId,
+      };
+
+      return await new Promise<MaintenanceCompactResult>((resolve) => {
+        let captured: MaintenanceCompactResult | null = null;
+        let timedOut = false;
+        let settled = false;
+        let lastStderr: string | null = null;
+
+        const finish = (outcome: MaintenanceCompactResult) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutTimer);
+          if (this.#maintenanceChild === maintenanceChild) this.#maintenanceChild = null;
+          resolve(outcome);
+        };
+
+        const timeoutTimer = setTimeout(() => {
+          if (settled) return;
+          timedOut = true;
+          log(`Host maintenance compact pid=${maintenanceChild.pid} timed out, killing it`);
+          try {
+            maintenanceChild.kill();
+          } catch {
+            finish({ ok: false, code: "failed", message: "timeout" });
+          }
+        }, MAINTENANCE_COMPACT_TIMEOUT_MS);
+
+        maintenanceChild.on("stdout", (line) => {
+          if (captured !== null) return;
+          const parsed = parseMaintenanceCompactResultLine(line);
+          if (parsed) captured = parsed;
+        });
+
+        maintenanceChild.on("stderr", (line) => {
+          const trimmed = line.trim();
+          if (trimmed) lastStderr = trimmed;
+          if (this.#echoHostLogs) console.log(line);
+        });
+
+        maintenanceChild.on("exit", (exitResult) => {
+          const how =
+            exitResult.error ?? (exitResult.signal ? `signal ${exitResult.signal}` : `code ${exitResult.code}`);
+          log(`Host maintenance compact pid=${maintenanceChild.pid} exited (${how})`);
+          if (captured !== null) {
+            finish(captured);
+            return;
+          }
+          if (timedOut) {
+            finish({ ok: false, code: "failed", message: "timeout" });
+            return;
+          }
+          const message = lastStderr ? `${how}: ${lastStderr}` : how;
+          finish({ ok: false, code: "failed", message });
+        });
+
+        try {
+          maintenanceChild.write(`${JSON.stringify(payload)}\n`);
+          maintenanceChild.end();
+        } catch (error) {
+          lastStderr = describe(error);
+          try {
+            maintenanceChild.kill();
+          } catch {
+            finish({ ok: false, code: "failed", message: lastStderr });
+          }
+        }
+      });
+    } finally {
+      this.#maintenance = false;
+      this.#maintenanceChild = null;
+      this.#stoppingChild = null;
+      if (!this.#stopped) {
+        this.#restarts = 0;
+        this.status.set({ phase: "reconnecting", error: null, errorDetail: null, retryAt: null });
+        this.#spawn();
+        try {
+          await this.#whenReady();
+        } catch {
+          // Do not swallow the compaction outcome; standard reconnect UI takes over if recovery is still pending.
+        }
+      }
+    }
   }
 
   async request<M extends RpcMethod>(
@@ -358,10 +526,45 @@ export class HostConnection {
     return this.request("orchestration.dispatch", { commandId, command });
   }
 
+  #waitForHostExit(run: HostRun): Promise<void> {
+    if (run.exited) return Promise.resolve();
+    this.#stoppingChild = run.child;
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(killTimer);
+        if (run.onExit === finish) run.onExit = null;
+        if (this.#stoppingChild === run.child) this.#stoppingChild = null;
+        resolve();
+      };
+      const killTimer = setTimeout(() => {
+        log(`Host gen=${run.generation}: graceful shutdown timed out before maintenance, killing it`);
+        try {
+          run.child.kill();
+        } catch {
+          finish();
+        }
+      }, MAINTENANCE_SHUTDOWN_TIMEOUT_MS);
+      run.onExit = finish;
+      try {
+        // stdin EOF triggers Host entry.ts graceful shutdown so state.sqlite.lock is released cleanly.
+        run.child.end();
+      } catch {
+        try {
+          run.child.kill();
+        } catch {
+          finish();
+        }
+      }
+    });
+  }
+
   // ---------- Host process ----------
 
   #spawn(): void {
-    if (this.#stopped) return;
+    if (this.#stopped || this.#maintenance) return;
     const generation = ++this.#generation;
     const secret = randomBytes(32).toString("hex");
     const { executable, args, dataDir, mode } = this.#command;
@@ -373,7 +576,16 @@ export class HostConnection {
       this.#scheduleRestart({ kind: "spawn_failed", code: e.code ?? "error", error: describe(error) });
       return;
     }
-    const run: HostRun = { generation, child, secret, ready: null, session: null, exited: false, failure: null };
+    const run: HostRun = {
+      generation,
+      child,
+      secret,
+      ready: null,
+      session: null,
+      exited: false,
+      onExit: null,
+      failure: null,
+    };
     this.#run = run;
     log(`started Host gen=${generation} pid=${child.pid} (${mode})`);
 
@@ -395,6 +607,9 @@ export class HostConnection {
     child.on("exit", (result) => {
       clearTimeout(readyTimer);
       run.exited = true;
+      const onExit = run.onExit;
+      run.onExit = null;
+      onExit?.();
       if (this.#run !== run) return;
       const how = result.error ?? (result.signal ? `signal ${result.signal}` : `code ${result.code}`);
       log(`Host gen=${generation} exited (${how})`);
@@ -429,7 +644,7 @@ export class HostConnection {
   #scheduleRestart(detail: ConnectionErrorDescriptor): void {
     const reason = formatConnectionError(detail);
     this.#failPending("connection_lost", detail);
-    if (this.#stopped || this.status().phase === "incompatible") return;
+    if (this.#stopped || this.#maintenance || this.status().phase === "incompatible") return;
     if (this.#readySince && Date.now() - this.#readySince > STABLE_AFTER_MS) this.#restarts = 0;
     this.#readySince = 0;
     const delay = backoffDelay(this.#restarts++);
@@ -692,7 +907,7 @@ export class HostConnection {
       case "live.mcpLogin":
         return this.#handlers.live.mcpLogin(parsed.result);
       case "live.gitChanged":
-        return this.#handlers.live.gitChanged(parsed.top);
+        return this.#handlers.live.gitChanged(parsed.top, parsed.lostWatchId);
       case "error":
         if (this.#connecting) {
           const code = parsed.error.code;
@@ -812,6 +1027,9 @@ export class HostConnection {
   #whenReady(): Promise<void> {
     const status = this.status();
     if (status.phase === "ready" && this.#socket && this.#welcome()) return Promise.resolve();
+    if (this.#maintenance || status.phase === "maintenance") {
+      return Promise.reject(connectionRequestError("connection_lost", { kind: "maintenance" }));
+    }
     if (status.phase === "incompatible") {
       const detail: ConnectionErrorDescriptor =
         status.errorDetail ?? (status.error ? { kind: "raw", message: status.error } : { kind: "version_mismatch" });

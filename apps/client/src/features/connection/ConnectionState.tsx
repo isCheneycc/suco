@@ -74,17 +74,24 @@ export function StartupSplash() {
 
 /** A slim bar while a connection that worked before is coming back; the last loaded state stays visible. */
 export function ReconnectBanner() {
+  const isMaintenance = () => status().phase === "maintenance";
   return (
     <If when={orchestrationSync().loaded && status().phase !== "ready"}>
       <View class="flex-row items-center gap-2 border-b border-border bg-muted px-4 py-2">
-        <Icon name="warning" size={16} class="text-warning" />
+        <Icon
+          name={isMaintenance() ? "refresh" : "warning"}
+          size={16}
+          class={isMaintenance() ? "text-muted-foreground" : "text-warning"}
+        />
         <View class="flex-1" selectable>
           <Text class={`line-clamp-1 ${uiText("xs")} text-muted-foreground`}>
-            {status().phase === "incompatible"
-              ? t("connection.incompatibleBanner", { title: failureTitle(), error: statusError() ?? "" })
-              : statusError()
-                ? t("connection.reconnectingBannerWithError", { error: statusError()! })
-                : t("connection.reconnectingBanner")}
+            {isMaintenance()
+              ? t("connection.maintenanceBanner")
+              : status().phase === "incompatible"
+                ? t("connection.incompatibleBanner", { title: failureTitle(), error: statusError() ?? "" })
+                : statusError()
+                  ? t("connection.reconnectingBannerWithError", { error: statusError()! })
+                  : t("connection.reconnectingBanner")}
           </Text>
         </View>
         <If when={status().phase === "reconnecting"}>
