@@ -50,7 +50,7 @@ Suco 通过 `grok usage --json` 读取套餐用量和重置时间。你也可以
 
 ## 本地开发
 
-需要 Node.js 24.11 及以上的 24.x 版本或 26 及以上版本、pnpm 12.26、NSH 0.11.1 和 Rust 工具链。
+需要 Node.js 24.11 及以上的 24.x 版本或 26 及以上版本、pnpm 12.26、NSH 0.12.0 和 Rust 工具链。
 
 ```bash
 git clone https://github.com/isCheneycc/suco.git

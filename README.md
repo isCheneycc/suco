@@ -50,7 +50,7 @@ Read-only Side Chats use Grok's Ask mode and read-only sandbox with MCP tools di
 
 ## Development
 
-Requires Node.js 24.x starting at 24.11 or Node.js 26+, pnpm 12.26, NSH 0.11.1, and Rust.
+Requires Node.js 24.x starting at 24.11 or Node.js 26+, pnpm 12.26, NSH 0.12.0, and Rust.
 
 ```bash
 git clone https://github.com/isCheneycc/suco.git
