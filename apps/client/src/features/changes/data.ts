@@ -1,203 +1,303 @@
-// One live subscription per visible conversation, shared by the overview, changes tab and file viewers.
-import { cleanup, computed, effect, signal, untracked } from "nsh";
-import type { GitChanges, Thread } from "@suco/protocol/client";
+// On-demand full change inventory (`git.changes`) shared by ChangesPanel, OverviewPanel, and open QuickOpen.
+// Built directly on `workspaceContent` (single watch & event router) and `createSingleFlight` (coalesced reads).
+import { batch, cleanup, computed, effect, type Signal, signal, untracked } from "nsh";
+import type { Thread } from "@suco/protocol/client";
 import { contentVisible } from "../../platform/visibility.ts";
-import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
-import { createWorkspaceWatches } from "../../stores/workspaceWatches.ts";
 import { CHANGES_CACHE_LIMIT, ProtectedLruOrder } from "../../stores/boundedCache.ts";
-import { type ChangesScope, LatestRequests, touchAffectsThread } from "../../stores/changes.ts";
+import {
+  type ChangesLoad,
+  type ChangesScope,
+  createSingleFlight,
+  type ReadFailure,
+  type RefreshMode,
+  type SingleFlight,
+} from "../../stores/changes.ts";
 import { forgetNotes, type NoteState } from "../../stores/diffNotes.ts";
 import { changeBindings, createDiffData } from "../../stores/diffData.ts";
-import {
-  deviceCache,
-  onGitChanged,
-  onOrchestrationEvent,
-  onOrchestrationReset,
-  orchestration,
-} from "../../stores/host.ts";
+import { deviceCache, onOrchestrationEvent, onOrchestrationReset, orchestration } from "../../stores/host.ts";
 import { registerManagedCache } from "../../stores/memoryGovernor.ts";
+import { access } from "../worktrees/access.ts";
+import {
+  acquireWorkspaceContent,
+  bumpWorkspaceContent,
+  classifyReadFailure,
+  contentVersionOf,
+  forbiddenFailure,
+  forgetWorkspaceContent,
+  onWorkspaceLeaseAcquired,
+  readFailure,
+  threadAccessFailure,
+  threadBindingKey,
+} from "./workspaceContent.ts";
 
-export interface ReadFailure {
-  status: "failed";
-  /** Raw error or `DeferredLocaleError`, translated lazily via `describeFailure` at display time. */
-  error: unknown;
-  forbidden: boolean;
-}
-
-export type ChangesLoad =
-  | { status: "loading" }
-  | { status: "ready"; changes: GitChanges; refreshing: boolean; revision: number }
-  | ReadFailure;
+export { readFailure, type ChangesLoad, type ReadFailure };
 
 const changesLoads = signal<ReadonlyMap<string, ChangesLoad>>(new Map());
-const latest = new LatestRequests();
+const activeInventoryIds = signal<ReadonlySet<string>>(new Set());
+const pendingThreads = signal<ReadonlySet<string>>(new Set());
 const cacheOrder = new ProtectedLruOrder();
-export const changesOf = (threadId: string) => {
+const flights = new Map<string, SingleFlight>();
+const subscriptions = new Map<string, { count: number; stop: () => void }>();
+
+function toggleSet(target: Signal<ReadonlySet<string>>, id: string, present: boolean): void {
+  const current = untracked(target);
+  if (current.has(id) === present) return;
+  const next = new Set(current);
+  if (present) next.add(id);
+  else next.delete(id);
+  target.set(next);
+}
+
+export function changesOf(threadId: string): ChangesLoad | undefined {
+  const state = orchestration();
+  const blocked = threadAccessFailure(state, threadId);
+  if (blocked) return blocked;
   const load = changesLoads().get(threadId);
-  if (load) cacheOrder.touch(threadId);
+  const key = threadBindingKey(state, threadId);
+  if (!load || (load.status === "ready" && key !== null && load.bindingKey !== key)) return undefined;
+  cacheOrder.touch(threadId);
   return load;
-};
+}
+
+export const hasActiveChanges = (threadId: string): boolean => activeInventoryIds().has(threadId);
+
+export function isChangesPendingForContent(threadId: string, contentVersion: number): boolean {
+  if (!pendingThreads().has(threadId)) return false;
+  const flight = flights.get(threadId);
+  return !!flight && flight.active && (flight.capturedVersion >= contentVersion || flight.hasTail);
+}
+
 export const diffData = createDiffData({
   change: ({ threadId, workspaceId, path }) => connection.request("git.fileChange", { threadId, workspaceId, path }),
   diff: ({ threadId, workspaceId, path, oldPath }) =>
     connection.request("git.fileDiff", { threadId, workspaceId, path, oldPath }),
 });
 
-/** Track changesOf in a view effect. The exact metadata query also covers files beyond the list cap. */
-export function fileQuery(thread: Thread, path: string) {
-  const load = changesOf(thread.id);
-  return load?.status === "ready" && load.changes.state === "ready"
-    ? { threadId: thread.id, workspaceId: thread.workspaceId, path, revision: load.revision }
-    : null;
+/** Content-versioned query for single-file Git operations, decoupled from pure ownership refreshes. */
+export function contentFileQuery(thread: Thread, path: string) {
+  const revision = contentVersionOf(thread.id);
+  return revision > 0 ? { threadId: thread.id, workspaceId: thread.workspaceId, path, revision } : null;
 }
 
-function isProtectedLoad(threadId: string, load: ChangesLoad): boolean {
-  return subscriptions.has(threadId) || load.status === "loading" || (load.status === "ready" && load.refreshing);
-}
+const isProtectedLoad = (threadId: string, load: ChangesLoad) =>
+  subscriptions.has(threadId) ||
+  Boolean(flights.get(threadId)?.active) ||
+  load.status === "loading" ||
+  (load.status === "ready" && load.manualRefreshing);
 
-function pruneChangesLoads(extraProtectedId?: string): void {
-  const current = untracked(changesLoads);
+function pruneLoads(base: ReadonlyMap<string, ChangesLoad>, keepId?: string): void {
   const { next, evicted } = cacheOrder.prune(
-    current,
-    (id, load) => id === extraProtectedId || isProtectedLoad(id, load),
+    base,
+    (id, entry) => id === keepId || isProtectedLoad(id, entry),
     CHANGES_CACHE_LIMIT,
   );
-  if (evicted.length === 0) return;
-  for (const id of evicted) latest.forget(id);
+  for (const id of evicted) cancelFlight(id);
   changesLoads.set(next);
 }
 
-function setLoad(threadId: string, load: ChangesLoad) {
+function setLoad(threadId: string, load: ChangesLoad): void {
   cacheOrder.touch(threadId);
   const base = new Map(untracked(changesLoads));
   base.set(threadId, load);
-  const { next, evicted } = cacheOrder.prune(
-    base,
-    (id, entry) => id === threadId || isProtectedLoad(id, entry),
-    CHANGES_CACHE_LIMIT,
-  );
-  for (const id of evicted) latest.forget(id);
+  pruneLoads(base, threadId);
+}
+
+function deleteLoad(threadId: string): void {
+  cacheOrder.delete(threadId);
+  const current = untracked(changesLoads);
+  if (!current.has(threadId)) return;
+  const next = new Map(current);
+  next.delete(threadId);
   changesLoads.set(next);
 }
 
-export function readFailure(error: unknown): ReadFailure {
-  return {
-    status: "failed",
-    error,
-    forbidden: error instanceof RequestError && error.code === "forbidden",
+function cancelFlight(threadId: string): void {
+  const flight = flights.get(threadId);
+  if (!flight) return;
+  flights.delete(threadId);
+  flight.cancel();
+  toggleSet(pendingThreads, threadId, false);
+}
+
+function getFlight(threadId: string): SingleFlight {
+  let flight = flights.get(threadId);
+  if (flight) return flight;
+  const validReadyOf = (bindingKey: string) => {
+    const entry = untracked(changesLoads).get(threadId);
+    return entry?.status === "ready" && entry.bindingKey === bindingKey ? entry : null;
   };
+  flight = createSingleFlight(
+    async (mode, capturedVersion, nextTail) => {
+      const startedBinding = threadBindingKey(untracked(orchestration), threadId);
+      if (startedBinding === null) {
+        deleteLoad(threadId);
+        return false;
+      }
+      if (untracked(access) === "forbidden") {
+        setLoad(threadId, forbiddenFailure());
+        return false;
+      }
+      const reusable = validReadyOf(startedBinding);
+      if (mode === "manual")
+        setLoad(threadId, reusable ? { ...reusable, manualRefreshing: true } : { status: "loading" });
+      else if (!untracked(changesLoads).has(threadId)) setLoad(threadId, { status: "loading" });
+
+      try {
+        const changes = await connection.request("git.changes", { threadId });
+        if (flights.get(threadId) !== flight) return false;
+        if (threadBindingKey(untracked(orchestration), threadId) !== startedBinding) {
+          deleteLoad(threadId);
+          return false;
+        }
+        if (untracked(access) === "forbidden") {
+          setLoad(threadId, forbiddenFailure());
+          return false;
+        }
+        setLoad(threadId, {
+          status: "ready",
+          changes,
+          bindingKey: startedBinding,
+          manualRefreshing: nextTail() === "manual",
+          backgroundError: null,
+          contentVersion: capturedVersion,
+        });
+        return true;
+      } catch (error) {
+        if (flights.get(threadId) !== flight) return false;
+        if (threadBindingKey(untracked(orchestration), threadId) !== startedBinding) {
+          deleteLoad(threadId);
+          return false;
+        }
+        const { failure, fatal } = classifyReadFailure(error);
+        if (fatal) {
+          setLoad(threadId, failure);
+          return false;
+        }
+        const latest = validReadyOf(startedBinding);
+        if (mode === "background" && (latest || nextTail() === "manual")) {
+          console.warn("[changes] background refresh failed:", threadId, describeFailure(error));
+          if (latest)
+            setLoad(threadId, { ...latest, manualRefreshing: nextTail() === "manual", backgroundError: failure });
+          return true;
+        }
+        setLoad(threadId, failure);
+        return true;
+      }
+    },
+    () => untracked(() => contentVersionOf(threadId)),
+    {
+      onManualUpgrade() {
+        const key = threadBindingKey(untracked(orchestration), threadId);
+        const ready = key ? validReadyOf(key) : null;
+        if (ready) {
+          if (!ready.manualRefreshing) setLoad(threadId, { ...ready, manualRefreshing: true });
+        } else if (untracked(changesLoads).get(threadId)?.status !== "loading") {
+          setLoad(threadId, { status: "loading" });
+        }
+      },
+      onStateChange() {
+        const active = Boolean(flight?.active);
+        toggleSet(pendingThreads, threadId, active);
+        if (!active && flights.get(threadId) === flight) flights.delete(threadId);
+      },
+    },
+  );
+  flights.set(threadId, flight);
+  return flight;
 }
 
-export async function loadChanges(threadId: string, quiet = false): Promise<void> {
-  const ask = latest.next(threadId);
-  const known = untracked(changesLoads).get(threadId);
-  if (quiet && known?.status === "ready") setLoad(threadId, { ...known, refreshing: true });
-  else setLoad(threadId, { status: "loading" });
-  try {
-    const changes = await connection.request("git.changes", { threadId });
-    if (latest.isLatest(threadId, ask))
-      setLoad(threadId, { status: "ready", changes, refreshing: false, revision: ask });
-  } catch (error) {
-    if (latest.isLatest(threadId, ask)) setLoad(threadId, readFailure(error));
+/** Unified per-thread inventory refresh (coalesced with background reads and trailing reads). */
+export function refreshChanges(
+  threadId: string,
+  mode: RefreshMode = "manual",
+  options: { bumpContent?: boolean } = {},
+): Promise<void> {
+  if (threadBindingKey(untracked(orchestration), threadId) === null) {
+    cancelFlight(threadId);
+    deleteLoad(threadId);
+    return Promise.resolve();
   }
+  if (untracked(access) === "forbidden") {
+    cancelFlight(threadId);
+    setLoad(threadId, forbiddenFailure());
+    return Promise.resolve();
+  }
+  let pending!: Promise<void>;
+  batch(() => {
+    if (mode === "manual" || options.bumpContent) bumpWorkspaceContent(threadId);
+    pending = getFlight(threadId).run(mode);
+  });
+  return pending;
 }
 
-const watches = createWorkspaceWatches(
-  () => {
-    const status = untracked(connection.status);
-    return status.phase === "ready" ? status : null;
-  },
-  (params) => connection.request("git.watchChanges", params),
-  (error) => console.warn("[changes] git watch failed:", describeFailure(error)),
-);
-const subscriptions = new Map<string, { count: number; stop: () => void }>();
+export const refreshActiveChanges = (threadId: string, mode: RefreshMode = "background"): Promise<void> =>
+  subscriptions.has(threadId) ? refreshChanges(threadId, mode) : Promise.resolve();
 
-function subscribe(thread: Thread) {
-  const { id, workspaceId, projectId } = thread;
+function subscribe(thread: Thread, bindingKey: string) {
   let active = true;
   let frame: number | undefined;
-  let pending = false;
-  let dirty = false;
-  // Coalesce bursts without starving a slow inventory while a tool is writing many files.
-  const refresh = async () => {
+  const trigger = () => {
+    if (!active) return;
     cancelAnimationFrame(frame);
     frame = undefined;
-    if (pending) {
-      dirty = true;
-      return;
-    }
-    pending = true;
-    do {
-      dirty = false;
-      await loadChanges(id, true);
-      if (!active) break;
-    } while (dirty);
-    pending = false;
+    void refreshChanges(thread.id, "background");
   };
-  const watch =
-    projectId === null
-      ? undefined
-      : watches.acquire(id, workspaceId, orchestration().workspaces.get(workspaceId)?.version);
-  if (changesOf(id)?.status === "ready") {
+  const releaseContent = acquireWorkspaceContent(thread, bindingKey, { onInventoryChange: trigger });
+  const existing = untracked(changesLoads).get(thread.id);
+  const cv = untracked(() => contentVersionOf(thread.id));
+  if (existing?.status === "ready" && existing.bindingKey === bindingKey && existing.contentVersion === cv) {
     frame = requestAnimationFrame(() => {
-      frame = requestAnimationFrame(() => void refresh());
+      frame = requestAnimationFrame(trigger);
     });
-  } else void refresh();
-  const events = onOrchestrationEvent((event) => {
-    if (
-      (event.type === "turn.completed" && event.payload.threadId === id) ||
-      event.type === "files.ownershipChanged" ||
-      (event.type === "files.touched" && touchAffectsThread(id, projectId, event.payload))
-    )
-      void refresh();
-  });
-  const git = onGitChanged((changed) => {
-    if (changed === watch?.top()) void refresh();
-  });
-  const reset = onOrchestrationReset(() => {
-    if (untracked(orchestration).threads.has(id)) void refresh();
-  });
+  } else trigger();
   return () => {
     active = false;
-    events();
-    git();
-    reset();
-    latest.forget(id);
     cancelAnimationFrame(frame);
-    watch?.release();
+    releaseContent();
   };
 }
 
+/** On-demand subscription for views rendering the full change inventory (ChangesPanel, OverviewPanel, open QuickOpen). */
 export function watchChanges(thread: () => Thread | null): void {
   const visible = contentVisible();
-  const binding = computed(() => {
+  const key = computed(() => {
     const t = thread();
-    if (!t) return null;
-    return JSON.stringify([t.id, t.createdAt, t.workspaceId, orchestration().workspaces.get(t.workspaceId)?.version]);
+    return t ? threadBindingKey(orchestration(), t.id) : null;
   });
+  const grant = computed(access);
   effect(() => {
-    if (!visible() || binding() === null) return;
-    if (connection.status().phase !== "ready") return;
+    const bindingKey = key();
+    if (!visible() || bindingKey === null || connection.status().phase !== "ready") return;
     const t = untracked(thread);
-    if (!t || !untracked(orchestration).threads.has(t.id)) return;
-    bindings.track(t);
+    if (!t) return;
+    if (grant() === "forbidden") {
+      untracked(() => {
+        cancelFlight(t.id);
+        setLoad(t.id, forbiddenFailure());
+      });
+      return;
+    }
     cacheOrder.touch(t.id);
-    const lease = subscriptions.get(t.id) ?? { count: 0, stop: untracked(() => subscribe(t)) };
+    const existing = subscriptions.get(t.id);
+    const lease = existing ?? { count: 0, stop: untracked(() => subscribe(t, bindingKey)) };
     lease.count++;
     subscriptions.set(t.id, lease);
+    if (!existing) untracked(() => toggleSet(activeInventoryIds, t.id, true));
     cleanup(() => {
       if (--lease.count > 0) return;
       subscriptions.delete(t.id);
-      untracked(lease.stop);
-      untracked(() => pruneChangesLoads());
+      untracked(() => {
+        toggleSet(activeInventoryIds, t.id, false);
+        lease.stop();
+        pruneLoads(untracked(changesLoads));
+      });
     });
   });
 }
 
 export const noteState = signal<NoteState>({ drafts: new Map(), editors: new Map() });
 
-// Kept while the panel shows other conversations or Tabs (going there and back keeps what was open).
 const scopes = signal<ReadonlyMap<string, ChangesScope>>(new Map());
 export const changesScopeOf = (threadId: string): ChangesScope => scopes().get(threadId) ?? "all";
 export function setChangesScope(threadId: string, scope: ChangesScope): void {
@@ -209,25 +309,39 @@ export function clearOverlapScope(threadId: string): void {
   if (untracked(scopes).get(threadId) === "overlap") setChangesScope(threadId, "all");
 }
 
-// The deleted thread may have no open view. Invalidate outside the per-view subscriptions,
-// including when reconnect replaces the entire projection and skips the deletion event.
 const bindings = changeBindings((id) => {
-  watches.forget(id);
-  latest.forget(id);
-  cacheOrder.delete(id);
-  const next = new Map(untracked(changesLoads));
-  next.delete(id);
-  changesLoads.set(next);
+  forgetWorkspaceContent(id);
+  cancelFlight(id);
+  deleteLoad(id);
   const nextScopes = new Map(untracked(scopes));
   if (nextScopes.delete(id)) scopes.set(nextScopes);
   diffData.forgetThread(id);
   noteState.set(forgetNotes(untracked(noteState), id));
 });
+
+// Track thread identity on any workspace content lease (FileArea/PatchView/FileTree/Changes/Overview)
+// so note undo tokens work without requiring a full `git.changes` subscription.
+onWorkspaceLeaseAcquired(bindings.track);
 export const captureChanges = bindings.capture;
-onOrchestrationEvent((event) => {
-  if (event.type === "thread.deleted") bindings.forget(event.payload.threadId);
+
+onOrchestrationEvent((event, prevState) => {
+  if (event.type === "thread.deleted") return bindings.forget(event.payload.threadId);
+  if (
+    event.type === "workspace.removed" ||
+    (event.type === "workspace.updated" && event.payload.workspace.deliveryState === "removed")
+  ) {
+    const workspaceId = event.type === "workspace.removed" ? event.payload.workspaceId : event.payload.workspace.id;
+    for (const thread of new Set([...untracked(orchestration).threads.values(), ...prevState.threads.values()])) {
+      if (thread.workspaceId === workspaceId) bindings.forget(thread.id);
+    }
+  }
 });
-onOrchestrationReset(() => bindings.reconcile(untracked(orchestration).threads));
+
+onOrchestrationReset(() => {
+  const state = untracked(orchestration);
+  const bound = new Map([...state.threads].filter(([id]) => threadBindingKey(state, id) !== null));
+  bindings.reconcile(bound);
+});
 
 registerManagedCache({
   name: "changes.diffData",
@@ -239,9 +353,12 @@ registerManagedCache({
 });
 
 deviceCache.onClear(() => {
-  watches.clear();
+  for (const lease of subscriptions.values()) lease.stop();
+  subscriptions.clear();
+  activeInventoryIds.set(new Set());
+  for (const id of flights.keys()) cancelFlight(id);
+  pendingThreads.set(new Set());
   bindings.clear();
-  latest.clear();
   cacheOrder.clear();
   diffData.clear();
   changesLoads.set(new Map());

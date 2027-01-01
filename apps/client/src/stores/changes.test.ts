@@ -1,7 +1,20 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { FILE_CONFLICT_SHOW_MS, type FileConflict } from "@suco/protocol";
-import { diffRows, LatestRequests, patchLines, quoteLines, threadConflicts } from "./changes.ts";
+import { type ChangedFile, FILE_CONFLICT_SHOW_MS, type FileConflict, type GitChanges } from "@suco/protocol";
+import {
+  type ChangesLoad,
+  type ChangesRouteTarget,
+  createSingleFlight,
+  diffRows,
+  isTransientChangesError,
+  LatestRequests,
+  orchestrationEventChangesImpact,
+  ownershipEventAffectsThread,
+  patchLines,
+  quoteLines,
+  resolveFreshInventoryFile,
+  threadConflicts,
+} from "./changes.ts";
 import {
   applyEvent,
   EMPTY_STATE,
@@ -9,7 +22,7 @@ import {
   fromSnapshot,
   type OrchestrationState,
 } from "./orchestrationState.ts";
-import { thread } from "./testFixtures.ts";
+import { thread, workspace } from "./testFixtures.ts";
 
 const conflict = (threadId: string, otherThreadId: string, path: string, at: number): FileConflict => ({
   threadId,
@@ -28,6 +41,30 @@ function state(conflicts: FileConflict[], archived: string[] = []): Orchestratio
     fileConflicts: new Map(conflicts.map((c) => [fileConflictKey(c), c])),
   };
 }
+
+const fileEntry = (path: string): ChangedFile => ({
+  path,
+  oldPath: null,
+  status: "modified",
+  staged: false,
+  unstaged: true,
+  added: 1,
+  removed: 1,
+  binary: false,
+  touchedBy: [],
+  mine: true,
+});
+
+const readyChanges = (files: ChangedFile[], total = files.length): GitChanges => ({
+  state: "ready",
+  top: "/repo",
+  branch: "main",
+  head: "1234567",
+  files,
+  summary: { total, mine: files.length, added: 1, removed: 1 },
+  total,
+  truncated: total > files.length,
+});
 
 describe("changes Tab", () => {
   test("parallel edits by file, latest first, without archived or gone conversations or old ones", () => {
@@ -154,5 +191,277 @@ describe("changes Tab", () => {
         [2, "b"],
       ],
     );
+  });
+});
+
+describe("changes routing, single-flight, and fresh lookup", () => {
+  const wsMain = { ...workspace, id: "w-main", projectId: "p1", path: "/Users/dev/Repo", checkoutId: null };
+  const wsOtherLocal = { ...workspace, id: "w-other", projectId: "p2", path: "/Users/dev/Repo-2", checkoutId: null };
+  const wsAlias = { ...workspace, id: "w-alias", projectId: "p3", path: "/tmp/link-repo", checkoutId: null };
+  const wsNested = { ...workspace, id: "w-nested", projectId: "p4", path: "/Users/dev/repo/sub", checkoutId: null };
+  const wsWorktree = {
+    ...workspace,
+    id: "w-wt",
+    projectId: "p1",
+    kind: "worktree" as const,
+    managed: true,
+    path: "/Users/dev/.suco/wt/1",
+    checkoutId: "ck-wt",
+  };
+  const wsScratch = {
+    ...workspace,
+    id: "w-scratch",
+    projectId: null,
+    kind: "scratch" as const,
+    path: "/Users/dev/.suco/scratch/s",
+    checkoutId: null,
+  };
+
+  const s: OrchestrationState = {
+    ...EMPTY_STATE,
+    workspaces: new Map([wsMain, wsOtherLocal, wsAlias, wsNested, wsWorktree, wsScratch].map((w) => [w.id, w])),
+    threads: new Map([
+      ["t-main", thread("t-main", { projectId: "p1", workspaceId: "w-main" })],
+      [
+        "t-child",
+        thread("t-child", {
+          projectId: "p1",
+          workspaceId: "w-main",
+          parentThreadId: "t-main",
+          rootThreadId: "t-main",
+          depth: 1,
+          origin: "delegation",
+        }),
+      ],
+      ["t-other", thread("t-other", { projectId: "p2", workspaceId: "w-other" })],
+      [
+        "t-wt",
+        thread("t-wt", { projectId: "p1", workspaceId: "w-wt", parentThreadId: "t-main", origin: "delegation" }),
+      ],
+      ["t-scratch", thread("t-scratch", { projectId: null, workspaceId: "w-scratch" })],
+    ]),
+  };
+
+  const healthyMain: ChangesRouteTarget = {
+    threadId: "t-main",
+    projectId: "p1",
+    workspaceId: "w-main",
+    watchHealthy: true,
+    watchCheckoutId: "ck-main",
+    watchTop: "/Users/dev/Repo",
+  };
+  const h = { sequence: 1, eventId: "e", occurredAt: 1, commandId: null };
+  const turnDone = (threadId: string) => ({
+    ...h,
+    type: "turn.completed" as const,
+    payload: {
+      threadId,
+      turnId: "u",
+      status: "completed" as const,
+      error: null,
+      usage: null,
+      completedAt: 2,
+      nativeAnchor: null,
+    },
+  });
+  const touched = (threadId: string, projectId: string) => ({
+    ...h,
+    type: "files.touched" as const,
+    payload: {
+      threadId,
+      projectId,
+      turnId: "u",
+      source: "tool" as const,
+      paths: ["a.ts"],
+      touchedAt: 2,
+      conflicts: [],
+    },
+  });
+  const undone = (threadId: string) => ({
+    ...h,
+    type: "turn.undone" as const,
+    payload: { threadId, turnId: "u", undoneAt: 2 },
+  });
+  const deleted = (threadId: string) => ({
+    ...h,
+    type: "thread.deleted" as const,
+    payload: { threadId },
+  });
+
+  test("ownershipChanged skips unrelated checkouts/scratch and catches aliases, nesting, and unknown payloads", () => {
+    const confirmedNonGit: ChangesRouteTarget = {
+      ...healthyMain,
+      watchHealthy: false,
+      watchTop: null,
+      watchCheckoutId: null,
+    };
+    const cases: readonly [string, ChangesRouteTarget, { workspaceId?: string; checkoutId?: string }, boolean][] = [
+      ["unknown payload", healthyMain, {}, true],
+      ["same checkout alias", healthyMain, { workspaceId: "w-alias", checkoutId: "ck-main" }, true],
+      ["nested repo path", healthyMain, { workspaceId: "w-nested", checkoutId: "ck-sub" }, true],
+      ["unrelated checkout", healthyMain, { workspaceId: "w-other", checkoutId: "ck-other" }, false],
+      ["unrelated worktree", healthyMain, { workspaceId: "w-wt", checkoutId: "ck-wt" }, false],
+      ["unrelated scratch", healthyMain, { workspaceId: "w-scratch", checkoutId: "ck-s" }, false],
+      // Confirmed non-Git (watchTop: null) skips unrelated workspaces while keeping same-workspace, nested, and unknown metadata.
+      ["non-git unrelated", confirmedNonGit, { workspaceId: "w-other", checkoutId: "ck-other" }, false],
+      ["non-git skips checkout alias", confirmedNonGit, { workspaceId: "w-alias", checkoutId: "ck-main" }, false],
+      ["non-git same workspace", confirmedNonGit, { workspaceId: "w-main", checkoutId: "ck-new" }, true],
+      ["non-git nested path", confirmedNonGit, { workspaceId: "w-nested", checkoutId: "ck-sub" }, true],
+      ["non-git unknown metadata", confirmedNonGit, {}, true],
+    ];
+    for (const [label, target, payload, expected] of cases) {
+      assert.equal(ownershipEventAffectsThread(target, { turnId: "u", ...payload }, s), expected, label);
+    }
+  });
+
+  test("separates healthy Git watches from non-Git/pending fallback and prevents unrelated local project churn", () => {
+    const pendingMain: ChangesRouteTarget = {
+      ...healthyMain,
+      watchHealthy: false,
+      watchCheckoutId: undefined,
+      watchTop: undefined,
+    };
+    const scratchTarget: ChangesRouteTarget = {
+      threadId: "t-scratch",
+      projectId: null,
+      workspaceId: "w-scratch",
+      watchHealthy: false,
+    };
+
+    const cases: readonly [
+      string,
+      ChangesRouteTarget,
+      Parameters<typeof orchestrationEventChangesImpact>[1],
+      { content: boolean; inventory: boolean },
+      OrchestrationState?,
+      OrchestrationState?,
+    ][] = [
+      // Healthy Git watch: turn.completed does not re-trigger content or inventory; files.touched updates ownership only.
+      ["healthy turn.completed", healthyMain, turnDone("t-main"), { content: false, inventory: false }],
+      ["healthy child touched", healthyMain, touched("t-child", "p1"), { content: false, inventory: true }],
+      // Another unrelated local project (checkoutId = null) must NEVER trigger main's content or inventory.
+      ["unrelated local touched", healthyMain, touched("t-other", "p2"), { content: false, inventory: false }],
+      ["unrelated worktree touched", healthyMain, touched("t-wt", "p1"), { content: false, inventory: false }],
+      // Pending / failed watch keeps turn & touch fallback for same workspace, still ignoring unrelated local projects.
+      ["pending same workspace", pendingMain, turnDone("t-main"), { content: true, inventory: true }],
+      ["pending unrelated local", pendingMain, turnDone("t-other"), { content: false, inventory: false }],
+      // Non-Git / scratch thread keeps content updates without inventory fetches.
+      ["scratch turn.completed", scratchTarget, turnDone("t-scratch"), { content: true, inventory: false }],
+      // Undo, rollback, and deletion (via prevState) stay routed without touching unrelated projects.
+      ["undo child", healthyMain, undone("t-child"), { content: true, inventory: true }],
+      ["undo unrelated", healthyMain, undone("t-other"), { content: false, inventory: false }],
+      [
+        "delete child via prevState",
+        healthyMain,
+        deleted("t-child"),
+        { content: false, inventory: true },
+        applyEvent(s, deleted("t-child")),
+        s,
+      ],
+      [
+        "delete unrelated via prevState",
+        healthyMain,
+        deleted("t-other"),
+        { content: false, inventory: false },
+        applyEvent(s, deleted("t-other")),
+        s,
+      ],
+    ];
+    for (const [label, target, event, expected, nextState = s, prevState] of cases) {
+      assert.deepEqual(orchestrationEventChangesImpact(target, event, nextState, prevState), expected, label);
+    }
+  });
+
+  test("single-flight shares one promise, coalesces trailing reads, upgrades manual, and stops on fatal/cancel", async () => {
+    let cv = 1;
+    let upgraded = 0;
+    const runs: { mode: string; cv: number; resolve: (keepGoing: boolean) => void }[] = [];
+    const flight = createSingleFlight(
+      (mode, captured) =>
+        new Promise<boolean>((resolve) => {
+          runs.push({ mode, cv: captured, resolve });
+        }),
+      () => cv,
+      { onManualUpgrade: () => upgraded++ },
+    );
+
+    const p1 = flight.run("background");
+    cv = 2;
+    const p2 = flight.run("background");
+    const p3 = flight.run("manual");
+    assert.equal(p1, p2);
+    assert.equal(p1, p3);
+    assert.equal(upgraded, 1);
+    assert.equal(runs.length, 1);
+    assert.equal(flight.capturedVersion, 1);
+    assert.equal(flight.hasTail, true);
+
+    runs[0]!.resolve(true);
+    await Promise.resolve();
+    assert.equal(runs.length, 2);
+    assert.equal(runs[1]!.mode, "manual");
+    assert.equal(runs[1]!.cv, 2);
+
+    // Fatal return (`false`) drops queued tail reads immediately.
+    void flight.run("background");
+    runs[1]!.resolve(false);
+    await p1;
+    assert.equal(runs.length, 2);
+    assert.equal(flight.active, false);
+
+    // Cancel prevents stale completions from spawning trailing reads.
+    const stale = flight.run("background");
+    void flight.run("manual");
+    flight.cancel();
+    runs[2]!.resolve(true);
+    await stale;
+    assert.equal(runs.length, 3);
+  });
+
+  test("transient error check is strict fail-closed and fresh lookup guards bindingKey & truncation", () => {
+    const transientCases: readonly [unknown, boolean][] = [
+      [{ code: "timeout" }, true],
+      [{ code: "connection_lost" }, true],
+      [{ code: "invalid_params", message: "workspace checkout changed during Git read" }, true],
+      [{ code: "invalid_params", message: "Unable to create index.lock" }, true],
+      [{ code: "invalid_params", message: "cannot read git changes: git ls-tree timed out: " }, true],
+      // Permission, internal, binding/path, and real git exit failures must never stay silent.
+      [{ code: "forbidden" }, false],
+      [{ code: "internal", message: "boom" }, false],
+      [{ code: "invalid_params", message: "git status exited with 128: fatal: not a git repo" }, false],
+      [{ code: "invalid_params", message: "workspace is unavailable" }, false],
+    ];
+    for (const [error, expected] of transientCases) {
+      assert.equal(isTransientChangesError(error), expected);
+    }
+
+    const a = fileEntry("src/a.ts");
+    const load: ChangesLoad = {
+      status: "ready",
+      changes: readyChanges([a]),
+      bindingKey: "bind-1",
+      manualRefreshing: false,
+      backgroundError: null,
+      contentVersion: 5,
+    };
+    const lookup = (overrides: Partial<Parameters<typeof resolveFreshInventoryFile>[0]> = {}) =>
+      resolveFreshInventoryFile({
+        load,
+        bindingKey: "bind-1",
+        path: "src/a.ts",
+        contentVersion: 5,
+        activeInventory: true,
+        pendingForContent: false,
+        ...overrides,
+      });
+    assert.deepEqual(lookup(), { kind: "hit", file: a });
+    assert.deepEqual(lookup({ path: "src/clean.ts", activeInventory: false }), { kind: "hit", file: null });
+    // Same contentVersion but different bindingKey must NEVER reuse stale inventory.
+    assert.deepEqual(lookup({ bindingKey: "bind-2", activeInventory: false }), { kind: "fetch" });
+    // Truncated inventory miss falls back to single-file fetch; pending active inventory waits to avoid double-read.
+    assert.deepEqual(lookup({ load: { ...load, changes: readyChanges([a], 600) }, path: "src/other.ts" }), {
+      kind: "fetch",
+    });
+    assert.deepEqual(lookup({ contentVersion: 6, pendingForContent: true }), { kind: "wait" });
   });
 });

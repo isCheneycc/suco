@@ -31,6 +31,7 @@ import {
   type ChangesScope,
   type ConflictGroup,
   effectiveChangesScope,
+  fileTouchers,
   otherTouchers,
   overlapEntries,
   type OverlapEntry,
@@ -50,8 +51,8 @@ import {
   captureChanges,
   changesOf,
   changesScopeOf,
-  loadChanges,
   noteState,
+  refreshChanges,
   setChangesScope,
   watchChanges,
 } from "./data.ts";
@@ -65,6 +66,8 @@ const TONE_CLASS = {
 };
 
 const titleOf = (threadId: string) => orchestration().threads.get(threadId)?.title || untitledSession();
+const formatSessions = (list: readonly { threadId: string }[]) =>
+  list.map((item) => t("changes.quotedTitle", { title: titleOf(item.threadId) })).join(t("changes.listSeparator"));
 
 const OPEN_FILES_MAX_THREADS = 64;
 const OPEN_FILES_MAX_PATHS_PER_THREAD = 128;
@@ -127,7 +130,7 @@ export function ChangesBarTools(props: { thread: Thread }) {
         ];
   const refreshing = () => {
     const l = load();
-    return l?.status === "loading" || (l?.status === "ready" && l.refreshing);
+    return l?.status === "loading" || (l?.status === "ready" && l.manualRefreshing);
   };
   const countText = () => {
     const c = ready();
@@ -166,7 +169,7 @@ export function ChangesBarTools(props: { thread: Thread }) {
         tooltipPlacement="bottom"
         tooltipAlign="end"
         disabled={refreshing()}
-        onPress={() => void loadChanges(threadId(), true)}
+        onPress={() => void refreshChanges(threadId(), "manual")}
       />
     </>
   );
@@ -247,7 +250,7 @@ function ChangesBody(props: {
               <ErrorState
                 title={t("changes.loadFailed")}
                 error={describeFailure(failed().error)}
-                onRetry={() => void loadChanges(threadId())}
+                onRetry={() => void refreshChanges(threadId(), "manual")}
               />
             </If>
           )}
@@ -255,110 +258,133 @@ function ChangesBody(props: {
       }
     >
       {(ready) => (
-        <If
-          when={props.scope === "overlap" && props.overlaps.length > 0}
-          else={
-            <If
-              when={(() => {
-                const c = ready().changes;
-                return c.state === "ready" ? c : null;
-              })()}
-              else={
-                <Hint
-                  text={ready().changes.state === "noProject" ? t("changes.noProject") : t("changes.notGitRepo")}
-                  class="px-4 py-6 text-center"
+        <View class="flex-1">
+          <If when={ready().backgroundError}>
+            {(bgError) => (
+              <View
+                class="flex-row items-center gap-1.5 border-b border-border bg-warning/10 px-3 py-1"
+                tooltip={<TooltipText text={describeFailure(bgError().error)} />}
+              >
+                <Icon name="warning" size={12} class="shrink-0 text-warning" />
+                <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText("xs")} text-warning`}>
+                  {t("changes.staleResult")}
+                </Text>
+                <Button
+                  label={t("common.retry")}
+                  variant="ghost"
+                  size="sm"
+                  compact
+                  disabled={ready().manualRefreshing}
+                  onPress={() => void refreshChanges(threadId(), "manual")}
                 />
-              }
-            >
-              {(changes) => (
-                <If
-                  when={props.files.length > 0}
-                  else={
-                    <Hint
-                      text={
-                        changes().total === 0
-                          ? t("changes.emptyAll")
-                          : changes().summary.mine === 0
-                            ? t("changes.emptyThread")
-                            : t("changes.truncatedList", { shown: changes().files.length, total: changes().total })
-                      }
-                      class="px-4 py-6 text-center"
-                    />
-                  }
-                >
-                  <List
-                    ref={(node) => (list = node)}
-                    onLayout={({ bounds }) => resize(bounds.size.height)}
-                    each={props.files}
-                    keyExtractor={(f) => f.path}
-                    estimatedItemSize={rowDensity("list").minHeight + rowDensity("list").inset * 2}
-                    class="flex-1"
-                    contentStyle={{ paddingVertical: 6 - rowDensity("list").inset }}
-                    footer={
-                      changes().truncated ? (
-                        <Hint
-                          text={t("changes.truncatedList", { shown: changes().files.length, total: changes().total })}
-                          class={`px-4 py-3 text-center ${uiText("xs")}`}
-                        />
-                      ) : undefined
-                    }
-                  >
-                    {(file, index) => (
-                      <FileRow
-                        thread={props.thread}
-                        file={file()}
-                        conflicted={props.conflictPaths.has(file().path)}
-                        current={currentFile() === file().path}
-                        activate={() => focusedFile.set(file().path)}
-                        maxHeight={maxHeight()}
-                        reveal={() => reveal(index())}
-                      />
-                    )}
-                  </List>
-                </If>
-              )}
-            </If>
-          }
-        >
-          <List
-            ref={(node) => (list = node)}
-            onLayout={({ bounds }) => resize(bounds.size.height)}
-            each={props.overlaps}
-            keyExtractor={(entry) => entry.group.path}
-            estimatedItemSize={rowDensity("list").minHeight + rowDensity("list").inset * 2 + 24}
-            class="flex-1"
-            contentStyle={{ paddingVertical: 6 - rowDensity("list").inset }}
-          >
-            {(entry, index) => (
+              </View>
+            )}
+          </If>
+          <If
+            when={props.scope === "overlap" && props.overlaps.length > 0}
+            else={
               <If
-                when={entry().file}
+                when={(() => {
+                  const c = ready().changes;
+                  return c.state === "ready" ? c : null;
+                })()}
                 else={
-                  <OverlapFallbackRow
-                    thread={props.thread}
-                    group={entry().group}
-                    showCleanStatus={(() => {
-                      const c = ready().changes;
-                      return c.state === "ready" && !c.truncated;
-                    })()}
+                  <Hint
+                    text={ready().changes.state === "noProject" ? t("changes.noProject") : t("changes.notGitRepo")}
+                    class="px-4 py-6 text-center"
                   />
                 }
               >
-                {(file) => (
-                  <FileRow
-                    thread={props.thread}
-                    file={file()}
-                    conflicted
-                    overlapOthers={entry().group.others}
-                    current={currentFile() === file().path}
-                    activate={() => focusedFile.set(file().path)}
-                    maxHeight={maxHeight()}
-                    reveal={() => reveal(index())}
-                  />
+                {(changes) => (
+                  <If
+                    when={props.files.length > 0}
+                    else={
+                      <Hint
+                        text={
+                          props.scope === "thread"
+                            ? changes().summary.mine === 0
+                              ? t("changes.emptyThread")
+                              : t("changes.truncatedList", { shown: changes().files.length, total: changes().total })
+                            : t("changes.emptyAll")
+                        }
+                        class="px-4 py-6 text-center"
+                      />
+                    }
+                  >
+                    <List
+                      ref={(node) => (list = node)}
+                      onLayout={({ bounds }) => resize(bounds.size.height)}
+                      each={props.files}
+                      keyExtractor={(f) => f.path}
+                      estimatedItemSize={rowDensity("list").minHeight + rowDensity("list").inset * 2}
+                      class="flex-1"
+                      contentStyle={{ paddingVertical: 6 - rowDensity("list").inset }}
+                      footer={
+                        changes().truncated ? (
+                          <Hint
+                            text={t("changes.truncatedList", { shown: changes().files.length, total: changes().total })}
+                            class={`px-4 py-3 text-center ${uiText("xs")}`}
+                          />
+                        ) : undefined
+                      }
+                    >
+                      {(file, index) => (
+                        <FileRow
+                          thread={props.thread}
+                          file={file()}
+                          conflicted={props.conflictPaths.has(file().path)}
+                          current={currentFile() === file().path}
+                          activate={() => focusedFile.set(file().path)}
+                          maxHeight={maxHeight()}
+                          reveal={() => reveal(index())}
+                        />
+                      )}
+                    </List>
+                  </If>
                 )}
               </If>
-            )}
-          </List>
-        </If>
+            }
+          >
+            <List
+              ref={(node) => (list = node)}
+              onLayout={({ bounds }) => resize(bounds.size.height)}
+              each={props.overlaps}
+              keyExtractor={(entry) => entry.group.path}
+              estimatedItemSize={rowDensity("list").minHeight + rowDensity("list").inset * 2 + 24}
+              class="flex-1"
+              contentStyle={{ paddingVertical: 6 - rowDensity("list").inset }}
+            >
+              {(entry, index) => (
+                <If
+                  when={entry().file}
+                  else={
+                    <OverlapFallbackRow
+                      thread={props.thread}
+                      group={entry().group}
+                      showCleanStatus={(() => {
+                        const c = ready().changes;
+                        return c.state === "ready" && !c.truncated;
+                      })()}
+                    />
+                  }
+                >
+                  {(file) => (
+                    <FileRow
+                      thread={props.thread}
+                      file={file()}
+                      conflicted
+                      overlapOthers={entry().group.others}
+                      current={currentFile() === file().path}
+                      activate={() => focusedFile.set(file().path)}
+                      maxHeight={maxHeight()}
+                      reveal={() => reveal(index())}
+                    />
+                  )}
+                </If>
+              )}
+            </List>
+          </If>
+        </View>
       )}
     </If>
   );
@@ -391,10 +417,11 @@ function FileRow(props: {
   const open = () => isOpen(threadId(), file().path);
   const status = () => CHANGE_STATUS[file().status];
   const others = () => props.overlapOthers ?? otherTouchers(file(), threadId(), orchestration());
-  const othersText = () =>
-    others()
-      .map((item) => t("changes.quotedTitle", { title: titleOf(item.threadId) }))
-      .join(t("changes.listSeparator"));
+  const othersText = () => formatSessions(others());
+  const touchersText = () => {
+    const all = fileTouchers(file(), orchestration());
+    return formatSessions(all.length > 0 ? all : others());
+  };
   const counts = () => {
     const f = file();
     return f.binary || f.added === null ? null : { added: f.added, removed: f.removed ?? 0 };
@@ -408,7 +435,7 @@ function FileRow(props: {
       ...(props.conflicted
         ? [t("changes.parallelEditTooltip", { others: othersText() })]
         : others().length > 0
-          ? [t("changes.alsoModifiedTooltip", { others: othersText() })]
+          ? [t("changes.modifiedByTooltip", { others: touchersText() })]
           : []),
     ].join(", ");
   return (
@@ -443,7 +470,7 @@ function FileRow(props: {
                   </View>
                 </If>
                 <If when={!props.conflicted && !props.overlapOthers && others().length > 0}>
-                  <View tooltip={<TooltipText text={t("changes.alsoModifiedTooltip", { others: othersText() })} />}>
+                  <View tooltip={<TooltipText text={t("changes.modifiedByTooltip", { others: touchersText() })} />}>
                     <Icon name="chat" size={12} class="text-faint" />
                   </View>
                 </If>

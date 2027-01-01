@@ -33,7 +33,8 @@ import { diffSidePaths, findDiffMatches } from "../../stores/diffSearch.ts";
 import { fontSmoothingClass } from "../../stores/ui.ts";
 import { currentPane } from "../session/panes.ts";
 import { FileFindBar } from "../workbench/FileFindBar.tsx";
-import { diffData, fileQuery, noteState, readFailure } from "./data.ts";
+import { contentFileQuery, diffData, noteState, readFailure } from "./data.ts";
+import { watchWorkspaceContent } from "./workspaceContent.ts";
 
 let noteCount = 0;
 const nextNoteId = () => `note-${++noteCount}`;
@@ -70,12 +71,13 @@ export function PatchView(props: {
   onAnnotate?: () => void;
 }) {
   const visible = contentVisible();
+  watchWorkspaceContent(() => (visible() ? props.thread : null));
   const threadId = () => props.thread.id;
   const path = () => props.file.path;
   const state = signal<DiffLoad>({ status: "loading" });
   const retry = signal(0);
   const query = computed(() => {
-    const q = fileQuery(props.thread, path());
+    const q = contentFileQuery(props.thread, path());
     return q && { ...q, oldPath: props.file.oldPath };
   });
   const key = computed(() => JSON.stringify(query()));
