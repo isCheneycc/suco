@@ -75,7 +75,8 @@ describe("file touches from tools and turns (PRD §4.9)", () => {
 
   test("a completed edit tool's files are recorded for its turn; failed calls and placeholders are not", async () => {
     const root = temp();
-    write(root, { "src/a.ts": "a", "b.md": "b" });
+    // Include both a root-level decoy matching the omission sentinel and a real nested file with the same basename.
+    write(root, { "src/a.ts": "a", "b.md": "b", "… 3 more": "decoy", "src/… 1 more": "nested" });
     const h = setup(root);
     const record = (
       itemId: string,
@@ -94,6 +95,7 @@ describe("file touches from tools and turns (PRD §4.9)", () => {
       { path: "b.md", change: "modify" },
       { path: "deleted.ts", change: "delete" },
       { path: "… 3 more", change: "modify" },
+      { path: "src/… 1 more", change: "modify" },
       { path: "/etc/hosts", change: "modify" },
     ]);
     const item = h.read.item("i1") as Item;
@@ -116,7 +118,7 @@ describe("file touches from tools and turns (PRD §4.9)", () => {
         threadId: "a",
         turnId: h.turnId,
         source: "tool",
-        paths: ["src/a.ts", "b.md", "deleted.ts"],
+        paths: ["src/a.ts", "b.md", "deleted.ts", "src/… 1 more"],
         touchedAt: 1,
       },
     ]);

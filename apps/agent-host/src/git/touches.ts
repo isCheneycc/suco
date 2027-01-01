@@ -3,6 +3,7 @@
 import { lstat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { type Command, FILE_TOUCHES_MAX, type OrchestrationEvent, projectRelativePath } from "@suco/protocol";
+import { isOmittedFileChangeMarker } from "../sessions/toolPolicy.ts";
 import { fileKeys, physicalPath, resolveCheckout } from "../workspaces/checkoutIdentity.ts";
 import type { EffectHandler } from "../orchestration/effects.ts";
 import type { Orchestrator } from "../orchestration/orchestrator.ts";
@@ -57,12 +58,13 @@ export function toolTouchesHandler(orchestrator: Orchestrator): EffectHandler {
     const root = identity.workspaceRoot.realpath;
     const paths = new Set<string>();
     for (const change of item.tool.changes) {
+      if (isOmittedFileChangeMarker(change.path)) continue;
       // Keep an in-workspace spelling for an alias even when its target belongs to a peer.
       // Only the hash of the resolved target crosses the wire, never a path outside the workspace.
       const path =
         (await insideFolder(root, change.path)) ??
         projectRelativePath(relative(root, resolve(root, change.path)).split(sep).join("/"));
-      // A file it says it changed that is not there was deleted, or is no file at all (the stored list's "… N more").
+      // A non-deletion entry missing on disk cannot be attributed as an existing touched file.
       if (path === null || (change.change !== "delete" && !(await exists(join(root, path))))) continue;
       paths.add(path);
     }

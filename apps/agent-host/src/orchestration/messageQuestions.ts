@@ -1,10 +1,5 @@
-import {
-  cutText,
-  MESSAGE_MAX_LENGTH,
-  type MessageQuestion,
-  type MessageQuestionAnswerItem,
-  type QueueEntry,
-} from "@suco/protocol";
+import { cutText, MESSAGE_MAX_LENGTH, type MessageQuestion, type MessageQuestionAnswerItem } from "@suco/protocol";
+import { formatQuestionReplyText } from "@suco/shared";
 import { CommandRejected } from "./types.ts";
 
 // Centralized policy and pure helpers for message-attached structured question replies.
@@ -14,11 +9,6 @@ export interface ResolvedMessageQuestionAnswer {
   questionIndex: number;
   question: string;
   answer: string;
-}
-
-/** True when a queue entry is a targeted message-question reply (never an ordinary queued follow-up). */
-export function isQuestionReplyEntry(entry: Pick<QueueEntry, "questionReply">): boolean {
-  return entry.questionReply !== undefined;
 }
 
 /**
@@ -76,28 +66,16 @@ export function resolveMessageQuestionAnswers(
   return { resolved, questionIndices };
 }
 
-function quoteMarkdownLines(value: string): string {
-  const lines = value.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-  if (lines.length > 1 && lines.at(-1) === "") lines.pop();
-  return lines.map((line) => (line.length > 0 ? `> ${line}` : ">")).join("\n");
-}
-
 /**
  * Renders the human-readable chat history / handoff text for a confirmed message-question reply
  * without leaking any provider-private wire envelope or identifiers.
  */
 export function formatMessageQuestionDisplayText(answers: readonly ResolvedMessageQuestionAnswer[]): string {
-  const render = (maxTitleChars?: number): string =>
-    answers
-      .map((entry) => {
-        const title = maxTitleChars === undefined ? entry.question : cutText(entry.question, maxTitleChars, "…");
-        return `${quoteMarkdownLines(title)}\n\n${entry.answer}`;
-      })
-      .join("\n\n");
-
-  const full = render();
+  const full = formatQuestionReplyText(answers);
   if (full.length <= MESSAGE_MAX_LENGTH) return full;
   // Extremely multi-line titles can expand when prefixed with `> `; bound quoted titles while keeping answers intact.
-  const bounded = render(512);
+  const bounded = formatQuestionReplyText(
+    answers.map((entry) => ({ question: cutText(entry.question, 512, "…"), answer: entry.answer })),
+  );
   return bounded.length <= MESSAGE_MAX_LENGTH ? bounded : cutText(bounded, MESSAGE_MAX_LENGTH, "…");
 }

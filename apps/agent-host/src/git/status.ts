@@ -1,6 +1,6 @@
 // Read-only Git status and shared, explicitly leased working tree and Git metadata watchers.
 import { gitEnvironment } from "./environment.ts";
-import { type FSWatcher, watch } from "node:fs";
+import { watch } from "node:fs";
 import { checkoutRoot, gitCommand, type GitCheckout } from "./checkout.ts";
 import type { CheckoutIdentity, GitStatus } from "@suco/protocol";
 import type { Log } from "../log.ts";
@@ -8,27 +8,78 @@ import type { ProcessSupervisor } from "../processes/supervisor.ts";
 
 const GIT_TIMEOUT_MS = 10_000;
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
-/** Changes in `.git` closer together than this are one notice (a commit touches many files). */
+/** Wait this long after the last event so bursts (commits, multi-file writes) coalesce into one notice. */
 const CHANGE_DEBOUNCE_MS = 300;
+/** Cap coalescing wait under sustained writes so listeners are never starved. */
+const CHANGE_MAX_WAIT_MS = 1_500;
 /** Paths in `.git` whose changes do not change the status: objects, logs, locks, Suco's own checkpoint refs. */
 const IGNORED = /^(objects|logs)(\/|$)|^refs\/suco(\/|$)|\.lock$/;
+/** Working-tree directories excluded from root watch (`.git` is watched separately; never drop `.gitignore`d paths globally because file previews rely on them). */
+const ROOT_EXCLUDED = /^(?:\.git|\.suco-dev)(?:\/|$)/;
+
+export function createTrailingDebounce(notify: () => void, debounceMs: number, maxWaitMs = CHANGE_MAX_WAIT_MS) {
+  const delay = Math.max(0, debounceMs);
+  const maxWait = Math.max(delay, maxWaitMs);
+  let timer: NodeJS.Timeout | null = null;
+  let maxWaitTimer: NodeJS.Timeout | null = null;
+  let disposed = false;
+
+  const clearTimers = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (maxWaitTimer !== null) {
+      clearTimeout(maxWaitTimer);
+      maxWaitTimer = null;
+    }
+  };
+
+  const flush = () => {
+    clearTimers();
+    if (!disposed) notify();
+  };
+
+  return {
+    schedule() {
+      if (disposed) return;
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(flush, delay);
+      maxWaitTimer ??= setTimeout(flush, maxWait);
+    },
+    dispose() {
+      disposed = true;
+      clearTimers();
+    },
+  };
+}
+
+type DirectoryWatcher = {
+  on(event: "change", listener: (event: string, name: string | Buffer | null) => void): unknown;
+  on(event: "error", listener: (error: Error) => void): unknown;
+  close(): void;
+};
 
 export interface GitStatusOptions {
   supervisor: ProcessSupervisor;
   log: Log;
   debounceMs?: number;
+  maxWaitMs?: number;
+  watch?: (dir: string, options: { recursive: true; persistent: false }) => DirectoryWatcher;
 }
 
 interface Watched {
-  watchers: FSWatcher[];
-  listeners: Set<() => void>;
-  timer: NodeJS.Timeout | null;
+  watchers: DirectoryWatcher[];
+  listeners: Set<(watchLost?: boolean) => void>;
+  debounce: ReturnType<typeof createTrailingDebounce>;
 }
 
 export class GitStatusReader {
   readonly #supervisor: ProcessSupervisor;
   readonly #log: Log;
   readonly #debounceMs: number;
+  readonly #maxWaitMs: number;
+  readonly #watch: NonNullable<GitStatusOptions["watch"]>;
   /** Alias paths share one lease group. Linked checkouts have different Git directories. */
   readonly #watched = new Map<string, Watched>();
 
@@ -36,6 +87,8 @@ export class GitStatusReader {
     this.#supervisor = options.supervisor;
     this.#log = options.log;
     this.#debounceMs = options.debounceMs ?? CHANGE_DEBOUNCE_MS;
+    this.#maxWaitMs = options.maxWaitMs ?? CHANGE_MAX_WAIT_MS;
+    this.#watch = options.watch ?? watch;
   }
 
   /** The composer needs no file list, diff, untracked enumeration or upstream counts. */
@@ -66,17 +119,17 @@ export class GitStatusReader {
     };
   }
 
-  watchChanges(identity: GitCheckout, notify: () => void): () => void {
+  watchChanges(identity: GitCheckout, notify: (watchLost?: boolean) => void): () => void {
     checkoutRoot(identity);
     const root = identity.workspaceRoot.realpath;
     const key = JSON.stringify([identity.checkoutId, root]);
     const group = this.#watched.get(key) ?? this.#start(key, root, identity.gitDir.realpath);
-    const listener = () => notify();
+    const listener = (watchLost?: boolean) => (watchLost ? notify(true) : notify());
     group.listeners.add(listener);
     return () => {
       if (!group.listeners.delete(listener) || group.listeners.size) return;
+      if (this.#watched.get(key) === group) this.#watched.delete(key);
       this.#unwatch(group);
-      this.#watched.delete(key);
     };
   }
 
@@ -90,25 +143,41 @@ export class GitStatusReader {
   }
 
   #start(key: string, root: string, gitDir: string): Watched {
-    const group: Watched = { watchers: [], listeners: new Set(), timer: null };
-    const schedule = () => {
-      group.timer ??= setTimeout(() => {
-        group.timer = null;
-        for (const listener of group.listeners) listener();
-      }, this.#debounceMs);
+    const group: Watched = {
+      watchers: [],
+      listeners: new Set(),
+      debounce: createTrailingDebounce(
+        () => {
+          for (const listener of Array.from(group.listeners)) {
+            if (group.listeners.has(listener)) listener();
+          }
+        },
+        this.#debounceMs,
+        this.#maxWaitMs,
+      ),
     };
     try {
       for (const dir of [root, gitDir]) {
-        const watcher = watch(dir, { recursive: true, persistent: false });
+        const watcher = this.#watch(dir, { recursive: true, persistent: false });
         group.watchers.push(watcher);
         watcher.on("change", (_event, name) => {
           const path = name?.toString();
-          if (path && (dir === gitDir ? IGNORED : /^(?:\.git|\.suco-dev)(?:\/|$)/).test(path)) return;
-          schedule();
+          if (path && (dir === gitDir ? IGNORED : ROOT_EXCLUDED).test(path)) return;
+          group.debounce.schedule();
         });
         watcher.on("error", (error) => {
+          if (this.#watched.get(key) !== group) return;
           this.#log(`watching ${dir} failed`, error);
-          schedule();
+          this.#watched.delete(key);
+          group.debounce.dispose();
+          for (const active of group.watchers.splice(0)) active.close();
+          try {
+            for (const listener of Array.from(group.listeners)) {
+              if (group.listeners.delete(listener)) listener(true);
+            }
+          } finally {
+            group.listeners.clear();
+          }
         });
       }
     } catch (error) {
@@ -120,9 +189,9 @@ export class GitStatusReader {
   }
 
   #unwatch(watched: Watched): void {
-    if (watched.timer) clearTimeout(watched.timer);
+    watched.debounce.dispose();
     watched.listeners.clear();
-    for (const watcher of watched.watchers) watcher.close();
+    for (const watcher of watched.watchers.splice(0)) watcher.close();
   }
 
   async #git(identity: GitCheckout, args: string[]): Promise<string> {

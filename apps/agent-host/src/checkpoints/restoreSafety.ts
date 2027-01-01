@@ -24,6 +24,7 @@ import {
 } from "../workspaces/checkoutIdentity.ts";
 import type { Orchestrator } from "../orchestration/orchestrator.ts";
 import type { SessionManager } from "../sessions/manager.ts";
+import { isOmittedFileChangeMarker } from "../sessions/toolPolicy.ts";
 import {
   CheckpointStale,
   CheckpointUnavailable,
@@ -628,7 +629,7 @@ export class RestoreSafety {
           }
           if (mine) continue;
           for (const { path } of item.tool.changes) {
-            if (/^… \d+ more$/.test(path)) throw new RestoreRefused("restore_unknown");
+            if (isOmittedFileChangeMarker(path)) throw new RestoreRefused("restore_unknown");
             const full = resolve(dir, path);
             others.add(full);
             // Side chats have no file_touches row. Resolve aliases even after their thread has gone.

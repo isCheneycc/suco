@@ -1,12 +1,22 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { type Command, FILE_CONFLICT_SHOW_MS, FILE_CONFLICT_WINDOW_MS, type Thread } from "@suco/protocol";
+import {
+  type Command,
+  FILE_CONFLICT_SHOW_MS,
+  FILE_CONFLICT_WINDOW_MS,
+  FILE_TOUCHED_BY_MAX,
+  type Thread,
+} from "@suco/protocol";
 import { openDatabase, transaction } from "../storage/db.ts";
 import { confirmCurrent, THREAD_DEFAULTS } from "../testing/fixtures.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { project } from "./projector.ts";
 
 const MINUTE = 60_000;
+const OID_1 = "1".repeat(40);
+const OID_2 = "2".repeat(40);
+const H0 = `100644:${OID_1}`;
+const H1 = `100644:${OID_2}`;
 
 function setup() {
   let clock = 10 * MINUTE;
@@ -44,6 +54,79 @@ function insertChild(o: ReturnType<typeof setup>, id: string, parentId: string) 
   transaction(o.db, () =>
     project(o.db, o.orchestrator.events.append({ type: "thread.created", payload: { thread } }, o.now(), null)),
   );
+}
+
+type SettledCaptureOptions = {
+  id?: string;
+  ordinal?: number;
+  captureVersion?: number;
+  at?: number;
+  workspaceId?: string;
+  checkoutId?: string;
+  headState?: string;
+  afterOid?: string;
+  undoneAt?: number;
+  attribution?: "confirmed" | "unknown";
+  taskId?: string;
+  generation?: number;
+};
+
+function createSettledCaptureWriter(o: ReturnType<typeof setup>) {
+  const envId = o.orchestrator.environmentId;
+  const modelJson = JSON.stringify(THREAD_DEFAULTS.model);
+  const insTurn = o.db.prepare(
+    `INSERT INTO turns(id,thread_id,ordinal,status,requested_by,model,created_at,started_at,completed_at,undone_at,fresh_context,conversation,workspace_id,workspace_version,task_id,generation)
+     VALUES(?,?,?,'completed','user',?,?,?,?,?,0,'main',?,1,?,?)`,
+  );
+  const insItem = o.db.prepare(
+    "INSERT INTO items(id,thread_id,turn_id,ordinal,kind,content,created_at,updated_at) VALUES(?,?,?,?,'tool_call',?,?,?)",
+  );
+  const insSet = o.db.prepare(
+    `INSERT INTO turn_change_sets(id,environment_id,turn_id,capture_version,workspace_id,workspace_version,checkout_id,scope_prefix,status,complete,created_at,updated_at)
+     VALUES(?,?,?,?,?,1,?,'','captured',1,?,?)`,
+  );
+  const insChange = o.db.prepare(
+    `INSERT INTO turn_file_changes(change_set_id,repo_path,old_repo_path,change_type,before_present,before_digest,before_mode,after_present,after_digest,after_mode,tool_evidence,runtime_evidence,peer_touched,attribution)
+     VALUES(?,?,NULL,'modify',1,?,'100644',1,?,'100644',?,?,0,?)`,
+  );
+  let seq = 0;
+  return (threadId: string, endpoint: { path: string; physicalKey: string }, opts: SettledCaptureOptions = {}) => {
+    const n = ++seq;
+    const id = opts.id ?? `ut-${n}`;
+    const ordinal = opts.ordinal ?? n;
+    const captureVersion = opts.captureVersion ?? n;
+    const at = opts.at ?? (10 + n) * MINUTE;
+    const workspaceId = opts.workspaceId ?? o.read.thread(threadId)!.workspaceId;
+    const attribution = opts.attribution ?? "confirmed";
+    const itemId = `it-${id}`;
+    const setId = `s-${id}`;
+    insTurn.run(
+      id,
+      threadId,
+      ordinal,
+      modelJson,
+      at,
+      at,
+      at,
+      opts.undoneAt ?? null,
+      workspaceId,
+      opts.taskId ?? null,
+      opts.generation ?? null,
+    );
+    insItem.run(itemId, threadId, id, ordinal, JSON.stringify({ id: itemId, kind: "tool_call" }), at, at);
+    insSet.run(setId, envId, id, captureVersion, workspaceId, opts.checkoutId ?? "ck-main", at, at);
+    insChange.run(
+      setId,
+      endpoint.path,
+      OID_1,
+      opts.afterOid ?? OID_2,
+      attribution === "unknown"
+        ? "[]"
+        : JSON.stringify([{ itemId, repoPath: endpoint.path, physicalKey: endpoint.physicalKey }]),
+      JSON.stringify({ physicalKey: endpoint.physicalKey, oldPhysicalKey: null, headState: opts.headState ?? H0 }),
+      attribution,
+    );
+  };
 }
 
 describe("file touches and parallel edits (PRD §4.9)", () => {
@@ -465,17 +548,13 @@ describe("file touches and parallel edits (PRD §4.9)", () => {
     };
 
     const { result: owners, sqls: ownersSqls } = captureSql(() =>
-      o.read.changeOwners(
-        "a",
-        ["new.ts", "old.ts", "stale.ts", "unknown.ts", "side.ts"],
-        [
-          { fileKey: "fk-new", physicalKey: "pk-new" },
-          { fileKey: "fk-old", physicalKey: "pk-old" },
-          { fileKey: "fk-stale", physicalKey: "pk-stale" },
-          { fileKey: "fk-unknown", physicalKey: "pk-unknown" },
-          { fileKey: "fk-side", physicalKey: "pk-side" },
-        ],
-      ),
+      o.read.changeOwners("a", [
+        { path: "new.ts", physicalKey: "pk-new" },
+        { path: "old.ts", physicalKey: "pk-old" },
+        { path: "stale.ts", physicalKey: "pk-stale" },
+        { path: "unknown.ts", physicalKey: "pk-unknown" },
+        { path: "side.ts", physicalKey: "pk-side" },
+      ]),
     );
     const { result: touchesOld, sqls: withinSqls } = captureSql(() =>
       o.read.fileTouchesWithin("p1", "old.ts", tEdit, tEdit, "b", {
@@ -549,5 +628,142 @@ describe("file touches and parallel edits (PRD §4.9)", () => {
         `${label} must look up items by primary key:\n${details.join("\n")}`,
       );
     }
+  });
+
+  test("changeOwners baseline edge cases: cross-checkout isolation, undone watermarks, backward clock, revert-commit", () => {
+    const o = setup();
+    const file = { path: "a.ts", physicalKey: "a".repeat(64) };
+    const query = [{ ...file, headState: H0, checkoutId: "ck-main" }];
+    const capture = createSettledCaptureWriter(o);
+
+    transaction(o.db, () => {
+      // The foreign reset (cv=35) must neither erase ck-main's live change (cv=30)
+      // nor get erased by ck-main's later reset (cv=50).
+      capture("b", file, {
+        id: "t-foreign",
+        ordinal: 1,
+        captureVersion: 35,
+        at: 10 * MINUTE,
+        checkoutId: "ck-other",
+        headState: H1,
+        afterOid: OID_1,
+      });
+      // Same-checkout turn (cv=10) at later wall clock (30m), then shell revert (cv=20) with backward clock (15m).
+      capture("a", file, { id: "t-old", ordinal: 1, captureVersion: 10, at: 30 * MINUTE });
+      capture("c", file, {
+        id: "t-shell-zero",
+        ordinal: 1,
+        captureVersion: 20,
+        at: 15 * MINUTE,
+        afterOid: OID_1,
+        attribution: "unknown",
+      });
+      // Active same-checkout turn (cv=30) after zeroing, followed by an undone turn (cv=40) returning to H0.
+      capture("a", file, { id: "t-live", ordinal: 2, captureVersion: 30, at: 16 * MINUTE });
+      capture("c", file, {
+        id: "t-undone-zero",
+        ordinal: 2,
+        captureVersion: 40,
+        at: 17 * MINUTE,
+        afterOid: OID_1,
+        undoneAt: 18 * MINUTE,
+      });
+    });
+
+    const res = o.read.changeOwners("a", query);
+    assert.deepEqual([...res.mine], ["a.ts"]);
+    assert.deepEqual(res.touchedBy.get("a.ts"), [
+      { threadId: "a", touchedAt: 16 * MINUTE },
+      { threadId: "b", touchedAt: 10 * MINUTE },
+    ]);
+
+    // Commit H1 then revert-commit back to H0: turn with headState=H1 (!=H0) and afterState=H0 still truncates t-live!
+    capture("c", file, {
+      id: "t-revert-commit",
+      ordinal: 3,
+      captureVersion: 50,
+      at: 20 * MINUTE,
+      headState: H1,
+      afterOid: OID_1,
+    });
+    const afterRevertCommit = o.read.changeOwners("a", query);
+    assert.deepEqual([...afterRevertCommit.mine], []);
+    assert.deepEqual(afterRevertCommit.touchedBy.get("a.ts"), [{ threadId: "b", touchedAt: 10 * MINUTE }]);
+  });
+
+  test("changeOwners delegation scope edge cases: missing direct history, reverse outer overwrite, cross-workspace hop, post-filter cap", () => {
+    const o = setup();
+    const ws1 = o.read.thread("a")!.workspaceId;
+    o.run({ type: "project.create", projectId: "p2", name: "other", path: "/work/other" });
+    const ws2 = o.read.project("p2")!.defaultWorkspaceId;
+    const modelJson = JSON.stringify(THREAD_DEFAULTS.model);
+
+    insertChild(o, "c1", "a");
+    insertChild(o, "c2", "c1");
+    insertChild(o, "c4", "c1");
+    // Put c1 in another project's workspace (ws2) while c2 returns to a's workspace (ws1).
+    o.db.prepare("UPDATE threads SET project_id = 'p2', workspace_id = ? WHERE id = 'c1'").run(ws2);
+
+    const insTask = o.db.prepare(
+      `INSERT INTO tasks(id,requester_thread_id,child_thread_id,title,task,context,project_id,target,context_mode,permission_mode,source,generation,status,summary,error,outer_task_id,outer_generation,started_at,work_ms,result_turn_id,ordinal,created_at,updated_at,completed_at,number,wave_id,wave_title,wave_started_at)
+       VALUES(?,?,?,'t','work',NULL,'p1',?,'task_only','ask','agent',?,'completed',NULL,NULL,?,?,NULL,0,NULL,?,100,100,100,?,?,'w',100)`,
+    );
+    const insGen = o.db.prepare(
+      "INSERT INTO task_generations(task_id,generation,outer_task_id,outer_generation) VALUES(?,?,?,?)",
+    );
+    const capture = createSettledCaptureWriter(o);
+    const endpoints = {
+      directG1: { path: "direct-g1.ts", physicalKey: "1".repeat(64) },
+      otherWs: { path: "other-ws.ts", physicalKey: "2".repeat(64) },
+      backWs: { path: "back-ws.ts", physicalKey: "3".repeat(64) },
+      revG1: { path: "rev-g1.ts", physicalKey: "4".repeat(64) },
+      revG2: { path: "rev-g2.ts", physicalKey: "5".repeat(64) },
+      badOuter: { path: "bad-outer.ts", physicalKey: "6".repeat(64) },
+      busy: { path: "busy.ts", physicalKey: "9".repeat(64) },
+    };
+
+    for (let i = 1; i <= FILE_TOUCHED_BY_MAX; i++) {
+      o.run({ type: "thread.create", threadId: `p-${i}`, projectId: "p1", title: `p-${i}`, ...THREAD_DEFAULTS });
+    }
+    transaction(o.db, () => {
+      // T_direct: a -> b (same workspace ws1), gen 1 intentionally missing from task_generations.
+      insTask.run("T_direct", "a", "b", modelJson, 2, null, null, 1, 1, "T_direct");
+      insGen.run("T_direct", 2, null, null);
+      // T_hop: a (ws1) -> c1 (ws2) -> T_back: c1 (ws2) -> c2 (ws1).
+      insTask.run("T_hop", "a", "c1", modelJson, 1, null, null, 2, 2, "T_hop");
+      insTask.run("T_back", "c1", "c2", modelJson, 1, "T_hop", 1, 1, 3, "T_back");
+      insGen.run("T_back", 1, "T_hop", 1);
+      // T_rev: c1 -> c4, gen 1 missing from task_generations while mutable tasks.outer_task_id=T_hop (from gen 2).
+      insTask.run("T_rev", "c1", "c4", modelJson, 2, "T_hop", 2, 2, 4, "T_rev");
+      insGen.run("T_rev", 2, "T_hop", 2);
+      // T_bad: b -> c (unrelated requester), corrupted task_generations pointing outer to T_direct/1 (b !== c's outer child).
+      insTask.run("T_bad", "c", "c4", modelJson, 1, null, null, 1, 5, "T_bad");
+      insGen.run("T_bad", 1, "T_direct", 1);
+
+      capture("b", endpoints.directG1, { taskId: "T_direct", generation: 1 });
+      capture("c1", endpoints.otherWs, { workspaceId: ws2, taskId: "T_hop", generation: 1 });
+      capture("c2", endpoints.backWs, { workspaceId: ws1, taskId: "T_back", generation: 1 });
+      capture("c4", endpoints.revG1, { workspaceId: ws1, taskId: "T_rev", generation: 1 });
+      capture("c4", endpoints.revG2, { workspaceId: ws1, taskId: "T_rev", generation: 2 });
+      capture("c4", endpoints.badOuter, { workspaceId: ws1, taskId: "T_bad", generation: 1 });
+
+      // Post-filter truncation: viewer "a" is oldest of 9 valid threads; stale/undone threads must not evict valid ones.
+      capture("a", endpoints.busy, { at: 10 * MINUTE });
+      for (let i = 1; i <= FILE_TOUCHED_BY_MAX; i++) {
+        capture(`p-${i}`, endpoints.busy, { at: (10 + i) * MINUTE });
+      }
+      capture("b", endpoints.busy, { at: 50 * MINUTE, headState: H1 });
+      capture("c", endpoints.busy, { at: 51 * MINUTE, undoneAt: 51 * MINUTE + 1 });
+    });
+
+    const res = o.read.changeOwners(
+      "a",
+      Object.values(endpoints).map((endpoint) => ({ ...endpoint, headState: H0, checkoutId: "ck-main" })),
+    );
+    assert.deepEqual([...res.mine].toSorted(), ["back-ws.ts", "busy.ts", "direct-g1.ts", "rev-g2.ts"]);
+    assert.deepEqual(
+      res.touchedBy.get("busy.ts")?.map((t) => t.threadId),
+      Array.from({ length: FILE_TOUCHED_BY_MAX }, (_, i) => `p-${FILE_TOUCHED_BY_MAX - i}`),
+    );
   });
 });

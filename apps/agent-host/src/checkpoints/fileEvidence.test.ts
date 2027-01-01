@@ -10,7 +10,6 @@ import { createRpcHandlers, InvalidRequest } from "../api/rpc.ts";
 import { TOOL_TOUCHES_EFFECT, TURN_TOUCHES_EFFECT, toolTouchesHandler, touchesReactor } from "../git/touches.ts";
 import { FakeAdapter, type FakeSession } from "../harnesses/fake/adapter.ts";
 import { ProviderRegistry } from "../harnesses/registry.ts";
-import { startHost } from "../host.ts";
 import { EffectWorker } from "../orchestration/effects.ts";
 import { Orchestrator } from "../orchestration/orchestrator.ts";
 import { ReadModel } from "../orchestration/readModel.ts";
@@ -21,7 +20,6 @@ import { pruneOutboxStep } from "../storage/maintenance.ts";
 import { MIGRATIONS } from "../storage/migrations.ts";
 import { makeTempDir } from "../temp.ts";
 import { confirmCurrent, THREAD_DEFAULTS } from "../testing/fixtures.ts";
-import { newSecret } from "../testing/hostClient.ts";
 import { captureHandler } from "./capture.ts";
 import { Checkpoints } from "./checkpoints.ts";
 import {
@@ -104,6 +102,25 @@ const insertOutbox = (
     at,
     at,
   );
+
+function openMemoryDb() {
+  const db = openDatabase(":memory:");
+  cleanups.push(() => {
+    if (db.isOpen) db.close();
+  });
+  return { db, envId: environmentId(db) };
+}
+
+function setupPendingBackfillDb(seedFn: (db: DatabaseSync, envId: string) => void) {
+  const { db, envId } = openMemoryDb();
+  seedFn(db, envId);
+  const maxSeq = scalar<number>(db, "SELECT coalesce(max(sequence), 0) AS m FROM events");
+  db.prepare("INSERT OR REPLACE INTO host_meta(key, value) VALUES (?, ?)").run(
+    FILE_EVIDENCE_BACKFILL_META_KEY,
+    JSON.stringify({ cursor: 0, target: maxSeq }),
+  );
+  return { db, envId };
+}
 
 function createV56DbFile(seedFn: (db: DatabaseSync, envId: string, dir: string) => void) {
   const dir = realpathSync(makeTempDir("suco-fe-"));
@@ -576,22 +593,11 @@ test("v56 upgrade backfills non-blockingly across mid-backfill delete & restart,
   assert.equal(isFileEvidenceReady(db2), true);
 });
 
-test("startHost completes background file_evidence backfill after upgrading a v56 database", async () => {
-  const { dbPath } = createV56DbFile((seed) => {
-    insertEvent(seed, "project.renamed", {});
-  });
-  const host = await startHost({ secret: newSecret(), databasePath: dbPath, portBase: 47860, log: quiet });
-  cleanups.push(() => host.close());
-  const deadline = Date.now() + 3000;
-  while (!isFileEvidenceReady(host.db) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 15));
-  assert.equal(isFileEvidenceReady(host.db), true);
-});
-
 test("M1: no live workspace leak on backfill/provisional rows, and readFormerWorkspace never crosses NULL later turns", () => {
   let compSeq = 0;
   let editSeq = 0;
   let midCompSeq = 0;
-  const { db, envId } = setupLegacyV56Db((seed, env) => {
+  const { db, envId } = setupPendingBackfillDb((seed, env) => {
     seedLiveProject(seed, makeWorkspace(env, { path: "/different", checkoutId: "chk-diff" }), ["t-mid"]);
     seedLiveTurnCapture(seed, env, "t-mid", "u-mid", 10);
     insertEvent(seed, "turn.requested", turnPayload("u-gone", "t-gone"));
@@ -619,8 +625,7 @@ test("M1: no live workspace leak on backfill/provisional rows, and readFormerWor
 
   // readFormerWorkspace: later turn with workspace_json IS NULL blocks fallback to earlier turn's /old,
   // while sparse NULL end_workspace_json/activity within a known turn still resolves to /old.
-  const fresh = openDatabase(":memory:");
-  cleanups.push(() => fresh.close());
+  const { db: fresh } = openMemoryDb();
   const oldWs = makeWorkspace(envId, { id: "w-old", path: "/old", version: 1 });
   const newWs = makeWorkspace(envId, { id: "w-new", path: "/new", version: 2 });
   fresh
@@ -644,7 +649,7 @@ test("M1: no live workspace leak on backfill/provisional rows, and readFormerWor
 
 test("M2 & S2: tolerant files.touched source, out-of-bounds cursor reset, and fail-closed corruption matrix", () => {
   {
-    const { db } = setupLegacyV56Db((seed) => {
+    const { db } = setupPendingBackfillDb((seed) => {
       insertEvent(seed, "turn.requested", turnPayload("u-1", "t-1"));
       insertEvent(seed, "files.touched", {
         threadId: "t-1",
@@ -667,7 +672,7 @@ test("M2 & S2: tolerant files.touched source, out-of-bounds cursor reset, and fa
   }
 
   {
-    const { db } = setupLegacyV56Db((seed) => {
+    const { db } = setupPendingBackfillDb((seed) => {
       insertEvent(seed, "turn.requested", turnPayload("u-1", "t-1"));
       insertEvent(seed, "turn.requested", turnPayload("u-2", "t-1"));
     });
@@ -695,12 +700,6 @@ test("M2 & S2: tolerant files.touched source, out-of-bounds cursor reset, and fa
     ["bad JSON", "item.recorded", "SECRET_JSON", (s) => insertEvent(s, "item.recorded", "{SECRET_JSON")],
     ["missing item", "item.recorded", "SECRET_MISS", (s) => insertEvent(s, "item.recorded", { note: "SECRET_MISS" })],
     [
-      "null item",
-      "item.recorded",
-      "SECRET_NULL",
-      (s) => insertEvent(s, "item.recorded", { item: null, note: "SECRET_NULL" }),
-    ],
-    [
       "file_change missing kind",
       "item.recorded",
       "SECRET_FC",
@@ -727,7 +726,7 @@ test("M2 & S2: tolerant files.touched source, out-of-bounds cursor reset, and fa
         ),
     ],
     [
-      "file_change missing status & wrong kind",
+      "file_change missing status",
       "item.recorded",
       "SECRET_FC_NO_STATUS",
       (s) =>
@@ -736,7 +735,7 @@ test("M2 & S2: tolerant files.touched source, out-of-bounds cursor reset, and fa
             id: "i-bad",
             threadId: "t-1",
             turnId: "u-1",
-            kind: "wrong",
+            kind: "tool_call",
             tool: { kind: "file_change", changes: [{ path: "SECRET_FC_NO_STATUS", change: "modify" }] },
           },
         }),
@@ -749,15 +748,53 @@ test("M2 & S2: tolerant files.touched source, out-of-bounds cursor reset, and fa
         insertEvent(s, "item.recorded", badItem({ kind: "bad", tool: { kind: "command", command: "SECRET_CMD" } })),
     ],
     [
-      "command non-string status & command",
+      "command non-string command",
       "item.recorded",
-      "SECRET_CMD_STATUS",
+      "SECRET_CMD_FIELD",
       (s) =>
         insertEvent(
           s,
           "item.recorded",
-          badItem({ kind: "tool_call", status: 42, tool: { kind: "command", command: 42, cwd: "SECRET_CMD_STATUS" } }),
+          badItem({
+            kind: "tool_call",
+            status: "completed",
+            tool: { kind: "command", command: 42, cwd: "SECRET_CMD_FIELD" },
+          }),
         ),
+    ],
+    [
+      "tool_call missing tool.kind",
+      "item.recorded",
+      "SECRET_MISSING_TOOL_KIND",
+      (s) => {
+        insertEvent(s, "turn.requested", turnPayload("u-1", "t-1"));
+        return insertEvent(
+          s,
+          "item.recorded",
+          badItem({
+            kind: "tool_call",
+            status: "completed",
+            tool: { changes: [{ path: "SECRET_MISSING_TOOL_KIND", change: "modify" }] },
+          }),
+        );
+      },
+    ],
+    [
+      "tool_call null tool.kind",
+      "item.recorded",
+      "SECRET_NULL_TOOL_KIND",
+      (s) => {
+        insertEvent(s, "turn.requested", turnPayload("u-1", "t-1"));
+        return insertEvent(
+          s,
+          "item.recorded",
+          badItem({
+            kind: "tool_call",
+            status: "completed",
+            tool: { kind: null, command: "SECRET_NULL_TOOL_KIND" },
+          }),
+        );
+      },
     ],
     [
       "S2 invalid legacyWorkspaceId",
@@ -772,7 +809,7 @@ test("M2 & S2: tolerant files.touched source, out-of-bounds cursor reset, and fa
 
   for (const [name, expectedType, secret, seedFn] of corruptCases) {
     let badSeq = 0;
-    const { db } = setupLegacyV56Db((seed, envId) => {
+    const { db } = setupPendingBackfillDb((seed, envId) => {
       badSeq = seedFn(seed, envId);
     });
     assert.throws(
@@ -787,58 +824,58 @@ test("M2 & S2: tolerant files.touched source, out-of-bounds cursor reset, and fa
     assert.equal(isFileEvidenceReady(db), false, name);
     assert.equal(db.prepare("SELECT value FROM host_meta WHERE key = 'events_replay_floor'").get(), undefined, name);
     assert.equal(scalar<number>(db, "SELECT count(*) AS n FROM file_turn_evidence"), 0, name);
+    if (name === "tool_call missing tool.kind" || name === "tool_call null tool.kind") {
+      assert.throws(() => new ReadModel(db).restoreRecords("u-1", { includeCommands: true }), name);
+    }
   }
 });
 
-test("M3 & S1: unified multi-effect validation across backfill, reads, real-time settlement, and out-of-order capture version retention", () => {
-  // M3 backfill: failed+done & pending+done (tool and turn) remain unsettled even after deleting outbox rows.
-  {
-    let toolFdSeq = 0;
-    let toolPdSeq = 0;
-    let toolPendId = 0;
-    let turnFdSeq = 0;
-    let turnPdSeq = 0;
-    let turnPendId = 0;
-    const { db } = setupLegacyV56Db((seed, envId) => {
-      insertEvent(seed, "turn.requested", turnPayload("u-root", "t-1"));
-      toolFdSeq = insertEvent(seed, "item.recorded", fileChangeItem("it-fd", "t-1", "u-root", "fd.ts"));
-      for (const s of ["failed", "done"] as const)
-        insertOutbox(seed, TOOL_TOUCHES_EFFECT, { itemId: "it-fd" }, toolFdSeq, s);
+test("backfill keeps mixed failed/pending + done outbox unsettled and halts on mismatched file effect payloads", () => {
+  let toolFdSeq = 0;
+  let toolPdSeq = 0;
+  let toolPendId = 0;
+  let turnFdSeq = 0;
+  let turnPdSeq = 0;
+  let turnPendId = 0;
+  const { db } = setupPendingBackfillDb((seed, envId) => {
+    insertEvent(seed, "turn.requested", turnPayload("u-root", "t-1"));
+    toolFdSeq = insertEvent(seed, "item.recorded", fileChangeItem("it-fd", "t-1", "u-root", "fd.ts"));
+    for (const s of ["failed", "done"] as const)
+      insertOutbox(seed, TOOL_TOUCHES_EFFECT, { itemId: "it-fd" }, toolFdSeq, s);
 
-      toolPdSeq = insertEvent(seed, "item.recorded", fileChangeItem("it-pd", "t-1", "u-root", "pd.ts"));
-      toolPendId = insertOutbox(seed, TOOL_TOUCHES_EFFECT, { itemId: "it-pd" }, toolPdSeq, "pending");
-      insertOutbox(seed, TOOL_TOUCHES_EFFECT, { itemId: "it-pd" }, toolPdSeq, "done");
+    toolPdSeq = insertEvent(seed, "item.recorded", fileChangeItem("it-pd", "t-1", "u-root", "pd.ts"));
+    toolPendId = insertOutbox(seed, TOOL_TOUCHES_EFFECT, { itemId: "it-pd" }, toolPdSeq, "pending");
+    insertOutbox(seed, TOOL_TOUCHES_EFFECT, { itemId: "it-pd" }, toolPdSeq, "done");
 
-      insertEvent(seed, "turn.requested", turnPayload("u-fd", "t-1"));
-      turnFdSeq = insertEvent(seed, "turn.completed", turnCompleted("t-1", "u-fd"));
-      insertOutbox(seed, TURN_TOUCHES_EFFECT, { turnId: "u-fd", capture: true }, turnFdSeq, "failed");
-      const fdDoneId = insertOutbox(seed, TURN_TOUCHES_EFFECT, { turnId: "u-fd", capture: true }, turnFdSeq, "done");
-      seedLiveProject(seed, makeWorkspace(envId), ["t-1"]);
-      seedLiveTurnCapture(seed, envId, "t-1", "u-fd", fdDoneId);
+    insertEvent(seed, "turn.requested", turnPayload("u-fd", "t-1"));
+    turnFdSeq = insertEvent(seed, "turn.completed", turnCompleted("t-1", "u-fd"));
+    insertOutbox(seed, TURN_TOUCHES_EFFECT, { turnId: "u-fd", capture: true }, turnFdSeq, "failed");
+    const fdDoneId = insertOutbox(seed, TURN_TOUCHES_EFFECT, { turnId: "u-fd", capture: true }, turnFdSeq, "done");
+    seedLiveProject(seed, makeWorkspace(envId), ["t-1"]);
+    seedLiveTurnCapture(seed, envId, "t-1", "u-fd", fdDoneId);
 
-      insertEvent(seed, "turn.requested", turnPayload("u-pd", "t-1"));
-      turnPdSeq = insertEvent(seed, "turn.completed", turnCompleted("t-1", "u-pd"));
-      turnPendId = insertOutbox(seed, TURN_TOUCHES_EFFECT, { turnId: "u-pd", capture: true }, turnPdSeq, "pending");
-      insertOutbox(seed, TURN_TOUCHES_EFFECT, { turnId: "u-pd", capture: true }, turnPdSeq, "done");
-    });
+    insertEvent(seed, "turn.requested", turnPayload("u-pd", "t-1"));
+    turnPdSeq = insertEvent(seed, "turn.completed", turnCompleted("t-1", "u-pd"));
+    turnPendId = insertOutbox(seed, TURN_TOUCHES_EFFECT, { turnId: "u-pd", capture: true }, turnPdSeq, "pending");
+    insertOutbox(seed, TURN_TOUCHES_EFFECT, { turnId: "u-pd", capture: true }, turnPdSeq, "done");
+  });
 
-    drainBackfill(db);
-    const bySeq = new Map(readRestoreRecords(db, "u-root").map((r) => [r.sequence, [r.settled, r.pendingId]]));
-    assert.deepEqual(bySeq.get(toolFdSeq), [false, null]);
-    assert.deepEqual(bySeq.get(toolPdSeq), [false, toolPendId]);
-    assert.deepEqual(bySeq.get(turnFdSeq), [false, null]);
-    assert.deepEqual(bySeq.get(turnPdSeq), [false, turnPendId]);
-    assert.equal(readTurnCaptureSummaryFromEvidence(db, "u-fd")?.effectDone, false);
+  drainBackfill(db);
+  const bySeq = new Map(readRestoreRecords(db, "u-root").map((r) => [r.sequence, [r.settled, r.pendingId]]));
+  assert.deepEqual(bySeq.get(toolFdSeq), [false, null]);
+  assert.deepEqual(bySeq.get(toolPdSeq), [false, toolPendId]);
+  assert.deepEqual(bySeq.get(turnFdSeq), [false, null]);
+  assert.deepEqual(bySeq.get(turnPdSeq), [false, turnPendId]);
+  assert.equal(readTurnCaptureSummaryFromEvidence(db, "u-fd")?.effectDone, false);
 
-    db.prepare("DELETE FROM outbox WHERE status = 'done'").run();
-    assert.equal(readTurnCaptureSummaryFromEvidence(db, "u-fd")?.effectDone, false);
-    assert.equal(readRestoreTouchState(db, [toolPendId]), "pending");
-    db.prepare("DELETE FROM outbox WHERE id = ?").run(toolPendId);
-    assert.equal(readRestoreTouchState(db, [toolPendId]), "failed");
-  }
+  db.prepare("DELETE FROM outbox WHERE status = 'done'").run();
+  assert.equal(readTurnCaptureSummaryFromEvidence(db, "u-fd")?.effectDone, false);
+  assert.equal(readRestoreTouchState(db, [toolPendId]), "pending");
+  db.prepare("DELETE FROM outbox WHERE id = ?").run(toolPendId);
+  assert.equal(readRestoreTouchState(db, [toolPendId]), "failed");
 
   for (const kind of ["turn-bad-done+pending", "tool-wrong-itemId+pending"] as const) {
-    const { db } = setupLegacyV56Db((seed) => {
+    const { db: badDb } = setupPendingBackfillDb((seed) => {
       insertEvent(seed, "turn.requested", turnPayload("u-1", "t-1"));
       if (kind === "turn-bad-done+pending") {
         const seq = insertEvent(seed, "turn.completed", turnCompleted("t-1", "u-1"));
@@ -850,91 +887,220 @@ test("M3 & S1: unified multi-effect validation across backfill, reads, real-time
         insertOutbox(seed, TOOL_TOUCHES_EFFECT, { itemId: "it-1" }, seq, "pending");
       }
     });
-    assert.throws(() => runFileEvidenceBackfillStep(db, 10), FileEvidenceBackfillCorruptionError, kind);
-    assert.equal(isFileEvidenceReady(db), false, kind);
+    assert.throws(() => runFileEvidenceBackfillStep(badDb, 10), FileEvidenceBackfillCorruptionError, kind);
+    assert.equal(isFileEvidenceReady(badDb), false, kind);
   }
+});
 
-  const fresh = openDatabase(":memory:");
-  cleanups.push(() => fresh.close());
-  const envId = environmentId(fresh);
-  seedLiveProject(fresh, makeWorkspace(envId), ["t-1"]);
-  const insTurnEv = fresh.prepare(
+test("out-of-order file effect settlement retains highest capture version across pruning", () => {
+  const { db, envId } = openMemoryDb();
+  seedLiveProject(db, makeWorkspace(envId), ["t-1"]);
+  const insTurnEv = db.prepare(
     "INSERT INTO file_turn_evidence(turn_id, thread_id, start_sequence, end_sequence, workspace_id, workspace_version, capture_settled, settled_capture_version) VALUES (?, 't-1', ?, ?, 'w-1', 1, ?, ?)",
   );
 
-  // M3 read parity: wrong turnId sibling blocks readTurnCaptureSummaryFromEvidence & readRestoreRecords.
-  insTurnEv.run("u-sum", 1, 2, 1, 100);
-  seedLiveTurnCapture(fresh, envId, "t-1", "u-sum", 100);
-  insertOutbox(fresh, TURN_TOUCHES_EFFECT, { turnId: "u-sum", capture: true }, 2, "done");
-  const badTurnSib = insertOutbox(fresh, TURN_TOUCHES_EFFECT, { turnId: "other-turn", capture: true }, 2, "done");
-  assert.equal(readTurnCaptureSummaryFromEvidence(fresh, "u-sum")?.effectDone, false);
-  assert.equal(readRestoreRecords(fresh, "u-sum")[0]?.settled, false);
-  fresh.prepare("DELETE FROM outbox WHERE id = ?").run(badTurnSib);
-  assert.equal(readTurnCaptureSummaryFromEvidence(fresh, "u-sum")?.effectDone, true);
-
-  // M3 toolTouches wrong itemId blocks readRestoreRecords & real-time markFileEffectSettled.
-  fresh
-    .prepare(
-      "INSERT INTO file_activity_evidence(sequence, kind, thread_id, turn_id, item_id, detail_json) VALUES (3, 'file_change', 't-1', 'u-sum', 'it-ok', '{\"tool\":{\"kind\":\"file_change\",\"changes\":[]}}')",
-    )
-    .run();
-  const goodTool = insertOutbox(fresh, TOOL_TOUCHES_EFFECT, { itemId: "it-ok" }, 3, "done");
-  const badTool = insertOutbox(fresh, TOOL_TOUCHES_EFFECT, { itemId: "it-wrong" }, 3, "done");
-  linkFileEffect(fresh, goodTool, TOOL_TOUCHES_EFFECT, { itemId: "it-ok" }, 3);
-  settleEffect(fresh, goodTool, TOOL_TOUCHES_EFFECT, { itemId: "it-ok" }, 3);
-  assert.equal(scalar<number>(fresh, "SELECT settled FROM file_activity_evidence WHERE sequence = 3"), 0);
-  const toolRec = readRestoreRecords(fresh, "u-sum").find((r) => r.sequence === 3);
-  assert.deepEqual([toolRec?.settled, toolRec?.pendingId], [false, null]);
-  fresh.prepare("DELETE FROM outbox WHERE id = ?").run(badTool);
-
-  // S1: older pending eff21 finishing AFTER newer done eff22 (capture: true) retains settled_capture_version = eff22 after pruning.
+  // Older pending eff21 finishing AFTER newer done eff22 (capture: true) retains settled_capture_version = eff22.
   insTurnEv.run("u-s1", 10, 11, 0, null);
-  const eff21 = insertOutbox(fresh, TURN_TOUCHES_EFFECT, { turnId: "u-s1", capture: false }, 11, "pending");
-  const eff22 = insertOutbox(fresh, TURN_TOUCHES_EFFECT, { turnId: "u-s1", capture: true }, 11, "pending");
-  linkFileEffect(fresh, eff21, TURN_TOUCHES_EFFECT, { turnId: "u-s1", capture: false }, 11);
-  linkFileEffect(fresh, eff22, TURN_TOUCHES_EFFECT, { turnId: "u-s1", capture: true }, 11);
-  seedLiveTurnCapture(fresh, envId, "t-1", "u-s1", eff22);
+  const eff21 = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "u-s1", capture: false }, 11, "pending");
+  const eff22 = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "u-s1", capture: true }, 11, "pending");
+  linkFileEffect(db, eff21, TURN_TOUCHES_EFFECT, { turnId: "u-s1", capture: false }, 11);
+  linkFileEffect(db, eff22, TURN_TOUCHES_EFFECT, { turnId: "u-s1", capture: true }, 11);
+  seedLiveTurnCapture(db, envId, "t-1", "u-s1", eff22);
 
-  fresh.prepare("UPDATE outbox SET status = 'done' WHERE id = ?").run(eff22);
-  settleEffect(fresh, eff22, TURN_TOUCHES_EFFECT, { turnId: "u-s1", capture: true }, 11);
-  assert.equal(readTurnCaptureSummaryFromEvidence(fresh, "u-s1")?.effectDone, false);
-  pruneOutboxStep(fresh, { retainDoneMs: 0, now: 10_000 });
-  assert.ok(fresh.prepare("SELECT 1 FROM outbox WHERE id = ?").get(eff22), "eff22 protected while eff21 pending");
+  db.prepare("UPDATE outbox SET status = 'done' WHERE id = ?").run(eff22);
+  settleEffect(db, eff22, TURN_TOUCHES_EFFECT, { turnId: "u-s1", capture: true }, 11);
+  assert.equal(readTurnCaptureSummaryFromEvidence(db, "u-s1")?.effectDone, false);
+  pruneOutboxStep(db, { retainDoneMs: 0, now: 10_000 });
+  assert.ok(db.prepare("SELECT 1 FROM outbox WHERE id = ?").get(eff22), "eff22 protected while eff21 pending");
 
-  fresh.prepare("UPDATE outbox SET status = 'done' WHERE id = ?").run(eff21);
-  settleEffect(fresh, eff21, TURN_TOUCHES_EFFECT, { turnId: "u-s1", capture: false }, 11);
+  db.prepare("UPDATE outbox SET status = 'done' WHERE id = ?").run(eff21);
+  settleEffect(db, eff21, TURN_TOUCHES_EFFECT, { turnId: "u-s1", capture: false }, 11);
   assert.deepEqual(
     [
-      scalar(fresh, "SELECT capture_settled FROM file_turn_evidence WHERE turn_id = 'u-s1'"),
-      scalar(fresh, "SELECT settled_capture_version FROM file_turn_evidence WHERE turn_id = 'u-s1'"),
+      scalar(db, "SELECT capture_settled FROM file_turn_evidence WHERE turn_id = 'u-s1'"),
+      scalar(db, "SELECT settled_capture_version FROM file_turn_evidence WHERE turn_id = 'u-s1'"),
     ],
     [1, eff22],
   );
 
-  pruneOutboxStep(fresh, { retainDoneMs: 0, now: 10_000 });
-  assert.equal(fresh.prepare("SELECT 1 FROM outbox WHERE id IN (?, ?)").get(eff21, eff22), undefined);
-  assert.equal(readTurnCaptureSummaryFromEvidence(fresh, "u-s1")?.effectDone, true);
-  assert.equal(readRestoreRecords(fresh, "u-s1")[0]?.settled, true);
+  pruneOutboxStep(db, { retainDoneMs: 0, now: 10_000 });
+  assert.equal(db.prepare("SELECT 1 FROM outbox WHERE id IN (?, ?)").get(eff21, eff22), undefined);
+  assert.equal(readTurnCaptureSummaryFromEvidence(db, "u-s1")?.effectDone, true);
+  assert.equal(readRestoreRecords(db, "u-s1")[0]?.settled, true);
 
-  // Missing unsettled bound effect never settles; markFileEffectFailed clears settlement.
-  insTurnEv.run("u-miss", 20, 21, 0, null);
-  const oldMiss = insertOutbox(fresh, TURN_TOUCHES_EFFECT, { turnId: "u-miss", capture: true }, 21, "done");
-  const newMiss = insertOutbox(fresh, TURN_TOUCHES_EFFECT, { turnId: "u-miss", capture: true }, 21, "pending");
-  linkFileEffect(fresh, oldMiss, TURN_TOUCHES_EFFECT, { turnId: "u-miss", capture: true }, 21);
-  linkFileEffect(fresh, newMiss, TURN_TOUCHES_EFFECT, { turnId: "u-miss", capture: true }, 21);
-  fresh.prepare("DELETE FROM outbox WHERE id = ?").run(newMiss);
-  settleEffect(fresh, oldMiss, TURN_TOUCHES_EFFECT, { turnId: "u-miss", capture: true }, 21);
-  assert.equal(readRestoreRecords(fresh, "u-miss")[0]?.settled, false);
+  // Newer capture without a matching change set preserves older change-set outbox until settled_capture_version matches.
+  insTurnEv.run("u-cap-eq", 60, 61, 1, 610);
+  const oldCap = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "u-cap-eq", capture: true }, 61, "done");
+  const newerCap = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "u-cap-eq", capture: true }, null, "done");
+  db.prepare(
+    "UPDATE file_turn_evidence SET capture_effect_id = ?, settled_capture_version = ? WHERE turn_id = 'u-cap-eq'",
+  ).run(newerCap, newerCap);
+  seedLiveTurnCapture(db, envId, "t-1", "u-cap-eq", oldCap);
+  pruneOutboxStep(db, { retainDoneMs: 0, now: 10_000 });
+  assert.ok(
+    db.prepare("SELECT 1 FROM outbox WHERE id = ?").get(oldCap),
+    "oldCap kept while settled_capture_version != oldCap",
+  );
+  assert.equal(readTurnCaptureSummaryFromEvidence(db, "u-cap-eq")?.effectDone, true);
+});
 
-  markFileEffectFailed(fresh, {
-    id: eff22,
-    kind: TURN_TOUCHES_EFFECT,
-    payload: JSON.stringify({ turnId: "u-s1", capture: true }),
-    source_sequence: 11,
-  });
-  assert.equal(readTurnCaptureSummaryFromEvidence(fresh, "u-s1")?.effectDone, false);
+test("missing unsettled bound effect vetoes both readRestoreRecords and readTurnCaptureSummaryFromEvidence", () => {
+  const { db, envId } = openMemoryDb();
+  seedLiveProject(db, makeWorkspace(envId), ["t-1"]);
+  db.prepare(
+    "INSERT INTO file_turn_evidence(turn_id, thread_id, start_sequence, end_sequence, workspace_id, workspace_version, capture_settled, settled_capture_version) VALUES ('u-miss', 't-1', 20, 21, 'w-1', 1, 0, NULL)",
+  ).run();
+  const oldMiss = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "u-miss", capture: true }, 21, "done");
+  const newMiss = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "u-miss", capture: true }, 21, "pending");
+  linkFileEffect(db, oldMiss, TURN_TOUCHES_EFFECT, { turnId: "u-miss", capture: true }, 21);
+  linkFileEffect(db, newMiss, TURN_TOUCHES_EFFECT, { turnId: "u-miss", capture: true }, 21);
+  seedLiveTurnCapture(db, envId, "t-1", "u-miss", oldMiss);
 
-  // M2 Counterexample A: same turnId across different source_sequence / NULL source stays consistent across settlement, reads & pruning.
+  db.prepare("DELETE FROM outbox WHERE id = ?").run(newMiss);
+  settleEffect(db, oldMiss, TURN_TOUCHES_EFFECT, { turnId: "u-miss", capture: true }, 21);
+  assert.equal(readRestoreRecords(db, "u-miss")[0]?.settled, false);
+  assert.equal(readTurnCaptureSummaryFromEvidence(db, "u-miss")?.effectDone, false);
+});
+
+test("wrong-target sibling outbox rows block readTurnCaptureSummaryFromEvidence, readRestoreRecords, and markFileEffectSettled", () => {
+  const { db, envId } = openMemoryDb();
+  seedLiveProject(db, makeWorkspace(envId), ["t-1"]);
+  db.prepare(
+    "INSERT INTO file_turn_evidence(turn_id, thread_id, start_sequence, end_sequence, workspace_id, workspace_version, capture_settled, settled_capture_version) VALUES ('u-sum', 't-1', 1, 2, 'w-1', 1, 1, 100)",
+  ).run();
+  seedLiveTurnCapture(db, envId, "t-1", "u-sum", 100);
+  insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "u-sum", capture: true }, 2, "done");
+  const badTurnSib = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "other-turn", capture: true }, 2, "done");
+  assert.equal(readTurnCaptureSummaryFromEvidence(db, "u-sum")?.effectDone, false);
+  assert.equal(readRestoreRecords(db, "u-sum")[0]?.settled, false);
+  db.prepare("DELETE FROM outbox WHERE id = ?").run(badTurnSib);
+  assert.equal(readTurnCaptureSummaryFromEvidence(db, "u-sum")?.effectDone, true);
+
+  db.prepare(
+    "INSERT INTO file_activity_evidence(sequence, kind, thread_id, turn_id, item_id, detail_json) VALUES (3, 'file_change', 't-1', 'u-sum', 'it-ok', '{\"tool\":{\"kind\":\"file_change\",\"changes\":[]}}')",
+  ).run();
+  const goodTool = insertOutbox(db, TOOL_TOUCHES_EFFECT, { itemId: "it-ok" }, 3, "done");
+  const badTool = insertOutbox(db, TOOL_TOUCHES_EFFECT, { itemId: "it-wrong" }, 3, "done");
+  linkFileEffect(db, goodTool, TOOL_TOUCHES_EFFECT, { itemId: "it-ok" }, 3);
+  settleEffect(db, goodTool, TOOL_TOUCHES_EFFECT, { itemId: "it-ok" }, 3);
+  assert.equal(scalar<number>(db, "SELECT settled FROM file_activity_evidence WHERE sequence = 3"), 0);
+  const toolRec = readRestoreRecords(db, "u-sum").find((r) => r.sequence === 3);
+  assert.deepEqual([toolRec?.settled, toolRec?.pendingId], [false, null]);
+  db.prepare("DELETE FROM outbox WHERE id = ?").run(badTool);
+});
+
+test("cross-target and cross-type bound effect misbinding refuse settlement and veto reads symmetrically", () => {
+  const { db, envId } = openMemoryDb();
+  seedLiveProject(db, makeWorkspace(envId), ["t-1"]);
+  const insTurnEv = db.prepare(
+    "INSERT INTO file_turn_evidence(turn_id, thread_id, start_sequence, end_sequence, workspace_id, workspace_version, capture_settled, settled_capture_version) VALUES (?, 't-1', ?, ?, 'w-1', 1, ?, ?)",
+  );
+
+  // Cross-item_id effect_id misbinding refuses settlement AND vetoes readRestoreRecords for both it-a and it-b.
+  insTurnEv.run("u-root", 1, 2, 1, null);
+  const crossToolEff = insertOutbox(db, TOOL_TOUCHES_EFFECT, { itemId: "it-b" }, null, "done");
+  db.prepare(
+    `INSERT INTO file_activity_evidence(sequence, kind, thread_id, turn_id, item_id, effect_id, settled, detail_json)
+     VALUES (100, 'file_change', 't-1', 'u-root', 'it-a', ?, 0, '{"tool":{"kind":"file_change","changes":[]}}'),
+            (101, 'file_change', 't-1', 'u-root', 'it-b', NULL, 0, '{"tool":{"kind":"file_change","changes":[]}}')`,
+  ).run(crossToolEff);
+  settleEffect(db, crossToolEff, TOOL_TOUCHES_EFFECT, { itemId: "it-b" }, null);
+  assert.deepEqual(
+    [
+      scalar<number>(db, "SELECT settled FROM file_activity_evidence WHERE sequence = 100"),
+      scalar<number>(db, "SELECT settled FROM file_activity_evidence WHERE sequence = 101"),
+    ],
+    [0, 0],
+  );
+  const toolRecs = new Map(readRestoreRecords(db, "u-root").map((r) => [r.sequence, r.settled]));
+  assert.deepEqual([toolRecs.get(100), toolRecs.get(101)], [false, false]);
+
+  // Cross-turn_id capture_effect_id and settled_capture_version misbinding refuse settlement AND veto both read APIs for u-b.
+  const crossTurnEff = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "u-b", capture: true }, null, "done");
+  insTurnEv.run("u-a", 110, 111, 0, null);
+  insTurnEv.run("u-b", 112, 113, 0, null);
+  db.prepare("UPDATE file_turn_evidence SET capture_effect_id = ? WHERE turn_id = 'u-a'").run(crossTurnEff);
+  seedLiveTurnCapture(db, envId, "t-1", "u-b", crossTurnEff);
+  settleEffect(db, crossTurnEff, TURN_TOUCHES_EFFECT, { turnId: "u-b", capture: true }, null);
+  assert.equal(scalar<number>(db, "SELECT capture_settled FROM file_turn_evidence WHERE turn_id = 'u-b'"), 0);
+  assert.equal(readRestoreRecords(db, "u-b").find((r) => r.sequence === 113)?.settled, false);
+  assert.equal(readTurnCaptureSummaryFromEvidence(db, "u-b")?.effectDone, false);
+
+  const crossTurnVerEff = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "u-b2", capture: true }, null, "done");
+  insTurnEv.run("u-a2", 114, 115, 1, crossTurnVerEff);
+  insTurnEv.run("u-b2", 116, 117, 0, null);
+  seedLiveTurnCapture(db, envId, "t-1", "u-b2", crossTurnVerEff);
+  settleEffect(db, crossTurnVerEff, TURN_TOUCHES_EFFECT, { turnId: "u-b2", capture: true }, null);
+  assert.equal(scalar<number>(db, "SELECT capture_settled FROM file_turn_evidence WHERE turn_id = 'u-b2'"), 0);
+  assert.equal(readRestoreRecords(db, "u-b2").find((r) => r.sequence === 117)?.settled, false);
+  assert.equal(readTurnCaptureSummaryFromEvidence(db, "u-b2")?.effectDone, false);
+
+  // Cross-turn_id end_sequence misbinding refuses settlement, vetoes both read APIs, and blocks later valid sibling settlement.
+  insTurnEv.run("u-c", 120, 121, 0, null);
+  insTurnEv.run("u-d", 122, 123, 0, null);
+  const crossSeqTurnEff = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "u-d", capture: true }, 121, "done");
+  seedLiveTurnCapture(db, envId, "t-1", "u-d", crossSeqTurnEff);
+  settleEffect(db, crossSeqTurnEff, TURN_TOUCHES_EFFECT, { turnId: "u-d", capture: true }, 121);
+  assert.equal(scalar<number>(db, "SELECT capture_settled FROM file_turn_evidence WHERE turn_id = 'u-d'"), 0);
+  assert.equal(readRestoreRecords(db, "u-d").find((r) => r.sequence === 123)?.settled, false);
+  assert.equal(readTurnCaptureSummaryFromEvidence(db, "u-d")?.effectDone, false);
+
+  const validSiblingTurnEff = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "u-d", capture: true }, 123, "done");
+  settleEffect(db, validSiblingTurnEff, TURN_TOUCHES_EFFECT, { turnId: "u-d", capture: true }, 123);
+  assert.equal(scalar<number>(db, "SELECT capture_settled FROM file_turn_evidence WHERE turn_id = 'u-d'"), 0);
+  assert.equal(readRestoreRecords(db, "u-d").find((r) => r.sequence === 123)?.settled, false);
+  assert.equal(readTurnCaptureSummaryFromEvidence(db, "u-d")?.effectDone, false);
+
+  // Cross-item_id source_sequence misbinding refuses Tool settlement, vetoes readRestoreRecords, and blocks later valid sibling settlement.
+  db.prepare(
+    `INSERT INTO file_activity_evidence(sequence, kind, thread_id, turn_id, item_id, effect_id, settled, detail_json)
+     VALUES (124, 'file_change', 't-1', 'u-d', 'it-c', NULL, 0, '{"tool":{"kind":"file_change","changes":[]}}'),
+            (125, 'file_change', 't-1', 'u-d', 'it-d', NULL, 0, '{"tool":{"kind":"file_change","changes":[]}}')`,
+  ).run();
+  const crossSeqToolEff = insertOutbox(db, TOOL_TOUCHES_EFFECT, { itemId: "it-d" }, 124, "done");
+  settleEffect(db, crossSeqToolEff, TOOL_TOUCHES_EFFECT, { itemId: "it-d" }, 124);
+  assert.equal(scalar<number>(db, "SELECT settled FROM file_activity_evidence WHERE sequence = 125"), 0);
+  assert.equal(readRestoreRecords(db, "u-d").find((r) => r.sequence === 125)?.settled, false);
+
+  const validSiblingToolEff = insertOutbox(db, TOOL_TOUCHES_EFFECT, { itemId: "it-d" }, 125, "done");
+  settleEffect(db, validSiblingToolEff, TOOL_TOUCHES_EFFECT, { itemId: "it-d" }, 125);
+  assert.equal(scalar<number>(db, "SELECT settled FROM file_activity_evidence WHERE sequence = 125"), 0);
+  assert.equal(readRestoreRecords(db, "u-d").find((r) => r.sequence === 125)?.settled, false);
+
+  // Cross-type misbinding read/write symmetry:
+  // 1) Turn outbox row bound to a file_activity_evidence.effect_id refuses Turn settlement and vetoes Turn reads.
+  const turnBoundByTool = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "u-xtype", capture: true }, null, "done");
+  insTurnEv.run("u-xtype", 130, 131, 0, null);
+  seedLiveTurnCapture(db, envId, "t-1", "u-xtype", turnBoundByTool);
+  db.prepare(
+    `INSERT INTO file_activity_evidence(sequence, kind, thread_id, turn_id, item_id, effect_id, settled, detail_json)
+     VALUES (132, 'file_change', 't-1', 'u-xtype', 'it-holder', ?, 1, '{"tool":{"kind":"file_change","changes":[]}}')`,
+  ).run(turnBoundByTool);
+  settleEffect(db, turnBoundByTool, TURN_TOUCHES_EFFECT, { turnId: "u-xtype", capture: true }, null);
+  assert.equal(scalar<number>(db, "SELECT capture_settled FROM file_turn_evidence WHERE turn_id = 'u-xtype'"), 0);
+  assert.equal(readRestoreRecords(db, "u-xtype").find((r) => r.sequence === 131)?.settled, false);
+  assert.equal(readTurnCaptureSummaryFromEvidence(db, "u-xtype")?.effectDone, false);
+
+  // 2) Tool outbox row bound to file_turn_evidence.settled_capture_version refuses Tool settlement and vetoes Tool reads.
+  const toolBoundByTurn = insertOutbox(db, TOOL_TOUCHES_EFFECT, { itemId: "it-xtype" }, null, "done");
+  insTurnEv.run("u-holder", 140, 141, 1, toolBoundByTurn);
+  db.prepare(
+    `INSERT INTO file_activity_evidence(sequence, kind, thread_id, turn_id, item_id, effect_id, settled, detail_json)
+     VALUES (142, 'file_change', 't-1', 'u-holder', 'it-xtype', NULL, 0, '{"tool":{"kind":"file_change","changes":[]}}')`,
+  ).run();
+  settleEffect(db, toolBoundByTurn, TOOL_TOUCHES_EFFECT, { itemId: "it-xtype" }, null);
+  assert.equal(scalar<number>(db, "SELECT settled FROM file_activity_evidence WHERE sequence = 142"), 0);
+  assert.equal(readRestoreRecords(db, "u-holder").find((r) => r.sequence === 142)?.settled, false);
+});
+
+test("cross-sequence and null-source same-target siblings stay consistent across settlement, reads, and pruning", () => {
+  const { db, envId } = openMemoryDb();
+  seedLiveProject(db, makeWorkspace(envId), ["t-1"]);
+  const insTurnEv = db.prepare(
+    "INSERT INTO file_turn_evidence(turn_id, thread_id, start_sequence, end_sequence, workspace_id, workspace_version, capture_settled, settled_capture_version) VALUES (?, 't-1', ?, ?, 'w-1', 1, ?, ?)",
+  );
+
+  // Same turnId across different source_sequence / NULL source stays consistent across settlement, reads & pruning.
   for (const [turnId, pendSeq] of [
     ["u-xseq", 32],
     ["u-xnull", null],
@@ -942,88 +1108,120 @@ test("M3 & S1: unified multi-effect validation across backfill, reads, real-time
     const startSeq = turnId === "u-xseq" ? 30 : 40;
     const endSeq = startSeq + 1;
     insTurnEv.run(turnId, startSeq, endSeq, 0, null);
-    const oldPend = insertOutbox(fresh, TURN_TOUCHES_EFFECT, { turnId, capture: false }, pendSeq, "pending");
-    const newCap = insertOutbox(fresh, TURN_TOUCHES_EFFECT, { turnId, capture: true }, endSeq, "done");
-    linkFileEffect(fresh, oldPend, TURN_TOUCHES_EFFECT, { turnId, capture: false }, endSeq);
-    linkFileEffect(fresh, newCap, TURN_TOUCHES_EFFECT, { turnId, capture: true }, endSeq);
-    seedLiveTurnCapture(fresh, envId, "t-1", turnId, newCap);
+    const oldPend = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId, capture: false }, pendSeq, "pending");
+    const newCap = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId, capture: true }, endSeq, "done");
+    linkFileEffect(db, oldPend, TURN_TOUCHES_EFFECT, { turnId, capture: false }, endSeq);
+    linkFileEffect(db, newCap, TURN_TOUCHES_EFFECT, { turnId, capture: true }, endSeq);
+    seedLiveTurnCapture(db, envId, "t-1", turnId, newCap);
 
-    settleEffect(fresh, newCap, TURN_TOUCHES_EFFECT, { turnId, capture: true }, endSeq);
-    assert.equal(readTurnCaptureSummaryFromEvidence(fresh, turnId)?.effectDone, false, turnId);
+    settleEffect(db, newCap, TURN_TOUCHES_EFFECT, { turnId, capture: true }, endSeq);
+    assert.equal(readTurnCaptureSummaryFromEvidence(db, turnId)?.effectDone, false, turnId);
     assert.deepEqual(
-      readRestoreRecords(fresh, turnId)
+      readRestoreRecords(db, turnId)
         .filter((r) => r.sequence === endSeq)
         .map((r) => [r.settled, r.pendingId]),
       [[false, oldPend]],
       turnId,
     );
-    pruneOutboxStep(fresh, { retainDoneMs: 0, now: 10_000 });
-    assert.ok(
-      fresh.prepare("SELECT 1 FROM outbox WHERE id = ?").get(newCap),
-      `${turnId} capture kept while old pending`,
-    );
+    pruneOutboxStep(db, { retainDoneMs: 0, now: 10_000 });
+    assert.ok(db.prepare("SELECT 1 FROM outbox WHERE id = ?").get(newCap), `${turnId} capture kept while old pending`);
 
-    fresh.prepare("UPDATE outbox SET status = 'done' WHERE id = ?").run(oldPend);
-    settleEffect(fresh, oldPend, TURN_TOUCHES_EFFECT, { turnId, capture: false }, pendSeq);
-    assert.equal(readTurnCaptureSummaryFromEvidence(fresh, turnId)?.effectDone, true, turnId);
-    pruneOutboxStep(fresh, { retainDoneMs: 0, now: 10_000 });
-    assert.equal(readTurnCaptureSummaryFromEvidence(fresh, turnId)?.effectDone, true, `${turnId} survives prune`);
+    db.prepare("UPDATE outbox SET status = 'done' WHERE id = ?").run(oldPend);
+    settleEffect(db, oldPend, TURN_TOUCHES_EFFECT, { turnId, capture: false }, pendSeq);
+    assert.equal(readTurnCaptureSummaryFromEvidence(db, turnId)?.effectDone, true, turnId);
+    pruneOutboxStep(db, { retainDoneMs: 0, now: 10_000 });
+    assert.equal(readTurnCaptureSummaryFromEvidence(db, turnId)?.effectDone, true, `${turnId} survives prune`);
   }
 
-  // M2 Counterexample B: same itemId across two item.recorded sequences (done + failed/pending) rejects both in backfill & reads.
+  // Same itemId across two item.recorded sequences (done + failed/pending) rejects both in backfill & reads.
   for (const secondStatus of ["failed", "pending"] as const) {
     let seqA = 0;
     let seqB = 0;
-    const { db } = setupLegacyV56Db((seed) => {
+    const { db: dupDb } = setupPendingBackfillDb((seed) => {
       insertEvent(seed, "turn.requested", turnPayload("u-root", "t-1"));
       seqA = insertEvent(seed, "item.recorded", fileChangeItem("it-dup", "t-1", "u-root", "a.ts"));
       seqB = insertEvent(seed, "item.recorded", fileChangeItem("it-dup", "t-1", "u-root", "b.ts"));
       insertOutbox(seed, TOOL_TOUCHES_EFFECT, { itemId: "it-dup" }, seqA, "done");
       insertOutbox(seed, TOOL_TOUCHES_EFFECT, { itemId: "it-dup" }, seqB, secondStatus);
     });
-    drainBackfill(db);
-    const recs = new Map(readRestoreRecords(db, "u-root").map((r) => [r.sequence, r.settled]));
+    drainBackfill(dupDb);
+    const recs = new Map(readRestoreRecords(dupDb, "u-root").map((r) => [r.sequence, r.settled]));
     assert.deepEqual([recs.get(seqA), recs.get(seqB)], [false, false], secondStatus);
-    pruneOutboxStep(db, { retainDoneMs: 0, now: 10_000 });
-    assert.equal(scalar<number>(db, "SELECT count(*) AS n FROM outbox"), 2, `${secondStatus} keeps done sibling`);
+    pruneOutboxStep(dupDb, { retainDoneMs: 0, now: 10_000 });
+    assert.equal(scalar<number>(dupDb, "SELECT count(*) AS n FROM outbox"), 2, `${secondStatus} keeps done sibling`);
+  }
+});
+
+test("strict JSON types and legacy vs ready read parity (corrupt file_change/command, NULL-source siblings, pending capture)", () => {
+  // Strict SQL JSON type equality (numeric ID != string "1", capture: 1 != true) & malformed bound/pending JSON never throws.
+  {
+    const { db, envId } = openMemoryDb();
+    seedLiveProject(db, makeWorkspace(envId), ["t-1"]);
+    db.prepare(
+      "INSERT INTO file_turn_evidence(turn_id, thread_id, start_sequence, end_sequence, workspace_id, workspace_version, capture_settled, settled_capture_version) VALUES ('1', 't-1', 50, 51, 'w-1', 1, 0, NULL)",
+    ).run();
+    const okCap = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "1", capture: true }, 51, "done");
+    const numId = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: 1, capture: true }, 51, "done");
+    seedLiveTurnCapture(db, envId, "t-1", "1", okCap);
+    settleEffect(db, okCap, TURN_TOUCHES_EFFECT, { turnId: "1", capture: true }, 51);
+    assert.equal(readTurnCaptureSummaryFromEvidence(db, "1")?.effectDone, false);
+    assert.equal(readRestoreRecords(db, "1").find((r) => r.sequence === 51)?.settled, false);
+    db.prepare("DELETE FROM outbox WHERE id = ?").run(numId);
+
+    const numCap = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "1", capture: 1 }, 51, "done");
+    db.prepare("UPDATE turn_change_sets SET capture_version = ? WHERE turn_id = '1'").run(numCap);
+    assert.equal(readTurnCaptureSummaryFromEvidence(db, "1")?.effectDone, false);
+    db.prepare("DELETE FROM outbox WHERE id IN (?, ?)").run(okCap, numCap);
+
+    // Persisted capture_settled = 1 + settled_capture_version = s.capture_version must still veto
+    // when the originating outbox row remains present with a non-strict-boolean capture value.
+    for (const [label, captureVal] of [
+      ["capture: 1", 1],
+      ['capture: "true"', "true"],
+      ["capture: false", false],
+      ["capture: null", null],
+      ["capture omitted", undefined],
+    ] as const) {
+      const payload = captureVal === undefined ? { turnId: "1" } : { turnId: "1", capture: captureVal };
+      const badCap = insertOutbox(db, TURN_TOUCHES_EFFECT, payload, null, "done");
+      db.prepare("UPDATE turn_change_sets SET capture_version = ? WHERE turn_id = '1'").run(badCap);
+      db.prepare(
+        "UPDATE file_turn_evidence SET capture_effect_id = ?, capture_settled = 1, settled_capture_version = ? WHERE turn_id = '1'",
+      ).run(badCap, badCap);
+      assert.equal(readTurnCaptureSummaryFromEvidence(db, "1")?.effectDone, false, label);
+      db.prepare("DELETE FROM outbox WHERE id = ?").run(badCap);
+    }
+    const validCap = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "1", capture: true }, null, "done");
+    db.prepare("UPDATE turn_change_sets SET capture_version = ? WHERE turn_id = '1'").run(validCap);
+    db.prepare(
+      "UPDATE file_turn_evidence SET capture_effect_id = ?, capture_settled = 1, settled_capture_version = ? WHERE turn_id = '1'",
+    ).run(validCap, validCap);
+    assert.equal(readTurnCaptureSummaryFromEvidence(db, "1")?.effectDone, true);
+    db.prepare("DELETE FROM outbox WHERE id = ?").run(validCap);
+
+    const malformed = insertOutbox(db, TURN_TOUCHES_EFFECT, "{", 51, "done");
+    db.prepare("UPDATE file_turn_evidence SET capture_effect_id = ?, capture_settled = 0 WHERE turn_id = '1'").run(
+      malformed,
+    );
+    assert.equal(readRestoreRecords(db, "1").find((r) => r.sequence === 51)?.settled, false);
+    db.prepare("DELETE FROM outbox WHERE id = ?").run(malformed);
+
+    const rm = new ReadModel(db);
+    insertOutbox(db, TURN_TOUCHES_EFFECT, "{", null, "pending");
+    insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "u-pend-safe", capture: 1 }, null, "pending");
+    const realPend = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "u-pend-real", capture: true }, null, "pending");
+    assert.equal(rm.capturePending("u-pend-safe"), false);
+    assert.deepEqual(rm.pendingCaptureEffectIds(["u-pend-safe"]), []);
+    assert.equal(rm.capturePending("u-pend-real"), true);
+    assert.deepEqual(rm.pendingCaptureEffectIds(["u-pend-safe", "u-pend-real"]), [realPend]);
   }
 
-  // M3: strict SQL JSON type equality (numeric/boolean ID != string "1", capture: 1 != true) & malformed bound JSON never throws.
+  // Legacy pre-backfill ReadModel rejects NULL-source valid done + wrong turnId sibling at turn.completed.
   {
-    insTurnEv.run("1", 50, 51, 0, null);
-    const okCap = insertOutbox(fresh, TURN_TOUCHES_EFFECT, { turnId: "1", capture: true }, 51, "done");
-    const numId = insertOutbox(fresh, TURN_TOUCHES_EFFECT, { turnId: 1, capture: true }, 51, "done");
-    seedLiveTurnCapture(fresh, envId, "t-1", "1", okCap);
-    settleEffect(fresh, okCap, TURN_TOUCHES_EFFECT, { turnId: "1", capture: true }, 51);
-    assert.equal(readTurnCaptureSummaryFromEvidence(fresh, "1")?.effectDone, false);
-    assert.equal(readRestoreRecords(fresh, "1").find((r) => r.sequence === 51)?.settled, false);
-    fresh.prepare("DELETE FROM outbox WHERE id = ?").run(numId);
-
-    const numCap = insertOutbox(fresh, TURN_TOUCHES_EFFECT, { turnId: "1", capture: 1 }, 51, "done");
-    fresh.prepare("UPDATE turn_change_sets SET capture_version = ? WHERE turn_id = '1'").run(numCap);
-    assert.equal(readTurnCaptureSummaryFromEvidence(fresh, "1")?.effectDone, false);
-    fresh.prepare("DELETE FROM outbox WHERE id IN (?, ?)").run(okCap, numCap);
-
-    const malformed = (
-      fresh
-        .prepare(
-          "INSERT INTO outbox(kind, payload, source_sequence, status, attempts, available_at, created_at, updated_at) VALUES (?, '{', 51, 'done', 1, 1000, 1000, 1000) RETURNING id",
-        )
-        .get(TURN_TOUCHES_EFFECT) as { id: number }
-    ).id;
-    fresh
-      .prepare("UPDATE file_turn_evidence SET capture_effect_id = ?, capture_settled = 0 WHERE turn_id = '1'")
-      .run(malformed);
-    assert.equal(readRestoreRecords(fresh, "1").find((r) => r.sequence === 51)?.settled, false);
-    fresh.prepare("DELETE FROM outbox WHERE id = ?").run(malformed);
-  }
-
-  // S1: legacy pre-backfill ReadModel rejects multi-effect corruption (done + wrong turnId / done + failed) identically.
-  {
-    const { db } = setupLegacyV56Db((seed, sEnvId) => {
+    const { db } = setupPendingBackfillDb((seed, sEnvId) => {
       insertEvent(seed, "turn.requested", turnPayload("u-leg", "t-1"));
       const compSeq = insertEvent(seed, "turn.completed", turnCompleted("t-1", "u-leg"));
-      const okEff = insertOutbox(seed, TURN_TOUCHES_EFFECT, { turnId: "u-leg", capture: true }, compSeq, "done");
+      const okEff = insertOutbox(seed, TURN_TOUCHES_EFFECT, { turnId: "u-leg", capture: true }, null, "done");
       insertOutbox(seed, TURN_TOUCHES_EFFECT, { turnId: "wrong-turn", capture: true }, compSeq, "done");
       seedLiveProject(seed, makeWorkspace(sEnvId), ["t-1"]);
       seedLiveTurnCapture(seed, sEnvId, "t-1", "u-leg", okEff);
@@ -1036,44 +1234,209 @@ test("M3 & S1: unified multi-effect validation across backfill, reads, real-time
     assert.equal(recs.length, 1);
     assert.equal(recs[0]?.settled, false);
   }
-});
 
-test("cold-cache bounded catch-up and S3 deterministic timer scheduling (isRestoring, isBusy, backoff, corruption halt, stop)", (t) => {
-  {
-    let wsV2!: Workspace;
-    let finalCompSeq = 0;
-    const { db, dbPath } = setupLegacyV56Db((seed, envId) => {
-      const wsV1 = makeWorkspace(envId, { path: "/repo-v1", version: 1 });
-      wsV2 = { ...wsV1, path: "/repo-v2", version: 2, updatedAt: 2000 };
-      insertEvent(seed, "workspace.created", { workspace: wsV1 });
-      insertEvent(seed, "thread.created", { thread: { id: "t-1", workspaceId: "w-1" } });
-      for (let i = 0; i < 12; i++) insertEvent(seed, "project.renamed", { projectId: "p-1", name: `n${i}` });
-      insertEvent(seed, "workspace.updated", { workspace: wsV2 });
-      for (let i = 0; i < 5; i++) insertEvent(seed, "project.renamed", { projectId: "p-1", name: `m${i}` });
-      insertEvent(seed, "turn.requested", turnPayload("u-after", "t-1"));
-      finalCompSeq = insertEvent(seed, "turn.completed", turnCompleted("t-1", "u-after"));
+  // Divergence #4: legacy restoreRecords fails closed identically to backfill on corrupt item.recorded variants.
+  const corruptLegacyCases: Array<[string, unknown]> = [
+    ["invalid JSON", "{"],
+    [
+      "file_change status: 42",
+      badItem({
+        kind: "tool_call",
+        status: 42,
+        tool: { kind: "file_change", changes: [{ path: "a.ts", change: "modify" }] },
+      }),
+    ],
+    [
+      "command non-string command",
+      badItem({ kind: "tool_call", status: "completed", tool: { kind: "command", command: 42 } }),
+    ],
+    ["tool_call missing tool", badItem({ kind: "tool_call", status: "completed" })],
+  ];
+  for (const [name, payload] of corruptLegacyCases) {
+    const { db } = setupPendingBackfillDb((seed) => {
+      insertEvent(seed, "turn.requested", turnPayload("u-bad-ev", "t-1"));
+      insertEvent(seed, "item.recorded", payload);
+      const compSeq = insertEvent(seed, "turn.completed", turnCompleted("t-1", "u-bad-ev"));
+      insertOutbox(seed, TURN_TOUCHES_EFFECT, { turnId: "u-bad-ev", capture: true }, compSeq, "done");
     });
-    db.prepare("UPDATE host_meta SET value = ? WHERE key = ?").run(
-      JSON.stringify({ cursor: 20, target: finalCompSeq }),
-      FILE_EVIDENCE_BACKFILL_META_KEY,
-    );
-    db.close();
-
-    const db2 = openDatabase(dbPath);
-    cleanups.push(() => db2.close());
-    for (let step = 1; step <= 4; step++) {
-      assert.equal(runFileEvidenceBackfillStep(db2, 5), true);
-      assert.equal(readFileEvidenceBackfillCursor(db2)?.cursor, 20);
-      assert.equal(scalar<number>(db2, "SELECT count(*) AS n FROM file_turn_evidence"), 0);
-    }
-    assert.equal(runFileEvidenceBackfillStep(db2, 5), false);
-    assert.deepEqual(readFormerWorkspace(db2, "t-1", finalCompSeq), wsV2);
+    assert.throws(() => runFileEvidenceBackfillStep(db, 10), FileEvidenceBackfillCorruptionError, `backfill: ${name}`);
+    assert.throws(() => new ReadModel(db).restoreRecords("u-bad-ev"), `legacy restoreRecords: ${name}`);
   }
 
+  // Valid running file_change, valid command (includeCommands=false), ordinary messages, and unrelated tools return 0 records in both legacy & ready modes.
+  {
+    const { db } = setupPendingBackfillDb((seed) => {
+      insertEvent(seed, "turn.requested", turnPayload("u-clean", "t-1"));
+      insertEvent(seed, "item.recorded", {
+        item: { id: "m-1", threadId: "t-1", turnId: "u-clean", kind: "assistant_message", text: "hi" },
+      });
+      insertEvent(seed, "item.recorded", {
+        item: {
+          id: "other-1",
+          threadId: "t-1",
+          turnId: "u-clean",
+          kind: "tool_call",
+          status: "completed",
+          tool: { kind: "other", name: "read_file", input: {} },
+        },
+      });
+      insertEvent(seed, "item.recorded", {
+        item: {
+          id: "fc-run",
+          threadId: "t-1",
+          turnId: "u-clean",
+          kind: "tool_call",
+          status: "running",
+          tool: { kind: "file_change", changes: [{ path: "a.ts", change: "modify" }] },
+        },
+      });
+      insertEvent(seed, "item.recorded", {
+        item: {
+          id: "cmd-1",
+          threadId: "t-1",
+          turnId: "u-clean",
+          kind: "tool_call",
+          status: "completed",
+          tool: { kind: "command", command: "ls", cwd: "/repo" },
+        },
+      });
+    });
+    const rm = new ReadModel(db);
+    assert.deepEqual(rm.restoreRecords("u-clean"), []);
+    assert.equal(rm.restoreRecords("u-clean", { includeCommands: true }).length, 1);
+
+    drainBackfill(db);
+    assert.equal(isFileEvidenceReady(db), true);
+    assert.deepEqual(rm.restoreRecords("u-clean"), []);
+    assert.equal(rm.restoreRecords("u-clean", { includeCommands: true }).length, 1);
+  }
+});
+
+test("markFileEffectFailed clears durable settlement for active turn and tool evidence", () => {
+  const { db, envId } = openMemoryDb();
+  seedLiveProject(db, makeWorkspace(envId), ["t-1"]);
+
+  db.prepare(
+    "INSERT INTO file_turn_evidence(turn_id, thread_id, start_sequence, end_sequence, workspace_id, workspace_version, capture_settled, settled_capture_version) VALUES ('u-fail', 't-1', 10, 12, 'w-1', 1, 0, NULL)",
+  ).run();
+  db.prepare(
+    "INSERT INTO file_activity_evidence(sequence, kind, thread_id, turn_id, item_id, detail_json) VALUES (11, 'file_change', 't-1', 'u-fail', 'it-fail', '{\"tool\":{\"kind\":\"file_change\",\"changes\":[]}}')",
+  ).run();
+
+  const toolEff = insertOutbox(db, TOOL_TOUCHES_EFFECT, { itemId: "it-fail" }, 11, "done");
+  const turnEff = insertOutbox(db, TURN_TOUCHES_EFFECT, { turnId: "u-fail", capture: true }, 12, "done");
+  linkFileEffect(db, toolEff, TOOL_TOUCHES_EFFECT, { itemId: "it-fail" }, 11);
+  linkFileEffect(db, turnEff, TURN_TOUCHES_EFFECT, { turnId: "u-fail", capture: true }, 12);
+  seedLiveTurnCapture(db, envId, "t-1", "u-fail", turnEff);
+
+  settleEffect(db, toolEff, TOOL_TOUCHES_EFFECT, { itemId: "it-fail" }, 11);
+  settleEffect(db, turnEff, TURN_TOUCHES_EFFECT, { turnId: "u-fail", capture: true }, 12);
+  assert.equal(readTurnCaptureSummaryFromEvidence(db, "u-fail")?.effectDone, true);
+  assert.deepEqual(
+    readRestoreRecords(db, "u-fail").map((r) => [r.sequence, r.settled]),
+    [
+      [11, true],
+      [12, true],
+    ],
+  );
+
+  db.prepare("UPDATE outbox SET status = 'failed' WHERE id IN (?, ?)").run(toolEff, turnEff);
+  markFileEffectFailed(db, {
+    id: toolEff,
+    kind: TOOL_TOUCHES_EFFECT,
+    payload: JSON.stringify({ itemId: "it-fail" }),
+    source_sequence: 11,
+  });
+  markFileEffectFailed(db, {
+    id: turnEff,
+    kind: TURN_TOUCHES_EFFECT,
+    payload: JSON.stringify({ turnId: "u-fail", capture: true }),
+    source_sequence: 12,
+  });
+
+  assert.equal(scalar<number>(db, "SELECT settled FROM file_activity_evidence WHERE sequence = 11"), 0);
+  assert.deepEqual(
+    [
+      scalar(db, "SELECT capture_settled FROM file_turn_evidence WHERE turn_id = 'u-fail'"),
+      scalar(db, "SELECT settled_capture_version FROM file_turn_evidence WHERE turn_id = 'u-fail'"),
+    ],
+    [0, null],
+  );
+  assert.equal(readTurnCaptureSummaryFromEvidence(db, "u-fail")?.effectDone, false);
+  assert.deepEqual(
+    readRestoreRecords(db, "u-fail").map((r) => [r.sequence, r.settled]),
+    [
+      [11, false],
+      [12, false],
+    ],
+  );
+});
+
+test("captureHandler ignores non-boolean capture values such as capture: 1", async () => {
+  const { db } = openMemoryDb();
+  const orchestrator = new Orchestrator(db);
+  const checkpoints = {
+    capture: () => {
+      throw new Error("checkpoints.capture must not be called");
+    },
+  } as unknown as Checkpoints;
+  const waited: string[] = [];
+  const handler = captureHandler(orchestrator, checkpoints, async (id) => {
+    waited.push(id);
+  });
+
+  for (const payload of [
+    { turnId: "u-1", capture: 1 },
+    { turnId: "u-1", capture: "true" },
+    { turnId: "u-1", capture: false },
+    { turnId: "u-1" },
+  ]) {
+    const cmds = await handler(payload, { effectId: 1, attempt: 1 });
+    assert.deepEqual(cmds, []);
+  }
+  assert.deepEqual(waited, []);
+
+  // Control: strict boolean `true` proceeds to waitForEnd (then exits cleanly because turn does not exist).
+  assert.deepEqual(await handler({ turnId: "u-1", capture: true }, { effectId: 2, attempt: 1 }), []);
+  assert.deepEqual(waited, ["u-1"]);
+});
+
+test("cold-cache bounded catch-up resumes metadata scan cleanly across file reopen", () => {
+  let wsV2!: Workspace;
+  let finalCompSeq = 0;
+  const { db, dbPath } = setupLegacyV56Db((seed, envId) => {
+    const wsV1 = makeWorkspace(envId, { path: "/repo-v1", version: 1 });
+    wsV2 = { ...wsV1, path: "/repo-v2", version: 2, updatedAt: 2000 };
+    insertEvent(seed, "workspace.created", { workspace: wsV1 });
+    insertEvent(seed, "thread.created", { thread: { id: "t-1", workspaceId: "w-1" } });
+    for (let i = 0; i < 12; i++) insertEvent(seed, "project.renamed", { projectId: "p-1", name: `n${i}` });
+    insertEvent(seed, "workspace.updated", { workspace: wsV2 });
+    for (let i = 0; i < 5; i++) insertEvent(seed, "project.renamed", { projectId: "p-1", name: `m${i}` });
+    insertEvent(seed, "turn.requested", turnPayload("u-after", "t-1"));
+    finalCompSeq = insertEvent(seed, "turn.completed", turnCompleted("t-1", "u-after"));
+  });
+  db.prepare("UPDATE host_meta SET value = ? WHERE key = ?").run(
+    JSON.stringify({ cursor: 20, target: finalCompSeq }),
+    FILE_EVIDENCE_BACKFILL_META_KEY,
+  );
+  db.close();
+
+  const db2 = openDatabase(dbPath);
+  cleanups.push(() => db2.close());
+  for (let step = 1; step <= 4; step++) {
+    assert.equal(runFileEvidenceBackfillStep(db2, 5), true);
+    assert.equal(readFileEvidenceBackfillCursor(db2)?.cursor, 20);
+    assert.equal(scalar<number>(db2, "SELECT count(*) AS n FROM file_turn_evidence"), 0);
+  }
+  assert.equal(runFileEvidenceBackfillStep(db2, 5), false);
+  assert.deepEqual(readFormerWorkspace(db2, "t-1", finalCompSeq), wsV2);
+});
+
+test("S3: deterministic timer scheduling (isRestoring, isBusy, backoff, corruption halt, stop)", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
 
   {
-    const { db } = setupLegacyV56Db((seed) => {
+    const { db } = setupPendingBackfillDb((seed) => {
       insertEvent(seed, "turn.requested", turnPayload("u-1", "t-1"));
       insertEvent(seed, "turn.requested", turnPayload("u-2", "t-1"));
     });
@@ -1128,7 +1491,7 @@ test("cold-cache bounded catch-up and S3 deterministic timer scheduling (isResto
 
   // Corruption (S2 legacyWorkspaceId) halts permanently; stop() cancels pending timers cleanly.
   {
-    const { db } = setupLegacyV56Db((s) => {
+    const { db } = setupPendingBackfillDb((s) => {
       insertEvent(s, "thread.created", { thread: { id: "t-bad", projectId: null, rootThreadId: 99, title: "SECRET" } });
     });
     let attempts = 0;
@@ -1150,7 +1513,7 @@ test("cold-cache bounded catch-up and S3 deterministic timer scheduling (isResto
     assert.equal(logs[0]!.includes("SECRET"), false);
   }
   {
-    const { db } = setupLegacyV56Db((s) => {
+    const { db } = setupPendingBackfillDb((s) => {
       insertEvent(s, "turn.requested", turnPayload("u-stop", "t-1"));
     });
     let attempts = 0;

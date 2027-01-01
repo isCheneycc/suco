@@ -4,12 +4,12 @@
 import { tryFileKeys } from "../workspaces/checkoutIdentity.ts";
 import { gitCommand, type GitCheckout } from "./checkout.ts";
 import { gitEnvironment } from "./environment.ts";
+import { HEAD_STATE_ABSENT, readHeadStates, tryFormatGitState } from "./headState.ts";
 import { constants } from "node:fs";
 import { type FileHandle, lstat, open, readlink, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   projectRelativePath,
-  type FileIdentity,
   type CheckoutIdentity,
   type ChangedFile,
   type ChangedFileStatus,
@@ -57,7 +57,21 @@ function scopeOf(identity: CheckoutIdentity): Scope | null {
   return { top, prefix, root, identity };
 }
 
-type Owners = (paths: string[], keys: FileIdentity[]) => { touchedBy: Map<string, FileToucher[]>; mine: Set<string> };
+export type ChangeOwnerEndpoint = {
+  path: string;
+  physicalKey: string;
+  headState?: string;
+  indexState?: string;
+  checkoutId?: string;
+  renameSource?: true;
+};
+
+export interface ChangeOwnersResult {
+  mine: Set<string>;
+  touchedBy: Map<string, FileToucher[]>;
+}
+
+type Owners = (endpoints: readonly ChangeOwnerEndpoint[]) => ChangeOwnersResult;
 
 export interface GitChangesReaderOptions {
   supervisor: ProcessSupervisor;
@@ -138,13 +152,35 @@ export class GitChangesReader {
       totalAdded += count.added ?? 0;
       totalRemoved += count.removed ?? 0;
     }
-    const tracked = new Set(status.entries.filter((e) => e.status !== "untracked").map((e) => e.path));
-    const own = status.entries.filter(
-      (e) => e.path.startsWith(prefix) && (path === undefined || e.path === prefix + path),
-    );
+    const statusByPath = new Map(status.entries.map((entry) => [entry.path, entry.status]));
     let budget = this.#countBudgetBytes;
     const files: ChangedFile[] = [];
-    for (const entry of own) {
+    // Each endpoint has its own Git baseline and physical identity. A staged rename can
+    // combine both endpoints into one displayed row, even when two sessions wrote them.
+    const endpoints: Array<{
+      displayPath: string;
+      renameSource?: true;
+      repoPath: string;
+      headState: string | undefined;
+      indexState: string | undefined;
+    }> = [];
+    for (const entry of status.entries) {
+      if (!entry.path.startsWith(prefix) || (path !== undefined && entry.path !== prefix + path)) continue;
+      const displayPath = entry.path.slice(prefix.length);
+      const source = entry.oldPath?.startsWith(prefix) ? entry.oldPath : null;
+      const renameSource = entry.status === "renamed" ? source : null;
+      const sourceStatus = renameSource === null ? undefined : statusByPath.get(renameSource);
+      endpoints.push({ displayPath, repoPath: entry.path, headState: entry.headState, indexState: entry.indexState });
+      // A recreated source has its own row. A copy never consumes its source.
+      if (renameSource !== null && sourceStatus === undefined) {
+        endpoints.push({
+          displayPath,
+          repoPath: renameSource,
+          renameSource: true,
+          headState: entry.oldHeadState,
+          indexState: HEAD_STATE_ABSENT,
+        });
+      }
       let added: number | null = null;
       let removed: number | null = null;
       let binary = false;
@@ -156,7 +192,7 @@ export class GitChangesReader {
           binary = false;
           totalAdded = null;
         } else {
-          const counted = await countLines(scope.root, entry.path.slice(prefix.length), budget, this.#onCountOpen);
+          const counted = await countLines(scope.root, displayPath, budget, this.#onCountOpen);
           budget = counted.budgetExhausted ? 0 : budget - counted.read;
           added = counted.lines;
           removed = counted.lines === null ? null : 0;
@@ -166,8 +202,8 @@ export class GitChangesReader {
       } else {
         const current = counts.get(entry.path);
         const previous =
-          entry.status === "renamed" && entry.oldPath?.startsWith(prefix) && !tracked.has(entry.oldPath)
-            ? counts.get(entry.oldPath)
+          renameSource !== null && (sourceStatus === undefined || sourceStatus === "untracked")
+            ? counts.get(renameSource)
             : undefined;
         if (current || previous) {
           binary = !!(current?.binary || previous?.binary);
@@ -178,8 +214,8 @@ export class GitChangesReader {
         }
       }
       files.push({
-        path: entry.path.slice(prefix.length),
-        oldPath: entry.oldPath?.startsWith(prefix) ? entry.oldPath.slice(prefix.length) : null,
+        path: displayPath,
+        oldPath: source === null ? null : source.slice(prefix.length),
         status: entry.status,
         staged: entry.staged,
         unstaged: entry.unstaged,
@@ -192,18 +228,33 @@ export class GitChangesReader {
     }
     const resolvedKeys = tryFileKeys(
       identity,
-      files.map((file) => file.path),
+      endpoints.map((e) => e.repoPath.slice(prefix.length)),
     );
-    const paths: string[] = [];
-    const keys: FileIdentity[] = [];
-    for (let i = 0; i < files.length; i++) {
+    const missing: string[] = [];
+    for (const [i, endpoint] of endpoints.entries()) {
+      if (resolvedKeys[i] && endpoint.headState === undefined) missing.push(endpoint.repoPath);
+    }
+    const lookedUp =
+      status.oid !== null && missing.length
+        ? await readHeadStates(this.#supervisor, identity, missing, status.oid)
+        : null;
+    const ownerEndpoints: ChangeOwnerEndpoint[] = [];
+    for (const [i, endpoint] of endpoints.entries()) {
       const key = resolvedKeys[i];
       // An unreadable alias (including ELOOP) has no provable owner. Still list the Git entry.
       if (!key) continue;
-      keys.push(key);
-      paths.push(files[i]!.path);
+      const headState =
+        status.oid === null ? HEAD_STATE_ABSENT : (endpoint.headState ?? lookedUp?.get(endpoint.repoPath));
+      ownerEndpoints.push({
+        path: endpoint.displayPath,
+        physicalKey: key.physicalKey,
+        checkoutId: identity.checkoutId,
+        ...(endpoint.renameSource ? { renameSource: true as const } : {}),
+        ...(headState !== undefined ? { headState } : {}),
+        ...(endpoint.indexState !== undefined ? { indexState: endpoint.indexState } : {}),
+      });
     }
-    const by = owners(paths, keys);
+    const by = owners(ownerEndpoints);
     for (const file of files) {
       file.touchedBy = by.touchedBy.get(file.path) ?? [];
       file.mine = by.mine.has(file.path);
@@ -307,13 +358,31 @@ export class GitChangesReader {
       ]),
     );
     // A staged deletion followed by an untracked replacement has two records for one path.
-    // Keep the tracked delta (what git diff HEAD returns), counting its ownership only once.
+    // Keep the tracked delta (what git diff HEAD returns), preserving its HEAD baseline and counting ownership once.
     const paths = new Map<string, StatusEntry>();
     for (const entry of status.entries) {
       const prior = paths.get(entry.path);
       if (prior) {
-        prior.unstaged ||= entry.unstaged;
+        if (prior.status === "untracked" && entry.status !== "untracked") {
+          entry.unstaged ||= prior.unstaged;
+          paths.set(entry.path, entry);
+        } else {
+          prior.unstaged ||= entry.unstaged;
+        }
       } else paths.set(entry.path, entry);
+    }
+    // A staged rename removes `oldPath` from the index, so recreating `oldPath` on disk appears as `? oldPath`.
+    // Its HEAD baseline is the rename record's `oldHeadState` (`mH`/`hH`), not `"absent"`.
+    const renamedSourceHeadState = new Map<string, string | undefined>();
+    for (const entry of paths.values()) {
+      if (entry.status === "renamed" && entry.oldPath !== null) {
+        renamedSourceHeadState.set(entry.oldPath, entry.oldHeadState);
+      }
+    }
+    for (const entry of paths.values()) {
+      if (entry.status === "untracked" && renamedSourceHeadState.has(entry.path)) {
+        entry.headState = renamedSourceHeadState.get(entry.path);
+      }
     }
     return { ...status, entries: [...paths.values()] };
   }
@@ -378,6 +447,12 @@ export interface StatusEntry {
   status: ChangedFileStatus;
   staged: boolean;
   unstaged: boolean;
+  /** Path's Git HEAD baseline state (`"absent"` or `"<mode>:<oid>"`) when directly known from porcelain v2. */
+  headState?: string;
+  /** Path's stage-0 Git index state (`"absent"` or `"<mode>:<oid>"`) when known from porcelain v2 (`1`/`2`/`?`). */
+  indexState?: string;
+  /** For `2` (rename/copy) entries, `oldPath`'s Git HEAD baseline state (`mH`/`hH`). */
+  oldHeadState?: string;
 }
 
 /** From `git status --porcelain=v2 --branch -z`: the branch, HEAD (`null` before the first commit) and the files. */
@@ -395,18 +470,47 @@ export function parsePorcelain(out: string): { branch: string | null; oid: strin
       const value = record.slice("# branch.head ".length);
       branch = value === "(detached)" ? null : value;
     } else if (record.startsWith("? ")) {
-      entries.push({ path: record.slice(2), oldPath: null, status: "untracked", staged: false, unstaged: true });
+      entries.push({
+        path: record.slice(2),
+        oldPath: null,
+        status: "untracked",
+        staged: false,
+        unstaged: true,
+        headState: HEAD_STATE_ABSENT,
+        indexState: HEAD_STATE_ABSENT,
+      });
     } else if (record.startsWith("1 ")) {
       // `1 XY sub mH mI mW hH hI path`
       const xy = record.slice(2, 4);
-      entries.push({ path: after(record, 8), oldPath: null, status: ordinary(xy), ...sides(xy) });
+      const fields = record.split(" ");
+      const headState = tryFormatGitState(fields[3], fields[6]);
+      const indexState = tryFormatGitState(fields[4], fields[7]);
+      entries.push({
+        path: after(record, 8),
+        oldPath: null,
+        status: ordinary(xy),
+        ...sides(xy),
+        ...(headState !== undefined ? { headState } : {}),
+        ...(indexState !== undefined ? { indexState } : {}),
+      });
     } else if (record.startsWith("2 ")) {
       // `2 XY sub mH mI mW hH hI Xscore path`, then the original path as the next record.
+      // `mH`/`hH` describe `oldPath`; `mI`/`hI` describe the new `path` in the index.
       const xy = record.slice(2, 4);
-      const kind = record.split(" ")[8]?.startsWith("C") ? "copied" : "renamed";
-      entries.push({ path: after(record, 9), oldPath: records[++i] ?? null, status: kind, ...sides(xy) });
+      const fields = record.split(" ");
+      const kind = fields[8]?.startsWith("C") ? "copied" : "renamed";
+      const oldHeadState = tryFormatGitState(fields[3], fields[6]);
+      const indexState = tryFormatGitState(fields[4], fields[7]);
+      entries.push({
+        path: after(record, 9),
+        oldPath: records[++i] ?? null,
+        status: kind,
+        ...sides(xy),
+        ...(indexState !== undefined ? { indexState } : {}),
+        ...(oldHeadState !== undefined ? { oldHeadState } : {}),
+      });
     } else if (record.startsWith("u ")) {
-      // `u XY sub m1 m2 m3 mW h1 h2 h3 path`
+      // `u XY sub m1 m2 m3 mW h1 h2 h3 path` (no `mH`/`hH` and no stage-0 index entry).
       entries.push({ path: after(record, 10), oldPath: null, status: "conflicted", staged: true, unstaged: true });
     }
   }

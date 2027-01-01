@@ -1,49 +1,26 @@
-import { fileKeys, resolveCheckout, tryFileKeys } from "../workspaces/checkoutIdentity.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, symlinkSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, test } from "node:test";
+import { describe, test } from "node:test";
 import { GIT_FILE_DIFF_MAX_BYTES } from "@suco/protocol";
-import { makeTempDir } from "../temp.ts";
-import { ProcessSupervisor } from "../processes/supervisor.ts";
-import { openDatabase } from "../storage/db.ts";
+import { fileKeys, tryFileKeys } from "../workspaces/checkoutIdentity.ts";
 import {
   addedPatch,
+  type ChangeOwnerEndpoint,
   cutPatch,
   GitChangesReader,
+  type GitChangesReaderOptions,
   NotRepository,
   OutsideFolder,
   parseNumstatFiles,
   parsePorcelain,
 } from "./changes.ts";
+import { checkout, createGitTestEnv, git, gitCheckout, type GitTestEnv, write } from "./gitTestEnv.ts";
+import { HEAD_STATE_ABSENT } from "./headState.ts";
 
-const checkout = (path: string) => resolveCheckout({ path, kind: "local", environmentId: "test" });
-const cleanup: (() => void)[] = [];
-afterEach(() => {
-  for (const done of cleanup.splice(0)) done();
-});
-
-const temp = () => {
-  const dir = realpathSync(makeTempDir("suco-changes-"));
-  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-};
-const git = (dir: string, ...args: string[]) =>
-  execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false", ...args], {
-    cwd: dir,
-    stdio: "ignore",
-  });
-const write = (dir: string, files: Record<string, string | Buffer>) => {
-  for (const [path, content] of Object.entries(files)) {
-    mkdirSync(join(dir, path, ".."), { recursive: true });
-    writeFileSync(join(dir, path), content);
-  }
-};
-
-function repo(): string {
-  const dir = temp();
-  git(dir, "init", "-q", "-b", "main");
+function repo(env: GitTestEnv): string {
+  const dir = env.initRepo();
   write(dir, {
     ".gitignore": "*.log\n",
     "keep.txt": "same\n",
@@ -57,12 +34,30 @@ function repo(): string {
   return dir;
 }
 
-const reader = () => new GitChangesReader({ supervisor: new ProcessSupervisor(openDatabase(":memory:"), () => {}) });
+const reader = (env: GitTestEnv, options?: Omit<GitChangesReaderOptions, "supervisor">) =>
+  new GitChangesReader({ supervisor: env.supervisor, ...options });
 const nobody = () => ({ touchedBy: new Map(), mine: new Set<string>() });
+const captureKeys = () => {
+  const endpoints = new Map<string, ChangeOwnerEndpoint[]>();
+  const owners = (list: readonly ChangeOwnerEndpoint[]) => {
+    for (const endpoint of list) {
+      const group = endpoints.get(endpoint.path) ?? [];
+      group.push(endpoint);
+      endpoints.set(endpoint.path, group);
+    }
+    return { touchedBy: new Map(), mine: new Set<string>() };
+  };
+  return { endpoints, first: (path: string) => endpoints.get(path)?.[0], owners };
+};
+const headEntry = (dir: string, path: string) => {
+  const [mode, , oid] = git(dir, "-c", "core.quotePath=false", "ls-tree", "HEAD", "--", path).trim().split(/\s+/);
+  return `${mode}:${oid}`;
+};
 
 describe("git changes (改动 Tab)", () => {
-  test("modified, added, deleted, renamed, untracked and binary files, with their lines; ignored ones left out", async () => {
-    const dir = repo();
+  test("modified, added, deleted, renamed, untracked and binary files, with their lines; ignored ones left out", async (t) => {
+    const env = createGitTestEnv(t);
+    const dir = repo(env);
     write(dir, {
       "edit.txt": "one\n2\nthree\nfour\n",
       "staged new.ts": "a\nb\n",
@@ -73,7 +68,7 @@ describe("git changes (改动 Tab)", () => {
     git(dir, "add", "staged new.ts");
     unlinkSync(join(dir, "gone.txt"));
     git(dir, "mv", "old name.txt", "new name.txt");
-    const result = await reader().changes(checkout(dir), nobody);
+    const result = await reader(env).changes(checkout(dir), nobody);
     assert.equal(result.state, "ready");
     if (result.state !== "ready") return;
     assert.equal(result.branch, "main");
@@ -114,12 +109,13 @@ describe("git changes (改动 Tab)", () => {
     assert.equal(result.truncated, false);
   });
 
-  test("a project in a subfolder sees its own files only, relative to it, with who changed them", async () => {
-    const dir = repo();
+  test("a project in a subfolder sees its own files only, relative to it, with who changed them", async (t) => {
+    const env = createGitTestEnv(t);
+    const dir = repo(env);
     write(dir, { "sub/inner.txt": "changed\n", "edit.txt": "outside\n" });
-    const result = await reader().changes(checkout(join(dir, "sub")), (paths) => ({
-      touchedBy: new Map(paths.map((p) => [p, [{ threadId: "t1", touchedAt: 5 }]])),
-      mine: new Set(paths),
+    const result = await reader(env).changes(checkout(join(dir, "sub")), (endpoints) => ({
+      touchedBy: new Map(endpoints.map((e) => [e.path, [{ threadId: "t1", touchedAt: 5 }]])),
+      mine: new Set(endpoints.map((e) => e.path)),
     }));
     assert.equal(result.state, "ready");
     if (result.state !== "ready") return;
@@ -129,28 +125,33 @@ describe("git changes (改动 Tab)", () => {
     );
   });
 
-  test("a clean repository, one before its first commit, and a folder in no repository", async () => {
-    const clean = await reader().changes(checkout(repo()), nobody);
+  test("a clean repository, one before its first commit, and a folder in no repository", async (t) => {
+    const env = createGitTestEnv(t);
+    const r = reader(env);
+    const clean = await r.changes(checkout(repo(env)), nobody);
     assert.deepEqual(clean.state === "ready" && [clean.files, clean.total], [[], 0]);
-    const fresh = temp();
-    git(fresh, "init", "-q", "-b", "main");
+    const fresh = env.initRepo();
     write(fresh, { "a.txt": "a\n" });
-    const first = await reader().changes(checkout(fresh), nobody);
+    const first = await r.changes(checkout(fresh), nobody);
     assert.equal(first.state === "ready" && first.head, null);
     assert.deepEqual(first.state === "ready" && first.files.map((f) => f.status), ["untracked"]);
-    assert.deepEqual(await reader().changes(checkout(temp()), nobody), { state: "notRepo" });
+    assert.deepEqual(await r.changes(checkout(env.temp()), nobody), { state: "notRepo" });
   });
 
-  test("the summary and exact lookup include unlisted changes, including ownership, before truncation", async () => {
-    const dir = repo();
+  test("the summary and exact lookup include unlisted changes, including ownership, before truncation", async (t) => {
+    const env = createGitTestEnv(t);
+    const dir = repo(env);
     write(
       dir,
       Object.fromEntries(Array.from({ length: 501 }, (_, i) => [`f${String(i).padStart(3, "0")}`, "one\ntwo"])),
     );
     unlinkSync(join(dir, "gone.txt"));
     const target = "f500";
-    const owners = (paths: string[]) => ({ touchedBy: new Map(), mine: new Set(paths.filter((p) => p === target)) });
-    const r = reader();
+    const owners = (endpoints: readonly ChangeOwnerEndpoint[]) => ({
+      touchedBy: new Map(),
+      mine: new Set(endpoints.filter((e) => e.path === target).map((e) => e.path)),
+    });
+    const r = reader(env);
     const result = await r.changes(checkout(dir), owners);
     assert.equal(result.state, "ready");
     if (result.state !== "ready") return;
@@ -171,40 +172,45 @@ describe("git changes (改动 Tab)", () => {
     await assert.rejects(r.fileDiff(checkout(dir), "new name.txt", "gone.txt"), OutsideFolder);
   });
 
-  test("a separate Git directory and shell metacharacters stay literal in checkout reads", async () => {
-    const parent = temp();
+  test("a separate Git directory and shell metacharacters stay literal in checkout reads", async (t) => {
+    const env = createGitTestEnv(t);
+    const parent = env.temp();
     const dir = join(parent, "repo ' $HOME");
     const metadata = join(parent, "metadata $HOME");
     git(parent, "init", "-q", "--separate-git-dir", metadata, dir);
     const path = "a ' \" $(false) * .txt";
     write(dir, { [path]: "inside\n", "other.txt": "unrelated\n" });
     git(dir, "add", ".");
-    const result = await reader().fileDiff(checkout(dir), path);
+    const result = await reader(env).fileDiff(checkout(dir), path);
     assert.match(result.patch, /[+]inside/);
     assert.doesNotMatch(result.patch, /unrelated/);
   });
 
-  test("a copy does not include an independent edit of its source", async () => {
-    const dir = repo();
+  test("a copy does not include an independent edit of its source", async (t) => {
+    const env = createGitTestEnv(t);
+    const dir = repo(env);
     git(dir, "config", "status.renames", "copies");
     write(dir, { "edit.txt": "new independent source\n", "copy.txt": "one\ntwo\nthree\n" });
     git(dir, "add", ".");
-    const r = reader();
-    const metadata = await r.fileChange(checkout(dir), "copy.txt", nobody);
+    const r = reader(env);
+    const keys = captureKeys();
+    const metadata = await r.fileChange(checkout(dir), "copy.txt", keys.owners);
     assert.equal(metadata?.status, "copied");
+    assert.equal(keys.endpoints.get("copy.txt")?.length, 1);
     assert.equal(metadata.oldPath, "edit.txt");
     const { patch } = await r.fileDiff(checkout(dir), "copy.txt", metadata.oldPath);
     assert.match(patch, /[+]three/);
     assert.doesNotMatch(patch, /independent source|edit\.txt/);
   });
 
-  test("file-to-directory replacements do not put descendants in a deletion or rename patch", async () => {
-    const dir = repo();
+  test("file-to-directory replacements do not put descendants in a deletion or rename patch", async (t) => {
+    const env = createGitTestEnv(t);
+    const dir = repo(env);
     git(dir, "mv", "old name.txt", "new.txt");
     unlinkSync(join(dir, "gone.txt"));
     write(dir, { "old name.txt/c": "unrelated child", "gone.txt/c": "unrelated child" });
     git(dir, "add", ".");
-    const r = reader();
+    const r = reader(env);
     const moved = await r.fileDiff(checkout(dir), "new.txt");
     assert.match(moved.patch, /rename from old name/);
     assert.doesNotMatch(moved.patch, /unrelated child|old name.txt\/c/);
@@ -213,23 +219,25 @@ describe("git changes (改动 Tab)", () => {
     assert.doesNotMatch(gone.patch, /unrelated child|gone.txt\/c/);
   });
 
-  test("the destination of a rename can itself be under the old path", async () => {
-    const dir = repo();
+  test("the destination of a rename can itself be under the old path", async (t) => {
+    const env = createGitTestEnv(t);
+    const dir = repo(env);
     git(dir, "mv", "old name.txt", "temp");
     mkdirSync(join(dir, "old name.txt"));
     git(dir, "mv", "temp", "old name.txt/nested");
     write(dir, { "old name.txt/sibling": "unrelated" });
     git(dir, "add", ".");
-    const patch = (await reader().fileDiff(checkout(dir), "old name.txt/nested")).patch;
+    const patch = (await reader(env).fileDiff(checkout(dir), "old name.txt/nested")).patch;
     assert.match(patch, /rename to old name.txt\/nested/);
     assert.doesNotMatch(patch, /unrelated/);
   });
 
-  test("a rewritten staged rename includes the old side even when HEAD numstat splits it", async () => {
-    const dir = repo();
+  test("a rewritten staged rename includes the old side even when HEAD numstat splits it", async (t) => {
+    const env = createGitTestEnv(t);
+    const dir = repo(env);
     git(dir, "mv", "old name.txt", "new.txt");
     write(dir, { "new.txt": "completely different\n" });
-    const r = reader();
+    const r = reader(env);
     const list = await r.changes(checkout(dir), nobody);
     assert.ok(list.state === "ready");
     assert.deepEqual(list.summary, { total: 1, mine: 0, added: 1, removed: 2 });
@@ -237,11 +245,12 @@ describe("git changes (改动 Tab)", () => {
     assert.deepEqual([file?.oldPath, file?.added, file?.removed], ["old name.txt", 1, 2]);
   });
 
-  test("one file's diff: tracked, renamed, untracked text and binary, unchanged", async () => {
-    const dir = repo();
+  test("one file's diff: tracked, renamed, untracked text and binary, unchanged", async (t) => {
+    const env = createGitTestEnv(t);
+    const dir = repo(env);
     write(dir, { "edit.txt": "one\n2\nthree\n", "new.md": "hello\nworld\n", "blob.bin": Buffer.from([0, 1, 2]) });
     git(dir, "mv", "old name.txt", "new name.txt");
-    const r = reader();
+    const r = reader(env);
     const edit = await r.fileDiff(checkout(dir), "edit.txt");
     assert.match(edit.patch, /^diff --git a\/edit\.txt b\/edit\.txt/);
     assert.match(edit.patch, /^-two$/m);
@@ -262,14 +271,15 @@ describe("git changes (改动 Tab)", () => {
     });
   });
 
-  test("a large diff is cut before a hunk, a large new file to whole lines", async () => {
-    const dir = repo();
+  test("a large diff is cut before a hunk, a large new file to whole lines", async (t) => {
+    const env = createGitTestEnv(t);
+    const dir = repo(env);
     const lines = Array.from({ length: 40_000 }, (_, i) => `line ${i} ${"x".repeat(20)}`);
     write(dir, { "big.txt": `${lines.join("\n")}\n` });
     git(dir, "add", "big.txt");
     git(dir, "commit", "-qm", "big");
     write(dir, { "big.txt": `${lines.map((l, i) => (i % 10 === 0 ? `${l} changed` : l)).join("\n")}\n` });
-    const r = reader();
+    const r = reader(env);
     const big = await r.fileDiff(checkout(dir), "big.txt");
     assert.equal(big.truncated, true);
     assert.ok(Buffer.byteLength(big.patch) <= GIT_FILE_DIFF_MAX_BYTES);
@@ -282,26 +292,27 @@ describe("git changes (改动 Tab)", () => {
     assert.equal(fresh.patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).length, count);
   });
 
-  test("paths that lead out of the folder, through `..` spelling or a linked folder, are refused", async () => {
-    const dir = repo();
-    const outside = temp();
+  test("paths that lead out of the folder, through `..` spelling or a linked folder, are refused", async (t) => {
+    const env = createGitTestEnv(t);
+    const dir = repo(env);
+    const outside = env.temp();
     write(outside, { "secret.txt": "nope\n" });
     symlinkSync(outside, join(dir, "linked"));
-    const r = reader();
+    const r = reader(env);
     await assert.rejects(r.fileDiff(checkout(dir), "linked/secret.txt"), OutsideFolder);
     await assert.rejects(r.fileChange(checkout(dir), "linked/secret.txt", nobody), OutsideFolder);
-    await assert.rejects(r.fileDiff(checkout(temp()), "a.txt"), NotRepository);
+    await assert.rejects(r.fileDiff(checkout(env.temp()), "a.txt"), NotRepository);
   });
 
-  test("an untracked link shows its target's name, never what it points to; an unreadable file fails, not empty", async () => {
-    const dir = repo();
-    const outside = temp();
+  test("an untracked link shows its target's name, never what it points to; an unreadable file fails, not empty", async (t) => {
+    const env = createGitTestEnv(t);
+    const dir = repo(env);
+    const outside = env.temp();
     write(outside, { "secret.txt": "top secret\n" });
     symlinkSync(join(outside, "secret.txt"), join(dir, "peek.txt"));
     write(dir, { "locked.txt": "x\n" });
-    chmodSync(join(dir, "locked.txt"), 0o000);
-    cleanup.unshift(() => chmodSync(join(dir, "locked.txt"), 0o644));
-    const r = reader();
+    env.chmod(join(dir, "locked.txt"), 0o000, 0o644);
+    const r = reader(env);
     const link = await r.fileDiff(checkout(dir), "peek.txt");
     assert.match(link.patch, /^new file mode 120000$/m);
     assert.doesNotMatch(link.patch, /top secret/);
@@ -309,8 +320,7 @@ describe("git changes (改动 Tab)", () => {
     await assert.rejects(r.fileDiff(checkout(dir), "locked.txt"), /EACCES|permission/i);
     // A new file in a folder git can no longer read: a failure, not "no change".
     write(dir, { "shut/inner.txt": "x\n" });
-    chmodSync(join(dir, "shut"), 0o000);
-    cleanup.unshift(() => chmodSync(join(dir, "shut"), 0o755));
+    env.chmod(join(dir, "shut"), 0o000, 0o755);
     await assert.rejects(r.fileDiff(checkout(dir), "shut/inner.txt"), /EACCES|permission/i);
     chmodSync(join(dir, "shut"), 0o755);
     const listed = await r.changes(checkout(dir), nobody);
@@ -318,13 +328,9 @@ describe("git changes (改动 Tab)", () => {
   });
 
   test("cancels and settles the concurrent diff process before rejecting when status fails", async (t) => {
-    const dir = repo();
-    const db = openDatabase(":memory:");
-    const supervisor = new ProcessSupervisor(db, () => {});
-    t.after(async () => {
-      await supervisor.stopAll();
-      db.close();
-    });
+    const env = createGitTestEnv(t);
+    const dir = repo(env);
+    const { db, supervisor } = env;
     const origRun = supervisor.run.bind(supervisor);
     let diffSignal: AbortSignal | undefined;
     let diffStarted!: () => void;
@@ -348,15 +354,10 @@ describe("git changes (改动 Tab)", () => {
   });
 
   test("cancels and settles the speculative HEAD diff when status finds an unborn repository", async (t) => {
-    const fresh = temp();
-    git(fresh, "init", "-q", "-b", "main");
+    const env = createGitTestEnv(t);
+    const fresh = env.initRepo();
     write(fresh, { "a.txt": "a\n" });
-    const db = openDatabase(":memory:");
-    const supervisor = new ProcessSupervisor(db, () => {});
-    t.after(async () => {
-      await supervisor.stopAll();
-      db.close();
-    });
+    const { db, supervisor } = env;
     const origRun = supervisor.run.bind(supervisor);
     let headDiffSignal: AbortSignal | undefined;
     let headDiffStarted!: () => void;
@@ -455,8 +456,9 @@ describe("git output parsing", () => {
     assert.deepEqual(cutPatch("f", patch, 10_000), { path: "f", patch, binary: false, truncated: false });
   });
 
-  test("P2-06: short-circuits untracked line counting on budget exhaustion and >500 files with unknown total while keeping ownership accurate", async () => {
-    const dir = repo();
+  test("P2-06: short-circuits untracked line counting on budget exhaustion and >500 files with unknown total while keeping ownership accurate", async (t) => {
+    const env = createGitTestEnv(t);
+    const dir = repo(env);
     const files: Record<string, string> = {};
     for (let i = 0; i < 20; i++) {
       files[`bulk/${String(i).padStart(3, "0")}.txt`] = "a".repeat(2047) + "\n"; // 2 KiB each
@@ -466,14 +468,15 @@ describe("git output parsing", () => {
 
     // 1. Controlled budget exhaustion: 5 KiB budget reads first 2 files (4 KiB), hits budgetExhausted on 3rd, skips remaining 17.
     const openedSmall: string[] = [];
-    const rSmall = new GitChangesReader({
-      supervisor: new ProcessSupervisor(openDatabase(":memory:"), () => {}),
+    const rSmall = reader(env, {
       countBudgetBytes: 5 * 1024,
       onCountOpen: (p) => openedSmall.push(p),
     });
-    const smallRes = await rSmall.changes(id, (paths) => ({
+    const smallRes = await rSmall.changes(id, (endpoints) => ({
       touchedBy: new Map(),
-      mine: new Set(paths.filter((p) => p.endsWith("019.txt") || p.endsWith("000.txt"))),
+      mine: new Set(
+        endpoints.filter((e) => e.path.endsWith("019.txt") || e.path.endsWith("000.txt")).map((e) => e.path),
+      ),
     }));
     assert.equal(smallRes.state, "ready");
     if (smallRes.state !== "ready") return;
@@ -483,7 +486,7 @@ describe("git output parsing", () => {
     assert.equal(smallRes.summary.added, null);
 
     // 2. >500 files with first file > 1 MiB (totalAdded = null): skips counting entries beyond GIT_CHANGES_MAX_FILES (500).
-    const dir2 = repo();
+    const dir2 = repo(env);
     const many: Record<string, string> = { "bulk/0000-over1m.txt": "x\n".repeat(550_000) };
     for (let i = 1; i < 520; i++) {
       many[`bulk/${String(i).padStart(4, "0")}.txt`] = "ok\n";
@@ -495,14 +498,19 @@ describe("git output parsing", () => {
     const id2 = checkout(dir2);
 
     const openedMany: string[] = [];
-    const rMany = new GitChangesReader({
-      supervisor: new ProcessSupervisor(openDatabase(":memory:"), () => {}),
+    const rMany = reader(env, {
       onCountOpen: (p) => openedMany.push(p),
     });
-    const manyRes = await rMany.changes(id2, (paths) => ({
-      touchedBy: new Map(),
-      mine: new Set(paths.filter((p) => p.endsWith("0519.txt") || p.endsWith("0001.txt"))),
-    }));
+    const seenMany = new Set<string>();
+    const manyRes = await rMany.changes(id2, (endpoints) => {
+      for (const e of endpoints) seenMany.add(e.path);
+      return {
+        touchedBy: new Map(),
+        mine: new Set(
+          endpoints.filter((e) => e.path.endsWith("0519.txt") || e.path.endsWith("0001.txt")).map((e) => e.path),
+        ),
+      };
+    });
     assert.equal(manyRes.state, "ready");
     if (manyRes.state !== "ready") return;
     assert.equal(openedMany.length, 500, "never opens untracked files past 500 when totalAdded is already null");
@@ -511,6 +519,8 @@ describe("git output parsing", () => {
     assert.equal(manyRes.summary.total, 522);
     assert.equal(manyRes.summary.mine, 2);
     assert.equal(manyRes.summary.added, null);
+    assert.equal(seenMany.has("bulk/loop-a"), false);
+    assert.equal(seenMany.has("bulk/loop-b"), false);
 
     // 3. Batch tryFileKeys matches fileKeys on valid paths and returns null for ELOOP.
     const batch = tryFileKeys(id2, ["bulk/0001.txt", "bulk/loop-a", "sub/inner.txt"]);
@@ -518,5 +528,132 @@ describe("git output parsing", () => {
     assert.deepEqual(batch[0], single[0]);
     assert.equal(batch[1], null);
     assert.deepEqual(batch[2], single[1]);
+  });
+
+  test("changes() and fileChange() pass identical headState, indexState & checkoutId across ?/1/2/u and unborn", async (t) => {
+    const env = createGitTestEnv(t);
+    const dir = repo(env);
+    const { supervisor } = env;
+    const labels: string[] = [];
+    const origRun = supervisor.run.bind(supervisor);
+    t.mock.method(supervisor, "run", (req: Parameters<typeof origRun>[0]) => {
+      labels.push(req.label);
+      return origRun(req);
+    });
+    const r = new GitChangesReader({ supervisor });
+    const id = gitCheckout(dir);
+
+    // 1. `?` and ordinary `1` (modify, staged-add, staged-delete+recreate): 0 `ls-tree` calls.
+    write(dir, { "edit.txt": "mod\n", "staged.txt": "s\n", "untracked.txt": "u\n" });
+    git(dir, "add", "staged.txt");
+    git(dir, "rm", "-q", "gone.txt");
+    write(dir, { "gone.txt": "recreated\n" });
+
+    labels.length = 0;
+    const bulk1 = captureKeys();
+    await r.changes(id, bulk1.owners);
+    assert.ok(!labels.includes("git ls-tree"));
+    assert.equal(bulk1.first("edit.txt")?.headState, headEntry(dir, "edit.txt"));
+    assert.equal(bulk1.first("edit.txt")?.indexState, headEntry(dir, "edit.txt"));
+    assert.equal(bulk1.first("staged.txt")?.headState, HEAD_STATE_ABSENT);
+    assert.match(bulk1.first("staged.txt")?.indexState ?? "", /^100644:[0-9a-f]{40}$/);
+    assert.equal(bulk1.first("untracked.txt")?.headState, HEAD_STATE_ABSENT);
+    assert.equal(bulk1.first("untracked.txt")?.indexState, HEAD_STATE_ABSENT);
+    assert.equal(bulk1.first("gone.txt")?.headState, headEntry(dir, "gone.txt"));
+    assert.equal(bulk1.first("gone.txt")?.indexState, HEAD_STATE_ABSENT);
+    assert.equal(bulk1.first("gone.txt")?.checkoutId, id.checkoutId);
+
+    // 2. `2 R` carries both endpoints under the single display row.
+    const oldHead = headEntry(dir, "old name.txt");
+    git(dir, "mv", "old name.txt", "new name.txt");
+    labels.length = 0;
+    const bulkRen = captureKeys();
+    await r.changes(id, bulkRen.owners);
+    assert.equal(labels.filter((l) => l === "git ls-tree").length, 1);
+    const [newId, oldId] = fileKeys(id, ["new name.txt", "old name.txt"]);
+    const newEndpoint: ChangeOwnerEndpoint = {
+      path: "new name.txt",
+      physicalKey: newId!.physicalKey,
+      checkoutId: id.checkoutId,
+      headState: HEAD_STATE_ABSENT,
+      indexState: oldHead,
+    };
+    assert.deepEqual(bulkRen.endpoints.get("new name.txt"), [
+      newEndpoint,
+      {
+        path: "new name.txt",
+        physicalKey: oldId!.physicalKey,
+        checkoutId: id.checkoutId,
+        headState: oldHead,
+        indexState: HEAD_STATE_ABSENT,
+        renameSource: true,
+      },
+    ]);
+    const oneRen = captureKeys();
+    await r.fileChange(id, "new name.txt", oneRen.owners);
+    assert.deepEqual(oneRen.endpoints.get("new name.txt"), bulkRen.endpoints.get("new name.txt"));
+
+    // Once `? oldPath` exists as its own row, `2 R` stops carrying `oldPath` so later edits at `oldPath` do not bleed into `newPath`.
+    write(dir, { "old name.txt": "recreated\n" });
+    labels.length = 0;
+    const bulk2 = captureKeys();
+    await r.changes(id, bulk2.owners);
+    assert.equal(labels.filter((l) => l === "git ls-tree").length, 1);
+    assert.deepEqual(bulk2.endpoints.get("new name.txt"), [newEndpoint]);
+    assert.equal(bulk2.first("old name.txt")?.headState, oldHead);
+    assert.equal(bulk2.first("old name.txt")?.indexState, HEAD_STATE_ABSENT);
+
+    for (const p of ["gone.txt", "new name.txt", "old name.txt"]) {
+      labels.length = 0;
+      const one = captureKeys();
+      await r.fileChange(id, p, one.owners);
+      assert.deepEqual(one.endpoints.get(p), bulk2.endpoints.get(p), `fileChange mismatch for ${p}`);
+      if (p !== "new name.txt") assert.ok(!labels.includes("git ls-tree"));
+    }
+
+    // 3. Unmerged conflict (`u`): `headState` from `status.oid`, `indexState` omitted.
+    const cdir = repo(env);
+    git(cdir, "checkout", "-qb", "side");
+    write(cdir, { "keep.txt": "side\n" });
+    git(cdir, "commit", "-qam", "side");
+    git(cdir, "checkout", "-q", "main");
+    write(cdir, { "keep.txt": "main\n" });
+    git(cdir, "commit", "-qam", "main");
+    const conflictHead = headEntry(cdir, "keep.txt");
+    spawnSync("git", ["merge", "side"], { cwd: cdir });
+    const bulkC = captureKeys();
+    await r.changes(checkout(cdir), bulkC.owners);
+    assert.equal(bulkC.first("keep.txt")?.headState, conflictHead);
+    assert.equal(bulkC.first("keep.txt")?.indexState, undefined);
+
+    // 4. Unborn repo (`1 AD` + `?`): `headState` absent, `1 AD` keeps staged `indexState`, 0 `ls-tree`.
+    const fresh = env.initRepo();
+    write(fresh, { "del.txt": "staged\n", "new.txt": "u\n" });
+    git(fresh, "add", "del.txt");
+    unlinkSync(join(fresh, "del.txt"));
+    labels.length = 0;
+    const bulkU = captureKeys();
+    await r.changes(checkout(fresh), bulkU.owners);
+    assert.ok(!labels.includes("git ls-tree"));
+    assert.equal(bulkU.first("del.txt")?.headState, HEAD_STATE_ABSENT);
+    assert.match(bulkU.first("del.txt")?.indexState ?? "", /^100644:[0-9a-f]{40}$/);
+    assert.equal(bulkU.first("new.txt")?.indexState, HEAD_STATE_ABSENT);
+  });
+
+  test("propagates ls-tree failure on 2/u entries instead of turning failure into absent", async (t) => {
+    const env = createGitTestEnv(t);
+    const dir = repo(env);
+    git(dir, "mv", "old name.txt", "new name.txt");
+    const { supervisor } = env;
+    const origRun = supervisor.run.bind(supervisor);
+    t.mock.method(supervisor, "run", (req: Parameters<typeof origRun>[0]) =>
+      req.label === "git ls-tree"
+        ? Promise.resolve({ code: 128, signal: null, stdout: "", stderr: "fatal: corrupt tree", timedOut: false })
+        : origRun(req),
+    );
+    await assert.rejects(
+      new GitChangesReader({ supervisor }).changes(checkout(dir), nobody),
+      /git ls-tree exited with 128/,
+    );
   });
 });

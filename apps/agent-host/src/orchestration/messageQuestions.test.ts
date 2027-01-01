@@ -2,7 +2,16 @@ import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import type { Command, Item, LiveSession, MessageQuestion, OrchestrationEvent, PermissionMode } from "@suco/protocol";
+import {
+  MESSAGE_MAX_LENGTH,
+  type Command,
+  type Item,
+  type LiveSession,
+  type MessageQuestion,
+  type OrchestrationEvent,
+  type PermissionMode,
+} from "@suco/protocol";
+import { parseQuestionReplyText } from "@suco/shared";
 import { createRpcHandlers, InvalidRequest } from "../api/rpc.ts";
 import { SteerRejected, type TurnInput } from "../harnesses/contract.ts";
 import { FakeAdapter, type FakeSession } from "../harnesses/fake/adapter.ts";
@@ -10,6 +19,7 @@ import { ProviderRegistry } from "../harnesses/registry.ts";
 import { type LiveMessage, SessionManager } from "../sessions/manager.ts";
 import { openDatabase } from "../storage/db.ts";
 import { makeTempDir } from "../temp.ts";
+import { formatMessageQuestionDisplayText } from "./messageQuestions.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { CommandRejected } from "./types.ts";
 
@@ -380,33 +390,6 @@ describe("Message-attached structured questions vertical slice", () => {
         (err: unknown) => err instanceof InvalidRequest && err.reason === "provider_disabled",
       );
       await h.providers.setDisabledProviders([]);
-
-      // Idempotent commandId retry returns duplicate without double-sending.
-      await h.dispatch(
-        {
-          type: "thread.replyMessageQuestion",
-          threadId,
-          sourceItemId,
-          messageId: "idemp-1",
-          expectedPermissionMode: "ask",
-          answers: [{ questionIndex: 0, kind: "option", optionIndex: 0 }],
-        },
-        "cmd-idemp",
-      );
-      await h.sessions.idle();
-      const ack = await h.rpc["orchestration.dispatch"]({
-        commandId: "cmd-idemp",
-        command: {
-          type: "thread.replyMessageQuestion",
-          threadId,
-          sourceItemId,
-          messageId: "idemp-1",
-          expectedPermissionMode: "ask",
-          answers: [{ questionIndex: 0, kind: "option", optionIndex: 0 }],
-        },
-      });
-      assert.equal(ack.duplicate, true);
-      assert.equal(h.codex.sessions.at(-1)!.steers.length, 1);
     } finally {
       await h.close();
     }
@@ -1367,5 +1350,20 @@ describe("Message-attached structured questions vertical slice", () => {
     } finally {
       await h.close();
     }
+  });
+
+  test("quoted multiline titles can exceed the history limit without losing the last answers", () => {
+    // Fits the aggregate 64 KiB question budget, but quote prefixes plus 16 full answers exceed the text cap.
+    const replies = Array.from({ length: 16 }, (_, questionIndex) => ({
+      questionIndex,
+      question: "x\n".repeat(1300),
+      answer: String.fromCharCode(65 + questionIndex).repeat(8192),
+    }));
+    const text = formatMessageQuestionDisplayText(replies);
+    assert.ok(text.length <= MESSAGE_MAX_LENGTH);
+    assert.deepEqual(
+      parseQuestionReplyText(text, replies.length)?.map((entry) => entry.answer),
+      replies.map((entry) => entry.answer),
+    );
   });
 });

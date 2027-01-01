@@ -18,6 +18,7 @@ import {
 } from "@suco/protocol";
 import { assertNever } from "@suco/shared";
 import type { Database } from "../storage/db.ts";
+import { projectTaskGeneration } from "../storage/taskGenerations.ts";
 
 // The composer takes the references after the transaction has removed their old message or queue entry.
 // This projection survives a restart. Dropping a local draft needs no network call: unused pins expire.
@@ -549,6 +550,7 @@ export function project(db: Database, event: OrchestrationEvent): void {
         t.deliverablesTruncated ? 1 : 0,
         t.followupModel ? JSON.stringify(t.followupModel) : null,
       );
+      projectTaskGeneration(db, t);
       // The tree's last number moves on with each new task and never back: a deleted task's stays used.
       if (event.type === "task.created") {
         db.prepare(

@@ -12,6 +12,7 @@
  */
 import {
   ModelSelection,
+  isQuestionReplyEntry,
   UI_BLOCK_TYPE,
   UI_BLOCK_VERSION,
   type Command,
@@ -22,7 +23,6 @@ import {
   type UiSubmittedActionRef,
 } from "@suco/protocol";
 import { intentDigest } from "./intentDigest.ts";
-import { isQuestionReplyEntry } from "./messageQuestions.ts";
 import type { ReadModel } from "./readModel.ts";
 import { CommandRejected } from "./types.ts";
 

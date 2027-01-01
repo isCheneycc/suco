@@ -1,18 +1,28 @@
+import { queryChangeOwners } from "./changeOwners.ts";
+import type { ChangeOwnerEndpoint, ChangeOwnersResult } from "../git/changes.ts";
 import { fitHistoryRange, historyPosition, type HistoryPosition } from "./historyWindow.ts";
 import {
-  isFileEvidenceReady,
+  historicalItemRecordedSql,
   legacyRestoreRecordOutboxColumnsSql,
+  parseJsonRecord,
+  pendingCaptureOutboxWhereSql,
+  resolveRecordSettlement,
+  TURN_CHANGE_SET_COLUMNS,
+  turnCaptureSummaryLegacyEffectDoneSql,
+  validateHistoricalItemRecorded,
+  WORKSPACE_SELECT,
+} from "../checkpoints/fileEffectRules.ts";
+import {
+  isFileEvidenceReady,
   type PeerCaptureEvidence,
   readFormerWorkspace,
   readRestoreRecords,
   readRestoreTouchState,
   readRetiredPeerCapture,
   readTurnCaptureSummaryFromEvidence,
-  resolveRecordSettlement,
   type RestoreRecord,
   type RestoreRecordSource,
   toPeerCaptureEvidence,
-  turnCaptureSummaryLegacyEffectDoneSql,
 } from "../checkpoints/fileEvidence.ts";
 import { displayReferences, shownText } from "@suco/protocol";
 import { legacyWorkspaceId } from "../workspaces/binding.ts";
@@ -26,7 +36,6 @@ import type {
   ResourceRef,
   FileConflict,
   FileIdentity,
-  FileToucher,
   FileTouchSource,
   GuestTurn,
   Item,
@@ -73,7 +82,6 @@ import {
   cutText,
   DEFAULT_KNOWN_PROVIDERS,
   FILE_CONFLICT_SHOW_MS,
-  FILE_TOUCHED_BY_MAX,
   normalizePersistedSkillMentions,
   parseStoredSettings,
   type Settings,
@@ -614,15 +622,6 @@ const toRequest = (r: RequestRow): RuntimeRequestRecord => ({
   closedAt: r.closed_at,
 });
 
-const workspaceColumns = `SELECT checkout_id AS checkoutId, managed, delivery_state AS deliveryState,id, environment_id AS environmentId, project_id AS projectId, kind, path, version,
-  source_workspace_id AS sourceWorkspaceId, base_ref AS baseRef, branch, created_at AS createdAt, updated_at AS updatedAt FROM workspaces`;
-
-const TURN_CHANGE_SET_COLUMNS = `s.id, s.environment_id AS environmentId, s.workspace_id AS workspaceId,
-  s.workspace_version AS workspaceVersion, s.checkout_id AS checkoutId, s.turn_id AS turnId,
-  s.capture_version AS captureVersion, s.before_ref AS beforeRef, s.after_ref AS afterRef,
-  s.before_tree AS beforeTree, s.after_tree AS afterTree, s.scope_prefix AS scopePrefix,
-  s.status, s.complete, s.failure_reason AS failureReason, s.created_at AS createdAt, s.updated_at AS updatedAt`;
-
 /** Reads the projections. Synchronous: inside a dispatch it sees the transaction's own writes. */
 export class ReadModel {
   readonly #db: Database;
@@ -653,7 +652,7 @@ export class ReadModel {
   }
 
   workspace(id: string): Workspace | undefined {
-    const row = this.#db.prepare(workspaceColumns + " WHERE id=?").get(id);
+    const row = this.#db.prepare(`${WORKSPACE_SELECT} WHERE id = ?`).get(id);
     return row && ({ ...row, managed: row.managed === 1 } as Workspace);
   }
 
@@ -665,7 +664,7 @@ export class ReadModel {
 
   workspaces(): Workspace[] {
     return this.#db
-      .prepare(workspaceColumns + " ORDER BY created_at,id")
+      .prepare(`${WORKSPACE_SELECT} ORDER BY created_at, id`)
       .all()
       .map((row) => ({ ...row, managed: row.managed === 1 }) as Workspace);
   }
@@ -1817,10 +1816,7 @@ export class ReadModel {
   }
 
   capturePending(turnId: string): boolean {
-    return !!this.#db
-      .prepare(`SELECT 1 FROM outbox WHERE kind='files.turnTouches' AND status='pending'
-        AND json_extract(payload,'$.turnId')=? AND json_extract(payload,'$.capture')=1`)
-      .get(turnId);
+    return !!this.#db.prepare(`SELECT 1 FROM outbox WHERE ${pendingCaptureOutboxWhereSql("", "= ?")}`).get(turnId);
   }
 
   pendingCaptureEffectIds(turnIds: readonly string[]): number[] {
@@ -1829,9 +1825,7 @@ export class ReadModel {
       this.#db
         .prepare(
           `SELECT id FROM outbox
-           WHERE status = 'pending' AND kind = 'files.turnTouches'
-             AND json_extract(payload, '$.capture') = 1
-             AND json_extract(payload, '$.turnId') IN (SELECT value FROM json_each(?))
+           WHERE ${pendingCaptureOutboxWhereSql("", "IN (SELECT value FROM json_each(?))")}
            ORDER BY id`,
         )
         .all(JSON.stringify(turnIds)) as { id: number }[]
@@ -2232,12 +2226,10 @@ export class ReadModel {
       .prepare(`
       SELECT e.sequence, e.type, e.payload, ${legacyRestoreRecordOutboxColumnsSql()}
       FROM events e
-      WHERE e.sequence >= ? AND (e.type IN ('turn.completed', 'files.touched') OR
-        (e.type = 'item.recorded' AND CASE WHEN json_valid(e.payload) THEN (
-          (json_extract(e.payload, '$.item.tool.kind') IS 'file_change' AND json_extract(e.payload, '$.item.status') IS 'completed')
-          OR (? AND json_extract(e.payload, '$.item.tool.kind') IS 'command')) ELSE 0 END))
+      WHERE e.sequence >= ? AND (e.type IN ('turn.completed', 'files.touched')
+        OR (e.type = 'item.recorded' AND ${historicalItemRecordedSql("e.payload")}))
       ORDER BY e.sequence`)
-      .all(start.sequence, Number(includeCommands)) as unknown as {
+      .all(start.sequence) as unknown as {
       sequence: number;
       type: RestoreRecordSource["type"];
       payload: string;
@@ -2247,13 +2239,56 @@ export class ReadModel {
       pending_bound_id: number | null;
       has_done: number;
     }[];
-    return rows.map((row) => {
-      const source = { type: row.type, payload: JSON.parse(row.payload) } as RestoreRecordSource;
-      if (row.type === "files.touched") {
-        return { sequence: row.sequence, settled: true, pendingId: null, source };
+    const records: RestoreRecord[] = [];
+    for (const row of rows) {
+      const parsed = parseJsonRecord(row.payload);
+      if (!parsed) throw new Error(`corrupt ${row.type} event at sequence ${row.sequence}: invalid JSON`);
+      if (row.type === "item.recorded") {
+        const validated = validateHistoricalItemRecorded(parsed);
+        if (!validated.ok) {
+          throw new Error(`corrupt item.recorded event at sequence ${row.sequence}: ${validated.reason}`);
+        }
+        if (validated.kind === "skip") continue;
+        if (validated.kind === "command") {
+          if (!includeCommands) continue;
+          records.push({
+            sequence: row.sequence,
+            settled: false,
+            pendingId: null,
+            source: { type: "item.recorded", payload: { item: validated.item } },
+          });
+          continue;
+        }
+        if (!validated.completed) continue;
+        const { settled, pendingId } = resolveRecordSettlement({
+          settled_flag: 0,
+          effect_id: null,
+          bound_outbox_exists: 0,
+          has_failed: row.has_failed,
+          pending_seq_id: row.pending_seq_id,
+          pending_target_id: row.pending_target_id,
+          pending_bound_id: row.pending_bound_id,
+          has_done: row.has_done,
+        });
+        records.push({
+          sequence: row.sequence,
+          settled,
+          pendingId,
+          source: {
+            type: "item.recorded",
+            payload: {
+              item: { ...validated.item, status: "completed" },
+              ...(validated.detail.physicalKeys !== undefined ? { physicalKeys: validated.detail.physicalKeys } : {}),
+              ...(validated.detail.fileVersions !== undefined ? { fileVersions: validated.detail.fileVersions } : {}),
+            },
+          },
+        });
+        continue;
       }
-      if (source.type === "item.recorded" && source.payload.item.tool.kind === "command") {
-        return { sequence: row.sequence, settled: false, pendingId: null, source };
+      const source = { type: row.type, payload: parsed } as RestoreRecordSource;
+      if (row.type === "files.touched") {
+        records.push({ sequence: row.sequence, settled: true, pendingId: null, source });
+        continue;
       }
       const { settled, pendingId } = resolveRecordSettlement({
         settled_flag: 0,
@@ -2265,8 +2300,9 @@ export class ReadModel {
         pending_bound_id: row.pending_bound_id,
         has_done: row.has_done,
       });
-      return { sequence: row.sequence, settled, pendingId, source };
-    });
+      records.push({ sequence: row.sequence, settled, pendingId, source });
+    }
+    return records;
   }
 
   /** Only poll the outstanding rows. A missing row, like a failed one, cannot prove ownership. */
@@ -2365,34 +2401,11 @@ export class ReadModel {
     return [...latest.values()];
   }
 
-  /** Git still determines working-tree status. For completed turns, only a recorded tool
-   * contribution to the captured delta confers ownership. Keep live tools visible until settlement. */
-  changeOwners(threadId: string, paths: string[], keys: FileIdentity[]) {
-    const mine = new Set<string>();
-    const touchedBy = new Map<string, FileToucher[]>();
-    const rows = this.#db
-      .prepare(`
-      WITH input AS (SELECT json_extract(value,'$.path') AS path,json_extract(value,'$.physicalKey') AS k FROM json_each(?)),
-      owners AS (
-        SELECT input.path,t.thread_id AS id,t.touched_at AS at FROM input JOIN (${capturedEdits}) t
-          ON t.physical_key=input.k
-        UNION ALL
-        SELECT input.path,x.thread_id,x.touched_at FROM input JOIN file_touches x ON x.physical_key=input.k
-        JOIN turns t ON t.id=x.turn_id
-        WHERE x.source='tool' AND (t.completed_at IS NULL OR EXISTS(
-          SELECT 1 FROM outbox o WHERE o.kind='files.turnTouches' AND o.status='pending'
-          AND json_extract(o.payload,'$.turnId')=t.id AND json_extract(o.payload,'$.capture')=1))
-      )
-      SELECT path,id,max(at) AS at FROM owners GROUP BY path,id ORDER BY at DESC,id`)
-      .all(JSON.stringify(paths.map((path, i) => ({ path, physicalKey: keys[i]!.physicalKey }))));
-    for (const row of rows) {
-      const path = String(row.path);
-      if (row.id === threadId) mine.add(path);
-      const list = touchedBy.get(path) ?? [];
-      if (list.length < FILE_TOUCHED_BY_MAX) list.push({ threadId: String(row.id), touchedAt: Number(row.at) });
-      touchedBy.set(path, list);
-    }
-    return { mine, touchedBy };
+  /** Git still determines working-tree status. Settled contributions are filtered by undo and
+   * HEAD/afterState lifecycle, live running/pending tools stay visible until settlement, and `mine`
+   * reflects this thread's own plus same-workspace delegated task work scope. */
+  changeOwners(threadId: string, endpoints: readonly ChangeOwnerEndpoint[]): ChangeOwnersResult {
+    return queryChangeOwners(this.#db, threadId, endpoints);
   }
 
   fileConflict(threadId: string, otherThreadId: string, path: string): FileConflict | undefined {

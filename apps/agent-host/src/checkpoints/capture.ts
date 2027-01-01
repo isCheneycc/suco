@@ -10,8 +10,9 @@ import {
 import type { EffectHandler } from "../orchestration/effects.ts";
 import type { Orchestrator } from "../orchestration/orchestrator.ts";
 import type { ReadModel } from "../orchestration/readModel.ts";
+import { hasOmittedFileChanges } from "../sessions/toolPolicy.ts";
 import { fileKeys, fileVersion, overlap, resolveCheckout } from "../workspaces/checkoutIdentity.ts";
-import { type Checkpoints, CheckpointUnavailable } from "./checkpoints.ts";
+import { type CaptureBaselines, type Checkpoints, CheckpointUnavailable } from "./checkpoints.ts";
 import { repoPaths } from "./delta.ts";
 import type { PeerCaptureFileEvidence } from "./fileEvidence.ts";
 
@@ -84,11 +85,7 @@ function evidence(read: ReadModel, turn: Turn, identity: CheckoutIdentity) {
     if (item.tool.kind === "command" && item.turnId !== turn.id)
       unresolvedCommands.set(item.turnId, { threadId: item.threadId, sequence });
     if (item.tool.kind !== "file_change") continue;
-    if (
-      !physicalKeys ||
-      physicalKeys.length !== item.tool.changes.length ||
-      item.tool.changes.some((c) => /^… \d+ more$/.test(c.path))
-    ) {
+    if (!physicalKeys || physicalKeys.length !== item.tool.changes.length || hasOmittedFileChanges(item.tool.changes)) {
       missing = true;
       continue;
     }
@@ -154,7 +151,13 @@ function matchesOperations(edits: Evidence, change: Snapshot["delta"][number], p
   return present === (rename ? !source : change.afterPresent);
 }
 
-function attribute(read: ReadModel, turn: Turn, identity: CheckoutIdentity, snapshot: Snapshot) {
+function attribute(
+  read: ReadModel,
+  turn: Turn,
+  identity: CheckoutIdentity,
+  snapshot: Snapshot,
+  baselines: CaptureBaselines | null,
+) {
   const { mine, peers, observedAdds, missing } = evidence(read, turn, identity);
   const files: TurnFileChange[] = snapshot.delta.map((change) => {
     const paths = repoPaths(change);
@@ -193,10 +196,21 @@ function attribute(read: ReadModel, turn: Turn, identity: CheckoutIdentity, snap
               other.afterMode !== change.afterMode,
           )),
     );
+    const headState = baselines?.headStates.get(change.repoPath);
+    const oldHeadState = change.oldRepoPath !== null ? baselines?.headStates.get(change.oldRepoPath) : undefined;
+    const indexState = baselines?.indexStates?.get(change.repoPath);
+    const oldIndexState = change.oldRepoPath !== null ? baselines?.indexStates?.get(change.oldRepoPath) : undefined;
     return {
       ...change,
       toolEvidence,
-      runtimeEvidence: { physicalKey: keys.at(-1)!, oldPhysicalKey: keys.length === 2 ? keys[0]! : null },
+      runtimeEvidence: {
+        physicalKey: keys.at(-1)!,
+        oldPhysicalKey: keys.length === 2 ? keys[0]! : null,
+        ...(headState !== undefined ? { headState } : {}),
+        ...(oldHeadState !== undefined ? { oldHeadState } : {}),
+        ...(indexState !== undefined ? { indexState } : {}),
+        ...(oldIndexState !== undefined ? { oldIndexState } : {}),
+      },
       peerTouched,
       attribution: peerTouched ? "conflict" : verified ? "confirmed" : "unknown",
       attributionReason: peerTouched ? "peer_touch" : verified ? null : "unverified_tool_evidence",
@@ -214,9 +228,9 @@ export function captureHandler(
 ): EffectHandler {
   return async (payload, { effectId }): Promise<Command[]> => {
     const read = orchestrator.readModel;
-    const { turnId, capture } = payload as { turnId: string; capture?: boolean };
+    const { turnId, capture } = payload as { turnId: string; capture?: unknown };
     // Outbox rows from earlier schemas have no capture contract.
-    if (!capture) return [];
+    if (capture !== true) return [];
     await waitForEnd(turnId);
     const turn = read.turn(turnId);
     if (!turn || turn.completedAt === null || (read.turnCapture(turnId)?.set.captureVersion ?? 0) >= effectId)
@@ -251,14 +265,18 @@ export function captureHandler(
         set.checkoutId = identity.checkoutId;
         if (identity.kind !== "git") throw new CheckpointUnavailable("not a Git checkout");
         const { delta, ...snapshot } = await checkpoints.capture(workspace.path, turnId);
+        // Complete all async Git baseline reads before re-verifying workspace/checkout identity and running
+        // synchronous attribution so the final safety segment stays free of async yields.
+        const baselines = delta.length > 0 ? await checkpoints.captureBaselines(identity, delta, turnId) : null;
+        const currentWorkspace = read.requireWorkspace(workspace.id);
         if (
-          workspace.version !== turn.workspaceVersion ||
-          workspace.environmentId !== orchestrator.environmentId ||
-          JSON.stringify(resolveCheckout(read.requireWorkspace(workspace.id))) !== JSON.stringify(identity)
+          currentWorkspace.version !== turn.workspaceVersion ||
+          currentWorkspace.environmentId !== orchestrator.environmentId ||
+          JSON.stringify(resolveCheckout(currentWorkspace)) !== JSON.stringify(identity)
         )
           throw new CheckpointUnavailable("workspace changed during capture");
         Object.assign(set, snapshot);
-        const classified = attribute(read, turn, identity, { delta, ...snapshot });
+        const classified = attribute(read, turn, identity, { delta, ...snapshot }, baselines);
         result.files = classified.files;
         set.complete = classified.complete;
         set.status = set.complete ? "captured" : "incomplete";

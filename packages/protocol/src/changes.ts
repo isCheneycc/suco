@@ -90,9 +90,12 @@ export const ChangedFile = z.object({
   added: z.number().int().nonnegative().nullable(),
   removed: z.number().int().nonnegative().nullable(),
   binary: z.boolean(),
-  /** The conversations that changed it, latest first (`FILE_TOUCHED_BY_MAX` at most). */
+  /** True authors: conversations that directly changed the file, latest first (`FILE_TOUCHED_BY_MAX` at most). */
   touchedBy: z.array(FileToucher).max(FILE_TOUCHED_BY_MAX),
-  /** The conversation asked about changed it (whether or not it is among `touchedBy`). */
+  /**
+   * Display scope for the asked conversation: `true` when it or an effective delegated contribution in the same
+   * workspace changed the file (whether or not the asked conversation itself is among `touchedBy`).
+   */
   mine: z.boolean(),
 });
 export type ChangedFile = z.infer<typeof ChangedFile>;
@@ -155,6 +158,16 @@ const GitMode = z.enum(["100644", "100755", "120000", "160000"]);
 const ChangeKind = z.enum(["add", "modify", "delete", "rename"]);
 const PhysicalKey = z.string().regex(/^[0-9a-f]{64}$/);
 
+/**
+ * A path's baseline state in Git `HEAD` (`"absent"` when missing or unborn, or `"<mode>:<oid>"`), aligned with
+ * `beforeMode`/`afterMode` and `beforeDigest`/`afterDigest`.
+ */
+export const GitHeadState = z
+  .string()
+  .regex(/^(?:absent|(?:100644|100755|120000|160000):(?:[0-9a-f]{40}|[0-9a-f]{64}))$/)
+  .refine((value) => value === "absent" || !/^0+$/.test(value.slice(7)), "invalid Git object id");
+export type GitHeadState = z.infer<typeof GitHeadState>;
+
 /** Immutable snapshot identities are pinned as well as their GC roots. Never trust a movable ref alone. */
 export const TurnChangeSet = z.object({
   id: Id,
@@ -197,7 +210,14 @@ export const TurnFileChange = z
         fileVersion: PhysicalKey,
       }),
     ),
-    runtimeEvidence: z.object({ physicalKey: PhysicalKey.nullable(), oldPhysicalKey: PhysicalKey.nullable() }),
+    runtimeEvidence: z.object({
+      physicalKey: PhysicalKey.nullable(),
+      oldPhysicalKey: PhysicalKey.nullable(),
+      headState: GitHeadState.optional(),
+      oldHeadState: GitHeadState.optional(),
+      indexState: GitHeadState.optional(),
+      oldIndexState: GitHeadState.optional(),
+    }),
     peerTouched: z.boolean(),
     attribution: z.enum(["confirmed", "conflict", "unknown"]),
     attributionReason: z.string().nullable(),
@@ -205,6 +225,8 @@ export const TurnFileChange = z
   .refine(
     (f) =>
       (f.changeType === "rename") === (f.oldRepoPath !== null) &&
+      (f.oldRepoPath !== null ||
+        (f.runtimeEvidence.oldHeadState === undefined && f.runtimeEvidence.oldIndexState === undefined)) &&
       f.beforePresent === (f.changeType !== "add") &&
       f.afterPresent === (f.changeType !== "delete") &&
       f.beforePresent === (f.beforeDigest !== null) &&

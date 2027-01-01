@@ -1,8 +1,6 @@
 import {
   FileIdentity,
   type OrchestrationEvent,
-  type ToolCall,
-  ToolItemStatus,
   TurnCapture,
   TurnChangeSet,
   type Turn,
@@ -15,6 +13,37 @@ import type { Log } from "../log.ts";
 import { EventStore } from "../orchestration/eventStore.ts";
 import { type Database, transaction } from "../storage/db.ts";
 import { legacyWorkspaceId } from "../workspaces/binding.ts";
+import {
+  evaluateToolOutboxRows,
+  evaluateTurnOutboxRows,
+  type FileChangeDetail,
+  type FileChangeTool,
+  historicalItemRecordedSql,
+  isNonEmptyString,
+  isPlainObject,
+  isStringArray,
+  outboxStatusColumnsSql,
+  parseJsonRecord,
+  parseToolTouchesPayload,
+  parseTurnTouchesPayload,
+  resolveRecordSettlement,
+  selectSiblingFileOutboxRows,
+  TURN_CHANGE_SET_COLUMNS,
+  type TurnCompletionSettlement,
+  turnCaptureSummaryEvidenceEffectDoneSql,
+  validateHistoricalItemRecorded,
+  WORKSPACE_SELECT,
+} from "./fileEffectRules.ts";
+
+export {
+  legacyRestoreRecordOutboxColumnsSql,
+  outboxTargetIdExpr,
+  resolveRecordSettlement,
+  TURN_CHANGE_SET_COLUMNS,
+  turnCaptureSummaryLegacyEffectDoneSql,
+  validOutboxCaptureSql,
+  WORKSPACE_SELECT,
+} from "./fileEffectRules.ts";
 
 export const FILE_EVIDENCE_BACKFILL_META_KEY = "file_evidence_backfill";
 
@@ -26,17 +55,6 @@ const RESTORING_RETRY_DELAY_MS = 250;
 const INITIAL_RETRY_DELAY_MS = 1_000;
 const MAX_RETRY_DELAY_MS = 30_000;
 const ERROR_LOG_COOLDOWN_MS = 30_000;
-
-const WORKSPACE_SELECT = `SELECT checkout_id AS checkoutId, managed, delivery_state AS deliveryState, id,
-  environment_id AS environmentId, project_id AS projectId, kind, path, version,
-  source_workspace_id AS sourceWorkspaceId, base_ref AS baseRef, branch,
-  created_at AS createdAt, updated_at AS updatedAt FROM workspaces WHERE id = ?`;
-
-const TURN_CHANGE_SET_COLUMNS = `s.id, s.environment_id AS environmentId, s.workspace_id AS workspaceId,
-  s.workspace_version AS workspaceVersion, s.checkout_id AS checkoutId, s.turn_id AS turnId,
-  s.capture_version AS captureVersion, s.before_ref AS beforeRef, s.after_ref AS afterRef,
-  s.before_tree AS beforeTree, s.after_tree AS afterTree, s.scope_prefix AS scopePrefix,
-  s.status, s.complete, s.failure_reason AS failureReason, s.created_at AS createdAt, s.updated_at AS updatedAt`;
 
 /**
  * Thrown when historical backfill encounters a corrupted or schema-invalid safety/metadata event or outbox row.
@@ -77,13 +95,6 @@ const PeerCaptureEvidenceSchema = z.object({
   files: z.array(PeerCaptureFileEvidenceSchema),
 });
 export type PeerCaptureEvidence = z.infer<typeof PeerCaptureEvidenceSchema>;
-
-export type FileChangeTool = Extract<ToolCall, { kind: "file_change" }>;
-
-const FileChangeToolSchema = z.object({
-  kind: z.literal("file_change"),
-  changes: z.array(z.object({ path: z.string(), change: z.enum(["add", "modify", "delete", "rename"]) })),
-});
 
 export type RestoreRecordSource =
   | { type: "turn.completed"; payload: { threadId: string; turnId: string } }
@@ -129,19 +140,19 @@ export interface RestoreRecord {
   source: RestoreRecordSource;
 }
 
-export interface FileEvidenceBackfillCursor {
+interface FileEvidenceBackfillCursor {
   cursor: number;
   target: number;
 }
 
-export interface FileEffectSettlementRow {
+interface FileEffectSettlementRow {
   id: number;
   kind: string;
   payload: string;
   source_sequence: number | null;
 }
 
-export interface FileEvidenceBackfillOptions {
+interface FileEvidenceBackfillOptions {
   onComplete?: () => void;
   isRestoring?: () => boolean;
   isBusy?: () => boolean;
@@ -156,260 +167,36 @@ export interface FileEvidenceBackfillOptions {
   now?: () => number;
 }
 
-type OutboxEvalRow = { id: number; status: string; payload: string };
-type FileChangeDetail = { tool: FileChangeTool; physicalKeys?: string[]; fileVersions?: string[] };
 type FilesTouchedDetail = { source?: string; paths: string[]; identities?: FileIdentity[] };
 type BackfillContext = {
   loadedThrough: number;
   workspaces: Map<string, Workspace>;
   threadWorkspaces: Map<string, string>;
 };
-type TurnCompletionSettlement = {
-  effectId: number | null;
-  settled: number;
-  settledCaptureVersion: number | null;
-  explicitUnsettled?: boolean;
-};
 
 const backfillContexts = new WeakMap<Database, BackfillContext>();
 
-const isPlainObject = (v: unknown): v is Record<string, unknown> =>
-  Boolean(v) && typeof v === "object" && !Array.isArray(v);
-const isNonEmptyString = (v: unknown): v is string => typeof v === "string" && v.length > 0;
-const isStringArray = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
-
-function parseJsonRecord(raw: string): Record<string, unknown> | null {
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return isPlainObject(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function parseTurnTouchesPayload(raw: string): { valid: true; turnId: string; capture: boolean } | { valid: false } {
-  const obj = parseJsonRecord(raw);
-  if (!obj || !isNonEmptyString(obj.turnId)) return { valid: false };
-  return { valid: true, turnId: obj.turnId, capture: obj.capture === true };
-}
-
-function parseToolTouchesPayload(raw: string): { valid: true; itemId: string } | { valid: false } {
-  const obj = parseJsonRecord(raw);
-  if (!obj || !isNonEmptyString(obj.itemId)) return { valid: false };
-  return { valid: true, itemId: obj.itemId };
-}
-
-/**
- * Exact SQLite expression matching the partial indexes `outbox_turn_touches_turn` and `outbox_tool_touches_item`.
- * Nested `CASE` guarantees SQLite never calls `json_type`/`json_extract` on malformed JSON.
- */
-export function outboxTargetIdExpr(alias: string, key: "turnId" | "itemId"): string {
-  const col = alias ? `${alias}.payload` : "payload";
-  return `(CASE WHEN json_valid(${col}) THEN CASE WHEN json_type(${col}, '$.${key}') IS 'text' THEN json_extract(${col}, '$.${key}') END END)`;
-}
-
-/** Strict SQLite predicate (always 0 or 1, never NULL/throwing): valid JSON with non-empty text `$.key` equal to `expectedExpr`. */
-export function validOutboxPayloadSql(alias: string, key: "turnId" | "itemId", expectedExpr: string): string {
-  const idExpr = outboxTargetIdExpr(alias, key);
-  return `(${idExpr} IS NOT NULL AND ${idExpr} IS NOT '' AND ${idExpr} IS ${expectedExpr})`;
-}
-
-/** Strict SQLite predicate (always 0 or 1, never NULL/throwing): valid JSON with strict boolean `$.capture === true`. */
-export function validOutboxCaptureSql(alias: string): string {
-  const col = alias ? `${alias}.payload` : "payload";
-  return `(CASE WHEN json_valid(${col}) THEN json_type(${col}, '$.capture') IS 'true' ELSE 0 END)`;
-}
-
-function invalidOutboxPayloadSql(alias: string, key: "turnId" | "itemId", expectedExpr: string): string {
-  return `(NOT ${validOutboxPayloadSql(alias, key, expectedExpr)})`;
-}
-
-function failedOutboxRowSql(
-  alias: string,
-  kind: typeof TURN_TOUCHES_EFFECT | typeof TOOL_TOUCHES_EFFECT,
-  key: "turnId" | "itemId",
-  expectedExpr: string,
-): string {
-  return `(${alias}.kind IS NOT '${kind}' OR ${alias}.status NOT IN ('done', 'pending') OR ${invalidOutboxPayloadSql(alias, key, expectedExpr)})`;
-}
-
-function nonSettledOutboxRowSql(
-  alias: string,
-  kind: typeof TURN_TOUCHES_EFFECT | typeof TOOL_TOUCHES_EFFECT,
-  key: "turnId" | "itemId",
-  expectedExpr: string,
-): string {
-  return `(${alias}.kind IS NOT '${kind}' OR ${alias}.status <> 'done' OR ${invalidOutboxPayloadSql(alias, key, expectedExpr)})`;
-}
-
-function outboxStatusExprs(
-  kind: typeof TURN_TOUCHES_EFFECT | typeof TOOL_TOUCHES_EFFECT,
-  key: "turnId" | "itemId",
-  seqExpr: string,
-  expectedExpr: string,
-  boundAlias?: string,
-) {
-  const targetExpr = outboxTargetIdExpr("o", key);
-  const failedPred = failedOutboxRowSql("o", kind, key, expectedExpr);
-  const validPred = validOutboxPayloadSql("o", key, expectedExpr);
-  const hasFailedParts = [
-    ...(boundAlias
-      ? [`(${boundAlias}.id IS NOT NULL AND ${failedOutboxRowSql(boundAlias, kind, key, expectedExpr)})`]
-      : []),
-    `EXISTS (SELECT 1 FROM outbox o WHERE o.kind = '${kind}' AND o.source_sequence = ${seqExpr} AND ${failedPred})`,
-    `EXISTS (SELECT 1 FROM outbox o WHERE o.kind = '${kind}' AND ${targetExpr} = ${expectedExpr} AND ${failedPred})`,
-  ];
-  const hasDoneParts = [
-    ...(boundAlias
-      ? [
-          `(${boundAlias}.kind = '${kind}' AND ${boundAlias}.status = 'done' AND ${validOutboxPayloadSql(boundAlias, key, expectedExpr)})`,
-        ]
-      : []),
-    `EXISTS (SELECT 1 FROM outbox o WHERE o.kind = '${kind}' AND o.source_sequence = ${seqExpr} AND o.status = 'done' AND ${validPred})`,
-    `EXISTS (SELECT 1 FROM outbox o WHERE o.kind = '${kind}' AND ${targetExpr} = ${expectedExpr} AND o.status = 'done' AND ${validPred})`,
-  ];
+function buildPeerCaptureFileEvidence(input: {
+  repoPath: string;
+  oldRepoPath: string | null;
+  changeType: TurnFileChange["changeType"];
+  peerTouched: boolean;
+  toolEvidence: readonly unknown[];
+  runtimeEvidence: { physicalKey?: string | null; oldPhysicalKey?: string | null };
+  afterDigest: string | null;
+  afterMode: TurnFileChange["afterMode"];
+}): PeerCaptureFileEvidence {
   return {
-    hasFailed: `(${hasFailedParts.join(" OR ")})`,
-    pendingSeqId: `(SELECT min(o.id) FROM outbox o WHERE o.kind = '${kind}' AND o.source_sequence = ${seqExpr} AND o.status = 'pending')`,
-    pendingTargetId: `(SELECT min(o.id) FROM outbox o WHERE o.kind = '${kind}' AND ${targetExpr} = ${expectedExpr} AND o.status = 'pending')`,
-    pendingBoundId: boundAlias
-      ? `(CASE WHEN ${boundAlias}.kind = '${kind}' AND ${boundAlias}.status = 'pending' THEN ${boundAlias}.id ELSE NULL END)`
-      : "NULL",
-    hasDone: `(${hasDoneParts.join(" OR ")})`,
+    repoPath: input.repoPath,
+    oldRepoPath: input.oldRepoPath,
+    changeType: input.changeType,
+    peerTouched: input.peerTouched,
+    hasToolEvidence: input.toolEvidence.length > 0,
+    afterDigest: input.afterDigest,
+    afterMode: input.afterMode,
+    physicalKey: input.runtimeEvidence.physicalKey ?? null,
+    oldPhysicalKey: input.runtimeEvidence.oldPhysicalKey ?? null,
   };
-}
-
-function outboxStatusColumnsSql(
-  kind: typeof TURN_TOUCHES_EFFECT | typeof TOOL_TOUCHES_EFFECT,
-  key: "turnId" | "itemId",
-  seqExpr: string,
-  expectedExpr: string,
-  guard?: string,
-): string {
-  const exprs = outboxStatusExprs(kind, key, seqExpr, expectedExpr, "oe");
-  const wrap = (expr: string, fallback: string) =>
-    guard ? `CASE WHEN ${guard} THEN (${expr}) ELSE ${fallback} END` : `(${expr})`;
-  return [
-    `${wrap(exprs.hasFailed, "0")} AS has_failed`,
-    `${wrap(exprs.pendingSeqId, "NULL")} AS pending_seq_id`,
-    `${wrap(exprs.pendingTargetId, "NULL")} AS pending_target_id`,
-    `${wrap(exprs.pendingBoundId, "NULL")} AS pending_bound_id`,
-    `${wrap(exprs.hasDone, "0")} AS has_done`,
-  ].join(", ");
-}
-
-/** Shared SQL status columns for legacy `ReadModel.restoreRecords()` while file evidence backfill is unfinished. */
-export function legacyRestoreRecordOutboxColumnsSql(): string {
-  const turnIdExpr =
-    "(CASE WHEN json_valid(e.payload) THEN CASE WHEN json_type(e.payload, '$.turnId') IS 'text' THEN json_extract(e.payload, '$.turnId') END END)";
-  const itemIdExpr =
-    "(CASE WHEN json_valid(e.payload) THEN CASE WHEN json_type(e.payload, '$.item.id') IS 'text' THEN json_extract(e.payload, '$.item.id') END END)";
-  const isFileChange =
-    "(CASE WHEN json_valid(e.payload) THEN json_extract(e.payload, '$.item.tool.kind') IS 'file_change' AND json_extract(e.payload, '$.item.status') IS 'completed' ELSE 0 END)";
-  const turn = outboxStatusExprs(TURN_TOUCHES_EFFECT, "turnId", "e.sequence", turnIdExpr);
-  const tool = outboxStatusExprs(TOOL_TOUCHES_EFFECT, "itemId", "e.sequence", itemIdExpr);
-  const pick = (tExpr: string, aExpr: string, fallback: string) =>
-    `CASE e.type WHEN 'turn.completed' THEN ${tExpr} WHEN 'item.recorded' THEN CASE WHEN ${isFileChange} THEN ${aExpr} ELSE ${fallback} END ELSE ${fallback} END`;
-  return [
-    `${pick(turn.hasFailed, tool.hasFailed, "0")} AS has_failed`,
-    `${pick(turn.pendingSeqId, tool.pendingSeqId, "NULL")} AS pending_seq_id`,
-    `${pick(turn.pendingTargetId, tool.pendingTargetId, "NULL")} AS pending_target_id`,
-    `NULL AS pending_bound_id`,
-    `${pick(turn.hasDone, tool.hasDone, "0")} AS has_done`,
-  ].join(", ");
-}
-
-/** Shared SQL `effectDone` predicate for legacy `ReadModel.turnCaptureSummary()` while backfill is unfinished. */
-export function turnCaptureSummaryLegacyEffectDoneSql(): string {
-  const turnTarget = outboxTargetIdExpr("ox", "turnId");
-  const nonSettled = nonSettledOutboxRowSql("ox", TURN_TOUCHES_EFFECT, "turnId", "s.turn_id");
-  return `(
-    EXISTS (
-      SELECT 1 FROM outbox o
-      WHERE o.id = s.capture_version AND o.kind = '${TURN_TOUCHES_EFFECT}' AND o.status = 'done'
-        AND ${validOutboxPayloadSql("o", "turnId", "s.turn_id")} AND ${validOutboxCaptureSql("o")}
-    )
-    AND NOT EXISTS (SELECT 1 FROM outbox ox WHERE ox.id = s.capture_version AND ${nonSettled})
-    AND NOT EXISTS (
-      SELECT 1 FROM outbox o0
-      JOIN outbox ox ON ox.kind = '${TURN_TOUCHES_EFFECT}' AND ox.source_sequence = o0.source_sequence
-      WHERE o0.id = s.capture_version AND o0.source_sequence IS NOT NULL AND ${nonSettled}
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM outbox ox
-      WHERE ox.kind = '${TURN_TOUCHES_EFFECT}' AND ${turnTarget} = s.turn_id AND ${nonSettled}
-    )
-  )`;
-}
-
-function selectSiblingFileOutboxRows(
-  db: Database,
-  kind: typeof TURN_TOUCHES_EFFECT | typeof TOOL_TOUCHES_EFFECT,
-  jsonKey: "turnId" | "itemId",
-  effectIds: readonly number[],
-  sourceSeqs: readonly number[],
-  expectedId: string,
-): OutboxEvalRow[] {
-  const targetExpr = outboxTargetIdExpr("", jsonKey);
-  const byId = new Map<number, OutboxEvalRow>();
-  const addAll = (rows: OutboxEvalRow[]) => {
-    for (const r of rows) byId.set(r.id, r);
-  };
-  const stmtById = db.prepare(`SELECT id, status, payload FROM outbox WHERE kind = '${kind}' AND id = ?`);
-  for (const id of new Set(effectIds)) {
-    const row = stmtById.get(id) as OutboxEvalRow | undefined;
-    if (row) byId.set(row.id, row);
-  }
-  const stmtBySeq = db.prepare(`SELECT id, status, payload FROM outbox WHERE kind = '${kind}' AND source_sequence = ?`);
-  for (const seq of new Set(sourceSeqs)) {
-    addAll(stmtBySeq.all(seq) as OutboxEvalRow[]);
-  }
-  addAll(
-    db
-      .prepare(`SELECT id, status, payload FROM outbox WHERE kind = '${kind}' AND ${targetExpr} = ?`)
-      .all(expectedId) as OutboxEvalRow[],
-  );
-  return [...byId.values()].toSorted((a, b) => a.id - b.id);
-}
-
-function firstBlockingOutboxRow(rows: readonly OutboxEvalRow[]): OutboxEvalRow | undefined {
-  return rows.find((r) => r.status !== "done" && r.status !== "pending") ?? rows.find((r) => r.status === "pending");
-}
-
-function evaluateTurnOutboxRows(
-  rows: readonly OutboxEvalRow[],
-  turnId: string,
-): TurnCompletionSettlement & { corrupt: boolean } {
-  if (rows.length === 0) return { corrupt: false, effectId: null, settled: 0, settledCaptureVersion: null };
-  let maxCaptureId: number | null = null;
-  for (const r of rows) {
-    const parsed = parseTurnTouchesPayload(r.payload);
-    if (!parsed.valid || parsed.turnId !== turnId) {
-      return { corrupt: true, effectId: r.id, settled: 0, settledCaptureVersion: null, explicitUnsettled: true };
-    }
-    if (parsed.capture) maxCaptureId = maxCaptureId === null ? r.id : Math.max(maxCaptureId, r.id);
-  }
-  const blocker = firstBlockingOutboxRow(rows);
-  if (blocker) {
-    return { corrupt: false, effectId: blocker.id, settled: 0, settledCaptureVersion: null, explicitUnsettled: true };
-  }
-  return { corrupt: false, effectId: rows.at(-1)!.id, settled: 1, settledCaptureVersion: maxCaptureId };
-}
-
-function evaluateToolOutboxRows(
-  rows: readonly OutboxEvalRow[],
-  itemId: string,
-): { corrupt: boolean; effectId: number | null; settled: number; explicitUnsettled: boolean } {
-  if (rows.length === 0) return { corrupt: false, effectId: null, settled: 0, explicitUnsettled: false };
-  for (const r of rows) {
-    const parsed = parseToolTouchesPayload(r.payload);
-    if (!parsed.valid || parsed.itemId !== itemId) {
-      return { corrupt: true, effectId: r.id, settled: 0, explicitUnsettled: true };
-    }
-  }
-  const blocker = firstBlockingOutboxRow(rows);
-  if (blocker) return { corrupt: false, effectId: blocker.id, settled: 0, explicitUnsettled: true };
-  return { corrupt: false, effectId: rows.at(-1)!.id, settled: 1, explicitUnsettled: false };
 }
 
 export function toPeerCaptureEvidence(capture: TurnCapture): PeerCaptureEvidence {
@@ -419,17 +206,7 @@ export function toPeerCaptureEvidence(capture: TurnCapture): PeerCaptureEvidence
     afterTree: capture.set.afterTree,
     scopePrefix: capture.set.scopePrefix,
     captureVersion: capture.set.captureVersion,
-    files: capture.files.map((file) => ({
-      repoPath: file.repoPath,
-      oldRepoPath: file.oldRepoPath,
-      changeType: file.changeType,
-      peerTouched: file.peerTouched,
-      hasToolEvidence: file.toolEvidence.length > 0,
-      afterDigest: file.afterDigest,
-      afterMode: file.afterMode,
-      physicalKey: file.runtimeEvidence.physicalKey,
-      oldPhysicalKey: file.runtimeEvidence.oldPhysicalKey,
-    })),
+    files: capture.files.map(buildPeerCaptureFileEvidence),
   };
 }
 
@@ -463,7 +240,7 @@ export function isFileEvidenceReady(db: Database): boolean {
 
 function readLiveWorkspace(db: Database, workspaceId: string): Workspace | null {
   if (!workspaceId) return null;
-  const row = db.prepare(WORKSPACE_SELECT).get(workspaceId) as Record<string, unknown> | undefined;
+  const row = db.prepare(`${WORKSPACE_SELECT} WHERE id = ?`).get(workspaceId) as Record<string, unknown> | undefined;
   return row ? ({ ...row, managed: row.managed === 1 } as Workspace) : null;
 }
 
@@ -618,28 +395,6 @@ function prepareUpsertRetiredCapture(db: Database, overwriteEqual: boolean) {
      WHERE file_turn_evidence.retired_capture_version IS NULL
         OR file_turn_evidence.retired_capture_version ${cmp} excluded.retired_capture_version`,
   );
-}
-
-function parseFileChangeDetailFromObj(
-  obj: Record<string, unknown>,
-  tool: unknown,
-): { ok: true; detail: FileChangeDetail } | { ok: false; reason: string } {
-  const parsedTool = FileChangeToolSchema.safeParse(tool);
-  if (!parsedTool.success) return { ok: false, reason: "invalid file_change tool" };
-  if (obj.physicalKeys !== undefined && !isStringArray(obj.physicalKeys)) {
-    return { ok: false, reason: "invalid physicalKeys" };
-  }
-  if (obj.fileVersions !== undefined && !isStringArray(obj.fileVersions)) {
-    return { ok: false, reason: "invalid fileVersions" };
-  }
-  return {
-    ok: true,
-    detail: {
-      tool: parsedTool.data,
-      ...(obj.physicalKeys !== undefined ? { physicalKeys: obj.physicalKeys } : {}),
-      ...(obj.fileVersions !== undefined ? { fileVersions: obj.fileVersions } : {}),
-    },
-  };
 }
 
 /** Projects `turn.requested` into `file_turn_evidence` inside the event transaction. */
@@ -804,18 +559,17 @@ export function retireTurnCaptures(db: Database, turnIds: readonly string[]): vo
           physicalKey?: string | null;
           oldPhysicalKey?: string | null;
         };
-        const tools = JSON.parse(f.tool_evidence) as unknown[];
-        return {
+        const tools = JSON.parse(f.tool_evidence) as unknown;
+        return buildPeerCaptureFileEvidence({
           repoPath: f.repo_path,
           oldRepoPath: f.old_repo_path,
           changeType: f.change_type,
           peerTouched: f.peer_touched === 1,
-          hasToolEvidence: Array.isArray(tools) && tools.length > 0,
+          toolEvidence: Array.isArray(tools) ? tools : [],
+          runtimeEvidence: runtime,
           afterDigest: f.after_digest,
           afterMode: f.after_mode,
-          physicalKey: runtime.physicalKey ?? null,
-          oldPhysicalKey: runtime.oldPhysicalKey ?? null,
-        };
+        });
       }),
     };
     upsertRetired.run(
@@ -891,22 +645,97 @@ export function markFileEffectFailed(db: Database, row: FileEffectSettlementRow)
   }
 }
 
+function hasTurnCrossEvidenceConflict(
+  db: Database,
+  turnId: string,
+  effectIds: readonly number[],
+  sourceSeqs: readonly (number | null)[] = [],
+): boolean {
+  const byId = db.prepare(
+    `SELECT 1 FROM file_turn_evidence WHERE capture_effect_id = ?1 AND turn_id <> ?2
+     UNION ALL
+     SELECT 1 FROM file_turn_evidence WHERE settled_capture_version = ?1 AND turn_id <> ?2
+     UNION ALL
+     SELECT 1 FROM file_activity_evidence WHERE effect_id = ?1 AND kind = 'file_change'
+     LIMIT 1`,
+  );
+  for (const id of new Set(effectIds)) {
+    if (byId.get(id, turnId) !== undefined) return true;
+  }
+  const nonNullSeqs = sourceSeqs.filter((seq): seq is number => seq !== null);
+  if (nonNullSeqs.length > 0) {
+    const bySeq = db.prepare("SELECT 1 FROM file_turn_evidence WHERE end_sequence = ?1 AND turn_id <> ?2 LIMIT 1");
+    for (const seq of new Set(nonNullSeqs)) {
+      if (bySeq.get(seq, turnId) !== undefined) return true;
+    }
+  }
+  return false;
+}
+
+function hasToolCrossEvidenceConflict(
+  db: Database,
+  itemId: string,
+  effectIds: readonly number[],
+  sourceSeqs: readonly (number | null)[] = [],
+): boolean {
+  const byId = db.prepare(
+    `SELECT 1 FROM file_activity_evidence WHERE effect_id = ?1 AND kind = 'file_change' AND item_id <> ?2
+     UNION ALL
+     SELECT 1 FROM file_turn_evidence WHERE capture_effect_id = ?1
+     UNION ALL
+     SELECT 1 FROM file_turn_evidence WHERE settled_capture_version = ?1
+     LIMIT 1`,
+  );
+  for (const id of new Set(effectIds)) {
+    if (byId.get(id, itemId) !== undefined) return true;
+  }
+  const nonNullSeqs = sourceSeqs.filter((seq): seq is number => seq !== null);
+  if (nonNullSeqs.length > 0) {
+    const bySeq = db.prepare(
+      "SELECT 1 FROM file_activity_evidence WHERE sequence = ?1 AND kind = 'file_change' AND item_id <> ?2 LIMIT 1",
+    );
+    for (const seq of new Set(nonNullSeqs)) {
+      if (bySeq.get(seq, itemId) !== undefined) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Records durable settlement of a file effect inside `EffectWorker`'s commit transaction
  * (immediately alongside `UPDATE outbox SET status = 'done'`). Evaluates all sibling outbox rows via
- * `evaluateTurnOutboxRows` / `evaluateToolOutboxRows` so invalid/mismatched/pending/failed siblings
- * block settlement and out-of-order completion preserves the highest valid `capture: true` version.
+ * `evaluateTurnOutboxRows` / `evaluateToolOutboxRows` so invalid/mismatched/pending/failed siblings and
+ * cross-evidence misbindings block settlement while out-of-order completion preserves the highest valid `capture: true` version.
  */
 export function markFileEffectSettled(db: Database, row: FileEffectSettlementRow): void {
   if (row.kind === TURN_TOUCHES_EFFECT) {
     const parsed = parseTurnTouchesPayload(row.payload);
     if (!parsed.valid) return;
     const { turnId } = parsed;
-    const existing = db
-      .prepare("SELECT end_sequence, capture_effect_id, capture_settled FROM file_turn_evidence WHERE turn_id = ?")
-      .get(turnId) as
-      | { end_sequence: number | null; capture_effect_id: number | null; capture_settled: number }
-      | undefined;
+    const existingRows = db
+      .prepare(
+        `SELECT turn_id, end_sequence, capture_effect_id, capture_settled, settled_capture_version FROM file_turn_evidence
+         WHERE turn_id = ?1
+         UNION
+         SELECT turn_id, end_sequence, capture_effect_id, capture_settled, settled_capture_version FROM file_turn_evidence
+         WHERE ?2 IS NOT NULL AND end_sequence = ?2
+         UNION
+         SELECT turn_id, end_sequence, capture_effect_id, capture_settled, settled_capture_version FROM file_turn_evidence
+         WHERE capture_effect_id = ?3
+         UNION
+         SELECT turn_id, end_sequence, capture_effect_id, capture_settled, settled_capture_version FROM file_turn_evidence
+         WHERE settled_capture_version = ?3`,
+      )
+      .all(turnId, row.source_sequence, row.id) as Array<{
+      turn_id: string;
+      end_sequence: number | null;
+      capture_effect_id: number | null;
+      capture_settled: number;
+      settled_capture_version: number | null;
+    }>;
+    if (existingRows.some((ex) => ex.turn_id !== turnId)) return;
+    if (hasTurnCrossEvidenceConflict(db, turnId, [row.id])) return;
+    const existing = existingRows[0];
 
     const siblings = selectSiblingFileOutboxRows(
       db,
@@ -916,6 +745,9 @@ export function markFileEffectSettled(db: Database, row: FileEffectSettlementRow
         row.id,
         ...(existing?.capture_effect_id !== null && existing?.capture_effect_id !== undefined
           ? [existing.capture_effect_id]
+          : []),
+        ...(existing?.settled_capture_version !== null && existing?.settled_capture_version !== undefined
+          ? [existing.settled_capture_version]
           : []),
       ],
       [
@@ -935,6 +767,16 @@ export function markFileEffectSettled(db: Database, row: FileEffectSettlementRow
 
     const settlement = evaluateTurnOutboxRows(siblings, turnId);
     if (settlement.settled !== 1) return;
+    if (
+      hasTurnCrossEvidenceConflict(
+        db,
+        turnId,
+        siblings.map((s) => s.id),
+        siblings.map((s) => s.source_sequence),
+      )
+    ) {
+      return;
+    }
 
     if (existing) {
       db.prepare(
@@ -959,11 +801,10 @@ export function markFileEffectSettled(db: Database, row: FileEffectSettlementRow
         .prepare("SELECT sequence, type, payload FROM events WHERE sequence = ?")
         .get(row.source_sequence) as { sequence: number; type: string; payload: string } | undefined;
       if (ev?.type === "turn.completed") {
+        const evObj = parseJsonRecord(ev.payload);
+        if (evObj?.turnId !== turnId) return;
         endSequence = ev.sequence;
-        if (!threadId) {
-          const evObj = parseJsonRecord(ev.payload);
-          if (isNonEmptyString(evObj?.threadId)) threadId = evObj.threadId;
-        }
+        if (!threadId && isNonEmptyString(evObj.threadId)) threadId = evObj.threadId;
       }
     }
     if (!threadId) return;
@@ -987,11 +828,13 @@ export function markFileEffectSettled(db: Database, row: FileEffectSettlementRow
     const existingRows = db
       .prepare(
         `SELECT sequence, item_id, effect_id, settled FROM file_activity_evidence
-         WHERE kind = 'file_change' AND (
-           item_id = ?1
-           OR (?2 IS NOT NULL AND sequence = ?2)
-           OR effect_id = ?3
-         )`,
+         WHERE kind = 'file_change' AND item_id = ?1
+         UNION
+         SELECT sequence, item_id, effect_id, settled FROM file_activity_evidence
+         WHERE ?2 IS NOT NULL AND sequence = ?2 AND kind = 'file_change'
+         UNION
+         SELECT sequence, item_id, effect_id, settled FROM file_activity_evidence
+         WHERE effect_id = ?3 AND kind = 'file_change'`,
       )
       .all(itemId, row.source_sequence, row.id) as Array<{
       sequence: number;
@@ -1000,29 +843,39 @@ export function markFileEffectSettled(db: Database, row: FileEffectSettlementRow
       settled: number;
     }>;
 
-    if (existingRows.some((ex) => ex.sequence === row.source_sequence && ex.item_id !== itemId)) return;
-    const matchedRows = existingRows.filter((ex) => ex.item_id === itemId);
+    if (existingRows.some((ex) => ex.item_id !== itemId)) return;
+    if (hasToolCrossEvidenceConflict(db, itemId, [row.id])) return;
 
     const siblings = selectSiblingFileOutboxRows(
       db,
       TOOL_TOUCHES_EFFECT,
       "itemId",
-      [row.id, ...matchedRows.flatMap((ex) => (ex.effect_id !== null ? [ex.effect_id] : []))],
-      [...(row.source_sequence !== null ? [row.source_sequence] : []), ...matchedRows.map((ex) => ex.sequence)],
+      [row.id, ...existingRows.flatMap((ex) => (ex.effect_id !== null ? [ex.effect_id] : []))],
+      [...(row.source_sequence !== null ? [row.source_sequence] : []), ...existingRows.map((ex) => ex.sequence)],
       itemId,
     );
 
     const settlement = evaluateToolOutboxRows(siblings, itemId);
     if (settlement.settled !== 1) return;
+    if (
+      hasToolCrossEvidenceConflict(
+        db,
+        itemId,
+        siblings.map((s) => s.id),
+        siblings.map((s) => s.source_sequence),
+      )
+    ) {
+      return;
+    }
 
-    if (matchedRows.length > 0) {
+    if (existingRows.length > 0) {
       const siblingIds = new Set(siblings.map((r) => r.id));
       const updateStmt = db.prepare(
         `UPDATE file_activity_evidence
          SET effect_id = CASE WHEN effect_id IS NULL THEN ?1 ELSE max(effect_id, ?1) END, settled = 1
          WHERE sequence = ?2`,
       );
-      for (const ex of matchedRows) {
+      for (const ex of existingRows) {
         if (ex.effect_id !== null && ex.settled === 0 && !siblingIds.has(ex.effect_id)) continue;
         updateStmt.run(settlement.effectId, ex.sequence);
       }
@@ -1035,57 +888,23 @@ export function markFileEffectSettled(db: Database, row: FileEffectSettlementRow
       | undefined;
     if (ev?.type !== "item.recorded") return;
     const evObj = parseJsonRecord(ev.payload);
-    const item = evObj && isPlainObject(evObj.item) ? evObj.item : null;
-    if (
-      !item ||
-      item.id !== itemId ||
-      item.kind !== "tool_call" ||
-      item.status !== "completed" ||
-      !isNonEmptyString(item.threadId) ||
-      !isNonEmptyString(item.turnId)
-    ) {
+    const validated = evObj ? validateHistoricalItemRecorded(evObj) : null;
+    if (!validated?.ok || validated.kind !== "file_change" || !validated.completed || validated.item.id !== itemId) {
       return;
     }
-    const detail = parseFileChangeDetailFromObj(evObj!, item.tool);
-    if (!detail.ok) return;
     upsertActivity(
       db,
       ev.sequence,
       "file_change",
-      item.threadId,
-      item.turnId,
+      validated.item.threadId,
+      validated.item.turnId,
       itemId,
       settlement.effectId,
       1,
-      JSON.stringify(detail.detail),
+      JSON.stringify(validated.detail),
       null,
     );
   }
-}
-
-export function resolveRecordSettlement(row: {
-  settled_flag: number;
-  effect_id: number | null;
-  bound_outbox_exists: number;
-  has_failed: number;
-  pending_seq_id: number | null;
-  pending_target_id: number | null;
-  pending_bound_id: number | null;
-  has_done: number;
-}): { settled: boolean; pendingId: number | null } {
-  const pendingIds = [row.pending_seq_id, row.pending_target_id, row.pending_bound_id].filter(
-    (id): id is number => id !== null,
-  );
-  const pendingId = pendingIds.length > 0 ? Math.min(...pendingIds) : null;
-  const boundMissingUnsettled = row.effect_id !== null && row.bound_outbox_exists === 0 && row.settled_flag === 0;
-  return {
-    settled:
-      row.has_failed === 0 &&
-      pendingId === null &&
-      !boundMissingUnsettled &&
-      (row.has_done === 1 || row.settled_flag === 1),
-    pendingId: row.has_failed === 0 ? pendingId : null,
-  };
 }
 
 /** Reads `restoreRecords` purely from `file_turn_evidence` + `file_activity_evidence` (+ live `outbox` status). */
@@ -1290,36 +1109,11 @@ export function readTurnCaptureSummaryFromEvidence(
   db: Database,
   turnId: string,
 ): { set: TurnChangeSet; hasFiles: boolean; effectDone: boolean } | undefined {
-  const nonSettled = nonSettledOutboxRowSql("ox", TURN_TOUCHES_EFFECT, "turnId", "s.turn_id");
-  const turnTarget = outboxTargetIdExpr("ox", "turnId");
   const row = db
     .prepare(
       `SELECT ${TURN_CHANGE_SET_COLUMNS},
          EXISTS (SELECT 1 FROM turn_file_changes f WHERE f.change_set_id = s.id) AS hasFiles,
-         (
-           (
-             EXISTS (
-               SELECT 1 FROM outbox o
-               WHERE o.id = s.capture_version AND o.kind = '${TURN_TOUCHES_EFFECT}' AND o.status = 'done'
-                 AND ${validOutboxPayloadSql("o", "turnId", "s.turn_id")} AND ${validOutboxCaptureSql("o")}
-             )
-             OR (e.capture_settled = 1 AND e.settled_capture_version = s.capture_version)
-           )
-           AND NOT EXISTS (SELECT 1 FROM outbox ox WHERE ox.id = s.capture_version AND ${nonSettled})
-           AND NOT EXISTS (
-             SELECT 1 FROM outbox ox
-             WHERE e.capture_effect_id IS NOT NULL AND ox.id = e.capture_effect_id AND ${nonSettled}
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM outbox ox
-             WHERE e.end_sequence IS NOT NULL AND ox.kind = '${TURN_TOUCHES_EFFECT}'
-               AND ox.source_sequence = e.end_sequence AND ${nonSettled}
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM outbox ox
-             WHERE ox.kind = '${TURN_TOUCHES_EFFECT}' AND ${turnTarget} = s.turn_id AND ${nonSettled}
-           )
-         ) AS effectDone
+         ${turnCaptureSummaryEvidenceEffectDoneSql()} AS effectDone
        FROM turn_change_sets s
        LEFT JOIN file_turn_evidence e ON e.turn_id = s.turn_id
        WHERE s.turn_id = ?
@@ -1460,12 +1254,7 @@ export function runFileEvidenceBackfillStep(db: Database, batchSize = DEFAULT_BA
                  'turn.requested','turn.completed','files.touched','files.turnCaptured'
                ) THEN payload
                WHEN type = 'item.recorded' THEN CASE
-                 WHEN NOT json_valid(payload) THEN payload
-                 WHEN json_type(payload, '$.item') IS NOT 'object' THEN payload
-                 WHEN json_type(payload, '$.item.tool') IS 'object'
-                      AND json_extract(payload, '$.item.tool.kind') IN ('file_change', 'command') THEN payload
-                 WHEN json_extract(payload, '$.item.kind') IS 'tool_call'
-                      AND json_type(payload, '$.item.tool') IS NOT 'object' THEN payload
+                 WHEN ${historicalItemRecordedSql("payload")} THEN payload
                  ELSE NULL
                END
                ELSE NULL
@@ -1551,48 +1340,25 @@ export function runFileEvidenceBackfillStep(db: Database, batchSize = DEFAULT_BA
           }
 
           case "item.recorded": {
-            const item = obj.item;
-            if (!isPlainObject(item)) {
-              throw new FileEvidenceBackfillCorruptionError(row.type, row.sequence, "missing item object");
+            const validated = validateHistoricalItemRecorded(obj);
+            if (!validated.ok) {
+              throw new FileEvidenceBackfillCorruptionError(row.type, row.sequence, validated.reason);
             }
-            const tool = isPlainObject(item.tool) ? item.tool : null;
-            if (!tool) {
-              if (item.kind === "tool_call") {
-                throw new FileEvidenceBackfillCorruptionError(row.type, row.sequence, "missing tool object");
-              }
-              break;
-            }
-            const toolKind = tool.kind;
-            if (toolKind !== "file_change" && toolKind !== "command") break;
-            if (item.kind !== "tool_call") {
-              throw new FileEvidenceBackfillCorruptionError(row.type, row.sequence, "invalid tool_call item kind");
-            }
-            if (!isNonEmptyString(item.id) || !isNonEmptyString(item.threadId) || !isNonEmptyString(item.turnId)) {
-              throw new FileEvidenceBackfillCorruptionError(row.type, row.sequence, "missing item identifiers");
-            }
-            if (!ToolItemStatus.safeParse(item.status).success) {
-              throw new FileEvidenceBackfillCorruptionError(row.type, row.sequence, "invalid tool_call status");
-            }
-            if (toolKind === "command") {
-              if (
-                typeof tool.command !== "string" ||
-                (tool.cwd !== undefined && tool.cwd !== null && typeof tool.cwd !== "string")
-              ) {
-                throw new FileEvidenceBackfillCorruptionError(row.type, row.sequence, "invalid command tool");
-              }
+            if (validated.kind === "skip") break;
+            if (validated.kind === "command") {
               const workspaceJson = resolveActivityWorkspaceJson(
                 db,
-                item.threadId,
-                item.turnId,
-                resolveBackfillWorkspace(ctx, item.threadId),
+                validated.item.threadId,
+                validated.item.turnId,
+                resolveBackfillWorkspace(ctx, validated.item.threadId),
               );
               upsertActivity(
                 db,
                 row.sequence,
                 "command",
-                item.threadId,
-                item.turnId,
-                item.id,
+                validated.item.threadId,
+                validated.item.turnId,
+                validated.item.id,
                 null,
                 1,
                 "{}",
@@ -1600,20 +1366,16 @@ export function runFileEvidenceBackfillStep(db: Database, batchSize = DEFAULT_BA
               );
               break;
             }
-            const detail = parseFileChangeDetailFromObj(obj, tool);
-            if (!detail.ok) {
-              throw new FileEvidenceBackfillCorruptionError(row.type, row.sequence, detail.reason);
-            }
-            if (item.status !== "completed") break;
+            if (!validated.completed) break;
             const workspaceJson = resolveActivityWorkspaceJson(
               db,
-              item.threadId,
-              item.turnId,
-              resolveBackfillWorkspace(ctx, item.threadId),
+              validated.item.threadId,
+              validated.item.turnId,
+              resolveBackfillWorkspace(ctx, validated.item.threadId),
             );
             const settlement = evaluateToolOutboxRows(
-              selectSiblingFileOutboxRows(db, TOOL_TOUCHES_EFFECT, "itemId", [], [row.sequence], item.id),
-              item.id,
+              selectSiblingFileOutboxRows(db, TOOL_TOUCHES_EFFECT, "itemId", [], [row.sequence], validated.item.id),
+              validated.item.id,
             );
             if (settlement.corrupt) {
               throw new FileEvidenceBackfillCorruptionError(
@@ -1626,12 +1388,12 @@ export function runFileEvidenceBackfillStep(db: Database, batchSize = DEFAULT_BA
               db,
               row.sequence,
               "file_change",
-              item.threadId,
-              item.turnId,
-              item.id,
+              validated.item.threadId,
+              validated.item.turnId,
+              validated.item.id,
               settlement.effectId,
               settlement.settled,
-              JSON.stringify(detail.detail),
+              JSON.stringify(validated.detail),
               workspaceJson,
               settlement.explicitUnsettled,
             );
@@ -1723,13 +1485,9 @@ export function runFileEvidenceBackfillStep(db: Database, batchSize = DEFAULT_BA
  * Yields while restores run, throttles during active turns, retries transient DB failures with exponential
  * backoff, and halts permanently on `FileEvidenceBackfillCorruptionError`.
  */
-export function startFileEvidenceBackfill(
-  db: Database,
-  log: Log,
-  options?: FileEvidenceBackfillOptions | (() => void),
-): () => void {
+export function startFileEvidenceBackfill(db: Database, log: Log, options?: FileEvidenceBackfillOptions): () => void {
   if (isFileEvidenceReady(db)) return () => {};
-  const opts: FileEvidenceBackfillOptions = typeof options === "function" ? { onComplete: options } : (options ?? {});
+  const opts: FileEvidenceBackfillOptions = options ?? {};
   const initialDelayMs = opts.initialDelayMs ?? INITIAL_DELAY_MS;
   const chunkDelayMs = opts.chunkDelayMs ?? CHUNK_DELAY_MS;
   const busyChunkDelayMs = opts.busyChunkDelayMs ?? BUSY_CHUNK_DELAY_MS;

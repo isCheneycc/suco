@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "node:test";
+import type { Command } from "@suco/protocol";
 import { makeTempDir } from "../temp.ts";
+import { HEAD_STATE_ABSENT } from "../git/headState.ts";
+import { Orchestrator } from "../orchestration/orchestrator.ts";
 import { ProcessSupervisor } from "../processes/supervisor.ts";
 import { openDatabase } from "../storage/db.ts";
+import { THREAD_DEFAULTS } from "../testing/fixtures.ts";
+import { captureHandler } from "./capture.ts";
 import { CheckpointUnavailable, Checkpoints, endCheckpoint } from "./checkpoints.ts";
 
 const dirs: string[] = [];
@@ -214,5 +219,166 @@ describe("checkpoints", () => {
     assert.equal(await c.save(plain, "t"), false);
     await assert.rejects(c.compare(plain, "t"), CheckpointUnavailable);
     await assert.rejects(c.compare(repo(), "never-saved"), CheckpointUnavailable);
+  });
+});
+
+async function runCaptureTurn(
+  dir: string,
+  mutate: () => void,
+  options: { logs?: unknown[][]; spyArgs?: string[][]; failIndexRead?: boolean } = {},
+) {
+  const db = openDatabase(":memory:");
+  const supervisor = new ProcessSupervisor(db, () => {});
+  const origRun = supervisor.run.bind(supervisor);
+  if (options.spyArgs || options.failIndexRead) {
+    supervisor.run = (req) => {
+      options.spyArgs?.push([...(req.args ?? [])]);
+      if (options.failIndexRead && req.label === "git ls-files" && req.args?.includes("--stage")) {
+        return Promise.resolve({
+          code: 128,
+          signal: null,
+          stdout: "",
+          stderr: "fatal: corrupt index",
+          timedOut: false,
+        });
+      }
+      return origRun(req);
+    };
+  }
+  const c = new Checkpoints({ supervisor, log: (...args) => options.logs?.push(args) });
+  const orchestrator = new Orchestrator(db);
+  let seq = 0;
+  const run = (command: Command) => orchestrator.dispatch({ commandId: `c${++seq}`, command });
+  run({ type: "project.create", projectId: "p1", name: "app", path: dir });
+  run({ type: "thread.create", threadId: "t1", projectId: "p1", title: "T", ...THREAD_DEFAULTS });
+  run({ type: "thread.sendMessage", threadId: "t1", messageId: "m1", text: "go" });
+  const turnId = orchestrator.readModel.activeTurn("t1")!.id;
+  assert.equal(await c.save(dir, turnId), true);
+  mutate();
+  assert.equal(await c.save(dir, endCheckpoint(turnId)), true);
+  run({ type: "turn.markCompleted", threadId: "t1", turnId, status: "completed", error: null, usage: null });
+  const handler = captureHandler(orchestrator, c, async () => {});
+  if (options.spyArgs) options.spyArgs.length = 0;
+  const cmds = (await handler({ turnId, capture: true }, { effectId: 1, attempt: 1 })) ?? [];
+  for (const cmd of cmds) run(cmd);
+  const capture = orchestrator.readModel.turnCapture(turnId)!;
+  db.close();
+  return capture;
+}
+
+describe("turn capture HEAD and index baseline evidence", () => {
+  test("skips baseline queries on zero delta, and skips ls-files when no endpoint has after == HEAD", async () => {
+    const dir = realpathSync(repo());
+    const calls: string[][] = [];
+    const zero = await runCaptureTurn(dir, () => {}, { spyArgs: calls });
+    assert.equal(zero.files.length, 0);
+    assert.ok(!calls.some((a) => a.includes("ls-tree") || a.includes("HEAD^{tree}") || a.includes("ls-files")));
+
+    calls.length = 0;
+    const dirty = await runCaptureTurn(dir, () => write(dir, { "a.txt": "a2" }), { spyArgs: calls });
+    assert.match(dirty.files[0]?.runtimeEvidence.headState ?? "", /^100644:[0-9a-f]{40}$/);
+    assert.equal(dirty.files[0]?.runtimeEvidence.indexState, undefined);
+    assert.ok(!calls.some((a) => a.includes("ls-files")), "ls-files must not run when after != HEAD");
+  });
+
+  test("records HEAD/index baselines across commit-in-turn, commit-then-modify, renames, staged-revert, and unborn 1 AD", async () => {
+    const dir = realpathSync(repo());
+    write(dir, {
+      "committed.txt": "c1\n",
+      "commit-edit.txt": "m1\n",
+      "staged-revert.txt": "h1\n",
+      "staged-del.txt": "k1\n",
+      "ren-old.txt": "unique-rename-body-1234567890\n",
+    });
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "more");
+    write(dir, { "staged-revert.txt": "staged-v2\n" });
+    git(dir, "add", "staged-revert.txt");
+    const stagedRev = git(dir, "ls-files", "--stage", "--", "staged-revert.txt").trim().split(/\s+/);
+    git(dir, "rm", "--cached", "-q", "staged-del.txt");
+    write(dir, { "staged-del.txt": "temp\n" });
+    const headEntry = (p: string) => {
+      const [mode, , oid] = git(dir, "ls-tree", "HEAD", "--", p).trim().split(/\s+/);
+      return `${mode}:${oid}`;
+    };
+    const origCommitEdit = headEntry("commit-edit.txt");
+    const origStagedRevert = headEntry("staged-revert.txt");
+    const origStagedDel = headEntry("staged-del.txt");
+    const origRen = headEntry("ren-old.txt");
+
+    const captured = await runCaptureTurn(dir, () => {
+      write(dir, { "committed.txt": "c2\n", "commit-edit.txt": "m2\n" });
+      git(dir, "add", "committed.txt", "commit-edit.txt");
+      git(dir, "commit", "-qm", "in-turn", "--", "committed.txt", "commit-edit.txt");
+      write(dir, { "commit-edit.txt": "m3\n", "staged-revert.txt": "h1\n", "staged-del.txt": "k1\n" });
+      git(dir, "mv", "ren-old.txt", "ren-new.txt");
+    });
+
+    const byPath = new Map(captured.files.map((f) => [f.repoPath, f]));
+    const after = (f: (typeof captured.files)[number]) =>
+      f.afterPresent ? `${f.afterMode}:${f.afterDigest}` : HEAD_STATE_ABSENT;
+
+    // Committed in turn -> after == headState and index == HEAD (indexState omitted).
+    assert.equal(byPath.get("committed.txt")?.runtimeEvidence.headState, after(byPath.get("committed.txt")!));
+    assert.equal(byPath.get("committed.txt")?.runtimeEvidence.indexState, undefined);
+    // Commit-then-modify -> headState is committed version (!= orig, != after).
+    assert.notEqual(byPath.get("commit-edit.txt")?.runtimeEvidence.headState, origCommitEdit);
+    assert.notEqual(byPath.get("commit-edit.txt")?.runtimeEvidence.headState, after(byPath.get("commit-edit.txt")!));
+    // Reverted worktree back to HEAD while index diverges -> non-HEAD stage-0 indexState recorded.
+    assert.equal(byPath.get("staged-revert.txt")?.runtimeEvidence.headState, origStagedRevert);
+    assert.equal(byPath.get("staged-revert.txt")?.runtimeEvidence.indexState, `${stagedRev[0]}:${stagedRev[1]}`);
+    assert.equal(byPath.get("staged-del.txt")?.runtimeEvidence.headState, origStagedDel);
+    assert.equal(byPath.get("staged-del.txt")?.runtimeEvidence.indexState, HEAD_STATE_ABSENT);
+    // Uncommitted rename endpoints.
+    assert.equal(byPath.get("ren-new.txt")?.runtimeEvidence.headState, HEAD_STATE_ABSENT);
+    assert.equal(byPath.get("ren-new.txt")?.runtimeEvidence.oldHeadState, origRen);
+
+    // Unborn staged-add split rename (R1-3): old endpoint has after == absent == HEAD, records non-HEAD oldIndexState.
+    const unborn = realpathSync(temp());
+    git(unborn, "init", "-q", "-b", "main");
+    write(unborn, { delete: "keep" });
+    git(unborn, "add", "delete");
+    const stagedDel = git(unborn, "ls-files", "--stage", "--", "delete").trim().split(/\s+/);
+    const r13 = await runCaptureTurn(unborn, () => {
+      rmSync(join(unborn, "delete"));
+      write(unborn, { new: "keep" });
+    });
+    assert.equal(r13.files[0]?.changeType, "rename");
+    assert.equal(r13.files[0]?.runtimeEvidence.headState, HEAD_STATE_ABSENT);
+    assert.equal(r13.files[0]?.runtimeEvidence.oldHeadState, HEAD_STATE_ABSENT);
+    assert.equal(r13.files[0]?.runtimeEvidence.oldIndexState, `${stagedDel[0]}:${stagedDel[1]}`);
+    assert.equal(r13.files[0]?.runtimeEvidence.indexState, undefined);
+  });
+
+  test("logs diagnostics, omits unavailable baseline fields, and preserves capture on HEAD or index I/O failure", async () => {
+    const dir = realpathSync(repo());
+    const headLogs: unknown[][] = [];
+    const headFail = await runCaptureTurn(
+      dir,
+      () => {
+        write(dir, { "a.txt": "a2" });
+        writeFileSync(join(dir, ".git/refs/heads", git(dir, "symbolic-ref", "--short", "HEAD").trim()), "corrupt\n");
+      },
+      { logs: headLogs },
+    );
+    assert.ok(headFail.set.beforeTree && headFail.set.afterTree);
+    assert.equal(headFail.files[0]?.runtimeEvidence.headState, undefined);
+    assert.equal(headFail.files[0]?.runtimeEvidence.indexState, undefined);
+    assert.ok(headLogs.some((entry) => String(entry[0]).includes("failed to read Git HEAD baselines")));
+
+    const dir2 = realpathSync(repo());
+    const indexLogs: unknown[][] = [];
+    const indexFail = await runCaptureTurn(
+      dir2,
+      () => {
+        write(dir2, { "a.txt": "a2" });
+        git(dir2, "add", "a.txt");
+        git(dir2, "commit", "-qm", "c2");
+      },
+      { logs: indexLogs, failIndexRead: true },
+    );
+    assert.match(indexFail.files[0]?.runtimeEvidence.headState ?? "", /^100644:[0-9a-f]{40}$/);
+    assert.equal(indexFail.files[0]?.runtimeEvidence.indexState, undefined);
+    assert.ok(indexLogs.some((entry) => String(entry[0]).includes("failed to read Git index baselines")));
   });
 });

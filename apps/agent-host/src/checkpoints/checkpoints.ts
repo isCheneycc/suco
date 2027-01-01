@@ -5,7 +5,9 @@
 // Ignored files are never touched.
 import type { TurnChangeSet, TurnFileChange } from "@suco/protocol";
 import { parseDelta, repoPaths } from "./delta.ts";
+import type { GitCheckout } from "../git/checkout.ts";
 import { gitEnvironment } from "../git/environment.ts";
+import { HEAD_STATE_ABSENT, readHeadStates, readIndexStates } from "../git/headState.ts";
 import { statSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { copyFile, lstat, readdir, readFile, realpath, rm, stat, utimes, writeFile } from "node:fs/promises";
@@ -66,6 +68,11 @@ export interface RestoreChain {
     paths: string[];
   }[];
   changes: FileChange[];
+}
+
+export interface CaptureBaselines {
+  headStates: Map<string, string>;
+  indexStates?: Map<string, string>;
 }
 
 export class Checkpoints {
@@ -202,6 +209,46 @@ export class Checkpoints {
       scopePrefix: scope.prefix,
       delta: parseDelta(raw, scope.prefix),
     };
+  }
+
+  /**
+   * Reads Git `HEAD` baselines for `delta` paths, and stage-0 index baselines only for endpoints where `after == HEAD`
+   * and the index differs from `HEAD`. Logs diagnostics and omits unavailable fields on I/O error rather than
+   * fabricating `"absent"` or harming capture/restore safety.
+   */
+  async captureBaselines(
+    identity: GitCheckout,
+    delta: readonly Pick<TurnFileChange, "repoPath" | "oldRepoPath" | "afterPresent" | "afterMode" | "afterDigest">[],
+    turnId: string,
+  ): Promise<CaptureBaselines | null> {
+    if (delta.length === 0) return null;
+    let headStates: Map<string, string>;
+    try {
+      headStates = await readHeadStates(this.#supervisor, identity, delta.flatMap(repoPaths));
+    } catch (error) {
+      this.#log(`turn ${turnId}: failed to read Git HEAD baselines`, error);
+      return null;
+    }
+    const indexPaths: string[] = [];
+    for (const file of delta) {
+      const afterState = file.afterPresent ? `${file.afterMode}:${file.afterDigest}` : HEAD_STATE_ABSENT;
+      if (headStates.get(file.repoPath) === afterState) indexPaths.push(file.repoPath);
+      if (file.oldRepoPath !== null && headStates.get(file.oldRepoPath) === HEAD_STATE_ABSENT) {
+        indexPaths.push(file.oldRepoPath);
+      }
+    }
+    if (indexPaths.length === 0) return { headStates };
+    try {
+      const rawIndex = await readIndexStates(this.#supervisor, identity, indexPaths);
+      const indexStates = new Map<string, string>();
+      for (const [path, state] of rawIndex) {
+        if (state !== headStates.get(path)) indexStates.set(path, state);
+      }
+      return indexStates.size > 0 ? { headStates, indexStates } : { headStates };
+    } catch (error) {
+      this.#log(`turn ${turnId}: failed to read Git index baselines`, error);
+      return { headStates };
+    }
   }
 
   /** Compare only immutable, validated trees. Literal pathspecs still match directories, so guard

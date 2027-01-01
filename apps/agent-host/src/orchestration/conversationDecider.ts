@@ -1,4 +1,4 @@
-import { canSteerInto, canRetryCodex, resourceName, sameEffectiveModel } from "@suco/protocol";
+import { canSteerInto, canRetryCodex, isQuestionReplyEntry, resourceName, sameEffectiveModel } from "@suco/protocol";
 import type {
   ResourceRef,
   Command,
@@ -35,11 +35,7 @@ import { submittedLinks } from "./sessionAccess.ts";
 import { defaultThreadTitle } from "@suco/shared";
 import type { DecideContext } from "./decider.ts";
 import { isLegacyUiActionSource, mapLegacyUiRestoreLinkError, validateLegacyUiRestore } from "./legacyUiUndo.ts";
-import {
-  formatMessageQuestionDisplayText,
-  isQuestionReplyEntry,
-  resolveMessageQuestionAnswers,
-} from "./messageQuestions.ts";
+import { formatMessageQuestionDisplayText, resolveMessageQuestionAnswers } from "./messageQuestions.ts";
 import type { ReadModel } from "./readModel.ts";
 import { capPermission, turnPermission } from "./turnPermissions.ts";
 import {
@@ -1072,7 +1068,7 @@ export function markSteered(command: Of<"turn.markSteered">, ctx: DecideContext)
   if (!entry || entry.threadId !== turn.threadId) return [];
   if (isQuestionReplyEntry(entry)) {
     if (!entry.steering) return [];
-    const sourceItem = readModel.item(entry.questionReply!.sourceItemId);
+    const sourceItem = readModel.item(entry.questionReply.sourceItemId);
     if (
       !sourceItem ||
       sourceItem.threadId !== turn.threadId ||

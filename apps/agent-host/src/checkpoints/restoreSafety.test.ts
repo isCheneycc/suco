@@ -1127,7 +1127,8 @@ test("R1-4 settled capture invalidates provisional ownership on the read stream 
   const event = h.orchestrator.events.readAfter(0, 1000).find((e) => e.type === "files.turnCaptured")!;
   const visible = view.event(event);
   assert.equal(visible?.type, "files.ownershipChanged");
-  assert.deepEqual(visible?.payload, { turnId });
+  const { workspaceId, checkoutId } = event.payload.set;
+  assert.deepEqual(visible?.payload, { turnId, workspaceId, checkoutId });
 });
 
 test("R1-1 a peer shell without a settled turn snapshot cannot leak into a task finishing first", async () => {
@@ -1350,4 +1351,239 @@ test("2C R1-9: large restore inspection yields and rejects a replacement during 
   renameSync(join(h.root, "sub/a"), join(h.root, "old"));
   h.write("sub/a", "external");
   await assert.rejects(pending, /changed/);
+});
+
+test("git.changes lifecycle: staged reversal cancellation, committed split-rename, commit+re-edit, and undo", async () => {
+  const h = await setup();
+  const commit = (msg: string) =>
+    h.git("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false", "commit", "-qm", msg);
+
+  // 1. Unborn AD staged reversal stays valid while index matches, and clears once staged difference is cancelled.
+  const sAd = await h.start("a");
+  rmSync(join(h.root, "delete"));
+  edit(sAd, [{ path: "delete", change: "delete" }]);
+  await h.finish(sAd);
+  const adBefore = await h.rpc["git.changes"]({ threadId: "a" });
+  assert.ok(adBefore.state === "ready");
+  assert.equal(adBefore.files.find((f) => f.path === "delete")?.mine, true);
+  h.git("rm", "--cached", "-q", "project/delete");
+  h.write("delete", "recreated-after-unstage");
+  const adAfterCancel = await h.rpc["git.changes"]({ threadId: "a" });
+  assert.ok(adAfterCancel.state === "ready");
+  assert.equal(adAfterCancel.files.find((f) => f.path === "delete")?.mine, false);
+  assert.deepEqual(adAfterCancel.files.find((f) => f.path === "delete")?.touchedBy, []);
+
+  // 2. Committed baseline: split-rename owns each writer's endpoint, and committing the rename clears both endpoints.
+  h.write("delete", "keep");
+  h.git("add", "project/delete");
+  commit("init");
+  const sa = await h.start("a");
+  const sb = await h.start("b");
+  rmSync(join(h.root, "delete"));
+  edit(sa, [{ path: "delete", change: "delete" }]);
+  h.write("new", "keep");
+  edit(sb, [{ path: "new", change: "add" }]);
+  await h.finish(sa);
+  await h.finish(sb);
+  for (const [threadId, own] of [
+    ["a", "delete"],
+    ["b", "new"],
+  ] as const) {
+    const res = await h.rpc["git.changes"]({ threadId });
+    assert.ok(res.state === "ready");
+    assert.deepEqual(
+      res.files.filter((f) => f.mine).map((f) => f.path),
+      [own],
+    );
+  }
+  h.git("add", "-A", "project");
+  // Staging coalesces both endpoints into a single R100 row. Both writers still own it.
+  for (const threadId of ["a", "b"]) {
+    const staged = await h.rpc["git.changes"]({ threadId });
+    assert.ok(staged.state === "ready");
+    const rename = staged.files.find((f) => f.path === "new" && f.oldPath === "delete");
+    assert.ok(rename?.mine);
+    assert.deepEqual(rename.touchedBy.map((t) => t.threadId).toSorted(), ["a", "b"]);
+    const workspaceId = h.read.thread(threadId)!.workspaceId;
+    assert.deepEqual(await h.rpc["git.fileChange"]({ threadId, workspaceId, path: "new" }), rename);
+  }
+  // A later writer of a separate untracked source never contributed to the staged deletion.
+  h.run({ type: "thread.create", threadId: "c", title: "recreate", projectId: "p", ...THREAD_DEFAULTS });
+  const recreate = await h.start("c");
+  h.write("delete", "independent");
+  edit(recreate, [{ path: "delete", change: "add" }]);
+  await h.effects.idle();
+  for (const settled of [false, true]) {
+    if (settled) {
+      h.write("delete", "independent");
+      edit(recreate, [{ path: "delete", change: "modify" }]);
+      const id = await h.finish(recreate);
+      assert.ok(
+        h.read.turnCapture(id)?.files.some((f) => f.repoPath.endsWith("/delete") && f.attribution === "confirmed"),
+      );
+    }
+    rmSync(join(h.root, "delete"));
+    const list = await h.rpc["git.changes"]({ threadId: "c" });
+    assert.ok(list.state === "ready");
+    const file = list.files.find((f) => f.path === "new");
+    assert.equal(file?.mine, false);
+    assert.deepEqual(file.touchedBy.map((t) => t.threadId).toSorted(), ["a", "b"]);
+    assert.deepEqual(
+      await h.rpc["git.fileChange"]({ threadId: "c", workspaceId: h.read.thread("c")!.workspaceId, path: "new" }),
+      file,
+    );
+  }
+  commit("commit rename");
+  h.write("new", "edited-after-commit");
+  h.write("delete", "recreated-after-commit");
+  const afterRenameCommit = await h.rpc["git.changes"]({ threadId: "a" });
+  assert.ok(afterRenameCommit.state === "ready");
+  for (const path of ["new", "delete"]) {
+    assert.equal(afterRenameCommit.files.find((f) => f.path === path)?.mine, false);
+    assert.deepEqual(afterRenameCommit.files.find((f) => f.path === path)?.touchedBy, []);
+  }
+
+  // 3. Unrelated commit keeps owner; commit+re-edit clears owner (with headState and legacy without headState/indexState).
+  const t1 = await h.change("v1", "a");
+  h.write("unrelated.txt", "u");
+  h.git("add", "project/unrelated.txt");
+  commit("unrelated");
+  const afterUnrelated = await h.rpc["git.changes"]({ threadId: "a" });
+  assert.ok(afterUnrelated.state === "ready");
+  assert.equal(afterUnrelated.files.find((f) => f.path === "sub/a")?.mine, true);
+
+  h.git("add", "project/sub/a");
+  commit("commit v1");
+  h.write("sub/a", "manual-after-commit");
+  const afterCommit = await h.rpc["git.changes"]({ threadId: "a" });
+  assert.ok(afterCommit.state === "ready");
+  assert.equal(afterCommit.files.find((f) => f.path === "sub/a")?.mine, false);
+  assert.deepEqual(afterCommit.files.find((f) => f.path === "sub/a")?.touchedBy, []);
+
+  h.db
+    .prepare(
+      `UPDATE turn_file_changes
+       SET runtime_evidence = json_remove(runtime_evidence, '$.headState', '$.indexState')
+       WHERE change_set_id IN (SELECT id FROM turn_change_sets WHERE turn_id = ?)`,
+    )
+    .run(t1);
+  const afterLegacy = await h.rpc["git.changes"]({ threadId: "a" });
+  assert.ok(afterLegacy.state === "ready");
+  assert.equal(afterLegacy.files.find((f) => f.path === "sub/a")?.mine, false);
+  assert.deepEqual(afterLegacy.files.find((f) => f.path === "sub/a")?.touchedBy, []);
+
+  // 4. Undo clears settled ownership so a later manual edit does not revive the undone turn.
+  h.write("sub/a", "v1");
+  const t2 = await h.change("v2-by-b", "b");
+  const plan = await h.rpc["turn.undoPreview"]({ threadId: "b", turnId: t2 });
+  await h.rpc["turn.undo"]({ commandId: randomUUID(), threadId: "b", turnId: t2, planId: plan.planId });
+  h.write("sub/a", "manual-after-undo");
+  const afterUndo = await h.rpc["git.changes"]({ threadId: "b" });
+  assert.ok(afterUndo.state === "ready");
+  assert.equal(afterUndo.files.find((f) => f.path === "sub/a")?.mine, false);
+  assert.deepEqual(afterUndo.files.find((f) => f.path === "sub/a")?.touchedBy, []);
+});
+
+test("git.changes and git.fileChange scope: parent includes delegated & nested generations, excludes independent child/fork", async () => {
+  const h = await delegation();
+  // 1. Live running child task edit is immediately mine for parent "a" while preserving real touchedBy="child".
+  h.write("task.txt", "gen1");
+  edit(h.child(), [{ path: "task.txt", change: "add" }]);
+  await h.effects.idle();
+  const liveParent = await h.rpc["git.changes"]({ threadId: "a" });
+  assert.ok(liveParent.state === "ready");
+  const liveTask = liveParent.files.find((f) => f.path === "task.txt");
+  assert.equal(liveTask?.mine, true);
+  assert.deepEqual(
+    liveTask?.touchedBy.map((t) => t.threadId),
+    ["child"],
+  );
+
+  // 2. While executing (task, gen 1), child delegates nested task2 -> grandchild edits nested-g1.txt.
+  h.run({
+    type: "task.delegate",
+    taskId: "task2",
+    threadId: "child",
+    childThreadId: "grandchild",
+    title: "nested",
+    task: "subwork",
+    summary: null,
+    contextMode: "task_only",
+    target: THREAD_DEFAULTS.model,
+    permissionMode: "ask",
+    projectId: "p",
+    needsApproval: false,
+  });
+  await h.sessions.idle();
+  const grandchild = () => h.adapter.sessions.findLast((s) => s.input.threadId === "grandchild" && s.turnId)!;
+  h.write("nested-g1.txt", "from-nested-gen1");
+  edit(grandchild(), [{ path: "nested-g1.txt", change: "add" }]);
+  await h.finish(grandchild());
+  await h.finish(h.child());
+  // Wake-up turn on child settles task gen 1.
+  await h.finish(h.child());
+
+  // 3. User independently chats in child: edits child-indep.txt AND follows up task2 (gen 2, outer=NULL) editing nested-g2.txt.
+  const indep = await h.start("child");
+  h.write("child-indep.txt", "indep");
+  edit(indep, [{ path: "child-indep.txt", change: "add" }]);
+  h.run({ type: "task.followup", taskId: "task2", messageId: randomUUID(), message: "independent followup" });
+  await h.sessions.idle();
+  h.write("nested-g2.txt", "from-nested-gen2");
+  edit(grandchild(), [{ path: "nested-g2.txt", change: "add" }]);
+  await h.finish(grandchild());
+  await h.finish(indep);
+
+  // 4. Regular forked child of "a" (origin="user", parentThreadId="a", no task) edits fork.txt -> NOT mine for "a".
+  const fork = {
+    ...h.read.thread("a")!,
+    id: "fork-a",
+    title: "fork",
+    parentThreadId: "a",
+    depth: 0,
+    origin: "user" as const,
+  };
+  transaction(h.db, () =>
+    project(
+      h.db,
+      h.orchestrator.events.append({ type: "thread.created", payload: { thread: fork } }, Date.now(), null),
+    ),
+  );
+  const forkSession = await h.start("fork-a");
+  h.write("fork.txt", "forked");
+  edit(forkSession, [{ path: "fork.txt", change: "add" }]);
+  await h.finish(forkSession);
+
+  const parentList = await h.rpc["git.changes"]({ threadId: "a" });
+  assert.ok(parentList.state === "ready");
+  assert.deepEqual(
+    parentList.files
+      .filter((f) => f.mine)
+      .map((f) => f.path)
+      .toSorted(),
+    ["nested-g1.txt", "task.txt"],
+  );
+  assert.deepEqual(
+    parentList.files.find((f) => f.path === "nested-g1.txt")?.touchedBy.map((t) => t.threadId),
+    ["grandchild"],
+  );
+
+  // Child owns its own task + independent turns + BOTH generations of its direct task2.
+  const childList = await h.rpc["git.changes"]({ threadId: "child" });
+  assert.ok(childList.state === "ready");
+  assert.deepEqual(
+    childList.files
+      .filter((f) => f.mine)
+      .map((f) => f.path)
+      .toSorted(),
+    ["child-indep.txt", "nested-g1.txt", "nested-g2.txt", "task.txt"],
+  );
+
+  // Single-file `git.fileChange` matches `git.changes` for every file.
+  const workspaceId = h.read.thread("a")!.workspaceId;
+  for (const file of parentList.files) {
+    const single = await h.rpc["git.fileChange"]({ threadId: "a", workspaceId, path: file.path });
+    assert.equal(single?.mine, file.mine, `git.fileChange mine mismatch for ${file.path}`);
+    assert.deepEqual(single?.touchedBy, file.touchedBy, `git.fileChange touchedBy mismatch for ${file.path}`);
+  }
 });
