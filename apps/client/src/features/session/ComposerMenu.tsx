@@ -1002,7 +1002,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
                   size="sm"
                   compact
                   variant="secondary"
-                  label={trusting() ? t("workspaceTrust.trusting") : t("workspaceTrust.trustAction")}
+                  label={t("workspaceTrust.trustAction")}
                   busy={trusting()}
                   class="min-h-6 px-2"
                   onPress={() => {

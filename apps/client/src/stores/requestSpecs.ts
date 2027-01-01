@@ -1,6 +1,11 @@
 // Layer 1 of the extensible interactive-request architecture: compile-time exhaustive semantic descriptors
 // (`REQUEST_SPECS`) for every `RuntimeRequest["kind"]`. Pure (no NSH imports) so node:test covers every rule.
-import type { RuntimeRequest, RuntimeRequestRecord, UserInputQuestion } from "@suco/protocol/client";
+import type {
+  RuntimeRequest,
+  RuntimeRequestRecord,
+  UserInputQuestion,
+  UserInputQuestionAnswer,
+} from "@suco/protocol/client";
 import { tr } from "./i18n.ts";
 
 /** Localized display text for a `user_input` question: translates only Host-synthesized fallbacks, preserving model text verbatim. */
@@ -96,6 +101,27 @@ function userInputClosedLabel(record: Pick<RuntimeRequestRecord, "status" | "ans
   return answer.action === "submit" ? tr("requests.submitted") : tr("requests.skipped");
 }
 
+/** Shared by the timeline and search. Never expose a secret value or its option label. */
+export function formatSettledQuestionAnswer(
+  question: UserInputQuestion,
+  entry: UserInputQuestionAnswer | undefined,
+): { secret: boolean; empty: boolean; text: string } {
+  if (question.isSecret) {
+    const provided =
+      entry !== undefined &&
+      (entry.redacted === true || entry.optionIds.length > 0 || (entry.text !== null && entry.text.trim() !== ""));
+    return provided
+      ? { secret: true, empty: false, text: tr("requests.secretSubmitted") }
+      : { secret: false, empty: true, text: tr("requests.notFilled") };
+  }
+  if (!entry) return { secret: false, empty: true, text: tr("requests.notFilled") };
+  const parts = entry.optionIds.map((id) => question.options.find((o) => o.id === id)?.label ?? id);
+  const freeText = entry.text?.trim() ?? "";
+  if (freeText) parts.push(question.mode === "text" ? freeText : tr("requests.otherPrefix", { text: freeText }));
+  if (parts.length === 0) return { secret: false, empty: true, text: tr("requests.notFilled") };
+  return { secret: false, empty: false, text: parts.join(tr("requests.listJoiner")) };
+}
+
 function userInputSearchableText(
   record: Pick<RequestRecordOf<"user_input">, "status" | "answer" | "deliveryStatus" | "request">,
 ): string {
@@ -110,18 +136,7 @@ function userInputSearchableText(
     parts.push(userInputQuestionText(q));
     if (!answers) continue;
     const entry = Object.hasOwn(answers, q.id) ? answers[q.id] : undefined;
-    if (q.isSecret) {
-      const provided =
-        entry !== undefined &&
-        (entry.redacted === true || entry.optionIds.length > 0 || (entry.text !== null && entry.text.trim() !== ""));
-      parts.push(provided ? tr("requests.secretSubmitted") : tr("requests.notFilled"));
-      continue;
-    }
-    const labels = (entry?.optionIds ?? []).map((id) => q.options.find((o) => o.id === id)?.label ?? id);
-    const textVal = entry?.text?.trim() ?? "";
-    const answerParts = [...labels];
-    if (textVal) answerParts.push(q.mode === "text" ? textVal : tr("requests.otherPrefix", { text: textVal }));
-    parts.push(answerParts.length > 0 ? answerParts.join(tr("requests.listJoiner")) : tr("requests.notFilled"));
+    parts.push(formatSettledQuestionAnswer(q, entry).text);
   }
 
   if (record.status !== "pending" && !submitted) {

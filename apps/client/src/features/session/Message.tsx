@@ -51,7 +51,7 @@ import {
   ThinkingOrb,
   TooltipText,
 } from "../../components/index.ts";
-import { formatTurnError } from "../../stores/errors.ts";
+import { formatTurnError, parseNetworkTurnError } from "../../stores/errors.ts";
 import { modelDisplayName, modelName, taskModelLabel } from "../../stores/modelNames.ts";
 import { childNoticeText } from "../../stores/childNotice.ts";
 import {
@@ -84,9 +84,9 @@ import { findDocumentSearchRanges } from "../../stores/textSearchRanges.ts";
 import { commandTargetFor, ensureWorkspaceCommands, getCommandCatalog } from "../../stores/workspaceCommands.ts";
 import { displayMarkdown } from "../../stores/composerText.ts";
 import { followUpWith } from "../../stores/composerPort.ts";
-import { retryCodex } from "./actions.ts";
+import { continuableNetworkThread, continueNetworkTurn, retryCodex, turnRecoveryContext } from "./actions.ts";
 import { copyText } from "./messageCopy.ts";
-import { displayReferences, type SessionContext } from "@suco/protocol/client";
+import { displayReferences, type QuestionReplyRef, type SessionContext } from "@suco/protocol/client";
 import { fontSmoothingClass, mainView, openThread } from "../../stores/ui.ts";
 import { resolveSideTarget } from "../../stores/sideChat.ts";
 import {
@@ -138,6 +138,11 @@ import type { LivePresentationHooks } from "./rowRegistry.tsx";
 import { needsDeferredOutput, ToolOutputBody, toToolOutputTarget, useDeferredOutputs } from "./ToolOutput.tsx";
 import { createThreadUiActionPort } from "./uiActionPort.ts";
 import { TurnDeliveriesBar } from "./TurnDeliveriesBar.tsx";
+import { QuestionReplyBubble } from "./QuestionReplyBubble.tsx";
+import { UserBubble, userBubbleContentClass } from "./UserBubble.tsx";
+import { MIXED_SPACING_CLASS } from "../../stores/mixedTextSpacing.ts";
+import { cachedBubbleSpacingDocument } from "./bubbleSpacing.ts";
+import { parseQuestionReplyText } from "@suco/shared";
 
 const MESSAGE_ENTER_EASING = Easing.bezier(0.23, 1, 0.32, 1);
 
@@ -277,6 +282,7 @@ export function MessageText(props: MessageTextProps) {
               table: `${parts.table} ${reading}`,
               code: `${codeFont()} ${codeText()}`,
               link: markdownClasses().link,
+              textStyle: MIXED_SPACING_CLASS,
             };
           })()}
         />
@@ -284,11 +290,6 @@ export function MessageText(props: MessageTextProps) {
     </Each>
   );
 }
-
-export const USER_BUBBLE_RADIUS = `${RADIUS["2xl"]} rounded-br-sm`;
-export const USER_BUBBLE_PADDING = "px-4 py-[10.5px]";
-export const userBubbleSurfaceClass = (waiting?: boolean) => (waiting ? "bg-secondary/55" : "bg-secondary");
-export const userBubbleContentClass = (waiting?: boolean) => (waiting ? "opacity-60" : "");
 
 export function UserMessage(props: {
   flightRow?: FlightRow;
@@ -309,13 +310,22 @@ export function UserMessage(props: {
   provider: ProviderId | undefined;
   /** Queued, not sent yet: dimmed. */
   waiting?: boolean;
+  /** Whether to show the bubble tail/dots (`false` on non-final bubbles in a consecutive pure-user run). */
+  tail?: boolean;
   fromParent?: boolean;
   session?: SessionContext;
+  questionReply?: QuestionReplyRef;
   searchQuery?: string | null;
   searchActive?: boolean;
   livePresentation?: LivePresentationHooks;
 }) {
   const active = contentVisible();
+  const reply = computed(() => {
+    const ref = props.questionReply;
+    if (!ref || props.resources.length || props.session) return null;
+    // Ambiguous historical replies stay verbatim. Markdown would hide literal '>' in answers.
+    return parseQuestionReplyText(props.text, ref.questionIndices.length) ?? [{ question: "", answer: props.text }];
+  });
   let bubbleRef: ViewRef | undefined;
   const flight = props.flightRow;
   const flightGen = computed(() => flight?.scope.match(props.threadId, props.id, Boolean(props.waiting)) ?? null);
@@ -358,7 +368,7 @@ export function UserMessage(props: {
   });
   // Only legacy messages (`skills === undefined`) that may contain a legacy skill token consult workspace commands.
   effect(() => {
-    if (!active() || props.skills !== undefined || !props.provider) return;
+    if (!active() || reply() || props.skills !== undefined || !props.provider) return;
     if (!props.text.includes("$") && !props.text.includes("/") && !props.text.includes("@.agent")) {
       return;
     }
@@ -398,6 +408,9 @@ export function UserMessage(props: {
       return transformDocument(hydrated, { files: false, inlineFileLinks: true }) as TextViewDocument;
     });
   });
+  const displayDoc = computed<TextViewDocument>(
+    () => cachedBubbleSpacingDocument(doc() as MarkdownDocument) as TextViewDocument,
+  );
   /** What is selected in the bubble, as a copy gives it, and where it starts. */
   const selection = signal<{ text: string; start?: number }>({ text: "" });
   let lastMessageId = untracked(() => props.id);
@@ -446,8 +459,8 @@ export function UserMessage(props: {
   const bubbleInlineMaxWidth = signal(INLINE_REF_BUBBLE_MAX_WIDTH);
   const updateBubbleInlineMaxWidth = (rowWidth: number) => {
     if (!Number.isFinite(rowWidth) || rowWidth <= 0) return;
-    // Bubble is `max-w-[78%] px-4` (`32px` horizontal padding inside the bubble).
-    const next = inlineRefMaxWidth(Math.floor(rowWidth * 0.78) - 32, true);
+    // With inline actions the row itself already has the 78% width cap.
+    const next = inlineRefMaxWidth(Math.floor(rowWidth * (props.tail === false ? 1 : 0.78)) - 32, true);
     if (next !== untracked(bubbleInlineMaxWidth)) bubbleInlineMaxWidth.set(next);
   };
   const hasText = () => shownText(props.text, props.references) !== "";
@@ -479,7 +492,7 @@ export function UserMessage(props: {
             const inlineWidth = bubbleInlineMaxWidth();
             return {
               owner: id,
-              document: doc(),
+              document: displayDoc(),
               commands: commands(),
               threadId: props.threadId,
               context: assetContext(),
@@ -497,29 +510,35 @@ export function UserMessage(props: {
     });
   return (
     <View
-      class="w-full min-w-0 items-end gap-1.5"
+      class={`min-w-0 items-end gap-1.5 ${props.tail === false ? "max-w-[78%] flex-1" : "w-full"}`}
       style={{ opacity: enterOpacity, transform: [{ translateY: enterY }] }}
       onLayout={({ bounds }) => updateBubbleInlineMaxWidth(bounds.size.width)}
     >
       <If when={!signedAttachments()}>
         <MessageImages threadId={props.threadId} images={attachments().filter(showsAsImage)} dim={props.waiting} />
       </If>
-      <If when={hasText() || props.fromParent}>
-        <View
-          ref={(node) => {
+      <If when={reply()}>
+        {(items) => (
+          <QuestionReplyBubble
+            items={items()}
+            waiting={props.waiting}
+            searchQuery={props.searchQuery}
+            searchActive={props.searchActive}
+          />
+        )}
+      </If>
+      <If when={!reply() && (hasText() || props.fromParent)}>
+        <UserBubble
+          bubbleRef={(node) => {
             bubbleRef = node;
           }}
           onLayout={({ bounds }) => {
             const gen = untracked(flightGen);
             if (gen !== null) flight?.scope.onBubbleLayout(gen, bounds.size);
           }}
-          style={{
-            visibility: flightGen() !== null ? "hidden" : "visible",
-            pointerEvents: flightGen() !== null ? "none" : "auto",
-          }}
-          disabled={flightGen() !== null}
-          accessibilityElementsHidden={flightGen() !== null}
-          class={`max-w-[78%] min-w-0 gap-1 ${USER_BUBBLE_RADIUS} ${USER_BUBBLE_PADDING} ${userBubbleSurfaceClass(props.waiting)}`}
+          waiting={props.waiting}
+          tail={props.tail}
+          hidden={flightGen() !== null}
         >
           <If when={props.session?.kind === "incoming" ? props.session : null}>
             {(sender) => (
@@ -572,7 +591,7 @@ export function UserMessage(props: {
             >
               <MessageText
                 owner={props.id}
-                document={doc()}
+                document={displayDoc()}
                 commands={commands()}
                 threadId={props.threadId}
                 context={assetContext()}
@@ -583,7 +602,7 @@ export function UserMessage(props: {
               />
             </View>
           </If>
-        </View>
+        </UserBubble>
       </If>
       <If when={!signedAttachments()}>
         <SentAttachments threadId={props.threadId} resources={attachments()} />
@@ -891,7 +910,7 @@ function MessageActions(props: {
   const copy = () => copyText(props.text, props.segments && copyContent(props.segments, (m) => `@${m.label}`));
   return (
     <View
-      class={`h-7 flex-row items-center gap-1.5 opacity-0 group-hover:opacity-100 ${HOVER_REVEAL} ${props.align === "end" ? "mt-2 justify-end" : "-ml-1.5"}`}
+      class={`h-7 flex-row items-center gap-1.5 opacity-0 group-hover:opacity-100 ${HOVER_REVEAL} ${props.align === "end" ? "mt-1 justify-end" : "-ml-1.5"}`}
       focusWithinStyle={{ opacity: 1 }}
     >
       <If when={props.at}>{(at) => <Ago at={at()} />}</If>
@@ -970,7 +989,13 @@ export function AssistantRow(props: {
   cleanup(stopPacerRaf);
 
   const applyPacerStep = (step: ReturnType<StreamPacer["step"]>) => {
-    if (step.text !== untracked(pacedText)) pacedText.set(step.text);
+    const previous = untracked(pacedText);
+    if (step.text !== previous) {
+      if (step.text.length > previous.length && ownerWasLive && untracked(canAnimateStream)) {
+        untracked(() => props.livePresentation?.onAssistantGrowth(props.id));
+      }
+      pacedText.set(step.text);
+    }
     if (step.catchingUp !== untracked(catchingUp)) catchingUp.set(step.catchingUp);
   };
 
@@ -1242,6 +1267,8 @@ export function ItemRow(props: {
   steered?: boolean;
   /** True when a running `context_compaction` milestone was superseded by later activity or a steer. */
   compactionSuperseded?: boolean;
+  /** Whether a user message bubble should display its tail/dots (default `true`). */
+  tail?: boolean;
   searchQuery?: string | null;
   searchActive?: boolean;
   livePresentation?: LivePresentationHooks;
@@ -1262,10 +1289,12 @@ export function ItemRow(props: {
               />
             }
           >
-            <View>
+            {/* Keep per-message actions beside a grouped bubble rather than reserving a blank row below it. */}
+            <View class={props.tail === false ? "flex-row-reverse items-center gap-1" : ""}>
               <UserMessage
                 flightRow={props.flightRow}
                 session={m().session}
+                questionReply={m().questionReply}
                 fromParent={m().origin === "agent" && !m().session}
                 id={m().id}
                 threadId={m().threadId}
@@ -1277,13 +1306,14 @@ export function ItemRow(props: {
                 assetBindingTruncated={m().assetBindingTruncated}
                 skills={m().skills}
                 provider={turnProvider(m().threadId, m().turnId)}
+                tail={props.tail}
                 searchQuery={props.searchQuery}
                 searchActive={props.searchActive}
                 livePresentation={props.livePresentation}
               />
               <If when={props.steeredInto}>
                 {(turn) => (
-                  <View class="min-h-[26px] flex-row items-center justify-end gap-1.5 pr-1">
+                  <View class="mt-1 min-h-[26px] flex-row items-center justify-end gap-1.5 pr-1">
                     <Icon name="check" size={12} class="text-faint" />
                     <Text class={`${uiText(12.5)} text-faint`}>
                       {t("message.modelSawSteer", { model: modelDisplayName(turn().model) })}
@@ -1445,6 +1475,69 @@ function stoppedText(turn: Turn): string {
   return turn.error ? t("message.stoppedWithReason", { reason: turn.error }) : t("message.stopped");
 }
 
+function NetworkTurnError(props: { turn: Turn; detail: string }) {
+  const continuingTurnId = signal<string | null>(null);
+  const continuing = () => continuingTurnId() === props.turn.id;
+  const canContinue = computed(() => continuableNetworkThread(props.turn) !== null);
+  const hasDetail = () => props.detail !== "";
+  const detailKey = () => `turnErrorDetail:${props.turn.id}`;
+  const detailOpen = () => hasDetail() && isToggled(detailKey());
+  const detailLabel = () => (detailOpen() ? t("message.hideErrorDetails") : t("message.viewErrorDetails"));
+  const onContinue = async () => {
+    const target = props.turn;
+    if (untracked(continuingTurnId) === target.id) return;
+    continuingTurnId.set(target.id);
+    try {
+      await continueNetworkTurn(target);
+    } finally {
+      if (untracked(continuingTurnId) === target.id) continuingTurnId.set(null);
+    }
+  };
+  return (
+    <View class="min-w-0 gap-1.5 py-0.5">
+      <View class="min-h-7 min-w-0 flex-row flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+        <View class="min-w-0 max-w-full shrink flex-row items-start gap-2">
+          <View class="h-5 w-4 shrink-0 items-center justify-center">
+            <Icon name="warning" size={14} class="text-destructive" />
+          </View>
+          <Text class={`min-w-0 shrink ${uiText("sm", 400, 20)} text-foreground`}>
+            {t("message.networkInterrupted")}
+          </Text>
+        </View>
+        <If when={hasDetail() || canContinue()}>
+          <View class="ml-auto max-w-full flex-row flex-wrap items-center justify-end gap-2">
+            <If when={hasDetail()}>
+              <BaseButton
+                accessibilityLabel={detailLabel()}
+                expanded={detailOpen()}
+                onPress={() => setToggled(detailKey(), !detailOpen(), props.turn.threadId)}
+                class={`group min-h-7 shrink-0 flex-row items-center gap-1 ${RADIUS.md} px-1.5 hover:bg-accent`}
+              >
+                <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>{detailLabel()}</Text>
+                <Chevron open={detailOpen()} size={12} />
+              </BaseButton>
+            </If>
+            <If when={canContinue()}>
+              <Button
+                size="sm"
+                variant="secondary"
+                label={t("common.continue")}
+                busy={continuing()}
+                onPress={() => void onContinue()}
+              />
+            </If>
+          </View>
+        </If>
+      </View>
+      <If when={detailOpen()}>
+        <View class={`min-w-0 ${RADIUS.lg} bg-muted px-2.5 py-2`} selectable>
+          <Text class={`${codeFont()} ${uiText("xs", 400, 18)} text-muted-foreground`}>{props.detail}</Text>
+        </View>
+      </If>
+    </View>
+  );
+}
+
 /**
  * A finished turn's end: what went wrong or why it stopped, always; its actions (copy the reply it ends
  * with, fork, rollback) and how long ago it ended, on hovering the reply (`reply`) or this row.
@@ -1458,6 +1551,9 @@ export function TurnEnd(props: {
   } | null;
 }) {
   const conflict = () => props.turn.model.provider === "codex" && isCodexWriterConflict(props.turn.error);
+  const networkError = computed(() =>
+    props.turn.status === "failed" ? parseNetworkTurnError(props.turn.error) : null,
+  );
   const retrying = signal(false);
   const retry = async (mode: "resume" | "fresh") => {
     if (retrying()) return;
@@ -1487,18 +1583,14 @@ export function TurnEnd(props: {
     )
       return null;
     const load = conversations().get(turn.threadId);
-    const input =
-      load?.status === "ready"
-        ? Array.from(load.state.items.values()).find(
-            (item) => item.turnId === turn.id && item.kind === "user_message" && !item.steered,
-          )
-        : undefined;
-    const message = input?.kind === "user_message" ? input : undefined;
-    const originalMode = turn.expectedPermissionMode ?? message?.codexRetryPermission;
-    if (originalMode == null) return "unknown";
+    const { originalPermissionMode, oneTurnBase } = turnRecoveryContext(
+      turn,
+      load?.status === "ready" ? load.state.items : undefined,
+    );
+    if (originalPermissionMode === null) return "unknown";
     if (
-      (!turn.guest && !sameEffectiveModel(message?.oneTurnBase ?? turn.model, thread.model)) ||
-      originalMode !== thread.permissionMode
+      (!turn.guest && !sameEffectiveModel(oneTurnBase ?? turn.model, thread.model)) ||
+      originalPermissionMode !== thread.permissionMode
     )
       return "changed";
     return "ready";
@@ -1506,7 +1598,8 @@ export function TurnEnd(props: {
   return (
     // Its own row hovers by itself; under a reply, the reply's row does.
     <View class={`gap-1 pb-2 ${props.reply === undefined ? "group" : ""}`}>
-      <If when={props.turn.status === "failed"}>
+      <If when={networkError()}>{(error) => <NetworkTurnError turn={props.turn} detail={error().detail} />}</If>
+      <If when={props.turn.status === "failed" && networkError() === null}>
         <View
           class={`${RADIUS.lg} gap-2 border border-border px-3 py-2`}
           selectable

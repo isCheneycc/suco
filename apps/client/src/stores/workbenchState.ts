@@ -4,13 +4,13 @@ import { addProtectedConversations, scheduleConversationPrune } from "./conversa
 import { deviceCache } from "./host.ts";
 import { notifyTabClosed } from "./memoryGovernor.ts";
 import { workbenchLayout } from "./workbenchLayout.ts";
-import { layout, layoutForSession, mainView, SIDEBAR_DRAWER_BELOW } from "./ui.ts";
+import { layout, layoutForSession, mainView, SIDEBAR_DRAWER_BELOW, updateSessionLayout } from "./ui.ts";
 import {
-  activeTab,
   conversationId,
   createWorkbench,
   pruneWorkbench,
   revealActiveFile,
+  visibleTab,
   type Workbench,
 } from "./workbench.ts";
 
@@ -20,10 +20,7 @@ export const ownerId = computed(() => {
   return view.kind === "thread" ? view.threadId : null;
 });
 export const workbenchOf = (id: string | null) => (id === null ? null : (stacks().get(id) ?? null));
-export const shownTabOf = (id: string | null) => {
-  const s = workbenchOf(id);
-  return s?.mode === "workbench" ? activeTab(s) : undefined;
-};
+export const shownTabOf = (id: string | null) => visibleTab(workbenchOf(id));
 export const workbench = computed(() => workbenchOf(ownerId()));
 export const shownTab = computed(() => shownTabOf(ownerId()));
 function panelFor(owner: string | null, stack: Workbench | null) {
@@ -106,6 +103,16 @@ addProtectedConversations(() => {
   if (visible) ids.push(visible.threadId);
   return ids;
 }, "hot");
+
+export function recordRightPanelResize(owner: string, size: number) {
+  const current = untracked(panel);
+  if (!current.docked || current.maximized || !Number.isFinite(size) || size === current.width) return;
+  if (current.htmlPreview) {
+    updateWorkbench((s) => ({ ...s, htmlWidth: size }), owner);
+  } else {
+    updateSessionLayout(owner, { rightWidth: size });
+  }
+}
 
 export function sameWorkbenchFrame(targetThreadId: string): boolean {
   const current = untracked(panel);

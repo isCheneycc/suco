@@ -22,14 +22,8 @@ import {
   SEND_FLIGHT_DURATION_MS,
   type SendFlightGeometry,
 } from "../../stores/sendFlight.ts";
-import {
-  MessageText,
-  type MessageTextProps,
-  USER_BUBBLE_PADDING,
-  USER_BUBBLE_RADIUS,
-  userBubbleContentClass,
-  userBubbleSurfaceClass,
-} from "./Message.tsx";
+import { MessageText, type MessageTextProps } from "./Message.tsx";
+import { USER_BUBBLE_PADDING, userBubbleContentClass, UserBubbleSurface, userBubbleRadius } from "./UserBubble.tsx";
 
 const positiveSize = (value: number) => Number.isFinite(value) && value > 0;
 
@@ -286,7 +280,6 @@ function FlyingBubble(props: { active: Active; onDone: (gen: number) => void }) 
   cleanup(() => motion.stop());
   return (
     <View
-      class={USER_BUBBLE_RADIUS}
       style={{
         position: "absolute",
         userSelect: "none",
@@ -294,7 +287,6 @@ function FlyingBubble(props: { active: Active; onDone: (gen: number) => void }) 
         top: endBottom - endH,
         width: startW,
         height: endH,
-        overflow: "hidden",
         transformOrigin: "100% 100%",
         transform: [{ translateY: ty }, { scale }],
       }}
@@ -304,13 +296,18 @@ function FlyingBubble(props: { active: Active; onDone: (gen: number) => void }) 
         void motion.start().then(done, done);
       }}
     >
+      <UserBubbleSurface waiting={waiting} slideX={slideX} />
       <View
-        class={`${USER_BUBBLE_RADIUS} ${userBubbleSurfaceClass(waiting)}`}
-        style={{ width: startW, height: endH, overflow: "hidden", transform: [{ translateX: slideX }] }}
+        class={`${USER_BUBBLE_PADDING} ${userBubbleContentClass(waiting)}`}
+        style={{
+          width: endW,
+          height: endH,
+          borderRadius: userBubbleRadius(),
+          overflow: "hidden",
+          transform: [{ translateX: slideX }],
+        }}
       >
-        <View class={`${USER_BUBBLE_PADDING} ${userBubbleContentClass(waiting)}`} style={{ width: endW, height: endH }}>
-          <MessageText {...body} />
-        </View>
+        <MessageText {...body} />
       </View>
     </View>
   );

@@ -11,51 +11,30 @@ import halt from "./halt.svg";
 
 export function LocalServices(props: { threadId: string }) {
   const expanded = signal(true);
-  const services = () => {
-    const state = localServices(props.threadId);
-    return state && "services" in state ? state.services : [];
-  };
-  const error = () => {
-    const state = localServices(props.threadId);
-    return state && "error" in state ? state.error : null;
-  };
+  const services = () => localServices(props.threadId) ?? [];
   return (
-    <>
-      <If when={error()}>
-        {(reason) => (
-          <Button class="flex-row items-center gap-2" onPress={() => refreshServices(props.threadId)}>
-            <Text class={`flex-1 ${uiText("xs")} text-destructive`}>{t("localPorts.failed", { error: reason() })}</Text>
-            <Text class={`${uiText("xs")} text-muted-foreground`}>{t("common.retry")}</Text>
-          </Button>
-        )}
-      </If>
-      <If when={services().length > 0}>
-        <View>
-          <Button
-            class="-mx-1.5 min-h-7 flex-row items-center gap-2 rounded-md px-1.5 hover:bg-accent"
-            onPress={() => expanded.set(!expanded())}
-          >
-            <Image src={socket} class="h-4 w-4 tint-current text-muted-foreground" />
-            <Text class={`flex-1 ${uiText("sm")} text-foreground`}>{t("localPorts.title")}</Text>
-            <Text class={`${uiText("xs")} text-muted-foreground`}>
-              {tp("localPorts.count.one", "localPorts.count.other", services().length)}
-            </Text>
-            <Chevron open={expanded()} size={12} />
-          </Button>
-          <If when={expanded()}>
-            <Each of={services()} key={(s) => s.id}>
-              {(service) => (
-                <ServiceRow
-                  threadId={props.threadId}
-                  service={service()}
-                  last={service().id === services().at(-1)?.id}
-                />
-              )}
-            </Each>
-          </If>
-        </View>
-      </If>
-    </>
+    <If when={services().length > 0}>
+      <View>
+        <Button
+          class="-mx-1.5 min-h-7 flex-row items-center gap-2 rounded-md px-1.5 hover:bg-accent"
+          onPress={() => expanded.set(!expanded())}
+        >
+          <Image src={socket} class="h-4 w-4 tint-current text-muted-foreground" />
+          <Text class={`flex-1 ${uiText("sm")} text-foreground`}>{t("localPorts.title")}</Text>
+          <Text class={`${uiText("xs")} text-muted-foreground`}>
+            {tp("localPorts.count.one", "localPorts.count.other", services().length)}
+          </Text>
+          <Chevron open={expanded()} size={12} />
+        </Button>
+        <If when={expanded()}>
+          <Each of={services()} key={(s) => s.id}>
+            {(service) => (
+              <ServiceRow threadId={props.threadId} service={service()} last={service().id === services().at(-1)?.id} />
+            )}
+          </Each>
+        </If>
+      </View>
+    </If>
   );
 }
 

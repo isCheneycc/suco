@@ -33,6 +33,7 @@ const next: UiPreferences = {
   appearance: "dark",
   accent: "blue",
   conversationWidth: "wide",
+  messageBubbleStyle: "ink",
   density: { sidebar: "compact" },
   typography: {
     ...UI_DEFAULTS.typography,
@@ -124,7 +125,6 @@ test("the device default accepts a legacy workbench drag", () => {
   assert.deepEqual(both, { rightWidth: 510 });
   assert.deepEqual(wide, { rightWidth: 850 });
   assert.deepEqual(tooNarrow, { rightWidth: 360 });
-  assert.deepEqual(changeLayout(legacy, { rightWidth: 820 }), { rightWidth: 820 });
 });
 
 test("session preferences survive restarts and leave the device layout and other sessions alone", () => {
@@ -188,6 +188,7 @@ test("an explicit current accent stays pinned and resetting it retains other cho
     appearance: "system",
     typography: { reply: { size: 18 } },
     conversationWidth: "medium",
+    messageBubbleStyle: "ink",
     density: { sidebar: "compact" },
     fontAntialiased: false,
   };
@@ -231,10 +232,11 @@ test("each role's size and weight is independent, even if it later matches a new
   assert.deepEqual(saved(size), { schemaVersion: 1, typography: { reply: { size: 15 } } });
 });
 
-test("booleans and sidebar mode remain explicit until reset and typography reset is scoped", () => {
+test("explicit device preferences survive default changes and typography reset is scoped", () => {
   const source = changePreference({}, { type: "composerSource", value: false });
   const mode = changePreference(source, { type: "sidebarMode", value: "grouped" });
-  const aa = changePreference(mode, { type: "fontAntialiased", value: true });
+  const bubble = changePreference(mode, { type: "messageBubbleStyle", value: "imessage" });
+  const aa = changePreference(bubble, { type: "fontAntialiased", value: true });
   const choices = { ...aa, accent: DEFAULT_ACCENT, typography: { ui: { weight: 600 } } };
   const restored = parseUiState(saved(choices), {
     ...next,
@@ -245,8 +247,9 @@ test("booleans and sidebar mode remain explicit until reset and typography reset
   assert.equal(restored.preferences.fontAntialiased, true);
   assert.equal(restored.preferences.composerSource, false);
   assert.equal(restored.preferences.sidebarMode, "grouped");
+  assert.equal(restored.preferences.messageBubbleStyle, "imessage");
   assert.deepEqual(changePreference(restored.overrides, { type: "resetTypography" }), {
-    ...mode,
+    ...bubble,
     accent: DEFAULT_ACCENT,
   });
 });
@@ -279,6 +282,7 @@ test("invalid fields never become explicit defaults on the next save", () => {
       typography: { ui: { size: 30, weight: 450 }, code: { size: 12, weight: null } },
       density: { sidebar: "dense", tree: "default", foo: "compact" },
       conversationWidth: "default",
+      messageBubbleStyle: "classic",
       layout: { rightOpen: "true", sidebarWidth: 1, sideWidth: 9999, rightWidth: NaN },
       collapsedGroups: ["g", 0],
       expandedThreads: null,

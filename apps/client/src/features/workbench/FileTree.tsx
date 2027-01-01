@@ -21,7 +21,8 @@ import {
 import { rowDensity } from "../../stores/ui.ts";
 import { afterTreeSelection, type TreePlacement } from "../../stores/workbenchLayout.ts";
 import { panel, workbench, updateWorkbench } from "../../stores/workbenchState.ts";
-import { changesOf, readFailure } from "../changes/data.ts";
+import { readFailure } from "../changes/data.ts";
+import { contentVersionOf, watchWorkspaceContent } from "../changes/workspaceContent.ts";
 import { fileIcon } from "../../stores/filePresentation.ts";
 import { openFileTreeContextMenu } from "./fileMenu.ts";
 import { fileFocus, openFile } from "./openFile.ts";
@@ -35,6 +36,7 @@ const tree = () => rowDensity("tree");
 
 export function FileTree(props: { thread: Thread; path: string; placement: TreePlacement }) {
   const visible = contentVisible();
+  watchWorkspaceContent(() => (visible() ? props.thread : null));
   const { workspaceId, id: threadId } = props.thread;
   const initial = initialTree();
   const view = computed(() => workbench()?.trees.get(workspaceId) ?? initial);
@@ -47,10 +49,7 @@ export function FileTree(props: { thread: Thread; path: string; placement: TreeP
   const pages = signal<Pages>(new Map());
   const search = signal<{ paths: string[]; error?: unknown; truncated?: boolean } | null>(null);
   const query = computed(() => view().filter.trim());
-  const revision = computed(() => {
-    const changes = changesOf(threadId);
-    return changes?.status === "ready" ? changes.revision : 0;
-  });
+  const revision = computed(() => contentVersionOf(threadId));
   const retry = signal(0);
   const rows = computed(() => treeRows(view(), pages(), search()?.paths));
   let generation = 0;

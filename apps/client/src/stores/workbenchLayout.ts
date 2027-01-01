@@ -1,51 +1,69 @@
-import type { Workbench } from "./workbench.ts";
+import { isHtmlArtifactResource } from "./surfaceSpecs.ts";
+import { visibleTab, type Workbench } from "./workbench.ts";
 
 export const MAIN_MIN = 360;
-export const WORKBENCH = { size: 480, min: 360 } as const;
+export const WORKBENCH = { size: 360, min: 360 } as const;
 export const FLOATING_OVERVIEW_WIDTH = 360;
 export const DRAWER_BELOW = 1100;
+const DRAWER_MARGIN = 48;
+const HTML_WORKBENCH_MAX = 800;
+const HTML_CHAT_PREFERRED_MIN = 480;
+const HTML_DRAWER_RATIO = 0.88;
 
 export function workbenchLayout(
-  s: Pick<Workbench, "tabs" | "mode" | "maximized"> | null,
+  s: Workbench | null,
   windowWidth: number,
   sidebarWidth: number,
   overviewOpen: boolean,
-  preferredWidth = Number(WORKBENCH.size),
+  preferredWidth: number,
 ) {
   const hasTabs = !!s?.tabs.length;
   const mode = s?.mode ?? "inherit";
   const expanded = s?.mode === "workbench";
   const maximized = expanded && s.maximized;
+  const tab = visibleTab(s);
+  const htmlPreview = !!tab && "key" in tab && isHtmlArtifactResource(tab.key.resource);
   const compact = windowWidth < DRAWER_BELOW;
   const overviewFloats = compact || expanded;
   const dockedOverview = !overviewFloats && (mode === "inherit" ? overviewOpen : mode === "overview");
   const drawer = expanded && compact && !maximized;
-  const bounds = WORKBENCH;
-  const available = windowWidth - sidebarWidth - MAIN_MIN;
-  // The dock owns its width. Tabs (including the file tree) adapt to that space.
+  const contentWidth = windowWidth - sidebarWidth;
+  const available = contentWidth - MAIN_MIN;
+  let targetWidth = preferredWidth;
+  let drawerWidth: number = WORKBENCH.size;
+  if (htmlPreview) {
+    const autoWidth = Math.min(
+      HTML_WORKBENCH_MAX,
+      Math.round(contentWidth / 2),
+      contentWidth - HTML_CHAT_PREFERRED_MIN,
+    );
+    targetWidth = s?.htmlWidth ?? Math.max(preferredWidth, autoWidth);
+    drawerWidth = Math.min(HTML_WORKBENCH_MAX, Math.round(windowWidth * HTML_DRAWER_RATIO));
+  }
   return {
     hasTabs,
     expanded,
     maximized,
     drawer,
+    htmlPreview,
     coversMain: maximized || drawer,
     dockedOverview,
     restore: hasTabs && !expanded,
     docked: dockedOverview || (expanded && !drawer),
     overviewFloats,
     allowPopover: overviewFloats && !drawer && !maximized,
-    width: Math.max(bounds.min, Math.min(preferredWidth, available)),
-    bounds,
+    width: Math.max(WORKBENCH.min, Math.min(targetWidth, available)),
+    drawerWidth: Math.max(0, Math.min(drawerWidth, windowWidth - DRAWER_MARGIN)),
   };
 }
 
-// A folder has no file area to measure yet. Use the shared dock width;
-// the outer Drawer always uses WORKBENCH.size or less, regardless of the saved dock width.
+// A folder has no file area to measure yet. Use the resolved panel width;
+// non-HTML drawers always use WORKBENCH.size or less, regardless of the saved dock width.
 export function fileTreePlacement(
-  panel: Pick<ReturnType<typeof workbenchLayout>, "width" | "drawer" | "maximized">,
+  panel: Pick<ReturnType<typeof workbenchLayout>, "width" | "drawer" | "drawerWidth" | "maximized">,
   measuredWidth?: number,
 ) {
-  const width = measuredWidth ?? (panel.drawer ? WORKBENCH.size : panel.width);
+  const width = measuredWidth ?? (panel.drawer ? panel.drawerWidth : panel.width);
   if (width <= 0) return null;
   return panel.maximized || width >= 520 ? "split" : "drawer";
 }

@@ -27,6 +27,7 @@ import {
   type TextViewRange,
 } from "nsh/base";
 import { ReplyMarkdown } from "suco-native";
+import type { ResourceRef } from "@suco/protocol/client";
 import { HOVER_REVEAL, IconButton, RADIUS } from "../../components/index.ts";
 import { openInEditor } from "../../platform/editor.ts";
 import {
@@ -70,6 +71,7 @@ import { isImageUrl, openPreview, previewable } from "../session/Images.tsx";
 import { copyPathWithToast } from "../workbench/fileMenu.ts";
 import { openResolvedFile } from "../workbench/openFile.ts";
 import { cachedReplyDocument, documentIdentity } from "./documentCache.ts";
+import { type DerivedMarkdownImageGroups, deriveMarkdownImageGroups } from "./imageGroups.ts";
 import { MarkdownAsset, type MarkdownContext } from "./MarkdownAsset.tsx";
 import {
   type MarkdownFenceSource,
@@ -274,6 +276,8 @@ export function markdownClasses(bodyFont = uiBodyFont()) {
 }
 
 const external = (url: string) => pressLink(url, null);
+const canReadImages = () => connection.capabilities()?.actions.readImages !== false;
+const EMPTY_RESOURCES: readonly ResourceRef[] = Object.freeze([]);
 
 export interface MarkdownProps extends MarkdownContext {
   text: string;
@@ -378,6 +382,25 @@ export function Markdown(props: MarkdownProps) {
     const workspaceId = turnId ? ownerState()?.turns.get(turnId)?.workspaceId : undefined;
     return workspaceId ? orchestration().workspaces.get(workspaceId)?.path : folder();
   });
+  const galleryResources = computed<readonly ResourceRef[] | undefined>(() => {
+    const message = ownerMessage();
+    const resources = props.resources ?? message?.resources;
+    const ownerMatches =
+      !props.streaming &&
+      message !== undefined &&
+      (props.resources === undefined || props.resources === message.resources) &&
+      (props.assetTargets === undefined || props.assetTargets === message.assetTargets) &&
+      (props.turnId === undefined || message.turnId === undefined || props.turnId === message.turnId);
+    const presented = props.presentedAssets ?? (ownerMatches ? message.presentedAssets : undefined);
+    if (!resources || presented === undefined) return resources;
+    if (presented.length === 0) return EMPTY_RESOURCES;
+    const list: ResourceRef[] = [];
+    for (const index of presented) {
+      const ref = resources[index];
+      if (ref) list.push(ref);
+    }
+    return list.length > 0 ? list : EMPTY_RESOURCES;
+  });
   const context = computed<MarkdownContext>((previous) => {
     const message = ownerMessage();
     const next = {
@@ -391,6 +414,7 @@ export function Markdown(props: MarkdownProps) {
       streaming: props.streaming,
       resources: props.resources ?? message?.resources,
       assetTargets: props.assetTargets ?? message?.assetTargets,
+      galleryResources: galleryResources(),
       inlineAssets: props.inlineAssets,
       failedAssets: props.failedAssets ?? message?.failedAssets,
       assetBindingTruncated: props.assetBindingTruncated ?? message?.assetBindingTruncated,
@@ -416,7 +440,18 @@ export function Markdown(props: MarkdownProps) {
   const fenceSource = computed(() => ({ text: props.text, streaming: parserStreaming() }));
   const live = streamingDocument(streamingMarkdown, () => props.owner, fenceSource);
   const finalizedDoc = computed(() => (parserStreaming() ? undefined : cachedReplyDocument(fenceSource())));
-  const baseDocument = computed(() => live()?.document ?? finalizedDoc());
+  const finalizedView = computed((): DerivedMarkdownImageGroups<TextViewDocument> | undefined => {
+    const doc = finalizedDoc();
+    if (!doc) return undefined;
+    if (!canReadImages()) return { document: doc, groups: [] };
+    const derived = deriveMarkdownImageGroups(doc as MarkdownDocument, context());
+    return {
+      document: derived.document as TextViewDocument,
+      groups: derived.groups,
+    };
+  });
+  const finalizedDisplayDoc = () => finalizedView()?.document;
+  const baseDocument = computed(() => live()?.document ?? finalizedDisplayDoc());
 
   // Seed already-present code block keys on cold mount, owner recycle, reconnect snapshot, or retained reactivation
   // so pre-existing streaming code blocks never replay entrance animations while genuinely new blocks animate once.
@@ -461,7 +496,7 @@ export function Markdown(props: MarkdownProps) {
   const searchMatches = computed<TextViewRange[] | undefined>(() => {
     const query = props.searchQuery?.trim();
     if (!query || parserStreaming()) return undefined;
-    const doc = finalizedDoc();
+    const doc = finalizedDisplayDoc();
     if (!doc) return undefined;
     // M6: filter to drawable prose spans before allocating the 128-match highlight quota.
     const ranges = findDocumentSearchRanges(TextView.plainText(doc), doc as MarkdownDocument, query);
@@ -506,6 +541,7 @@ export function Markdown(props: MarkdownProps) {
     liveTruncated: () => sourceStreaming() && props.liveTruncated === true,
     fenceState: (block) => markdownFenceState(projection(), block),
     assetContext: context,
+    imageGroup: (index) => finalizedView()?.groups[index],
     recordedOnly: () => props.recordedOnly === true,
     uiActionPort: () => (sourceStreaming() || props.recordedOnly === true ? undefined : props.uiActionPort),
     fenceSource,
@@ -519,7 +555,7 @@ export function Markdown(props: MarkdownProps) {
   const searchRenderKey = () => {
     const query = props.searchQuery?.trim();
     if (!query || parserStreaming()) return "steady";
-    const doc = finalizedDoc();
+    const doc = finalizedDisplayDoc();
     return doc ? `search:${props.owner ?? ""}:${documentIdentity(doc)}` : "steady";
   };
 

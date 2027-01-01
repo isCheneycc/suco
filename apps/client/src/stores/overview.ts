@@ -834,7 +834,7 @@ export function orderOverviewAgents(agents: readonly NativeAgent[]): NativeAgent
     .map((entry) => entry.agent);
 }
 
-/** During a turn the running provider owns the policy. An idle process may be replaced before the next turn. */
+/** Keep the selected policy through startup. Only a running turn has a grant to report. */
 export function writableScope(
   thread: Pick<Thread, "model" | "permissionMode">,
   session?: Pick<LiveSession, "state" | "provider" | "appliedPermissionMode">,
@@ -845,20 +845,13 @@ export function writableScope(
       })[]
     | null,
 ): "computer" | "none" | "folder" | "provider_policy" | "unconfirmed" {
-  if (session?.state === "opening" || (session?.state === "open" && session.appliedPermissionMode === null)) {
-    return "unconfirmed";
-  }
-  if (
-    active &&
-    (active.status !== "running" || session?.state !== "open" || active.model.provider !== session.provider)
-  ) {
-    return "unconfirmed";
-  }
-  const mode = active ? session?.appliedPermissionMode : thread.permissionMode;
+  const running = active?.status === "running" ? active : undefined;
+  const provider = (running ?? thread).model.provider;
+  if (running && (session?.state !== "open" || provider !== session.provider)) return "unconfirmed";
+  const mode = running ? session?.appliedPermissionMode : thread.permissionMode;
   if (!mode) return "unconfirmed";
   if (mode === "full") return "computer";
   if (mode === "plan") return "none";
-  const provider = (active ?? thread).model.provider;
   const scope = snapshots?.find((s) => s.provider === provider)?.capabilities.writableScope;
   if (scope === "workspace") return "folder";
   if (scope === "provider_policy") return "provider_policy";

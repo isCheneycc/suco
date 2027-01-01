@@ -24,7 +24,7 @@ import {
 } from "nsh";
 import { Input } from "nsh/base";
 import { Button, ErrorState, Hint, Icon, IconButton, isAppForeground, TooltipText } from "../../components/index.ts";
-import { type ModelSelection, type Task, THREAD_SEARCH_QUERY_MAX } from "@suco/protocol/client";
+import { type ModelSelection, type ResourceRef, type Task, THREAD_SEARCH_QUERY_MAX } from "@suco/protocol/client";
 import { connection, describeFailure } from "../../services/host.ts";
 import {
   EPISODE_DELEGATION_PREVIEW_LIMIT,
@@ -70,6 +70,7 @@ import {
 import {
   createMessageRowCache,
   EMPTY_ROW_SNAPSHOT,
+  type EndMark,
   endMark,
   type MessageRowSnapshot,
   newMessageSince,
@@ -135,8 +136,13 @@ import {
   setEpisodeOpen,
   setToolsExpanded,
 } from "./expanded.ts";
+import { type AssistantMessageItem } from "../../stores/episodes.ts";
+import { type MarkdownDocument } from "../../stores/fileLinks.ts";
 import { modelDisplayName } from "../../stores/modelNames.ts";
-import { cachedMarkdownDocument, hasCachedMarkdownDocument } from "../markdown/index.ts";
+import { threadWorkspacePath } from "../../stores/orchestrationState.ts";
+import { cachedReplyDocument } from "../markdown/documentCache.ts";
+import { deriveMarkdownImageGroups } from "../markdown/imageGroups.ts";
+import { cachedMarkdownDocument, hasCachedMarkdownDocument, markdownExtensionsVersion } from "../markdown/index.ts";
 import { invalidateFileMenu } from "../workbench/fileMenu.ts";
 import {
   bindFocusedFindKeys,
@@ -146,14 +152,19 @@ import {
   registerPaneList,
   type ScrollToEndOptions,
 } from "./panes.ts";
+import { MINIMAP_ANCHOR_RATIO } from "../../stores/turnMinimap.ts";
+import { createPositionReveal, createViewportFollow } from "./viewportFollow.ts";
+import { createMinimapViewport } from "./minimapTracking.ts";
 import { ConversationRowHost, type LivePresentationHooks } from "./rowRegistry.tsx";
 import { sendFlightScope } from "./SendFlightOverlay.tsx";
 import { TurnMinimap } from "./TurnMinimap.tsx";
+import { shouldShowUserBubbleTail } from "./UserBubble.tsx";
 import { activeLocale, t } from "../../platform/i18n.ts";
 
 const EPISODE_LABEL_OPTIONS = {
   modelName: (selection: Pick<ModelSelection, "provider" | "model">) => untracked(() => modelDisplayName(selection)),
 };
+const EMPTY_RESOURCES: readonly ResourceRef[] = Object.freeze([]);
 
 const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
 const EMPTY_MERGED_FIND: MergedThreadFindResult = {
@@ -167,7 +178,6 @@ const EMPTY_MERGED_FIND: MergedThreadFindResult = {
   remoteError: null,
 };
 
-const LOCATE_CONCEAL_TIMEOUT_MS = 1500;
 const LIST_BOTTOM_PADDING_PT = 16;
 const ANCHOR_POSITION_SETTLE_MS = 340;
 
@@ -181,8 +191,8 @@ interface PendingRemoteJump {
   readonly retryable: boolean;
 }
 
-function sameEndMark(a: ReturnType<typeof endMark> | null, b: ReturnType<typeof endMark> | null): boolean {
-  return a?.message === b?.message && a?.row === b?.row;
+function sameEndMark(a: EndMark, b: EndMark | undefined): boolean {
+  return b !== undefined && a.message === b.message && a.row === b.row;
 }
 
 function isAnchoredTurnStillLatest(curState: ConversationState | null, anchoredTurnId: string | null): boolean {
@@ -244,36 +254,9 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   const initialLocate = props.pane === "main" ? untracked(locating) : null;
   const initialLocateActive = Boolean(initialLocate?.threadId === readingThread && initialLocate.phase === "loading");
 
-  // Cold-mount explicit locate concealment: hide the list until `scrollToIndex` lands so cold ⌘K / delegation
-  // jumps never flash the bottom before jumping to the target row. Bounded by a 1500 ms safety fallback.
-  const locateConcealed = signal(initialLocateActive);
-  let locateRevealRaf: number | null = null;
-  let locateConcealGuardTimer: ReturnType<typeof setTimeout> | null = null;
-  const revealLocateList = () => {
-    if (locateRevealRaf !== null) {
-      cancelAnimationFrame(locateRevealRaf);
-      locateRevealRaf = null;
-    }
-    if (locateConcealGuardTimer !== null) {
-      clearTimeout(locateConcealGuardTimer);
-      locateConcealGuardTimer = null;
-    }
-    if (untracked(locateConcealed)) locateConcealed.set(false);
-  };
-  const scheduleLocateReveal = () => {
-    if (!untracked(locateConcealed)) return;
-    if (locateRevealRaf !== null) cancelAnimationFrame(locateRevealRaf);
-    locateRevealRaf = requestAnimationFrame(() => {
-      locateRevealRaf = null;
-      revealLocateList();
-    });
-  };
-  if (initialLocateActive) {
-    locateConcealGuardTimer = setTimeout(() => {
-      locateConcealGuardTimer = null;
-      revealLocateList();
-    }, LOCATE_CONCEAL_TIMEOUT_MS);
-  }
+  const locateReveal = createPositionReveal(active);
+  const anchorReveal = createPositionReveal(active);
+  if (initialLocateActive) locateReveal.hold();
 
   const reader = createHistoryReader(readingThread, active);
   const load = () => reader.load();
@@ -298,12 +281,24 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     return next;
   });
   const rowCacheKey = `${props.pane}:${readingThread}`;
+  // Per-list WeakMap caching UI-derived grouped images on immutable recorded assistant messages so long
+  // sessions never re-parse or re-walk historical replies across subsequent row rebuilds.
+  const derivedImageCache = new WeakMap<
+    AssistantMessageItem,
+    {
+      readonly workspacePath: string | null | undefined;
+      readonly extVersion: number;
+      readonly images: readonly ResourceRef[];
+    }
+  >();
   // Release cached row projections only when this slot is truly unmounted, never when hidden in a warm slot.
   cleanup(() => rowCache.releasePane(rowCacheKey));
   const rowSource = computed<MessageRowSnapshot>((previous) => {
     if (!active()) return previous ?? EMPTY_ROW_SNAPSHOT;
     const current = state();
     if (!current) return EMPTY_ROW_SNAPSHOT;
+    // Project a reset snapshot in the same batch as the new motion baseline, before the deferred live flush.
+    liveResetVersion();
     liveVersion();
     const o = orchestration();
     const { entries, source } = rowCache.get(current, rowCacheKey);
@@ -311,8 +306,23 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     const pending = o.pendingRequests.get(props.threadId);
     const queue = o.queues.get(props.threadId);
     const clearPending = o.threads.get(props.threadId)?.contextClearPending === true;
+    const canReadImages = connection.capabilities()?.actions.readImages !== false;
+    const workspaces = o.workspaces;
+    const fallbackWorkspacePath = threadWorkspacePath(o, props.threadId);
+    const extVersion = markdownExtensionsVersion();
     return source(
-      [current, tasks, pending, queue, clearPending, activeLocale()],
+      [
+        current,
+        tasks,
+        pending,
+        queue,
+        clearPending,
+        activeLocale(),
+        canReadImages,
+        workspaces,
+        fallbackWorkspacePath,
+        extVersion,
+      ],
       current,
       () => ({
         state: current,
@@ -322,19 +332,50 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         clearPending,
         queue: queue ?? [],
         labelOptions: EPISODE_LABEL_OPTIONS,
+        derivedEmbeddedImages: canReadImages
+          ? (item) => {
+              const workspaceId = current.turns.get(item.turnId)?.workspaceId;
+              const workspacePath = workspaceId ? workspaces.get(workspaceId)?.path : fallbackWorkspacePath;
+              const cached = derivedImageCache.get(item);
+              if (cached && cached.workspacePath === workspacePath && cached.extVersion === extVersion) {
+                return cached.images;
+              }
+              const doc = cachedReplyDocument({ text: item.text, streaming: false });
+              const { groups } = deriveMarkdownImageGroups(doc as MarkdownDocument, {
+                sourceThreadId: item.threadId,
+                threadId: item.threadId,
+                turnId: item.turnId,
+                workspacePath,
+                recordedOnly: item.partialSnapshot === true,
+                streaming: false,
+                resources: item.resources,
+                assetTargets: item.assetTargets,
+                failedAssets: item.failedAssets,
+                assetBindingTruncated: item.assetBindingTruncated,
+              });
+              const images =
+                groups.length === 0
+                  ? EMPTY_RESOURCES
+                  : groups.flatMap((group) => group.map((entry) => entry.attachment));
+              derivedImageCache.set(item, { workspacePath, extVersion, images });
+              return images;
+            }
+          : undefined,
       }),
       liveItemsOf(props.threadId),
     );
   });
   const rows = () => rowSource().rows;
+  const rowEnd = computed(() => {
+    const all = rows();
+    return { rows: all, end: endMark(all) };
+  });
 
   // ⌘F: searches loaded visible rows synchronously (0 ms, preserving collapsed/expanded visibility semantics)
   // and queries Host `thread.search` (debounced + paginated) for unloaded older history instead of eagerly loading
   // all pages. Older history pages are fetched on demand ONLY when the user explicitly steps to an unloaded remote hit.
   let list: ListRef | undefined;
   const listReady = signal(false);
-  const listWidth = signal(0);
-  const listHeight = signal(0);
   let revealSeq = 0;
   const nextRevealSeq = () => ++revealSeq;
   const finding = signal<{ query: string; seq: number } | null>(null);
@@ -748,8 +789,8 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   const far = signal(false);
   const endFailed = signal(false);
   const fresh = signal(false);
-  let end: ReturnType<typeof endMark> | null = null;
-  let hiddenEndMark: ReturnType<typeof endMark> | null = null;
+  let lastEnd: EndMark | null = null;
+  let hiddenRowEnd: ReturnType<typeof rowEnd> | null = null;
 
   const closeFind = () => {
     const hadFind = untracked(finding) !== null;
@@ -791,6 +832,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   };
 
   const clearTurnAnchorTimers = () => {
+    if (untracked(active) || !anchorOwnsScroll(untracked(turnAnchor))) anchorReveal.release();
     if (anchorPosRaf !== null) {
       cancelAnimationFrame(anchorPosRaf);
       anchorPosRaf = null;
@@ -875,6 +917,8 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       anchorGeoQueued = true;
       return;
     }
+    const baseline = untracked(baselineVersion);
+    const mayAnimate = follow.takeHandoffMotion();
     const seq = ++anchorGeoSeq;
     anchorGeoInFlight = true;
     const gen = snap.generation;
@@ -885,9 +929,12 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         anchorGeoInFlight = false;
         const shouldReRun = anchorGeoQueued;
         anchorGeoQueued = false;
-        if (disposed || !untracked(active) || !vp || !ft) return;
+        if (disposed || !untracked(active) || !vp || !ft) return anchorReveal.release();
         const current = untracked(turnAnchor);
         if (current.generation !== gen || (current.phase !== "anchored" && current.phase !== "holding")) return;
+        // A snapshot can replace the content without changing the anchor's
+        // turn. Re-measure that new baseline before deciding to hand off.
+        if (baseline !== untracked(baselineVersion)) return requestAnchorGeometry();
         const turn = turnId ? untracked(state)?.turns.get(turnId) : undefined;
         const turnActive = turn?.status === "pending" || turn?.status === "running";
         const decision = applyFooterGeometry(current, {
@@ -910,24 +957,28 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
             const latest = untracked(turnAnchor);
             if (latest.generation !== gen || latest.phase !== "handoff") return;
             if (!untracked(away)) {
+              const animate = mayAnimate() && !untracked(reduceMotion);
               scrollTracker.expectEnd();
               armSettleTimer();
               if (decision.overshootPx > 0) {
                 navigationList()?.scrollToEnd({
-                  animated: !untracked(reduceMotion) && decision.overshootPx >= lastViewportHeight * 0.25,
+                  animated: animate && decision.overshootPx >= lastViewportHeight * 0.25,
                 });
               }
             }
             setTurnAnchorState(completeAnchorHandoff(latest, gen));
+            anchorReveal.afterLayout();
           });
           return;
         }
         if (shouldReRun) requestAnchorGeometry();
+        else anchorReveal.release();
       },
       () => {
         if (seq !== anchorGeoSeq) return;
         anchorGeoInFlight = false;
         anchorGeoQueued = false;
+        anchorReveal.release();
       },
     );
   };
@@ -1038,7 +1089,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     disposed = true;
     findLoader.cancel();
     locateLoader.cancel();
-    revealLocateList();
+    locateReveal.release();
     clearScrollTimers();
     clearTurnAnchorTimers();
     entranceTracker.reset();
@@ -1228,13 +1279,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   );
 
   effect(() => {
-    const count = rows().length;
-    if (count > 0 && active()) {
-      const phase = untracked(turnAnchor).phase;
-      if (phase === "anchored" || phase === "holding") {
-        requestAnchorGeometry();
-      }
-    }
+    if (rows().length > 0 && active()) requestAnchorGeometry();
   });
 
   const livePresentation: LivePresentationHooks = {
@@ -1267,18 +1312,20 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       !untracked(reduceMotion) &&
       !untracked(away) &&
       entranceTracker.consumeBlock(ownerId, stableBlockKey, isLiveOwner),
+    onAssistantGrowth: (owner) => follow.presented(owner),
     isFollowing: () => active() && isAppForeground() && !away(),
     onEpisodeSettled: () => requestAnchorGeometry(),
   };
 
   const onScroll = (e: { offset: { y: number }; contentSize: { height: number }; size: { height: number } }) => {
-    if (!active()) return;
+    // Native scrolling can finish in a hidden warm slot. Keep geometry current for reactivation.
     const prevScrollY = lastScrollY;
     lastScrollY = e.offset.y;
     lastContentHeight = e.contentSize.height;
     lastViewportHeight = e.size.height;
+    if (!active()) return;
     trackNativeDrag(lastScrollY);
-    paging.geometry();
+    notifyGeometry();
     let anchorState = untracked(turnAnchor);
     let effectiveContentHeight = e.contentSize.height;
 
@@ -1364,9 +1411,9 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
 
   effect(() => {
     if (!active() || !state()) return;
-    const all = rows();
-    if (untracked(away) && newMessageSince(all, end)) fresh.set(true);
-    end = endMark(all);
+    const current = rowEnd();
+    if (untracked(away) && newMessageSince(current.rows, lastEnd, current.end)) fresh.set(true);
+    lastEnd = current.end;
   });
   effect(() => {
     if (!away()) fresh.set(false);
@@ -1473,6 +1520,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     reader,
     active,
     ready: listReady,
+    away,
     load,
     rows,
     list: () => list,
@@ -1510,6 +1558,24 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     },
   });
 
+  const positioning = () => locateReveal.pending() || anchorReveal.pending() || paging.filling();
+  const follow = createViewportFollow({
+    load,
+    rowEnd,
+    anchored: () => anchorOwnsScroll(turnAnchor()),
+    requestAnchorGeometry,
+    spacer: paging.spacer,
+    away,
+    canAnimate: () =>
+      active() &&
+      listReady() &&
+      isAppForeground() &&
+      !reduceMotion() &&
+      !historyDrag() &&
+      settleTimer() === null &&
+      !positioning(),
+  });
+
   // A page can still be shared after the originating view changed its mind. Only the latest
   // explicit operation may move this list. Keep the search results when cancelling a landing.
   function takeViewport(owner: "find" | "locate" | "read" | "end" | "send") {
@@ -1519,7 +1585,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       paging.cancel();
       paging.spacer.set(0);
     }
-    if (owner !== "locate") revealLocateList();
+    if (owner !== "locate") locateReveal.release();
     const target = untracked(locating);
     if (
       owner !== "locate" &&
@@ -1540,6 +1606,18 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     const nav = untracked(findNav);
     if (nav.pendingStep !== null) findNav.set({ ...nav, pendingStep: null });
   }
+
+  const minimap =
+    props.pane === "main"
+      ? createMinimapViewport({
+          list: () => list,
+          scrollWindow: historyWindow,
+        })
+      : null;
+  const notifyGeometry = () => {
+    paging.geometry();
+    minimap?.invalidate();
+  };
 
   const browseHistory = (options?: BrowseOptions) => {
     if (!untracked(active)) return;
@@ -1574,7 +1652,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         locateLoader.cancel();
         locating.set(null);
       }
-      revealLocateList();
+      locateReveal.release();
       list?.clearSelection();
       clearScrollTimers();
       clearTurnAnchorTimers();
@@ -1591,7 +1669,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           if (reclaimed !== curAnchor) setTurnAnchorState(reclaimed);
         }
       }
-      hiddenEndMark = opened && !untracked(away) && !wasHandoff ? endMark(untracked(rows)) : null;
+      hiddenRowEnd = opened && !untracked(away) && !wasHandoff ? untracked(rowEnd) : null;
       entranceTracker.reset();
       if (untracked(endFailed)) endFailed.set(false);
       scrollTracker.deactivate();
@@ -1648,8 +1726,8 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       invalidateFileMenu();
     });
     if (opened) {
-      const prevHiddenEndMark = hiddenEndMark;
-      hiddenEndMark = null;
+      const retained = hiddenRowEnd;
+      hiddenRowEnd = null;
       untracked(() => {
         if (locating()?.threadId === props.threadId) {
           seenFollowEndSeq = followEndStore.followEndSeq(readingThread);
@@ -1663,6 +1741,9 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         const curAnchor = turnAnchor();
         if (anchorOwnsScroll(curAnchor)) {
           if (isAnchoredTurnStillLatest(state(), curAnchor.turnId)) {
+            // The native slot still has the old offset. Wait for its measured
+            // footer before showing a reply that grew while this slot was hidden.
+            if (rows() !== retained?.rows) anchorReveal.hold();
             requestAnchorGeometry();
             return;
           }
@@ -1670,9 +1751,9 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         } else if (curAnchor.orphanFooterPendingClear && !isAnchoredTurnStillLatest(state(), curAnchor.turnId)) {
           resetAnchorState(away() ? "reading" : "following");
         }
-        if (away()) return;
+        if (away() || paging.filling()) return;
         // Hidden while following the end: only catch up if new messages arrived or a turn is actively streaming.
-        if (!sameEndMark(endMark(rows()), prevHiddenEndMark) || atWork()) {
+        if (!sameEndMark(rowEnd().end, retained?.end) || atWork()) {
           jumpToEnd();
         }
       });
@@ -1687,7 +1768,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     if (!target || target.threadId !== props.threadId) {
       untracked(() => {
         locateLoader.cancel();
-        if (scroll === undefined) revealLocateList();
+        if (scroll === undefined) locateReveal.release();
       });
       locateLoader.reset();
       return;
@@ -1695,7 +1776,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     if (target.phase !== "loading") {
       untracked(() => {
         locateLoader.cancel();
-        revealLocateList();
+        locateReveal.release();
       });
       locateLoader.reset();
       return;
@@ -1719,23 +1800,23 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       const needsLoad = step.kind === "loadOlder" || (isFresh && step.kind === "failed" && step.retry === "older");
       if (needsLoad) {
         locateLoader.start(target, target.ordinal, {
-          onCancelled: revealLocateList,
+          onCancelled: locateReveal.release,
           onFailed: ({ error, retry }) => {
-            revealLocateList();
+            locateReveal.release();
             locating.set({ ...target, phase: "failed", error, retry });
           },
         });
         return;
       }
       if (step.kind === "failed") {
-        revealLocateList();
+        locateReveal.release();
         locating.set({ ...target, phase: "failed", error: step.error, retry: step.retry });
         return;
       }
       const key = rowKeyOf(target.target);
       const matched = rows().find((r) => rowContainsKey(r, key));
       if (!matched) {
-        revealLocateList();
+        locateReveal.release();
         locating.set({ ...target, phase: "notFound" });
         return;
       }
@@ -1780,12 +1861,12 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         locatedDelegation.set(null);
       }, 2000);
       const mine = generation;
-      const concealed = untracked(locateConcealed);
+      const concealed = untracked(locateReveal.pending);
       scroll = setTimeout(() => {
         scroll = undefined;
         const drag = untracked(historyDrag);
         if (!active() || mine !== generation || drag === "held" || drag === "awaitingEnd") {
-          revealLocateList();
+          locateReveal.release();
           return;
         }
         const latestRows = rows();
@@ -1797,9 +1878,9 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
             animated: !reduceMotion() && !concealed,
             viewPosition: 0.5,
           });
-          if (concealed) scheduleLocateReveal();
+          if (concealed) locateReveal.afterLayout();
         } else {
-          revealLocateList();
+          locateReveal.release();
         }
       }, 50);
       locating.set(null);
@@ -1892,7 +1973,9 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
             list = undefined;
             scrollTracker.resetGeometry();
             if (untracked(listReady)) listReady.set(false);
-            paging.visible([]);
+            paging.visible(undefined);
+            minimap?.setVisibleRange(null);
+            minimap?.invalidate();
           });
           return (
             <>
@@ -1934,9 +2017,11 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                     scrollTracker.resetGeometry();
                   }
                   list = node;
+                  if (instanceChanged) minimap?.invalidate();
                   const ready = node !== undefined;
                   if (ready !== untracked(listReady)) listReady.set(ready);
                   if (mounted && mountAtEnd) {
+                    paging.beginOpening();
                     clearScrollTimers();
                     if (untracked(endFailed)) endFailed.set(false);
                     if (untracked(active)) {
@@ -1949,22 +2034,11 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                 keyExtractor={(row) => row.key}
                 estimatedItemSize={DEFAULT_LIST_ESTIMATED_ITEM_SIZE}
                 class="flex-1"
-                style={{ opacity: locateConcealed() ? 0 : 1 }}
+                style={{ opacity: positioning() ? 0 : 1 }}
                 contentClass="py-4"
                 initialScrollAtEnd={mountAtEnd}
                 wheelMomentum
-                maintainVisibleContentPosition={
-                  anchorOwnsScroll(turnAnchor()) || paging.spacer() > 0
-                    ? undefined
-                    : away()
-                      ? { animated: !reduceMotion() }
-                      : {
-                          autoscrollToBottomThreshold: FOLLOW_WITHIN,
-                          // Remounting existing cards can add an entire viewport as they
-                          // measure. Only animate new output in an active turn.
-                          animated: atWork() && settleTimer() === null && !reduceMotion(),
-                        }
-                }
+                maintainVisibleContentPosition={follow.maintainPosition()}
                 accessibilityActions={[
                   { name: "decrement", label: t("messageList.historyScrollbarPageUpA11y") },
                   { name: "increment", label: t("messageList.historyScrollbarPageDownA11y") },
@@ -1981,13 +2055,10 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                 }}
                 scrollEventThrottle={HISTORY_SCROLL_INTERVAL}
                 onLayout={({ bounds }) => {
-                  if (!untracked(active)) return;
                   lastViewportHeight = bounds.size.height;
-                  if (props.pane === "main") {
-                    if (bounds.size.width !== untracked(listWidth)) listWidth.set(bounds.size.width);
-                    if (bounds.size.height !== untracked(listHeight)) listHeight.set(bounds.size.height);
-                  }
-                  paging.geometry();
+                  minimap?.setSize(bounds.size.width, bounds.size.height);
+                  if (!untracked(active)) return;
+                  notifyGeometry();
                   const { shouldArmSettleCheck } = scrollTracker.setViewportHeight(bounds.size.height);
                   if (shouldArmSettleCheck) ensureSettleTimer();
                   requestAnchorGeometry();
@@ -2015,10 +2086,10 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                 }}
                 onScroll={onScroll}
                 onContentSizeChange={(e) => {
-                  if (!untracked(active)) return;
                   const prevH = lastContentHeight;
                   lastContentHeight = e.size.height;
-                  paging.geometry();
+                  if (!untracked(active)) return;
+                  notifyGeometry();
                   const anchorState = untracked(turnAnchor);
                   if (anchorState.phase === "anchored" || anchorState.phase === "holding") {
                     const contentDelta = e.size.height - prevH;
@@ -2051,7 +2122,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                     if (!dragMoved && Math.abs(offset.y - dragStartY) > 1) {
                       takeViewport("read");
                     }
-                    paging.geometry();
+                    notifyGeometry();
                   }
                   endHistoryDrag();
                   paging.schedule();
@@ -2059,12 +2130,12 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                 onScrollEnd={(e) => {
                   if (untracked(historyDrag) === "held") return;
                   endHistoryDrag();
+                  lastScrollY = e.offset.y;
                   if (!untracked(active)) {
                     scrollTracker.userScrollEnd();
                     return;
                   }
-                  lastScrollY = e.offset.y;
-                  paging.geometry();
+                  notifyGeometry();
                   if (anchorSuppressesAway(untracked(turnAnchor))) {
                     scrollTracker.userScrollEnd();
                     return;
@@ -2073,7 +2144,22 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                 }}
                 onPrefetch={onPrefetch}
                 onLoadMoreAtStart={paging.schedule}
-                onViewableItemsChange={({ viewableItems }) => paging.visible(viewableItems)}
+                onViewableItemsChange={({ viewableItems }) => {
+                  if (viewableItems.length === 0) {
+                    paging.visible(undefined);
+                    minimap?.setVisibleRange(null);
+                    return;
+                  }
+                  let first = viewableItems[0]!;
+                  let lastIndex = first.index;
+                  for (let i = 1; i < viewableItems.length; i++) {
+                    const token = viewableItems[i]!;
+                    if (token.index < first.index) first = token;
+                    if (token.index > lastIndex) lastIndex = token.index;
+                  }
+                  paging.visible({ key: first.item.key, index: first.index });
+                  if (minimap) minimap.setVisibleRange({ first: first.index, last: lastIndex });
+                }}
                 empty={
                   <If when={!state()?.hasMore && orchestration().threads.get(props.threadId)?.origin === "side"}>
                     <Hint text={t("messageList.sideEmptyHint")} class="px-6 py-8 text-center" />
@@ -2089,7 +2175,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                   />
                 }
               >
-                {(row) => {
+                {(row, index) => {
                   const revealTarget = () => {
                     const rowKey = row().key;
                     const loc = locatedEpisodeTarget();
@@ -2106,17 +2192,20 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                     const q = activeFindQuery();
                     return q !== null && matchedLocalKeys().has(row().key) ? q : null;
                   };
+                  const userBubbleTail = computed(() => shouldShowUserBubbleTail(row(), index(), rows));
                   return (
                     <historyWheel.Provider value={observeHistoryWheel}>
                       <HistoryDetails.Provider value={details}>
                         <ConversationRowHost
                           threadId={props.threadId}
                           flightScope={flight}
+                          minimapRows={minimap}
                           row={row()}
                           found={row().key === foundKey() || row().key === highlighted()}
                           searchQuery={rowSearchQuery()}
                           revealTarget={revealTarget()}
                           highlightedTaskId={highlightedTaskId()}
+                          userBubbleTail={userBubbleTail()}
                           livePresentation={livePresentation}
                         />
                       </HistoryDetails.Provider>
@@ -2128,9 +2217,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                 <TurnMinimap
                   active={active}
                   rows={rows}
-                  firstVisibleRowIndex={paging.firstVisibleIndex}
-                  listWidth={listWidth}
-                  listHeight={listHeight}
+                  viewport={minimap!}
                   onSelect={(turn) => {
                     takeViewport("read");
                     paging.cancel();
@@ -2148,7 +2235,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                     targetList.scrollToIndex({
                       index,
                       animated: !untracked(reduceMotion),
-                      viewPosition: 0.12,
+                      viewPosition: MINIMAP_ANCHOR_RATIO,
                     });
                   }}
                 />

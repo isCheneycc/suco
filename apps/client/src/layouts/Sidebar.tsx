@@ -1,6 +1,6 @@
 // The sidebar: collapse, update (when available), new conversation and quota in the top bar, then a slim
 // list header (view switcher once a group exists, otherwise "Projects", plus "Add Project…") above the list.
-import { uiIconSize, uiLabelText, uiText } from "../platform/fonts.ts";
+import { uiIconSize, uiText } from "../platform/fonts.ts";
 import { t } from "../platform/i18n.ts";
 import { Text, View } from "nsh";
 import { Button } from "nsh/base";
@@ -17,7 +17,7 @@ import { describeConnectionError } from "../services/connectionErrors.ts";
 import { connection } from "../services/host.ts";
 import { orchestration, orchestrationSync } from "../stores/host.ts";
 import { archivedEntries, type SidebarMode } from "../stores/sidebarModel.ts";
-import { layout, mainView, openArchived, openHome, rowDensity, setSidebarMode, sidebarMode } from "../stores/ui.ts";
+import { layout, mainView, openArchived, openHome, setSidebarMode, sidebarMode } from "../stores/ui.ts";
 
 /** Below this width, traffic lights leave too little room for five 32pt buttons; narrow each hit box to 28pt. */
 const COMPACT_BAR_BELOW = 256;
@@ -136,21 +136,21 @@ export function Sidebar(props: { active?: boolean; onCollapse: () => void; colla
           <ThreadList active={props.active} />
         </If>
         <If when={archivedCount() > 0}>
-          <View class="border-t border-border px-2" style={{ paddingVertical: 8 - rowDensity("sidebar").inset }}>
+          <View class="border-t border-border p-2">
             <Button
               accessibilityLabel={t("sidebar.archived")}
               selected={mainView().kind === "archived"}
               onPress={openArchived}
-              style={rowDensity("sidebar").style}
-              class="group flex-row items-center gap-2 rounded-lg corner-squircle px-2.5 hover:bg-sidebar-accent selected:bg-sidebar-accent"
+              hitSlop={{ top: 4, bottom: 4 }}
+              class="group min-h-6 flex-row items-center gap-1.5 rounded-md corner-squircle px-2 hover:bg-sidebar-accent selected:bg-sidebar-accent"
             >
               <Icon
                 name="archive"
-                size={uiIconSize(16)}
+                size={uiIconSize(14)}
                 class="shrink-0 text-faint group-hover:text-muted-foreground group-selected:text-muted-foreground"
               />
               <Text
-                class={`flex-1 ${uiLabelText()} text-muted-foreground group-hover:text-sidebar-foreground group-selected:text-sidebar-foreground`}
+                class={`flex-1 ${uiText("xs")} text-muted-foreground group-hover:text-sidebar-foreground group-selected:text-sidebar-foreground`}
               >
                 {t("sidebar.archived")}
               </Text>

@@ -552,28 +552,6 @@ export function useCompactQuestionStepNumbers(pane: PromptPane, stepCount: numbe
   return pane === "side" || stepCount > 5;
 }
 
-/** Formatted display summary for one question in a settled `SettledQuestionCard`. */
-export function formatSettledQuestionAnswer(
-  question: UserInputQuestion,
-  entry: UserInputQuestionAnswer | undefined,
-): { secret: boolean; empty: boolean; text: string } {
-  if (question.isSecret) {
-    const provided =
-      entry !== undefined &&
-      (entry.redacted === true || entry.optionIds.length > 0 || (entry.text !== null && entry.text.trim() !== ""));
-    return provided
-      ? { secret: true, empty: false, text: tr("requests.secretSubmitted") }
-      : { secret: false, empty: true, text: tr("requests.notFilled") };
-  }
-  if (!entry) return { secret: false, empty: true, text: tr("requests.notFilled") };
-  const labels = entry.optionIds.map((id) => question.options.find((o) => o.id === id)?.label ?? id);
-  const parts = [...labels];
-  const freeText = entry.text?.trim() ?? "";
-  if (freeText) parts.push(question.mode === "text" ? freeText : tr("requests.otherPrefix", { text: freeText }));
-  if (parts.length === 0) return { secret: false, empty: true, text: tr("requests.notFilled") };
-  return { secret: false, empty: false, text: parts.join(tr("requests.listJoiner")) };
-}
-
 export type ElicitationFieldValue = string | boolean | string[];
 export type ElicitationFormDraft = Readonly<Record<string, ElicitationFieldValue>>;
 

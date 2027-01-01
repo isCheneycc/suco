@@ -21,6 +21,23 @@ export interface HistoryWindow {
 }
 
 /**
+ * Target total content height (pt) established silently after opening a long conversation so the scrollbar
+ * immediately reflects upward history and the user has smooth headroom before hitting the top edge.
+ */
+export function historyOpeningTarget(viewport: number, pressure: HistoryPressure): number {
+  if (!Number.isFinite(viewport) || viewport <= 0) return 1;
+  switch (pressure) {
+    case "normal":
+      return 2.5 * viewport;
+    case "high":
+    case "deep":
+      return 1.5 * viewport;
+    case "critical":
+      return viewport + 1;
+  }
+}
+
+/**
  * Prefetch trigger distance (pt) from the top edge when browsing older history.
  * Memory pressure only tightens speculative prefetch distance — it never dead-ends scrolling.
  */
@@ -28,7 +45,7 @@ export function historyPrefetchThreshold(viewport: number, pressure: HistoryPres
   if (!Number.isFinite(viewport) || viewport <= 0) return 1;
   switch (pressure) {
     case "normal":
-      return 2 * viewport;
+      return 2.5 * viewport;
     case "high":
     case "deep":
       return viewport;
@@ -62,11 +79,15 @@ export function historyStep(
   pages: number,
   window: HistoryWindow,
   pressure: HistoryPressure,
+  options?: { readonly openingHeadroom?: boolean },
 ): "load" | "pause" | "stop" | "wait" {
   const { top, viewport, content } = window;
   if (!window.empty && (viewport <= 0 || content <= 0)) return "wait";
   if (demand === "explicit" && pages === 0) return "load";
-  if (!window.empty && demand === "opening" && content > viewport + 1) return "stop";
+  if (!window.empty && demand === "opening") {
+    const target = options?.openingHeadroom === false ? viewport + 1 : historyOpeningTarget(viewport, pressure);
+    if (content >= target) return "stop";
+  }
   if (demand === "opening") {
     return pages >= historyBurstLimit("opening", pressure) ? "pause" : "load";
   }

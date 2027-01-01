@@ -25,7 +25,6 @@ import {
   fromHistory,
   hasOrdinaryQueuedMessages,
   isProviderChangedPause,
-  isQuestionReplyEntry,
   prependHistory,
   queueRestoreBatches,
   queueRows,
@@ -1639,9 +1638,6 @@ describe("rollback in the loaded record (PRD §7.2 D)", () => {
     const ordinaryWait: QueueEntry = queued("ord-2", 4);
     const ordinaryHeld: QueueEntry = queued("ord-held", 5, { pausedAt: 60, pauseReason: "stopped" });
 
-    assert.equal(isQuestionReplyEntry(steeringReply), true);
-    assert.equal(isQuestionReplyEntry(uncertainReply), true);
-    assert.equal(isQuestionReplyEntry(ordinaryNext), false);
     assert.equal(hasOrdinaryQueuedMessages([steeringReply, uncertainReply]), false);
     assert.equal(hasOrdinaryQueuedMessages([uncertainReply, ordinaryNext]), true);
 

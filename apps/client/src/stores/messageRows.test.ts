@@ -661,6 +661,39 @@ describe("MessageRowSnapshot + overlapping pagination keys", () => {
 });
 
 describe("delegation waves and post-delegation live episodes", () => {
+  const completedTask: Task = {
+    id: "k1",
+    requesterThreadId: "t1",
+    childThreadId: "child-k1",
+    title: "Review",
+    task: "Review changes",
+    context: null,
+    projectId: null,
+    target: MODEL,
+    contextMode: "task_only",
+    permissionMode: "auto",
+    writeScope: null,
+    scopeCheck: null,
+    source: "agent",
+    generation: 1,
+    status: "completed",
+    summary: "ok",
+    error: null,
+    outerTaskId: null,
+    outerGeneration: null,
+    startedAt: 10,
+    workMs: 1000,
+    resultTurnId: null,
+    ordinal: 3,
+    number: 1,
+    waveId: "u1",
+    waveTitle: "u1",
+    waveStartedAt: 1,
+    createdAt: 3,
+    updatedAt: 20,
+    completedAt: 20,
+  };
+
   test("newMessageSince detects newly created delegations inside a live episode without firing on status updates or older prepends", () => {
     const t1 = turn("t1", 1, "running");
     const u1 = user("u1", "t1", 1);
@@ -674,34 +707,12 @@ describe("delegation waves and post-delegation live episodes", () => {
       hasMore: false,
     });
     const baseTask: Task = {
-      id: "k1",
-      requesterThreadId: "t1",
-      childThreadId: "child-k1",
+      ...completedTask,
       title: "Task 1",
       task: "Do 1",
-      context: null,
-      projectId: null,
-      target: MODEL,
-      contextMode: "task_only",
-      permissionMode: "auto",
-      writeScope: null,
-      scopeCheck: null,
-      source: "agent",
-      generation: 1,
       status: "running",
       summary: null,
-      error: null,
-      outerTaskId: null,
-      outerGeneration: null,
-      startedAt: 10,
       workMs: 0,
-      resultTurnId: null,
-      ordinal: 3,
-      number: 1,
-      waveId: "u1",
-      waveTitle: "u1",
-      waveStartedAt: 1,
-      createdAt: 3,
       updatedAt: 3,
       completedAt: null,
     };
@@ -760,39 +771,7 @@ describe("delegation waves and post-delegation live episodes", () => {
       requests: [],
       hasMore: false,
     });
-    const doneTask: Task = {
-      id: "k1",
-      requesterThreadId: "t1",
-      childThreadId: "child-k1",
-      title: "Review",
-      task: "Review changes",
-      context: null,
-      projectId: null,
-      target: MODEL,
-      contextMode: "task_only",
-      permissionMode: "auto",
-      writeScope: null,
-      scopeCheck: null,
-      source: "agent",
-      generation: 1,
-      status: "completed",
-      summary: "ok",
-      error: null,
-      outerTaskId: null,
-      outerGeneration: null,
-      startedAt: 10,
-      workMs: 1000,
-      resultTurnId: null,
-      ordinal: 3,
-      number: 1,
-      waveId: "u1",
-      waveTitle: "u1",
-      waveStartedAt: 1,
-      createdAt: 3,
-      updatedAt: 20,
-      completedAt: 20,
-    };
-    const inputs: RowInputs = { ...inputsOf(state), tasks: [doneTask] };
+    const inputs: RowInputs = { ...inputsOf(state), tasks: [completedTask] };
     const memo = createRowSourceMemo();
     let built = 0;
     const deps = [state, inputs.entries, inputs.tasks];
@@ -827,38 +806,7 @@ describe("delegation waves and post-delegation live episodes", () => {
   test("review S1: newMessageSince triggers on an independent follow-up wave without firing on same-wave counts or status updates", () => {
     const t1 = turn("t1", 1, "completed");
     const t2 = turn("t2", 2, "running");
-    const k1: Task = {
-      id: "k1",
-      requesterThreadId: "t1",
-      childThreadId: "child-k1",
-      title: "Review",
-      task: "Review changes",
-      context: null,
-      projectId: null,
-      target: MODEL,
-      contextMode: "task_only",
-      permissionMode: "auto",
-      writeScope: null,
-      scopeCheck: null,
-      source: "agent",
-      generation: 1,
-      status: "completed",
-      summary: "ok",
-      error: null,
-      outerTaskId: null,
-      outerGeneration: null,
-      startedAt: 10,
-      workMs: 1000,
-      resultTurnId: null,
-      ordinal: 2,
-      number: 1,
-      waveId: "u1",
-      waveTitle: "u1",
-      waveStartedAt: 1,
-      createdAt: 2,
-      updatedAt: 20,
-      completedAt: 20,
-    };
+    const k1: Task = { ...completedTask, ordinal: 2, createdAt: 2 };
     const baseItems: Item[] = [
       user("u1", "t1", 1),
       {

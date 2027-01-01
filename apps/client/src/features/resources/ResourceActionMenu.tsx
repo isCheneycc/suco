@@ -1,5 +1,5 @@
 import { signal } from "nsh";
-import { Menu as DesktopMenu } from "nsh/desktop";
+import { Menu as DesktopMenu, type MenuItem } from "nsh/desktop";
 import type { ResourceActionIcon, ResourceRef } from "@suco/protocol/client";
 import { type IconButtonSize, IconMenuButton, type IconName, MenuRow } from "../../components/index.ts";
 import { t } from "../../platform/i18n.ts";
@@ -9,19 +9,20 @@ import { invalidateFileMenu } from "../workbench/fileMenu.ts";
 import { rowTarget, type WorkspaceSource } from "./registry.ts";
 import type { ResolvedResourceAction } from "./registry.ts";
 
+export function resourceContextMenuItems(target: ResourceTarget): MenuItem[] {
+  return [
+    ...actionsFor(target).map((action) => ({
+      label: action.label,
+      disabled: !action.enabled,
+      onSelect: () => void executeResourceAction(target, action.id),
+    })),
+    ...(canRetryResource(target) ? [{ label: t("common.retry"), onSelect: () => void retryResource(target) }] : []),
+  ];
+}
+
 export function openResourceContextMenu(target: ResourceTarget, pagePosition: { x: number; y: number }): void {
   invalidateFileMenu();
-  void DesktopMenu.popup(
-    [
-      ...actionsFor(target).map((action) => ({
-        label: action.label,
-        disabled: !action.enabled,
-        onSelect: () => void executeResourceAction(target, action.id),
-      })),
-      ...(canRetryResource(target) ? [{ label: t("common.retry"), onSelect: () => void retryResource(target) }] : []),
-    ],
-    pagePosition,
-  );
+  void DesktopMenu.popup(resourceContextMenuItems(target), pagePosition);
 }
 
 const icons = {

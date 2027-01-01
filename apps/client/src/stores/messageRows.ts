@@ -15,7 +15,7 @@ import {
   rowContainsKey,
 } from "./conversation.ts";
 import { groupActivities } from "./activityGroups.ts";
-import { foldEpisodesWithMeta } from "./episodes.ts";
+import { type DerivedEmbeddedImagesLookup, foldEpisodesWithMeta } from "./episodes.ts";
 import { currentLocale } from "./i18n.ts";
 import { patchLiveActivityPreviewReasoning } from "./liveActivity.ts";
 import type { AppLocale } from "./locale.ts";
@@ -58,6 +58,8 @@ export interface RowInputs {
   queue: readonly QueueEntry[];
   /** Optional display label hooks (e.g. model names) forwarded into live activity projections. */
   labelOptions?: ToolLabelOptions;
+  /** Optional UI-side lookup of images promoted to inline groups in finalized assistant replies. */
+  derivedEmbeddedImages?: DerivedEmbeddedImagesLookup;
 }
 
 /** The rows in full: the conversation's, the row for the model at work, the divider and what waits to run. */
@@ -90,6 +92,7 @@ export function buildRows(inputs: RowInputs, live: Iterable<LiveItem>): Conversa
     {
       labelOptions: inputs.labelOptions,
       semantics,
+      derivedEmbeddedImages: inputs.derivedEmbeddedImages,
     },
   );
   // Only the enclosing fold may request these bodies. Use actual member IDs:
@@ -335,12 +338,14 @@ const after = (row: ConversationRow) =>
   row.kind === "queueHeld" ||
   row.key === "divider:next";
 
+export type EndMark = { readonly message: string | null; readonly row: string | null };
+
 /**
  * Where the end of the conversation is, to tell what comes after it from what loads before it: the last message
  * (including a newly created delegation inside a delegation wave), else (none loaded: a long turn's last page may
  * hold only its calls) the conversation's last row.
  */
-export function endMark(rows: readonly ConversationRow[]): { message: string | null; row: string | null } {
+export function endMark(rows: readonly ConversationRow[]): EndMark {
   let message: string | null = null;
   let row: string | null = null;
   for (let i = rows.length - 1; i >= 0 && (message === null || row === null); i--) {
@@ -372,9 +377,9 @@ function keyPosition(rows: readonly ConversationRow[], key: string): { row: numb
  * the one there was, or after the last row there was when no message was loaded. Older pages loading above never
  * count; nor does the first load (nothing before).
  */
-export function newMessageSince(rows: readonly ConversationRow[], before: ReturnType<typeof endMark> | null): boolean {
+export function newMessageSince(rows: readonly ConversationRow[], before: EndMark | null, current?: EndMark): boolean {
   if (!before) return false;
-  const now = endMark(rows).message;
+  const now = (current ?? endMark(rows)).message;
   if (now === null || now === before.message) return false;
   const anchor = before.message ?? before.row;
   if (anchor === null) return false;

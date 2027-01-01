@@ -132,7 +132,7 @@ export function nextMermaidBusyRetryDelay(
 }
 
 export interface MermaidAuthSnapshot {
-  readonly phase: "starting" | "ready" | "reconnecting" | "incompatible";
+  readonly phase: "starting" | "ready" | "reconnecting" | "maintenance" | "incompatible";
   readonly environmentId: string | null;
   readonly hasReadScope: boolean;
 }
@@ -177,7 +177,7 @@ export function resolveMermaidAuthTransition(
     };
   }
 
-  // `starting` or `reconnecting`: preserve displayed diagrams across short disconnects.
+  // `starting`, `reconnecting`, or `maintenance`: preserve displayed diagrams across short disconnects.
   return {
     action: "keep",
     canRequest: false,

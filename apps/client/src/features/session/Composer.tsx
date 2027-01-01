@@ -1,4 +1,10 @@
-import { displayReferences, threadReference, MESSAGE_REFERENCES_MAX, speedKey } from "@suco/protocol/client";
+import {
+  displayReferences,
+  isQuestionReplyEntry,
+  threadReference,
+  MESSAGE_REFERENCES_MAX,
+  speedKey,
+} from "@suco/protocol/client";
 import { rememberSpeed } from "./SpeedControl.tsx";
 // The composer: Enter sends, Shift+Enter breaks the line, Enter while an input method composes
 // does nothing. While a turn runs, a message queues behind it (the Host keeps the queue); the queue shows
@@ -48,7 +54,7 @@ import {
   type Thread,
   validateMessageSkillMentions,
 } from "@suco/protocol/client";
-import { hasOrdinaryQueuedMessages, isQuestionReplyEntry, orderedEntries } from "../../stores/conversation.ts";
+import { hasOrdinaryQueuedMessages, orderedEntries } from "../../stores/conversation.ts";
 import { conversations, conversationEpoch } from "../../stores/conversations.ts";
 import { canNameModels, type InsertInComposerOptions, registerComposerPort } from "../../stores/composerPort.ts";
 import { effectiveSlotIdleMs, registerManagedCache } from "../../stores/memoryGovernor.ts";
@@ -152,6 +158,7 @@ import {
 import { buildStashSource, canPopStashAttachments, shouldWarnCrossWorkspaceFiles } from "../../stores/composerStash.ts";
 import { popComposerStash, saveComposerStash } from "./stashActions.ts";
 import { inlineSkillPaste, plainTagFallback } from "./composerClipboard.ts";
+import { MIXED_SPACING_PLUGIN_KEY, mixedSpacingDecorations } from "./composerSpacing.ts";
 import { type MessageSegment, pastedSegments, withoutProvider } from "../../stores/mentions.ts";
 import { resolveEffectiveTurnTarget, skillSessionTarget } from "./skillDraft.ts";
 import { sentDoc } from "../../stores/sentDocs.ts";
@@ -490,10 +497,22 @@ function prepareEditor(source: boolean) {
     priority: 1100,
     addProseMirrorPlugins: () => [openEffortKey, closeEffortKey],
   });
+  const mixedSpacing = new RichEditorPlugin(MIXED_SPACING_PLUGIN_KEY);
   const keys = defineExtension({
     name: "composerKeys",
     priority: 900,
-    addProseMirrorPlugins: () => [send, modSend, escape, cycle, history, accept, sanitizePaste, paste, pastePlain],
+    addProseMirrorPlugins: () => [
+      send,
+      modSend,
+      escape,
+      cycle,
+      history,
+      accept,
+      sanitizePaste,
+      paste,
+      pastePlain,
+      mixedSpacing,
+    ],
   });
   const editor = createRichEditor({
     extensions: [
@@ -2464,6 +2483,23 @@ function ComposerEditorSlot(props: {
     closeEffortKey.capturing = menus.canCloseEffort();
   });
   let savedDoc: DocNode | null = null;
+  let hasSpacingDecorations = false;
+  let lastSpacedRev = -1;
+  const syncMixedSpacing = (doc: DocNode | null) => {
+    const decorations = doc ? mixedSpacingDecorations(doc, source) : [];
+    if (decorations.length === 0 && !hasSpacingDecorations) {
+      lastSpacedRev = editor.revision;
+      return;
+    }
+    const revBefore = editor.revision;
+    editor.setDecorations(MIXED_SPACING_PLUGIN_KEY, decorations);
+    hasSpacingDecorations = decorations.length > 0;
+    const revAfter = editor.revision;
+    lastSpacedRev = revAfter;
+    if (docSnapshotCache && docSnapshotCache.rev === revBefore) {
+      docSnapshotCache.rev = revAfter;
+    }
+  };
   const revision = createDraftRevision(
     () => editor.revision,
     () => currentDraftRev() ?? undefined,
@@ -2475,6 +2511,7 @@ function ComposerEditorSlot(props: {
     if (isEmpty) {
       docSnapshotCache = null;
       savedDoc = null;
+      syncMixedSpacing(null);
       revision.markSaved();
       history.capturing = true;
       empty.set(true);
@@ -2485,6 +2522,7 @@ function ComposerEditorSlot(props: {
     }
     const json = doc ?? currentDoc();
     savedDoc = json;
+    syncMixedSpacing(json);
     revision.markSaved();
     history.capturing = browsing !== null;
     empty.set(false);
@@ -2589,6 +2627,20 @@ function ComposerEditorSlot(props: {
     // Subscribe to `update` (doc changes only), not `revision` (which also fires on caret/selection moves).
     // An explicit edit still saves if the previous draft aged out of storage.
     if (revision.changed()) recordEdit();
+  });
+  // Replacing a selection with identical text can drop its decorations without emitting an update.
+  // Only the transaction reports this case. Real edits refresh spacing in syncStored.
+  editor.on("transaction", (event) => {
+    if (!hasSpacingDecorations || editor.revision === lastSpacedRev) return;
+    if (
+      event &&
+      typeof event === "object" &&
+      "docChanged" in event &&
+      event.docChanged === true &&
+      !revision.changed()
+    ) {
+      syncMixedSpacing(currentDoc());
+    }
   });
 
   effect(() => {

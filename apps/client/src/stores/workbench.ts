@@ -31,6 +31,8 @@ export interface Workbench {
   // A retained tab need not occupy the right column. Only "inherit" follows the device setting.
   mode: "inherit" | "closed" | "overview" | "workbench";
   maximized: boolean;
+  // Session-local manual width for docked HTML artifact previews (in-memory only; never writes ordinary rightWidth).
+  htmlWidth: number | null;
   treeOpen: boolean;
   trees: ReadonlyMap<string, TreeView>;
   // The quick opener can return to a running side chat of a child even after its tab closed.
@@ -47,6 +49,7 @@ export function createWorkbench(ownerThreadId: string): Workbench {
     nextId: 1,
     mode: "inherit",
     maximized: false,
+    htmlWidth: null,
     treeOpen: false,
     trees: new Map(),
     lastSide: null,
@@ -55,6 +58,7 @@ export function createWorkbench(ownerThreadId: string): Workbench {
 }
 
 export const activeTab = (s: Workbench) => s.tabs.find((t) => t.id === s.activeTabId);
+export const visibleTab = (s: Workbench | null) => (s?.mode === "workbench" ? activeTab(s) : undefined);
 
 // Prepare the shared tree before publishing a new selection. Writing back from a mounting FileTree
 // can re-enter the workbench's keyed tab render in NSH. Leave edits to the visible tree alone.

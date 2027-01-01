@@ -48,7 +48,7 @@ export interface ThumbnailAuthIdentity {
 }
 
 export interface ThumbnailAuthSnapshot {
-  readonly phase: "starting" | "ready" | "reconnecting" | "incompatible";
+  readonly phase: "starting" | "ready" | "reconnecting" | "maintenance" | "incompatible";
   readonly environmentId: string | null;
   readonly hostInstanceId: string | null;
   readonly hasReadPermission: boolean;
@@ -97,7 +97,7 @@ export function resolveThumbnailAuthTransition(
     };
   }
 
-  // `starting` or `reconnecting`: preserve existing authorized cache during transient reconnects.
+  // `starting`, `reconnecting`, or `maintenance`: preserve existing authorized cache during transient reconnects.
   return {
     action: "keep",
     canUseCache: false,

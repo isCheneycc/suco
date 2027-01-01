@@ -1,5 +1,6 @@
 import { contentVisible } from "../../platform/visibility.ts";
 import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
+import { Menu as DesktopMenu } from "nsh/desktop";
 import {
   type FailedAssetBinding,
   type InlineAssetBinding,
@@ -10,18 +11,25 @@ import {
   type ResolvedAssetItem,
   type ResourceRef,
 } from "@suco/protocol/client";
+import { isSupportedImageMime } from "@suco/shared";
 import { connection } from "../../services/host.ts";
 import { deviceCache, onOrchestrationEvent } from "../../stores/host.ts";
-import { type AssetRequest, createClientAssets, findFailedAssetReason, resolveAssetSync } from "../../stores/assets.ts";
+import {
+  type AssetRequest,
+  createClientAssets,
+  findFailedAssetReason,
+  isKnownBoundImage,
+  resolveAssetSync,
+} from "../../stores/assets.ts";
 import { t } from "../../platform/i18n.ts";
 import { codeFont, inlineMetrics, inlineMonoText, inlineTextClass, readingFont, uiText } from "../../platform/fonts.ts";
 import type { InlineBlockKind, InlineHost } from "../../stores/typography.ts";
 import { Icon, PressSurface, RADIUS, SURFACE, TooltipText } from "../../components/index.ts";
-import { OutputLabel, OutputActions } from "../resources/OutputLabel.tsx";
-import { outputVersion } from "../resources/outputs.ts";
-import { openResourceContextMenu } from "../resources/ResourceActionMenu.tsx";
+import { OutputLabel } from "../resources/OutputLabel.tsx";
+import { StandaloneOutput } from "../resources/StandaloneOutput.tsx";
+import { openResourceContextMenu, resourceContextMenuItems } from "../resources/ResourceActionMenu.tsx";
 import { resolveAssetFileSource } from "../../stores/fileContextMenu.ts";
-import { openInlineFileContextMenu, openReadOnlyCopyMenu } from "../workbench/fileMenu.ts";
+import { invalidateFileMenu, openInlineFileContextMenu, openReadOnlyCopyMenu } from "../workbench/fileMenu.ts";
 import { openAttachment, openResolvedFile } from "../workbench/openFile.ts";
 import {
   formatFileTargetPath,
@@ -31,15 +39,10 @@ import {
   linkTarget,
   truncateInlineFileLabel,
 } from "../../stores/fileLinks.ts";
-import {
-  fileCategory,
-  formatResourceSubtitle,
-  isPathLikeLabel,
-  resourceMetaPath,
-} from "../../stores/filePresentation.ts";
+import { fileCategory, isPathLikeLabel, resourceMetaPath } from "../../stores/filePresentation.ts";
 import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 import { InlineFileLabel, inlineFileClass } from "./InlineFileLabel.tsx";
-import { ImageThumb, openPreview, showsAsImage, type PreviewImage } from "../session/Images.tsx";
+import { openOutputGallery, type PreviewOrigin } from "../session/Images.tsx";
 import { imageAssetKey } from "../session/imageThumbnail.ts";
 
 const assets = createClientAssets((params) => connection.request("assets.resolve", params));
@@ -94,6 +97,9 @@ export interface MarkdownContext {
   streaming?: boolean;
   resources?: readonly ResourceRef[];
   assetTargets?: readonly string[];
+  presentedAssets?: readonly number[];
+  /** Interactive resources eligible for image preview galleries (`undefined` falls back to `resources`). */
+  galleryResources?: readonly ResourceRef[];
   inlineAssets?: readonly InlineAssetBinding[];
   failedAssets?: readonly FailedAssetBinding[];
   assetBindingTruncated?: boolean;
@@ -190,7 +196,7 @@ function UnavailableAsset(props: {
   );
 }
 
-function buildAssetRequest(context: MarkdownContext, raw: string, version: number | undefined): AssetRequest {
+function buildAssetRequest(context: MarkdownContext, raw: string, version?: number): AssetRequest {
   return {
     threadId: context.threadId!,
     turnId: context.turnId,
@@ -206,6 +212,34 @@ function buildAssetRequest(context: MarkdownContext, raw: string, version: numbe
     raw,
     streaming: context.streaming,
   };
+}
+
+export function hasBoundImage(context: MarkdownContext): boolean {
+  if (context.streaming || !context.threadId) return false;
+  return (
+    (context.resources?.some(isKnownBoundImage) ?? false) ||
+    (context.inlineAssets?.some((entry) => isKnownBoundImage(entry.ref)) ?? false)
+  );
+}
+
+/**
+ * Resolves `raw` strictly through synchronous persisted bindings (`resolveAssetSync`), returning a
+ * `ResourceRef` only for known, immutable, supported images on finalized contexts.
+ */
+export function resolveBoundImage(context: MarkdownContext, raw: string | undefined): ResourceRef | null {
+  if (!raw || context.streaming || !context.threadId) return null;
+  const resolved = resolveAssetSync(buildAssetRequest(context, raw));
+  if (
+    resolved?.kind !== "resolved" ||
+    resolved.revision ||
+    resolved.grant ||
+    resolved.filePath ||
+    !isSupportedImageMime(resolved.mime) ||
+    !isKnownBoundImage(resolved.ref)
+  ) {
+    return null;
+  }
+  return resolved.ref;
 }
 
 function assetCacheKey(context: MarkdownContext, raw: string, version: number | undefined): string {
@@ -228,7 +262,7 @@ function isRetainableImage(
   return (
     !streaming &&
     item?.kind === "resolved" &&
-    item.mime.startsWith("image/") &&
+    isSupportedImageMime(item.mime) &&
     !item.revision &&
     Boolean(resourceVersion(item.ref))
   );
@@ -371,31 +405,13 @@ export function MarkdownAsset(props: {
       ? "http://127.0.0.1:" + endpoint.port + resourceContentPath(grant.ticket)
       : undefined;
   };
-  const pin = (ref: ResourceRef) => openAttachment(previewThread(), ref, true, true, live()?.revision);
-  const gallery = (ref: ResourceRef) => {
-    const list: PreviewImage[] = [];
-    const seen = new Set<string>();
-    let index = -1;
-    const targetKey = imageAssetKey(ref, resolved()?.filePath);
-    for (const attachment of props.context.resources ?? []) {
-      const key = imageAssetKey(attachment);
-      if (!showsAsImage(attachment) || seen.has(key)) continue;
-      seen.add(key);
-      if (key === targetKey) index = list.length;
-      list.push({ attachment, threadId: previewThread(), tool: true });
-    }
-    if (index < 0) {
-      index = list.length;
-      list.push({
-        attachment: ref,
-        threadId: previewThread(),
-        tool: true,
-        live: live(),
-        filePath: resolved()?.filePath,
-        mime: resolved()?.mime,
-      });
-    }
-    return { list, index };
+  const openGallery = (ref: ResourceRef, origin?: PreviewOrigin) => {
+    const item = resolved();
+    openOutputGallery(
+      props.context.galleryResources ?? props.context.resources ?? [],
+      { attachment: ref, threadId: previewThread(), live: live(), filePath: item?.filePath, mime: item?.mime },
+      origin,
+    );
   };
   const widthCap = () => props.maxWidth?.() ?? (props.inBubble ? INLINE_REF_BUBBLE_MAX_WIDTH : INLINE_REF_MAX_WIDTH);
   const chipCopy = () => (props.chip ? (props.label ?? "") : undefined);
@@ -580,103 +596,87 @@ export function MarkdownAsset(props: {
       }
     >
       {(value) => {
-        const name = () => resourceName(value().ref);
-        const title = () => props.label || name();
+        const title = () => props.label || resourceName(value().ref);
         const metaPath = () => resourceMetaPath(value().ref, value().filePath);
         const category = () => fileCategory(metaPath(), value().mime);
-        const subtitle = () => formatResourceSubtitle(metaPath(), value().mime, value().ref.size);
+        const openChipAsImagePreview = () => {
+          if (props.inBubble || props.context.streaming) return false;
+          const item = value();
+          if (item.revision || item.grant || item.filePath || !isSupportedImageMime(item.mime)) return false;
+          const bound = resolveBoundImage(props.context, props.raw);
+          return bound !== null && imageAssetKey(bound) === imageAssetKey(item.ref, item.filePath);
+        };
+        const pinBoundImageChip = () => openAttachment(previewThread(), value().ref, true, true);
         return (
           <If
-            when={!props.chip && value().mime.startsWith("image/")}
+            when={props.chip}
             else={
-              <If
-                when={props.chip}
-                else={
-                  <View
-                    style={{ userSelect: "none" }}
-                    onMouseUp={(e) => {
-                      if (e.button === "left" && e.modifiers.shift)
-                        openAttachment(previewThread(), value().ref, true, false, live()?.revision);
-                    }}
-                    onContextMenu={(e) =>
-                      openResourceContextMenu(
-                        { ref: value().ref, surface: "message_file", live: live() },
-                        e.pagePosition,
-                      )
-                    }
-                    class="group h-8 max-w-full self-start flex-row items-center gap-1.5"
-                  >
-                    <PressSurface
-                      accessibilityLabel={title()}
-                      tooltip={<TooltipText text={`${title()} · ${subtitle()}`} />}
-                      class="h-full min-w-0 shrink flex-row items-center gap-1.5 hover:bg-transparent"
-                      onPress={(e) => {
-                        if (!e.modifiers.shift || !e.clickCount)
-                          openAttachment(previewThread(), value().ref, e.modifiers.shift, false, live()?.revision);
-                      }}
-                    >
-                      <OutputLabel
-                        title={title()}
-                        path={metaPath()}
-                        mime={value().mime}
-                        version={outputVersion(previewThread(), value().ref)}
-                      />
-                    </PressSurface>
-                    <OutputActions resource={value().ref} live={live()} />
-                  </View>
-                }
-              >
-                <View
-                  focusable
-                  role="link"
-                  copyText={title()}
-                  accessibilityLabel={title()}
-                  tooltip={<TooltipText text={title()} />}
-                  style={{
-                    maxWidth: widthCap(),
-                  }}
-                  onMouseUp={(e) => {
-                    if (e.button === "left" && e.modifiers.shift)
-                      openAttachment(previewThread(), value().ref, true, false, live()?.revision);
-                  }}
-                  onPress={(e) => {
-                    if (!e.modifiers.shift || !e.clickCount)
-                      openAttachment(previewThread(), value().ref, e.modifiers.shift, false, live()?.revision);
-                  }}
-                  onContextMenu={(e) =>
-                    openResourceContextMenu({ ref: value().ref, surface: "message_file", live: live() }, e.pagePosition)
-                  }
-                  class={inlineFileClass}
-                >
-                  <InlineFileLabel
-                    label={title()}
-                    path={metaPath()}
-                    category={category()}
-                    maxWidth={widthCap()}
-                    host={host()}
-                    block={props.block}
-                  />
-                </View>
-              </If>
+              <StandaloneOutput
+                threadId={previewThread()}
+                imageThreadId={props.context.threadId}
+                resource={value().ref}
+                title={title()}
+                filePath={value().filePath}
+                mime={value().mime}
+                live={live()}
+                ticketUrl={grantUrl()}
+                ticketExpiresAt={value().grant?.expiresAt}
+                onImagePress={(flight) => openGallery(value().ref, flight)}
+              />
             }
           >
-            <ImageThumb
-              full
-              height={280}
-              attachment={value().ref}
-              live={live()}
-              filePath={value().filePath}
-              mime={value().mime}
-              threadId={props.context.threadId}
-              ticketUrl={grantUrl()}
-              ticketExpiresAt={resolved()?.grant?.expiresAt}
-              label={title()}
-              onPin={() => pin(value().ref)}
-              onPress={(flight) => {
-                const { list, index } = gallery(value().ref);
-                openPreview(list, index, flight);
+            <View
+              focusable
+              role="link"
+              copyText={title()}
+              accessibilityLabel={title()}
+              tooltip={<TooltipText text={title()} />}
+              style={{
+                maxWidth: widthCap(),
               }}
-            />
+              onMouseUp={(e) => {
+                if (e.button === "left" && e.modifiers.shift) {
+                  if (openChipAsImagePreview()) pinBoundImageChip();
+                  else openAttachment(previewThread(), value().ref, true, false, live()?.revision);
+                }
+              }}
+              onPress={(e) => {
+                if (e.modifiers.shift && e.clickCount) return;
+                if (openChipAsImagePreview()) {
+                  if (e.modifiers.shift) {
+                    pinBoundImageChip();
+                    return;
+                  }
+                  openGallery(value().ref);
+                  return;
+                }
+                openAttachment(previewThread(), value().ref, e.modifiers.shift, false, live()?.revision);
+              }}
+              onContextMenu={(e) => {
+                if (openChipAsImagePreview()) {
+                  invalidateFileMenu();
+                  void DesktopMenu.popup(
+                    [
+                      { label: t("images.pinToRight"), onSelect: pinBoundImageChip },
+                      ...resourceContextMenuItems({ ref: value().ref, surface: "message_file" }),
+                    ],
+                    e.pagePosition,
+                  );
+                  return;
+                }
+                openResourceContextMenu({ ref: value().ref, surface: "message_file", live: live() }, e.pagePosition);
+              }}
+              class={inlineFileClass}
+            >
+              <InlineFileLabel
+                label={title()}
+                path={metaPath()}
+                category={category()}
+                maxWidth={widthCap()}
+                host={host()}
+                block={props.block}
+              />
+            </View>
           </If>
         );
       }}

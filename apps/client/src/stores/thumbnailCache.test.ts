@@ -176,12 +176,10 @@ describe("imageThumbnail policy", () => {
   });
 
   test("selects compact vs inline size tier appropriately", () => {
-    assert.equal(selectThumbnailTier({ height: 48, square: true }), "compact");
-    assert.equal(selectThumbnailTier({ height: 60 }), "compact");
-    assert.equal(selectThumbnailTier({ height: 84 }), "compact");
-    assert.equal(selectThumbnailTier({ width: 200, height: 122 }), "compact");
-    assert.equal(selectThumbnailTier({ full: true, height: 280 }), "inline");
-    assert.equal(selectThumbnailTier({ width: 320, height: 195 }), "inline");
+    assert.equal(selectThumbnailTier({ width: 280, height: 140 }), "compact");
+    assert.equal(selectThumbnailTier({ width: 281, height: 140 }), "inline");
+    assert.equal(selectThumbnailTier({ height: 141 }), "inline");
+    assert.equal(selectThumbnailTier({ full: true, height: 140 }), "inline");
   });
 });
 

@@ -44,9 +44,12 @@ import { providerDisplayName } from "../../stores/providerMeta.ts";
 import { showToast } from "../../stores/toast.ts";
 import type { UiBlockActionPort } from "../../stores/uiActions.ts";
 import { isImageUrl, openPreview, previewable } from "../session/Images.tsx";
+import { OutputImageGrid } from "../resources/OutputImageGrid.tsx";
+import { resolveAssetFileSource } from "../../stores/fileContextMenu.ts";
 import { openInlineFileContextMenu } from "../workbench/fileMenu.ts";
 import { openResolvedFile } from "../workbench/openFile.ts";
 import { LocalPortLink } from "../localServices/LocalPortLink.tsx";
+import { IMAGE_GROUP_INDEX_ATTR, IMAGE_GROUP_NODE, type MarkdownImageGroupItem } from "./imageGroups.ts";
 import { InlineFileLabel, inlineFileClass } from "./InlineFileLabel.tsx";
 import { MarkdownAsset, type MarkdownContext } from "./MarkdownAsset.tsx";
 
@@ -81,6 +84,8 @@ export interface MarkdownNodeContext {
   readonly commands?: () => ReadonlySet<string>;
   /** Reactive asset resolution context for `asset-card` / `asset-chip` nodes (M5). */
   readonly assetContext?: () => MarkdownContext;
+  /** Reactive lookup for derived assistant image groups (`IMAGE_GROUP_NODE`). */
+  readonly imageGroup?: (index: number) => readonly MarkdownImageGroupItem[] | undefined;
   /** Queued session links have no read grant until delivery. */
   readonly pendingDelivery?: () => boolean;
   /** True when rendering a recorded-only summary whose original workspace/worktree is unavailable (M2). */
@@ -576,6 +581,29 @@ registerMarkdownCustomNode(ASSET_CHIP_NODE, (node, ctx) => {
         context={getContext()}
         external={openExternal}
       />
+    </If>
+  );
+});
+
+registerMarkdownCustomNode(IMAGE_GROUP_NODE, (node, ctx) => {
+  if (!ctx.imageGroup || !ctx.assetContext) return null;
+  const rawIndex = node.attributes?.[IMAGE_GROUP_INDEX_ATTR];
+  if (rawIndex === undefined || !/^\d+$/.test(rawIndex)) return null;
+  const index = Number(rawIndex);
+  const getGroup = ctx.imageGroup;
+  const getContext = ctx.assetContext;
+  return (
+    <If when={getGroup(index)}>
+      {(group) => (
+        <View class={`w-full min-w-0 ${readingFont()}`}>
+          <OutputImageGrid
+            images={group()}
+            threadId={resolveAssetFileSource(getContext()).previewThreadId}
+            imageThreadId={getContext().threadId}
+            gallery={getContext().galleryResources ?? getContext().resources}
+          />
+        </View>
+      )}
     </If>
   );
 });

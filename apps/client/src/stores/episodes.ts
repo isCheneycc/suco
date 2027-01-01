@@ -16,6 +16,7 @@ import type {
   Turn,
   TurnChecklist,
 } from "@suco/protocol/client";
+import { isKnownBoundImage } from "./assets.ts";
 import { episodeChecklistAnnotation, flatChecklistHeader } from "./composerDock.ts";
 import { isPendingBlockingRequest, requestActiveSettledPlacement, requestLinkedTaskId } from "./requestSpecs.ts";
 import {
@@ -51,6 +52,14 @@ export { liveReasoningLabel, reasoningPreview };
 
 type ItemRow = Extract<ConversationRow, { kind: "item" }>;
 type ToolRow = ItemRow & { item: Extract<Item, { kind: "tool_call" }> };
+export type AssistantMessageItem = Extract<Item, { kind: "assistant_message" }>;
+
+/**
+ * Optional UI-side callback returning image resources actually rendered as grouped images in a finalized
+ * assistant message (e.g. via `deriveMarkdownImageGroups`). Called lazily only when a collapsed fold or
+ * delegation wave still has candidate images overlapping the reply's bound image resources.
+ */
+export type DerivedEmbeddedImagesLookup = (item: AssistantMessageItem) => readonly ResourceRef[];
 
 const ACTIVE_TASK_SET = new Set<Task["status"]>(["running", "pending_approval"]);
 const SILENT_DELEGATION_TOOLS = new Set(["task_status", "capabilities"]);
@@ -172,6 +181,8 @@ interface EpisodeContext {
   semantics: TurnSemantics;
   /** Optional display label formatter hooks (e.g. model display names). */
   labelOptions?: ToolLabelOptions;
+  /** Optional UI-side lookup of images promoted to inline image groups in a finalized assistant message. */
+  derivedEmbeddedImages?: DerivedEmbeddedImagesLookup;
 }
 
 function rowTurnId(row: ConversationRow): string | null {
@@ -560,6 +571,13 @@ function makeDelegationEntryKey(
   if (sourceKind === "active") return `active:${taskId}`;
   // Item ids are thread-unique, so follow-up entry keys never collide across waves or episodes (`M3`/`S1`).
   return `followup:${itemKey}`;
+}
+
+function pushWaveEntryImages(entry: DelegationWaveEntry, superseded: boolean, target: ResourceRef[]): void {
+  if (superseded) return;
+  for (const ref of entry.task.resources ?? []) {
+    if (ref.mime.startsWith("image/")) target.push(ref);
+  }
 }
 
 function makeWorkChunk(precedingAnchor: string | null): WorkChunk {
@@ -1039,12 +1057,55 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     return wave;
   };
 
+  const isWaveEntrySuperseded = (wave: DelegationWave, entry: DelegationWaveEntry): boolean => {
+    const owner = lastOwner.get(entry.task.id);
+    return (
+      lastWaveForTask.get(entry.task.id) !== wave ||
+      (entry.sourceKind === "active" ? owner !== undefined && owner !== epIndex : isTaskSuperseded(entry.task))
+    );
+  };
+
+  const pushWaveCandidateImages = (wave: DelegationWave, target: ResourceRef[]) => {
+    for (const entry of wave.entries) {
+      pushWaveEntryImages(entry, isWaveEntrySuperseded(wave, entry), target);
+    }
+  };
+
   const embedded = new Set<string>();
   const recordEmbedded = (row: ConversationRow) => {
     if (row.kind !== "item" || row.item.kind !== "assistant_message") return;
     const item = row.item;
     for (const [index, ref] of (item.resources ?? []).entries()) {
       if (item.embeddedAssets?.includes(index)) embedded.add(imageIdentityOf(ref));
+    }
+  };
+  const recordDerivedEmbedded = (replyRows: readonly ConversationRow[], candidates: readonly ResourceRef[]) => {
+    const lookup = ctx.derivedEmbeddedImages;
+    if (!lookup || candidates.length === 0) return;
+    const unresolved = new Set<string>();
+    for (const ref of candidates) {
+      const key = imageIdentityOf(ref);
+      if (!embedded.has(key)) unresolved.add(key);
+    }
+    if (unresolved.size === 0) return;
+    for (const row of replyRows) {
+      if (unresolved.size === 0) break;
+      if (row.kind !== "item" || row.item.kind !== "assistant_message") continue;
+      const item = row.item;
+      if (item.text === "" || !item.resources?.length) continue;
+      let overlaps = false;
+      for (const ref of item.resources) {
+        if (isKnownBoundImage(ref) && unresolved.has(imageIdentityOf(ref))) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (!overlaps) continue;
+      for (const ref of lookup(item)) {
+        const key = imageIdentityOf(ref);
+        embedded.add(key);
+        unresolved.delete(key);
+      }
     }
   };
   // Collapsed-surface deduplication: prevents repeating identical thumbnails across collapsed work folds,
@@ -1060,15 +1121,8 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   const emitWave = (wave: DelegationWave, includeImages: boolean, approvals: readonly RuntimeRequestRecord[] = []) => {
     const waveImagesRaw: ResourceRef[] = [];
     const delegations: EpisodeDelegation[] = wave.entries.map((entry) => {
-      const owner = lastOwner.get(entry.task.id);
-      const superseded =
-        lastWaveForTask.get(entry.task.id) !== wave ||
-        (entry.sourceKind === "active" ? owner !== undefined && owner !== epIndex : isTaskSuperseded(entry.task));
-      if (includeImages && !superseded) {
-        for (const ref of entry.task.resources ?? []) {
-          if (ref.mime.startsWith("image/")) waveImagesRaw.push(ref);
-        }
-      }
+      const superseded = isWaveEntrySuperseded(wave, entry);
+      if (includeImages) pushWaveEntryImages(entry, superseded, waveImagesRaw);
       return {
         key: entry.key,
         task: entry.task,
@@ -1212,6 +1266,14 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       }
     }
     for (const turn of endedChecklistTurns) emitSnapshot(turn.id);
+
+    if (includeImages && ctx.derivedEmbeddedImages) {
+      const waveCandidates: ResourceRef[] = [];
+      for (const row of flat) {
+        if (row.kind === "wave") pushWaveCandidateImages(row, waveCandidates);
+      }
+      recordDerivedEmbedded(ep.body, waveCandidates);
+    }
 
     for (const row of flat) {
       if (row.kind === "wave") emitWave(row, includeImages);
@@ -1634,7 +1696,10 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         return;
       }
 
-      for (const row of trailingRows) recordEmbedded(row);
+      // An interrupted turn can leave its last commentary visible above the fold.
+      const replyRows = single.outsideBefore.length ? single.outsideBefore.concat(trailingRows) : trailingRows;
+      for (const row of replyRows) recordEmbedded(row);
+      recordDerivedEmbedded(replyRows, single.images);
       const remaining = dedupImages(single.images);
 
       if (foldedEnded) {
@@ -1793,10 +1858,21 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     chunk.precedingAnchor === null ? ep.episodeId : `after:${chunk.precedingAnchor}`;
 
   if (collapsed) {
+    const replyRows: ConversationRow[] = [];
+    const candidateImages: ResourceRef[] = [];
     for (const piece of pieces) {
-      if (piece.kind === "visible" && piece.isReply) recordEmbedded(piece.row);
+      if (piece.kind === "visible" && piece.isReply) {
+        replyRows.push(piece.row);
+      } else if (piece.kind === "work") {
+        replyRows.push(...piece.outsideBefore);
+        if (ctx.derivedEmbeddedImages) candidateImages.push(...piece.images);
+      } else if (piece.kind === "wave" && ctx.derivedEmbeddedImages) {
+        pushWaveCandidateImages(piece, candidateImages);
+      }
     }
-    for (const row of trailingRows) recordEmbedded(row);
+    replyRows.push(...trailingRows);
+    for (const row of replyRows) recordEmbedded(row);
+    recordDerivedEmbedded(replyRows, candidateImages);
   }
 
   if (collapsed) {
@@ -2149,6 +2225,8 @@ export interface FoldEpisodesOptions {
   labelOptions?: ToolLabelOptions;
   /** Precomputed per-turn semantic analysis (`buildRows`); computed automatically for direct callers when omitted. */
   semantics?: TurnSemantics;
+  /** Optional UI-side lookup of images promoted to inline image groups in a finalized assistant message. */
+  derivedEmbeddedImages?: DerivedEmbeddedImagesLookup;
 }
 
 export interface FoldEpisodesResult {
@@ -2345,6 +2423,7 @@ export function foldEpisodesWithMeta(
   }
 
   const labelOptions = options.labelOptions;
+  const derivedEmbeddedImages = options.derivedEmbeddedImages;
   const latestActive = semantics.latestActiveTurn;
   let latestActiveHandled = false;
   const out: ConversationRow[] = [];
@@ -2370,6 +2449,7 @@ export function foldEpisodesWithMeta(
         partialTaskOwner,
         semantics,
         labelOptions,
+        derivedEmbeddedImages,
       },
       out,
     );

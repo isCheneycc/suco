@@ -1012,6 +1012,16 @@ test("idle scope reflects the selected policy and declared writableScope capabil
   assert.equal(writableScope({ model: CODEX, permissionMode: "plan" }, undefined, undefined, null), "none");
 });
 
+test("opening a session and queuing a turn keep the selected scope until the provider starts it", () => {
+  const session = { model: CODEX, permissionMode: "full" } as const;
+  const pending = { model: CODEX, status: "pending" } as const;
+  const opening = { provider: "codex", state: "opening", appliedPermissionMode: null } as const;
+  const open = { ...opening, state: "open", appliedPermissionMode: "ask" } as const;
+  assert.equal(writableScope(session, opening, undefined, SCOPE_SNAPSHOTS), "computer");
+  assert.equal(writableScope(session, open, pending, SCOPE_SNAPSHOTS), "computer");
+  assert.equal(writableScope(session, open, { ...pending, status: "running" }, SCOPE_SNAPSHOTS), "folder");
+});
+
 test("live scope follows the guest's actual grant and capability, including unknown and read-only modes", () => {
   const main = { model: CODEX, permissionMode: "full" } as const;
   const guest = { model: { ...CODEX, provider: "custom-policy" }, status: "running" } as const;

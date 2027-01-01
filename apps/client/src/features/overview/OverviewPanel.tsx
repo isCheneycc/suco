@@ -28,6 +28,7 @@ import {
   type Turn,
 } from "@suco/protocol/client";
 import {
+  Button,
   Chevron,
   DotMatrix,
   Icon,
@@ -66,7 +67,7 @@ import {
 import { browseFiles } from "../workbench/openFile.ts";
 import { LocalServices } from "../localServices/LocalServices.tsx";
 import { WorktreeSection } from "../worktrees/WorktreeSection.tsx";
-import { changesOf, clearOverlapScope, loadChanges, watchChanges } from "../changes/data.ts";
+import { changesOf, clearOverlapScope, refreshChanges, watchChanges } from "../changes/data.ts";
 import { overviewFocusRequest, showWorkbenchTab } from "../../layouts/panels.ts";
 import { OverviewConflictHint } from "../changes/ConflictNotice.tsx";
 import { exactTime } from "../home/time.ts";
@@ -216,7 +217,7 @@ export function OverviewPanel(props: {
     const s = writableScope(thread(), liveSession(), active, providers());
     if (s === "unconfirmed") return t("overview.scopeUnconfirmed");
     if (s === "provider_policy") {
-      const name = providerDisplayName((active ?? thread()).model.provider, providers());
+      const name = providerDisplayName(active?.status === "running" ? active.model.provider : provider(), providers());
       return t("overview.scopeProviderPolicy", { name });
     }
     if (s === "computer") return t("overview.scopeComputer");
@@ -421,11 +422,16 @@ export function OverviewPanel(props: {
                       disabledProviders: untracked(orchestration).settings.disabledProviders,
                     });
                   }}
-                  class="shrink-0 rounded-md corner-squircle bg-warning/15 px-2 py-0.5 hover:bg-warning/25 disabled:opacity-50"
+                  class={`relative shrink-0 items-center justify-center rounded-md corner-squircle bg-warning/15 px-2 py-0.5 hover:bg-warning/25 ${trusting() ? "disabled:opacity-80" : "disabled:opacity-50"}`}
                 >
-                  <Text class={`${uiText("xs", 500)} text-warning`}>
-                    {trusting() ? t("workspaceTrust.trusting") : t("workspaceTrust.trustAction")}
+                  <Text class={`${uiText("xs", 500)} text-warning ${trusting() ? "opacity-0" : ""}`}>
+                    {t("workspaceTrust.trustAction")}
                   </Text>
+                  <If when={trusting()}>
+                    <View class="absolute inset-0 items-center justify-center" style={{ pointerEvents: "none" }}>
+                      <DotMatrix size={11} token="warning" />
+                    </View>
+                  </If>
                 </BaseButton>
               </View>
             );
@@ -439,7 +445,7 @@ export function OverviewPanel(props: {
           <WorktreeSection
             projectId={id()}
             workspaceId={thread().workspaceId}
-            refreshGit={() => void loadChanges(thread().id, true)}
+            refreshGit={() => void refreshChanges(thread().id, "background", { bumpContent: true })}
           />
         )}
       </Each>
@@ -817,6 +823,14 @@ function GitLine(props: { threadId: string; onNavigate?: () => void }) {
     const l = load();
     return l?.status === "ready" && l.changes.state === "ready" ? l.changes : null;
   };
+  const backgroundError = () => {
+    const l = load();
+    return l?.status === "ready" ? l.backgroundError : null;
+  };
+  const manualRefreshing = () => {
+    const l = load();
+    return l?.status === "ready" && l.manualRefreshing;
+  };
   const failure = () => {
     const l = load();
     return l?.status === "failed" ? l : null;
@@ -824,52 +838,76 @@ function GitLine(props: { threadId: string; onNavigate?: () => void }) {
   const open = () => {
     const sourceThreadId = props.threadId;
     clearOverlapScope(sourceThreadId);
+    if (untracked(backgroundError)) void refreshChanges(sourceThreadId, "manual");
     props.onNavigate?.();
     showWorkbenchTab({ kind: "changes", sourceThreadId });
   };
   return (
-    <BaseButton
-      accessibilityLabel={t("overview.viewChanges")}
-      onPress={open}
-      class="-mx-1.5 min-h-7 flex-row items-center gap-2 rounded-md corner-squircle px-1.5 hover:bg-accent"
-    >
-      <Icon name="branch" size={uiIconSize(16)} class="shrink-0 text-muted-foreground" />
-      <Text class={`line-clamp-1 min-w-0 flex-1 font-mono ${uiLabelText()} text-foreground`}>
-        {(() => {
-          const l = load();
-          if (!l || l.status === "loading") return t("overview.loading");
-          if (l.status === "failed") return l.forbidden ? t("overview.gitForbidden") : t("overview.gitUnavailable");
-          if (l.changes.state !== "ready") return t("overview.notGitRepo");
-          return l.changes.branch ?? t("overview.detachedAt", { head: l.changes.head ?? "?" });
-        })()}
-      </Text>
-      <If when={ready()?.summary}>
-        {(g) => (
-          <If
-            when={g().total > 0}
-            else={<Text class={`${uiLabelText()} text-muted-foreground`}>{t("overview.noChanges")}</Text>}
+    <View class="gap-0.5">
+      <BaseButton
+        accessibilityLabel={
+          backgroundError() ? `${t("overview.viewChanges")}, ${t("changes.staleResult")}` : t("overview.viewChanges")
+        }
+        onPress={open}
+        class="-mx-1.5 min-h-7 flex-row items-center gap-2 rounded-md corner-squircle px-1.5 hover:bg-accent"
+      >
+        <Icon name="branch" size={uiIconSize(16)} class="shrink-0 text-muted-foreground" />
+        <Text class={`line-clamp-1 min-w-0 flex-1 font-mono ${uiLabelText()} text-foreground`}>
+          {(() => {
+            const l = load();
+            if (!l || l.status === "loading") return t("overview.loading");
+            if (l.status === "failed") return l.forbidden ? t("overview.gitForbidden") : t("overview.gitUnavailable");
+            if (l.changes.state !== "ready") return t("overview.notGitRepo");
+            return l.changes.branch ?? t("overview.detachedAt", { head: l.changes.head ?? "?" });
+          })()}
+        </Text>
+        <If when={ready()?.summary}>
+          {(g) => (
+            <If
+              when={g().total > 0}
+              else={<Text class={`${uiLabelText()} text-muted-foreground`}>{t("overview.noChanges")}</Text>}
+            >
+              <View class="flex-row gap-1.5">
+                <If when={g().added !== null && g().removed !== null}>
+                  <Text class={`${uiLabelText()} text-success`}>{`+${g().added}`}</Text>
+                  <Text class={`${uiLabelText()} text-destructive`}>{`−${g().removed}`}</Text>
+                </If>
+                <Text class={`${uiLabelText()} text-muted-foreground`}>
+                  {tp("overview.changedFilesCount.one", "overview.changedFilesCount.other", g().total)}
+                </Text>
+              </View>
+            </If>
+          )}
+        </If>
+        <If when={failure()}>
+          {(e) => (
+            <Text class={`line-clamp-1 min-w-0 shrink ${uiText("xs")} text-destructive`}>
+              {describeFailure(e().error)}
+            </Text>
+          )}
+        </If>
+        <Icon name="chevronRight" size={uiIconSize(12)} class="shrink-0 text-faint" />
+      </BaseButton>
+      <If when={backgroundError()}>
+        {(bgError) => (
+          <View
+            class="flex-row items-center gap-1.5 pl-6"
+            tooltip={<TooltipText text={describeFailure(bgError().error)} />}
           >
-            <View class="flex-row gap-1.5">
-              <If when={g().added !== null && g().removed !== null}>
-                <Text class={`${uiLabelText()} text-success`}>{`+${g().added}`}</Text>
-                <Text class={`${uiLabelText()} text-destructive`}>{`−${g().removed}`}</Text>
-              </If>
-              <Text class={`${uiLabelText()} text-muted-foreground`}>
-                {tp("overview.changedFilesCount.one", "overview.changedFilesCount.other", g().total)}
-              </Text>
-            </View>
-          </If>
+            <Icon name="warning" size={12} class="shrink-0 text-warning" />
+            <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText("xs")} text-warning`}>{t("changes.staleResult")}</Text>
+            <Button
+              label={t("common.retry")}
+              variant="ghost"
+              size="sm"
+              compact
+              disabled={manualRefreshing()}
+              onPress={() => void refreshChanges(props.threadId, "manual")}
+            />
+          </View>
         )}
       </If>
-      <If when={failure()}>
-        {(e) => (
-          <Text class={`line-clamp-1 min-w-0 shrink ${uiText("xs")} text-destructive`}>
-            {describeFailure(e().error)}
-          </Text>
-        )}
-      </If>
-      <Icon name="chevronRight" size={uiIconSize(12)} class="shrink-0 text-faint" />
-    </BaseButton>
+    </View>
   );
 }
 

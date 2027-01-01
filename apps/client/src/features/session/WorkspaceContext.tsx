@@ -1,7 +1,7 @@
 import { randomUUID } from "crypto";
 import { lifecycle, cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, Dialog, Input } from "nsh/base";
-import type { RpcResult, Thread } from "@suco/protocol/client";
+import type { Thread } from "@suco/protocol/client";
 import {
   Button,
   Icon,
@@ -25,11 +25,12 @@ import { suggestedSlug, validSlug } from "../../stores/worktreeNaming.ts";
 import { access, canCreate } from "../worktrees/access.ts";
 import { homeProjectId } from "../projects/actions.ts";
 import { ProjectPicker } from "../projects/ProjectPicker.tsx";
-import { changesOf, loadChanges, readFailure, watchChanges, type ReadFailure } from "../changes/data.ts";
+import { readFailure } from "../changes/data.ts";
+import { type BranchInfo, type BranchLoad, useThreadBranchInfo } from "../changes/branchInfo.ts";
 import { showTab } from "../../layouts/panels.ts";
 
-type Branch = NonNullable<RpcResult<"git.branchInfo">>;
-type Load = { status: "loading" } | ReadFailure | { status: "ready"; info: Branch | null };
+type Branch = BranchInfo;
+type Load = BranchLoad;
 const source = (info: Branch) => info.branch ?? t("overview.detachedAt", { head: info.head?.slice(0, 7) ?? "?" });
 
 // Unsent Home drafts survive navigation between Home and sessions; each draft keeps its own worktree intent.
@@ -82,12 +83,12 @@ export function useComposerBranch(thread: () => Thread | null, busy: () => boole
   });
   const intent = () => (thread() ? null : homeIsolationOf(activeHomeDraftId()));
   const permission = computed(access);
+  const threadBranch = isHome ? null : useThreadBranchInfo(() => (visible() ? thread() : null));
   let revision = 0;
   const refresh = async (quiet = false) => {
     const id = project();
     if (!id) return;
-    const currentThread = untracked(thread);
-    if (currentThread) return loadChanges(currentThread.id, quiet);
+    if (threadBranch) return threadBranch.refresh(quiet ? "background" : "manual");
     const seq = ++revision;
     if (permission() === "forbidden") return home.set({ status: "failed", forbidden: true, error: null });
     if (!quiet) home.set({ status: "loading" });
@@ -110,13 +111,7 @@ export function useComposerBranch(thread: () => Thread | null, busy: () => boole
       });
     }
   });
-  if (!isHome) {
-    watchChanges(() => {
-      if (!visible()) return null;
-      const currentThread = thread();
-      return currentThread?.projectId ? currentThread : null;
-    });
-  } else {
+  if (isHome) {
     effect(() => {
       const currentDraftId = activeHomeDraftId();
       const id = project();
@@ -153,15 +148,7 @@ export function useComposerBranch(thread: () => Thread | null, busy: () => boole
     revision++;
   });
 
-  const load = (): Load => {
-    const currentThread = thread();
-    if (!currentThread) return home();
-    const entry = changesOf(currentThread.id);
-    if (!entry) return { status: "loading" };
-    if (entry.status !== "ready") return entry;
-    const g = entry.changes;
-    return { status: "ready", info: g.state === "ready" ? { branch: g.branch, head: g.head, atRoot: true } : null };
-  };
+  const load = (): Load => (threadBranch ? threadBranch.load() : home());
   const info = () => {
     const l = load();
     return l.status === "ready" ? l.info : null;
@@ -200,7 +187,7 @@ export function useComposerBranch(thread: () => Thread | null, busy: () => boole
       const chosen = intent()?.choice?.custom;
       manual.set(chosen != null);
       name.set(chosen ?? intent()?.preview(draft())?.slice(5) ?? "");
-      if (!thread()) void refresh(true);
+      void refresh(true);
     }
     if (next && intent()) naming.set(true);
     open.set(next && !intent());

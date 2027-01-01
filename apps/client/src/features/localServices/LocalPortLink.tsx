@@ -24,10 +24,7 @@ export function LocalPortLink(props: {
   // Padding (`px-[5px]` × 2 = 10), border (2), icon (`iconSize`) and gap (4), plus optional divider, gaps and digits.
   const chromeWidth = () =>
     16 + iconSize() + (showPort() ? 9 + Math.ceil(String(props.port).length * portStyle().size * 0.68) : 0);
-  const active = () => {
-    const state = localServices(props.threadId);
-    return state && "services" in state && state.services.some((s) => s.ports.includes(props.port));
-  };
+  const active = () => localServices(props.threadId)?.some((s) => s.ports.includes(props.port));
   return (
     <View
       focusable

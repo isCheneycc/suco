@@ -2,6 +2,7 @@
 // (`LiveSession.messageQuestions` + `thread.replyMessageQuestion`). Zero NSH imports so node:test
 // covers every lifecycle, ordering, delegation-routing, and expiry transition directly.
 import {
+  isQuestionReplyEntry,
   MESSAGE_QUESTION_ANSWER_MAX_LENGTH,
   type ActiveMessageQuestionGroup,
   type LiveSession,
@@ -12,7 +13,7 @@ import {
   type Task,
   type UserInputQuestion,
 } from "@suco/protocol/client";
-import { isQuestionReplyEntry } from "./conversation.ts";
+import { formatQuestionReplyText, type QuestionReplyEntry } from "@suco/shared";
 import type { OrchestrationState } from "./orchestrationState.ts";
 import {
   EMPTY_QUESTION_DRAFT,
@@ -104,27 +105,16 @@ export function buildMessageQuestionAnswers(
     const question = questions[questionIndex];
     if (!question) continue;
     const draft = getDraft(questionIndex);
-    if (question.options.length === 0) {
-      const trimmed = draft.text.trim();
-      if (trimmed.length === 0) continue;
-      if (trimmed.length > MESSAGE_QUESTION_ANSWER_MAX_LENGTH) {
+    const typedText = typedAnswer(question, draft);
+    if (typedText !== null) {
+      if (typedText.length > MESSAGE_QUESTION_ANSWER_MAX_LENGTH) {
         tooLongIndices.push(questionIndex);
-        continue;
+      } else {
+        answers.push({ questionIndex, kind: "text", text: typedText });
       }
-      answers.push({ questionIndex, kind: "text", text: trimmed });
       continue;
     }
-    if (draft.otherSelected) {
-      const trimmed = draft.otherText.trim();
-      if (trimmed.length === 0) continue;
-      if (trimmed.length > MESSAGE_QUESTION_ANSWER_MAX_LENGTH) {
-        tooLongIndices.push(questionIndex);
-        continue;
-      }
-      answers.push({ questionIndex, kind: "text", text: trimmed });
-      continue;
-    }
-    if (draft.optionIds.length === 1) {
+    if (question.options.length > 0 && !draft.otherSelected && draft.optionIds.length === 1) {
       const optionIndex = parseMessageQuestionOptionIndex(draft.optionIds[0], question.options.length);
       if (optionIndex !== null) {
         answers.push({ questionIndex, kind: "option", optionIndex });
@@ -135,55 +125,10 @@ export function buildMessageQuestionAnswers(
   return { answers, tooLongIndices };
 }
 
-function quoteMarkdownLines(value: string): string {
-  const lines = value.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-  if (lines.length > 1 && lines.at(-1) === "") lines.pop();
-  return lines.map((line) => (line.length > 0 ? `> ${line}` : ">")).join("\n");
-}
-
-/**
- * Resolves unsent handwritten text for one message question (free-text reply or active "其他" custom text).
- * Preset option selections and blank/whitespace drafts return `null` so they disappear cleanly on turn end.
- */
-export function resolveMessageQuestionTypedDraftText(
-  question: MessageQuestion | undefined,
-  draft: QuestionDraft | undefined,
-): string | null {
-  if (!question || !draft) return null;
-  if (question.options.length === 0) {
-    const trimmed = draft.text.trim();
-    return trimmed.length > 0 ? trimmed : null;
-  }
-  if (draft.otherSelected) {
-    const trimmed = draft.otherText.trim();
-    return trimmed.length > 0 ? trimmed : null;
-  }
-  return null;
-}
-
-/**
- * Formats unsent handwritten replies from one ended question group into quoted Markdown blocks in ascending
- * original `questionIndex` order for automatic recovery into the source thread's ordinary composer draft.
- */
-export function formatRecoveredMessageQuestionDraft(
-  questions: readonly MessageQuestion[],
-  byIndex: Readonly<Record<number, QuestionDraft>>,
-  includeIndices?: readonly number[],
-): string {
-  const indices =
-    includeIndices !== undefined ? [...new Set(includeIndices)].toSorted((a, b) => a - b) : questions.map((_, i) => i);
-  const blocks: string[] = [];
-  for (const i of indices) {
-    const question = questions[i];
-    if (!question) continue;
-    const typedText = resolveMessageQuestionTypedDraftText(
-      question,
-      Object.hasOwn(byIndex, i) ? byIndex[i] : undefined,
-    );
-    if (typedText === null) continue;
-    blocks.push(`${quoteMarkdownLines(question.title)}\n\n${typedText}`);
-  }
-  return blocks.join("\n\n");
+/** Ignore stale "other" text after switching back to a preset option. */
+function typedAnswer(question: MessageQuestion, draft: QuestionDraft): string | null {
+  const text = question.options.length === 0 ? draft.text : draft.otherSelected ? draft.otherText : "";
+  return text.trim() || null;
 }
 
 /**
@@ -289,8 +234,8 @@ export function deriveMessageQuestionStates(input: {
   }
 
   for (const entry of input.queue ?? []) {
-    if (!isQuestionReplyEntry(entry) || entry.questionReply!.sourceItemId !== input.sourceItemId) continue;
-    for (const idx of entry.questionReply!.questionIndices) {
+    if (!isQuestionReplyEntry(entry) || entry.questionReply.sourceItemId !== input.sourceItemId) continue;
+    for (const idx of entry.questionReply.questionIndices) {
       if (answered.has(idx)) continue;
       if (entry.steering) {
         inFlight.add(idx);
@@ -361,13 +306,13 @@ function collectQuestionReplyIndices(
   for (const [threadId, entries] of queues) {
     for (const entry of entries) {
       if (!isQuestionReplyEntry(entry)) continue;
-      const key = messageQuestionGroupKey(threadId, entry.questionReply!.sourceItemId);
+      const key = messageQuestionGroupKey(threadId, entry.questionReply.sourceItemId);
       let set = byGroup.get(key);
       if (!set) {
         set = new Set();
         byGroup.set(key, set);
       }
-      for (const idx of entry.questionReply!.questionIndices) set.add(idx);
+      for (const idx of entry.questionReply.questionIndices) set.add(idx);
     }
   }
   return byGroup;
@@ -641,7 +586,7 @@ export function createMessageQuestionStore(cell: CellFactory, options?: MessageQ
 
       const questions = liveGroup?.questions ?? draft.questions;
       const cleanedByIndex: Record<number, QuestionDraft> = {};
-      const recoverableIndices: number[] = [];
+      const recovered: QuestionReplyEntry[] = [];
       let byIndexChanged = false;
       const indices = Object.keys(draft.byIndex)
         .map(Number)
@@ -664,9 +609,9 @@ export function createMessageQuestionStore(cell: CellFactory, options?: MessageQ
             cleanedByIndex[idx] = value;
             continue;
           }
-          if (resolveMessageQuestionTypedDraftText(questions[idx], value) !== null) {
-            recoverableIndices.push(idx);
-          }
+          const question = questions[idx];
+          const answer = question && typedAnswer(question, value);
+          if (question && answer) recovered.push({ question: question.title, answer });
           byIndexChanged = true;
           continue;
         }
@@ -695,16 +640,13 @@ export function createMessageQuestionStore(cell: CellFactory, options?: MessageQ
         continue;
       }
 
-      if (recoverableIndices.length > 0) {
-        const text = formatRecoveredMessageQuestionDraft(questions, draft.byIndex, recoverableIndices);
-        if (text.length > 0) {
-          recoveredGroups.push({
-            threadId: draft.threadId,
-            ordinal: draft.ordinal,
-            sourceItemId: draft.sourceItemId,
-            text,
-          });
-        }
+      if (recovered.length) {
+        recoveredGroups.push({
+          threadId: draft.threadId,
+          ordinal: draft.ordinal,
+          sourceItemId: draft.sourceItemId,
+          text: formatQuestionReplyText(recovered),
+        });
       }
 
       if (Object.keys(cleanedByIndex).length > 0) {

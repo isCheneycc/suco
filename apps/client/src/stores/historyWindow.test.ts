@@ -6,6 +6,7 @@ import { STALLED_HISTORY } from "./historyLoader.ts";
 import { compactHistoryWork } from "./historyWorkRuns.ts";
 import {
   createHistoryController,
+  HISTORY_WINDOW_PAGE_SIZE,
   prependOlderPage,
   type ThreadHistoryPage,
   type ThreadHistoryQuery,
@@ -300,7 +301,7 @@ describe("unidirectional history core", () => {
     const p1 = h.controller.loadOlder("t1");
     const p2 = h.controller.loadOlder("t1");
     assert.equal(h.queries.length, 1);
-    assert.deepEqual(h.queries[0]!.query, { threadId: "t1", beforeOrdinal: 101, limit: 100 });
+    assert.deepEqual(h.queries[0]!.query, { threadId: "t1", beforeOrdinal: 101, limit: HISTORY_WINDOW_PAGE_SIZE });
 
     const netErr = new Error("timeout");
     h.queries[0]!.reject(netErr);

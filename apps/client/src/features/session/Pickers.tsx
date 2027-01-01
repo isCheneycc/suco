@@ -1262,7 +1262,7 @@ export function ModelPicker(props: {
             }
           >
             <ModelList scrollPanel={scrollPanel()}>
-              <View class="pr-2">
+              <View>
                 <Each of={pickerFavorites()}>
                   {(f) => (
                     <PanelRow
@@ -1307,7 +1307,7 @@ export function ModelPicker(props: {
                   when={unavailableReason(snapshot())}
                   else={
                     <ModelList scrollPanel={scrollPanel()}>
-                      <View class="pr-2">
+                      <View>
                         {/* Echo the active model only when genuinely unlisted in the catalog (never when user-hidden). */}
                         <If
                           when={

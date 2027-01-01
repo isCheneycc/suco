@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { formatHostTurnError, HOST_TURN_ERROR_CODES } from "@suco/protocol";
-import { deferredError, describeError, formatTurnError } from "./errors.ts";
+import { deferredError, describeError, formatTurnError, parseNetworkTurnError } from "./errors.ts";
 import { tr, withFallbackLocale } from "./i18n.ts";
 
 test("describeError preserves diagnostic-reason context and falls back to localized known codes", () => {
@@ -272,4 +272,20 @@ test("deferredError re-translates lazily across locale switches while preserving
       tr("workbench.pdfLoadFailedWithError", { error: spacedRaw }),
     );
   });
+});
+
+test("only Host-tagged network failures are localized, preserving provider diagnostics", () => {
+  const detail = "  ECONNRESET\n  upstream reset (EOF)\n";
+  const tagged = formatHostTurnError(HOST_TURN_ERROR_CODES.network, detail);
+  assert.deepEqual(parseNetworkTurnError(tagged), { detail });
+  assert.equal(parseNetworkTurnError(detail), null);
+  assert.equal(formatTurnError(detail, "codex"), detail);
+
+  for (const locale of ["zh-CN", "en"] as const) {
+    withFallbackLocale(locale, () => {
+      assert.equal(formatTurnError(tagged, "codex"), tr("message.networkInterruptedWithDetail", { detail }));
+      const blank = formatHostTurnError(HOST_TURN_ERROR_CODES.network, "  ");
+      assert.equal(formatTurnError(blank, "grok"), tr("message.networkInterrupted"));
+    });
+  }
 });

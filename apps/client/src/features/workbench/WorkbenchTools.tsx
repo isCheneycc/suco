@@ -1,4 +1,4 @@
-import { computed, Text, View } from "nsh";
+import { computed, effect, signal, Text, untracked, View } from "nsh";
 import type { Thread } from "@suco/protocol/client";
 import { Icon, MenuDivider, IconMenuButton, MenuRow, PopupMenu, TooltipText } from "../../components/index.ts";
 import { showTab, panel, showWorkbenchTab } from "../../layouts/panels.ts";
@@ -17,7 +17,15 @@ import { fileIcon } from "../../stores/filePresentation.ts";
 import { openRequestThread } from "./requests.ts";
 
 export function QuickOpen(props: { thread: Thread }) {
-  watchChanges(() => props.thread);
+  const menuOpen = signal(false);
+  let lastThreadId = untracked(() => props.thread.id);
+  effect(() => {
+    const nextId = props.thread.id;
+    if (nextId === lastThreadId) return;
+    lastThreadId = nextId;
+    untracked(() => menuOpen.set(false));
+  });
+  watchChanges(() => (menuOpen() && props.thread.projectId !== null ? props.thread : null));
   const related = computed(() => {
     const load = changesOf(props.thread.id);
     return load?.status === "ready" && load.changes.state === "ready"
@@ -60,6 +68,8 @@ export function QuickOpen(props: { thread: Thread }) {
         tooltip
         tooltipPlacement="bottom"
         align="end"
+        open={menuOpen()}
+        onOpenChange={menuOpen.set}
       >
         <Each of={related()} key={(f) => f.path}>
           {(file) => (

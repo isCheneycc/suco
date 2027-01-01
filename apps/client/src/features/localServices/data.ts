@@ -5,11 +5,11 @@ import { liveSessions, orchestration } from "../../stores/host.ts";
 
 type Snapshot = RpcResult<"localServices.list">;
 export type Service = Snapshot["services"][number];
-type State = { services: Service[] } | { error: string };
 const watches = signal<ReadonlyMap<string, ReturnType<typeof watchThread>>>(new Map());
 
-export function localServices(threadId: string | undefined) {
-  return threadId ? watches().get(threadId)?.state() : null;
+export function localServices(threadId: string | undefined): Service[] | null {
+  const state = threadId && watches().get(threadId)?.state();
+  return Array.isArray(state) ? state : null;
 }
 
 export function refreshServices(threadId: string) {
@@ -31,13 +31,14 @@ export function watchLocalServices(visible: () => (string | null | undefined)[])
 }
 
 function watchThread(threadId: string) {
-  const state = signal<State | null>(null);
+  const state = signal<Service[] | "failed" | null>(null);
   const revision = signal(0);
   const runtime = computed(() => liveSessions().get(threadId)?.runtimeInstanceId);
   const turn = computed(() => orchestration().activeTurns.get(threadId)?.id);
   effect(() => {
     runtime();
     state.set(null);
+    let failures = 0;
     effect(() => {
       revision();
       const running = !!turn();
@@ -47,12 +48,19 @@ function watchThread(threadId: string) {
         try {
           const snapshot = await connection.request("localServices.list", { threadId });
           if (cancelled) return;
-          state.set({ services: snapshot.services });
+          failures = 0;
+          state.set(snapshot.services);
           // A command may bind a socket well after the turn returns.
-          if (snapshot.supported && (running || snapshot.watch)) timer = setTimeout(() => void read(), 4000);
+          if (!snapshot.supported || !(running || snapshot.watch)) return;
         } catch (error) {
-          if (!cancelled) state.set({ error: describeFailure(error) });
+          if (cancelled) return;
+          // Keep the last snapshot for one missed poll. Invalidate and log once per outage.
+          if (++failures === 2) {
+            state.set("failed");
+            console.warn("[localServices] port discovery failed", describeFailure(error));
+          }
         }
+        if (!cancelled) timer = setTimeout(() => void read(), 4000);
       };
       untracked(() => void read());
       cleanup(() => {

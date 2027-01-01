@@ -175,6 +175,19 @@ export function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function networkErrorFrom(parsed: ReturnType<typeof parseHostTurnError>): { detail: string } | null {
+  if (parsed?.code !== HOST_TURN_ERROR_CODES.network) return null;
+  return { detail: parsed.detail.trim() ? parsed.detail : "" };
+}
+
+/**
+ * Parses a structured Host network turn error via `parseHostTurnError`.
+ * Never infers network errors from arbitrary plain text, tool messages, or keywords.
+ */
+export function parseNetworkTurnError(error: string | null | undefined): { detail: string } | null {
+  return error ? networkErrorFrom(parseHostTurnError(error)) : null;
+}
+
 /**
  * Translates known Host-generated turn/task failure markers while keeping raw third-party errors verbatim.
  * When `provider` is supplied, only Antigravity turns/tasks are matched against the Antigravity auth marker.
@@ -184,6 +197,12 @@ export function formatTurnError(error: string | null | undefined, provider?: Pro
   const parsed = parseHostTurnError(error);
   if (parsed?.code === HOST_TURN_ERROR_CODES.mcpLoginPending) {
     return tr("errors.reason.mcp_login_pending", { name: parsed.detail });
+  }
+  const network = networkErrorFrom(parsed);
+  if (network) {
+    return network.detail
+      ? tr("message.networkInterruptedWithDetail", { detail: network.detail })
+      : tr("message.networkInterrupted");
   }
   if (provider !== undefined && provider !== null && provider !== "antigravity") return error;
   if (parsed?.code === HOST_TURN_ERROR_CODES.antigravityAuthExpired) {

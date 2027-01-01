@@ -19,7 +19,6 @@ export {
   POPUP_MOTION,
   POPUP_STARTING,
   popupOriginFor,
-  SHARED_IMAGE_TRANSITION,
   useSkeletonPulse,
 } from "./motion.ts";
 export {

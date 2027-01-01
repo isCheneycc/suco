@@ -25,6 +25,7 @@ import { WORKBENCH } from "./workbenchLayout.ts";
 export const UI_STORAGE_KEY = CLIENT_STORAGE.ui.key;
 export type Appearance = "system" | "light" | "dark";
 export type ConversationWidth = "default" | "medium" | "wide" | "full";
+export type MessageBubbleStyle = "imessage" | "ink";
 export const CONVERSATION_WIDTH_MAX_PX: Record<ConversationWidth, number> = {
   default: 760,
   medium: 880,
@@ -62,6 +63,7 @@ export interface UiPreferences {
   appearance: Appearance;
   accent: AccentId;
   conversationWidth: ConversationWidth;
+  messageBubbleStyle: MessageBubbleStyle;
   density: DensitySettings;
   typography: Typography;
   fontAntialiased: boolean;
@@ -71,6 +73,7 @@ export interface UiPreferences {
 
 export const DEFAULT_APPEARANCE: Appearance = "system";
 export const DEFAULT_CONVERSATION_WIDTH: ConversationWidth = "default";
+export const DEFAULT_MESSAGE_BUBBLE_STYLE: MessageBubbleStyle = "imessage";
 export const DEFAULT_DENSITY: DensitySettings = { sidebar: "default" };
 export const DEFAULT_FONT_ANTIALIASED = true;
 export const DEFAULT_COMPOSER_SOURCE = false;
@@ -80,6 +83,7 @@ export const UI_DEFAULTS: UiPreferences = {
   appearance: DEFAULT_APPEARANCE,
   accent: DEFAULT_ACCENT,
   conversationWidth: DEFAULT_CONVERSATION_WIDTH,
+  messageBubbleStyle: DEFAULT_MESSAGE_BUBBLE_STYLE,
   density: DEFAULT_DENSITY,
   typography: DEFAULT_TYPOGRAPHY,
   fontAntialiased: DEFAULT_FONT_ANTIALIASED,
@@ -123,6 +127,7 @@ type PreferenceChange =
   | { type: "appearance"; value: Appearance }
   | { type: "accent"; value: AccentId }
   | { type: "conversationWidth"; value: ConversationWidth }
+  | { type: "messageBubbleStyle"; value: MessageBubbleStyle }
   | { type: "density"; surface: DensitySurface; value: Density }
   | { type: "text"; role: TextRole; field: keyof TextStyle; value: number | null }
   | { type: "fontAntialiased" | "composerSource"; value: boolean }
@@ -191,7 +196,7 @@ const record = (value: unknown): Record<string, unknown> =>
 
 function parseOverrides(saved: Record<string, unknown>): UiOverrides {
   const result: UiOverrides = {};
-  const { appearance, conversationWidth, sidebarMode, fontAntialiased, composerSource } = saved;
+  const { appearance, conversationWidth, messageBubbleStyle, sidebarMode, fontAntialiased, composerSource } = saved;
   const language = parseLanguageOverride(saved.language);
   if (language) result.language = language;
   if (appearance === "light" || appearance === "dark" || appearance === "system") result.appearance = appearance;
@@ -199,6 +204,9 @@ function parseOverrides(saved: Record<string, unknown>): UiOverrides {
   if (accent) result.accent = accent;
   if (conversationWidth === "medium" || conversationWidth === "wide" || conversationWidth === "full") {
     result.conversationWidth = conversationWidth;
+  }
+  if (messageBubbleStyle === "imessage" || messageBubbleStyle === "ink") {
+    result.messageBubbleStyle = messageBubbleStyle;
   }
   if (sidebarMode === "grouped" || sidebarMode === "byProject") result.sidebarMode = sidebarMode;
   if (typeof fontAntialiased === "boolean") result.fontAntialiased = fontAntialiased;

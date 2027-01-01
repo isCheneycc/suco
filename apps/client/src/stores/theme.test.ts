@@ -11,6 +11,7 @@ import {
   extractThemeTypography,
   parseAccentOverride,
   parseCustomTheme,
+  resolveThemeColor,
   type ThemeError,
 } from "./theme.ts";
 
@@ -42,6 +43,22 @@ test("partial primary overrides keep the original companion color and hover feed
   const fg = composeTheme("orange", { light: { "primary-foreground": "#000000" } })?.cssVars.light;
   assert.equal(fg?.action, base.primary);
   assert.equal(fg?.["action-foreground"], "#000000");
+});
+
+test("resolveThemeColor resolves built-in, accent, and custom theme overrides across schemes", () => {
+  assert.equal(resolveThemeColor("action-foreground", "light"), "#ffffff");
+  assert.equal(resolveThemeColor("action-foreground", "dark"), "#1c1c1c");
+  assert.equal(resolveThemeColor("warning", "light"), BUILT_THEME.cssVars.light.warning);
+  assert.equal(resolveThemeColor("warning", "dark"), BUILT_THEME.cssVars.dark.warning);
+  assert.equal(resolveThemeColor("action-foreground", "light", "blue"), "#ffffff");
+  assert.equal(
+    resolveThemeColor("action-foreground", "light", "orange", { light: { "action-foreground": "#123456" } }),
+    "#123456",
+  );
+  assert.equal(
+    resolveThemeColor("action-foreground", "light", "orange", { light: { "primary-foreground": "#654321" } }),
+    "#654321",
+  );
 });
 
 test("palette ids and historic names are independent of the current default", () => {

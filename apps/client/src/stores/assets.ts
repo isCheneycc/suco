@@ -1,6 +1,7 @@
 import {
   isImmutableAssetLocator,
   ResourcePath,
+  resourceVersion,
   workspaceAssetUri,
   type AssetLocator,
   type FailedAssetBinding,
@@ -11,6 +12,12 @@ import {
   type ResourceRef,
   type RpcParams,
 } from "@suco/protocol/client";
+import { isSupportedImageMime } from "@suco/shared";
+
+/** Whether a bound resource is an immutable, supported image that can be rendered or grouped without dynamic lookup. */
+export function isKnownBoundImage(ref: ResourceRef): boolean {
+  return isSupportedImageMime(ref.mime) && Boolean(resourceVersion(ref));
+}
 
 export interface AssetRequest {
   threadId: string;

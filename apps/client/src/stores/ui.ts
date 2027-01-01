@@ -1,4 +1,3 @@
-import { WORKBENCH as SIDE_PANEL } from "./workbenchLayout.ts";
 import { openConversation } from "./conversations.ts";
 import { deviceCache, onOrchestrationEvent, orchestration, orchestrationSync } from "./host.ts";
 // Interface state: what the main view shows, panel layout, the session list's folds and the favorite models.
@@ -52,6 +51,7 @@ import {
   type ConversationWidth,
   formatUiStorageError,
   type Layout,
+  type MessageBubbleStyle,
   parseUiState,
   parseUiStorage,
   reconcileSessionLayouts,
@@ -77,7 +77,6 @@ export interface ListFolds {
   expandedThreads: ReadonlySet<string>;
 }
 
-export { SIDE_PANEL };
 export const SIDEBAR_DRAWER_BELOW = 720;
 
 export const mainView = signal<MainView>({ kind: "home" });
@@ -152,6 +151,12 @@ export const sidebarDensityChoice = computed(() => overrides().density?.sidebar 
 
 export function setConversationWidth(value: ConversationWidth): Promise<void> {
   overrides.set(changePreference(overrides(), { type: "conversationWidth", value }));
+  return saveNow();
+}
+export const messageBubbleStyle = computed(() => preferences().messageBubbleStyle);
+
+export function setMessageBubbleStyle(value: MessageBubbleStyle): Promise<void> {
+  overrides.set(changePreference(overrides(), { type: "messageBubbleStyle", value }));
   return saveNow();
 }
 export const density = computed(() => preferences().density);

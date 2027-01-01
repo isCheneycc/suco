@@ -6,6 +6,7 @@ import type { ConversationLoad } from "../../stores/conversations.ts";
 import {
   createHistoryBoundary,
   didHistoryAdvance,
+  historyBurstLimit,
   type HistoryDemand,
   type HistoryPressure,
   type HistoryWindow,
@@ -14,6 +15,7 @@ import {
   needsEmptyHistoryRecovery,
 } from "../../stores/historyPaging.ts";
 import type { HistoryReader } from "../../stores/historyReader.ts";
+import { createPositionReveal } from "./viewportFollow.ts";
 import { getMemoryPressureLevel } from "../../stores/memoryGovernor.ts";
 
 // Content-size notifications can precede the corresponding throttled offset.
@@ -27,6 +29,7 @@ interface HistoryView {
   reader: HistoryReader;
   active(): boolean;
   ready(): boolean;
+  away(): boolean;
   load(): ConversationLoad | undefined;
   rows(): readonly ConversationRow[];
   list(): ListRef | undefined;
@@ -54,8 +57,7 @@ function currentPressure(state: ConversationState): HistoryPressure {
 
 export function createHistoryPaging(view: HistoryView) {
   const spacer = signal(0);
-  const firstVisible = signal<{ index: number; key: string } | undefined>(undefined);
-  const firstVisibleIndex = computed(() => firstVisible()?.index ?? null);
+  let firstVisible: { index: number; key: string } | undefined;
   let frame: number | undefined;
   let demand: { kind: HistoryDemand; pages: number } | null = null;
   let burstCapped = false;
@@ -69,12 +71,25 @@ export function createHistoryPaging(view: HistoryView) {
   let settle: ReturnType<typeof setTimeout> | undefined;
   let ownership = 0;
   let restoreGen = 0;
+  let headroomDone = false;
+  let headroomPages = 0;
 
+  // The first page may collapse to a handful of rows. Don't present that
+  // provisional top position while opening fills the viewport underneath it.
+  // Once filled, further prefetch for upward scrolling never hides the list.
+  const opening = createPositionReveal(view.active);
+  function beginOpening() {
+    const current = untracked(view.load);
+    if (current?.status === "ready" && current.state.hasMore && !current.olderError) opening.hold();
+    else opening.release();
+  }
   function cancel() {
+    if (untracked(view.active) || !untracked(view.ready)) opening.release();
     ownership++;
     restoreGen++;
     boundary.clear();
     demand = null;
+    if (untracked(loading) && untracked(spacer) > 0) spacer.set(0);
     if (frame !== undefined) cancelAnimationFrame(frame);
     frame = undefined;
   }
@@ -99,15 +114,19 @@ export function createHistoryPaging(view: HistoryView) {
       !current.state.hasMore ||
       (current.olderError !== null && !(intent.kind === "explicit" && intent.pages === 0))
     ) {
+      if (intent.kind === "opening" && !current.state.hasMore) headroomDone = true;
       cancel();
       return;
     }
 
     const window = view.window();
     const pressure = currentPressure(current.state);
-    const step = historyStep(intent.kind, intent.pages, { ...window, empty: empty() }, pressure);
+    const step = historyStep(intent.kind, intent.pages, { ...window, empty: empty() }, pressure, {
+      openingHeadroom: !headroomDone && !view.away(),
+    });
     if (step === "wait") return;
     if (step !== "load") {
+      if (intent.kind === "opening" && !view.away()) headroomDone = true;
       burstCapped = step === "pause";
       cancel();
       return;
@@ -115,6 +134,10 @@ export function createHistoryPaging(view: HistoryView) {
 
     burstCapped = false;
     intent.pages++;
+    if (intent.kind === "opening" && !headroomDone && !view.away()) {
+      headroomPages++;
+      if (headroomPages >= historyBurstLimit("opening", pressure)) headroomDone = true;
+    }
     observeBoundary(true);
     void view.reader.loadOlder();
   }
@@ -127,7 +150,7 @@ export function createHistoryPaging(view: HistoryView) {
     const rows = view.rows();
     const list = view.list();
     if (!list) return;
-    boundary.observe(rows, window, untracked(firstVisible), () => list.measureScrollPosition().catch(() => null));
+    boundary.observe(rows, window, firstVisible, () => list.measureScrollPosition().catch(() => null));
     if (rows.length > 0 && window.content > 0 && window.content < window.viewport && !untracked(spacer)) {
       spacer.set(window.viewport - window.content);
     }
@@ -213,7 +236,9 @@ export function createHistoryPaging(view: HistoryView) {
   });
 
   function browse(options?: BrowseOptions) {
+    opening.release();
     restoreGen++;
+    headroomDone = true;
     const now = Date.now();
     const explicit = options?.explicit === true;
     const fresh = explicit || options?.discrete === true || now - lastGestureAt > 220;
@@ -225,6 +250,7 @@ export function createHistoryPaging(view: HistoryView) {
         pages: 0,
       };
     }
+    if (untracked(loading)) observeBoundary();
     schedule();
   }
 
@@ -232,6 +258,7 @@ export function createHistoryPaging(view: HistoryView) {
     observeBoundary();
     const { top, viewport, content } = view.window();
     if (viewport > 0 && content > 0) {
+      if (content >= viewport) opening.release();
       // Keep just the already visible empty space. Discard it as the user scrolls it off screen.
       const gap = untracked(spacer);
       if (gap > 0 && !untracked(loading) && settle === undefined) {
@@ -241,14 +268,17 @@ export function createHistoryPaging(view: HistoryView) {
     schedule();
   }
 
-  // Fill the initial viewport automatically across all pressure tiers when content is shorter than one screen.
+  // Silently fill initial viewport and establish pressure-scaled upward headroom on open.
   effect(() => {
     if (!view.active() || !view.ready()) return;
     const version = ownership;
     const timer = setTimeout(() => {
       if (ownership !== version || demand) return;
       const current = untracked(view.load);
-      if (current?.status !== "ready" || !current.state.hasMore) return;
+      if (current?.status !== "ready" || !current.state.hasMore) {
+        opening.release();
+        return;
+      }
       demand = { kind: "opening", pages: 0 };
       schedule();
     }, HISTORY_SCROLL_INTERVAL);
@@ -292,26 +322,21 @@ export function createHistoryPaging(view: HistoryView) {
   });
 
   return {
+    filling: opening.pending,
+    beginOpening,
     spacer,
-    firstVisibleIndex,
     adjusting: () => settle !== undefined,
     schedule,
     geometry,
     browse,
     cancel,
-    visible(tokens: readonly { item: ConversationRow; index: number }[]) {
-      if (tokens.length === 0) {
-        if (untracked(firstVisible) !== undefined) firstVisible.set(undefined);
+    visible(first: { index: number; key: string } | undefined) {
+      if (!first) {
+        firstVisible = undefined;
         return;
       }
-      let first = tokens[0]!;
-      for (let i = 1; i < tokens.length; i++) {
-        const token = tokens[i]!;
-        if (token.index < first.index) first = token;
-      }
-      const oldFirst = untracked(firstVisible);
-      if (first.item.key !== oldFirst?.key || first.index !== oldFirst?.index) {
-        firstVisible.set({ key: first.item.key, index: first.index });
+      if (first.key !== firstVisible?.key || first.index !== firstVisible?.index) {
+        firstVisible = first;
         observeBoundary();
       }
     },

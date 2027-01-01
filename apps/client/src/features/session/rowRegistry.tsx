@@ -1,7 +1,18 @@
 // Layer 3 registry for conversation message rows (DIP): maps every `CellKind` (`stores/rowSpecs.ts`)
 // to its Layer 4 row renderer while preserving NSH `<List>` in-place cell recycling (`keepWhile`) and
 // wrapping every row in an isolated `<ErrorBoundary>` that auto-resets on `row.key` / `cellKind` change.
-import { computed, effect, ErrorBoundary, type JSX, reduceMotion, Text, untracked, View, type ViewRef } from "nsh";
+import {
+  computed,
+  effect,
+  ErrorBoundary,
+  type JSX,
+  reduceMotion,
+  signal,
+  Text,
+  untracked,
+  View,
+  type ViewRef,
+} from "nsh";
 import type { FlightRow } from "./SendFlightOverlay.tsx";
 import type {
   ContentBlockEnvelope,
@@ -17,7 +28,9 @@ import { describeFailure } from "../../services/host.ts";
 import { type ConversationRow, sameModel } from "../../stores/conversation.ts";
 import { modelDisplayName } from "../../stores/modelNames.ts";
 import { type CellKind, rowCellKind, rowIsEmpty } from "../../stores/rowSpecs.ts";
+import { isMinimapUserRow } from "../../stores/turnMinimap.ts";
 import { conversationWidthClass } from "../../stores/ui.ts";
+import type { MinimapRowRegistrar } from "./minimapTracking.ts";
 import { CompactAgentRow } from "./CompactAgentRow.tsx";
 import { ChecklistSnapshotRow } from "./dock/ChecklistSnapshotCard.tsx";
 import { DelegationsRow, type EpisodeRevealTarget, EpisodeRow, WaitingDelegationsRow } from "./EpisodeRow.tsx";
@@ -35,6 +48,7 @@ export interface LivePresentationHooks {
   readonly consumeAssistantEntrance: (itemId: string, turnId: string, isFreshLive: boolean) => boolean;
   readonly consumeBlockEntrance: (ownerId: string, stableBlockKey: string, isLiveOwner: boolean) => boolean;
   readonly isFollowing: () => boolean;
+  readonly onAssistantGrowth: (owner: string) => void;
   readonly onEpisodeSettled?: () => void;
 }
 
@@ -46,6 +60,7 @@ export interface RowRenderContext {
   readonly searchQuery: () => string | null;
   readonly revealTarget: () => EpisodeRevealTarget | null;
   readonly highlightedTaskId: () => string | null;
+  readonly userBubbleTail: () => boolean;
   readonly livePresentation?: LivePresentationHooks;
 }
 
@@ -316,6 +331,7 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
         approval={r().approval}
         turn={r().turn}
         steered={r().steered === true}
+        tail={ctx.userBubbleTail()}
         searchQuery={ctx.searchQuery()}
         searchActive={ctx.found()}
         livePresentation={ctx.livePresentation}
@@ -498,18 +514,33 @@ function RowErrorFallback(props: { error: unknown; reset: () => void; identity: 
  */
 export function ConversationRowHost(props: {
   flightScope?: FlightRow["scope"] | null;
+  minimapRows?: MinimapRowRegistrar | null;
   threadId: string;
   row: ConversationRow;
   found: boolean;
   searchQuery?: string | null;
   revealTarget?: EpisodeRevealTarget | null;
   highlightedTaskId?: string | null;
+  userBubbleTail: boolean;
   livePresentation?: LivePresentationHooks;
 }) {
   const row = () => props.row;
   const kind = computed(() => rowCellKind(props.row));
   const empty = () => rowIsEmpty(props.row);
+  const minimapRows = untracked(() => props.minimapRows);
   let rowRef: ViewRef | undefined;
+  const minimapNode = minimapRows ? signal<ViewRef | undefined>(undefined) : null;
+  if (minimapRows && minimapNode) {
+    const minimapKey = computed(() => (isMinimapUserRow(props.row) ? props.row.key : null));
+    effect(() => {
+      const key = minimapKey();
+      if (key === null) return;
+      const node = minimapNode();
+      if (!node) return;
+      minimapRows.register(key, node);
+      return () => minimapRows.unregister(key, node);
+    });
+  }
   const ctx: RowRenderContext = {
     flightRow: props.flightScope ? { scope: props.flightScope, row: () => rowRef } : undefined,
     threadId: () => props.threadId,
@@ -518,14 +549,16 @@ export function ConversationRowHost(props: {
     searchQuery: () => props.searchQuery ?? null,
     revealTarget: () => props.revealTarget ?? null,
     highlightedTaskId: () => props.highlightedTaskId ?? null,
+    userBubbleTail: () => props.userBubbleTail,
     livePresentation: props.livePresentation,
   };
   return (
     <View
       ref={(node) => {
         rowRef = node;
+        minimapNode?.set(node);
       }}
-      class={`mx-auto w-full ${conversationWidthClass()} rounded-lg corner-squircle px-6 ${empty() ? "" : "py-1.5"} ${props.found ? "bg-primary/10" : ""}`}
+      class={`mx-auto w-full ${conversationWidthClass()} rounded-lg corner-squircle px-6 ${empty() ? "" : props.userBubbleTail ? "py-1.5" : "pt-1.5"} ${props.found ? "bg-primary/10" : ""}`}
     >
       <ErrorBoundary
         fallback={(error, reset) => (

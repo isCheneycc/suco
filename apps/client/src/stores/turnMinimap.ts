@@ -23,10 +23,28 @@ export interface MinimapLayout {
   readonly markCount: number;
 }
 
+/** Shared viewport ratio used by both click-to-jump (`viewPosition`) and reading-baseline tracking. */
+export const MINIMAP_ANCHOR_RATIO = 0.12;
 const MIN_TURN_COUNT = 2;
 const MIN_LEFT_GUTTER = 44;
 const MIN_LIST_HEIGHT = 200;
 const MAX_PREVIEW_SCAN_CHARS = 4096;
+
+/**
+ * Classifies a row for minimap user turns:
+ * - returns the `user_message` item when it starts a tracked turn
+ * - returns `null` for an internal system wake (resets the current turn so its replies do not attach to the prior turn)
+ * - returns `undefined` for all other rows
+ */
+function minimapUserItem(row: ConversationRow) {
+  if (row.kind !== "item" || row.item.kind !== "user_message") return undefined;
+  return row.item.origin === "system" ? null : row.item;
+}
+
+/** Whether a conversation row starts a tracked user turn in the minimap (excludes internal system wakes). */
+export function isMinimapUserRow(row: ConversationRow): boolean {
+  return minimapUserItem(row) != null;
+}
 
 /**
  * Extracts loaded user turns and each turn's latest non-empty assistant text (persisted or live).
@@ -43,16 +61,17 @@ export function deriveMinimapTurns(rows: readonly ConversationRow[]): TurnMinima
   } | null = null;
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]!;
-    if (row.kind === "item" && row.item.kind === "user_message") {
-      if (row.item.origin === "system") {
+    const userItem = minimapUserItem(row);
+    if (userItem !== undefined) {
+      if (userItem === null) {
         current = null;
         continue;
       }
       current = {
-        id: row.item.id,
+        id: userItem.id,
         rowKey: row.key,
         rowIndex: i,
-        rawUserText: row.item.text,
+        rawUserText: userItem.text,
         rawAssistantText: null,
       };
       turns.push(current);

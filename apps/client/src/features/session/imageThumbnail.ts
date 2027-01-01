@@ -34,12 +34,7 @@ export function imageAssetKey(ref: ResourceRef, filePath?: string): string {
 }
 
 /** Selects the display size tier for an `ImageThumb` box so thumbnails stay crisp on 2x displays without oversizing. */
-export function selectThumbnailTier(options: {
-  full?: boolean;
-  width?: number;
-  height: number;
-  square?: boolean;
-}): ThumbnailTier {
+export function selectThumbnailTier(options: { full?: boolean; width?: number; height: number }): ThumbnailTier {
   if (options.full) return "inline";
   if (options.width !== undefined && Math.max(options.width, options.height) > 280) return "inline";
   if (options.height > 140) return "inline";

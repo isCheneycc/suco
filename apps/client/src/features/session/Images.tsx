@@ -1,6 +1,5 @@
 import { imageCopy } from "../resources/imageCopy.ts";
 import { contentVisible } from "../../platform/visibility.ts";
-import { actionsFor, executeResourceAction } from "../resources/executor.ts";
 import { Menu as DesktopMenu } from "nsh/desktop";
 import { openAttachment } from "../workbench/openFile.ts";
 import { touchMapLru } from "../../stores/boundedCache.ts";
@@ -13,6 +12,7 @@ import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 import { uiFont, uiText } from "../../platform/fonts.ts";
 import { dismissOnNewModal, ModalMark } from "../../platform/modals.ts";
 import {
+  type LayoutAnimationAnimation,
   type Signal,
   batch,
   cleanup,
@@ -20,10 +20,12 @@ import {
   effect,
   Image,
   keymap,
+  reduceMotion,
   signal,
   Text,
   untracked,
   View,
+  type ViewRef,
   windowSize,
 } from "nsh";
 import { Button as BaseButton, Dialog, Popover } from "nsh/base";
@@ -44,13 +46,13 @@ import {
   POPUP_MOTION,
   POPUP_STARTING,
   popupOriginFor,
-  SHARED_IMAGE_TRANSITION,
   SURFACE,
   TooltipText,
 } from "../../components/index.ts";
-import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
+import { ResourceActionMenu, resourceContextMenuItems } from "../resources/ResourceActionMenu.tsx";
 import {
   canKeepImage,
+  canReuseGrant,
   clearImageFailure,
   createImageGrantCache,
   GRANT_REUSE_MARGIN_MS,
@@ -197,6 +199,21 @@ function thumbnailLeaseKey(descriptor: ThumbnailDescriptor, attempt: number): st
 
 function isForbiddenGrantError(reason: unknown): boolean {
   return typeof reason === "object" && reason !== null && (reason as { code?: unknown }).code === "forbidden";
+}
+
+function buildImageRequest(
+  image: Extract<PreviewImage, { attachment: ResourceRef }>,
+  endpoint: ImageRequest["endpoint"],
+  attempt: number,
+): ImageRequest {
+  return {
+    asset: imageAssetKey(image.attachment, image.filePath),
+    version: resourceVersion(image.attachment),
+    endpoint,
+    attempt,
+    live: image.live,
+    filePath: image.filePath,
+  };
 }
 
 /**
@@ -407,14 +424,7 @@ function imageSource(current: () => PreviewImage | null, thumbnail?: () => Thumb
       if (connection.capabilities()?.actions.readImages === false) error.set(deferredError("images.noReadPermission"));
       return;
     }
-    const request: ImageRequest = {
-      asset,
-      version: resourceVersion(ref),
-      endpoint,
-      attempt,
-      live: image.live,
-      filePath: image.filePath,
-    };
+    const request = buildImageRequest(image, endpoint, attempt);
     const failure = imageFailureForRequest(terminal, request);
     if (failure !== null) {
       error.set(failure);
@@ -503,8 +513,30 @@ function imageSource(current: () => PreviewImage | null, thumbnail?: () => Thumb
       },
     );
   });
+  /** Returns the current URL only when safe to hand to another `<Image>` mount (valid local Blob, live cached
+   * thumbnail lease, or Host grant still eligible under `canReuseGrant` for the current endpoint and request). */
+  const reusableUrl = (): string | null => {
+    if (error() !== null) return null;
+    const src = url();
+    if (src === null) return null;
+    const image = current();
+    if (!image) return null;
+    if ("src" in image || image.localUrl) {
+      return src.startsWith("blob:") && failureOf(src) === null ? src : null;
+    }
+    if (activeLease && activeLease.url === src) {
+      return activeLease.epoch === thumbnailCacheEpoch() && failureOf(src) === null ? src : null;
+    }
+    const endpoint = connection.contentEndpoint();
+    if (!endpoint || !granted || granted.url !== src || !lastRequest) return null;
+    const attemptEntry = attempts.get(imageAssetKey(image.attachment, image.filePath));
+    const request = buildImageRequest(image, endpoint, attemptEntry ? attemptEntry.value() : 0);
+    if (!sameImageRequestIdentity(lastRequest, request)) return null;
+    return canReuseGrant(granted, request, failureOf(src), Date.now()) ? src : null;
+  };
   return {
     url,
+    reusableUrl,
     thumbnailNaturalSize,
     mountImage,
     onImageLoaded: (loadedUrl: string, naturalSize: Size) => {
@@ -572,25 +604,169 @@ export const previewable = (url: string) => /^http:\/\/127\.0\.0\.1(:\d+)?\//.te
 /** Whether a link leads to an image (a reply's linked picture). */
 export const isImageUrl = (url: string) => /^[a-z]+:\/\/[^?#]+\.(png|jpe?g|gif|webp)([?#]|$)/i.test(url);
 
-/** The pressed thumbnail keeps its measurement even after the global size cache has been trimmed. */
-export interface PreviewOrigin {
-  key: string;
-  size: Size;
-  /** Unlinks the thumbnail marker once the dialog has received its real window size. */
-  takeFlight: () => string | null;
+/** Painted thumbnail rectangle in window coordinates used as the same-root shared-element anchor inside `<Dialog>`. */
+interface FlightRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  radius: number;
 }
 
-const preview = signal<{
-  images: readonly PreviewImage[];
-  index: number;
-  origin: PreviewOrigin | null;
-} | null>(null);
+/** The pressed thumbnail keeps its measurement and live ref accessor for bidirectional shared-element transitions. */
+export interface PreviewOrigin {
+  readonly thumbId: number;
+  readonly key: string;
+  readonly size: Size;
+  /** Returns the thumbnail's currently valid image URL (never a revoked Blob URL), or `null` if gone. */
+  readonly thumbSrc: () => string | null;
+  /** Measures the live thumbnail's painted image box in window coordinates, or `null` if unmounted/changed/hidden. */
+  readonly measure: () => Promise<FlightRect | null>;
+}
+
+interface PreviewSession {
+  readonly id: number;
+  readonly images: readonly PreviewImage[];
+  readonly index: number;
+  readonly origin: PreviewOrigin | null;
+}
+
+// With unit mass, critical damping preserves velocity on reversal without bouncing.
+// NSH 0.12 Spring::settle_ms uses ωt = 9.233 at 0.1% remaining displacement.
+function previewSpring(omega: number) {
+  const transition: LayoutAnimationAnimation = { type: "spring", stiffness: omega ** 2, damping: 2 * omega, mass: 1 };
+  return { transition, settleMs: Math.round(9233 / omega) };
+}
+const OPEN_FLIGHT = previewSpring(22);
+const RETURN_FLIGHT = previewSpring(26);
+const CLOSE_UNMOUNT_MARGIN_MS = 30;
+const PREVIEW_FADE_OUT_MS = 160;
+const PREVIEW_ARM_FALLBACK_MS = 120;
+const ZOOM_TRANSITION_MS = 150;
+const ZOOM_SETTLE_MARGIN_MS = 10;
+const FADE_TRANSITION_CLASS = "transition-opacity ease-out-strong motion-reduce:transition-none";
+
+const transitionDurationMs = (ms: number) => (reduceMotion() ? undefined : ms);
+
+const flightStyle = (rect: FlightRect) => ({
+  position: "absolute" as const,
+  left: rect.x,
+  top: rect.y,
+  width: rect.width,
+  height: rect.height,
+  borderRadius: rect.radius,
+  borderCurve: rect.radius > 0 ? ("continuous" as const) : undefined,
+  pointerEvents: "none" as const,
+});
+
+function thumbImagePresentation(
+  box: PreviewDrawn,
+  natural: Size | null,
+  options: { full?: boolean; square?: boolean; aspectRatio?: number },
+) {
+  const isTile = options.aspectRatio !== undefined;
+  const keepNatural = Boolean(
+    options.full && !isTile && isValidSize(natural) && natural.width < box.width && natural.height < box.height,
+  );
+  return {
+    keepNatural,
+    fit: isTile ? ("cover" as const) : keepNatural ? ("contain" as const) : box.fit,
+    innerRadius: keepNatural ? 0 : options.square || isTile ? 7 : 11,
+  };
+}
+
+let nextPreviewId = 0;
+let nextThumbId = 0;
+const preview = signal<PreviewSession | null>(null);
+/** Thumbnail currently hidden in place while its preview image is lifted off / flying back. */
+const hiddenThumb = signal<PreviewOrigin | null>(null);
+
+/** Preserve source order and open the clicked image, including live or bundle members absent from the gallery. */
+export function openOutputGallery(
+  attachments: readonly ResourceRef[],
+  target: Extract<PreviewImage, { attachment: ResourceRef }>,
+  origin?: PreviewOrigin,
+): void {
+  const images: PreviewImage[] = [];
+  const seen = new Set<string>();
+  const targetKey = keyOf(target);
+  let index = -1;
+  for (const attachment of attachments) {
+    if (!showsAsImage(attachment)) continue;
+    const key = imageAssetKey(attachment);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (key === targetKey) index = images.length;
+    images.push({ attachment, threadId: target.threadId, tool: true, mime: attachment.mime });
+  }
+  if (index < 0) {
+    index = images.length;
+    images.push({ ...target, tool: true });
+  }
+  openPreview(images, index, origin);
+}
 
 /** Opens the preview on `images[index]`, the others a step away. */
 export function openPreview(images: readonly PreviewImage[], index: number, origin?: PreviewOrigin): void {
   if (images.length === 0) return;
   const clamped = Math.min(Math.max(index, 0), images.length - 1);
-  preview.set({ images, index: clamped, origin: origin?.key === keyOf(images[clamped]!) ? origin : null });
+  const id = ++nextPreviewId;
+  batch(() => {
+    hiddenThumb.set(null);
+    preview.set({ id, images, index: clamped, origin: origin?.key === keyOf(images[clamped]!) ? origin : null });
+  });
+}
+
+function paintedImageRect(
+  measured: { bounds: { size: Size }; pagePosition: { x: number; y: number } },
+  natural: Size,
+  fit: "cover" | "contain",
+  innerRadius: number,
+): FlightRect | null {
+  const { width, height } = measured.bounds.size;
+  const { x, y } = measured.pagePosition;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !isValidSize({ width, height })) return null;
+  if (fit === "contain") {
+    const scale = Math.min(width / natural.width, height / natural.height);
+    const paintedW = natural.width * scale;
+    const paintedH = natural.height * scale;
+    if (!isValidSize({ width: paintedW, height: paintedH })) return null;
+    const fillsBox = Math.abs(paintedW - width) <= 1 && Math.abs(paintedH - height) <= 1;
+    return {
+      x: x + (width - paintedW) / 2,
+      y: y + (height - paintedH) / 2,
+      width: paintedW,
+      height: paintedH,
+      radius: fillsBox ? innerRadius : 0,
+    };
+  }
+  return { x, y, width, height, radius: innerRadius };
+}
+
+const FLIGHT_RECT_TOLERANCE = 2;
+
+function isVisibleFlightRect(rect: FlightRect, win: Size, openedAt?: FlightRect | null): boolean {
+  if (
+    !Number.isFinite(rect.x) ||
+    !Number.isFinite(rect.y) ||
+    !isValidSize(rect) ||
+    rect.width < 4 ||
+    rect.height < 4 ||
+    !isValidSize(win)
+  ) {
+    return false;
+  }
+  if (rect.x + rect.width <= 0 || rect.x >= win.width || rect.y + rect.height <= 0 || rect.y >= win.height) {
+    return false;
+  }
+  if (openedAt === undefined) return true;
+  if (openedAt === null) return false;
+  return (
+    Math.abs(rect.x - openedAt.x) <= FLIGHT_RECT_TOLERANCE &&
+    Math.abs(rect.y - openedAt.y) <= FLIGHT_RECT_TOLERANCE &&
+    Math.abs(rect.width - openedAt.width) <= FLIGHT_RECT_TOLERANCE &&
+    Math.abs(rect.height - openedAt.height) <= FLIGHT_RECT_TOLERANCE
+  );
 }
 
 /** Each image's own size in pixels once loaded, by its key: the thumbnail's width follows it, the preview shows it. */
@@ -648,13 +824,10 @@ function retry(image: PreviewImage, failedUrl: string | null) {
 
 export { sizeText };
 
-let nextThumbFlight = 0;
-const newFlightKey = () => `suco-image-thumb-${++nextThumbFlight}`;
-
 /**
  * An image thumbnail or inline reply image that opens the preview:
  * - `square`: a fixed `height × height` tile with `cover`.
- * - `full`: fits natural pixels proportionally inside `(460, height)` without upscaling or gray letterbox bars.
+ * - `full`: fits natural pixels proportionally inside `(min(availableWidth, 460), height)` without upscaling or gray letterbox bars.
  * - default: fits proportionally inside `(maxW, height)` so wide thumbnails shrink height instead of cropping edges.
  * `label` names what pressing it does. Until it loads, a compact placeholder tile; one that did not load says so.
  */
@@ -667,10 +840,13 @@ export function ImageThumb(props: {
   height: number;
   /** Fixed-width grid slot. Loading the natural size must not reflow earlier screenshots. */
   width?: number;
+  /** Responsive grid tile (`width: 100%`, fixed aspect ratio, `cover` fit) that fills its parent track without measuring. */
+  aspectRatio?: number;
   full?: boolean;
   live?: ContentTarget["live"];
   filePath?: string;
   mime?: string;
+  version?: number;
   threadId?: string;
   square?: boolean;
   dim?: boolean;
@@ -710,22 +886,20 @@ export function ImageThumb(props: {
               full: props.full,
               width: props.width,
               height: props.height,
-              square: props.square,
             }),
           })
         : null,
       threadId: props.threadId,
     };
   };
-  const { url, thumbnailNaturalSize, failure, onImageError, onImageLoaded, mountImage } = imageSource(
+  const { url, reusableUrl, thumbnailNaturalSize, failure, onImageError, onImageLoaded, mountImage } = imageSource(
     source,
     thumbnailTarget,
   );
   const clipboard = imageCopy(key, () => source() ?? undefined, "toast");
-  // Unique one-shot marker key for this mounted thumbnail instance: when the preview Dialog finishes receiving the
-  // window's real size, `takeFlight` rotates the marker in the same commit as assigning the preview image's
-  // `sharedElement` key, keeping the thumbnail Image mounted while preventing any reverse pairing on close or page.
-  const markerKey = signal(newFlightKey());
+  const visible = contentVisible();
+  const thumbId = ++nextThumbId;
+  let imageRef: ViewRef | null = null;
   // Keep this mounted image's measured natural dimensions locally so global LRU trimming of `sizes` never collapses
   // an already-loaded thumbnail; `sizes` serves only as initial warm-up for newly mounted instances.
   const localSize = signal<{ key: string; size: Size } | null>(null);
@@ -733,6 +907,7 @@ export function ImageThumb(props: {
   let mounted = true;
   cleanup(() => {
     mounted = false;
+    imageRef = null;
   });
   effect(() => {
     const k = key();
@@ -754,13 +929,34 @@ export function ImageThumb(props: {
     const local = localSize();
     return local?.key === k ? local.size : sizeOf(k);
   };
+  const tileAspectRatio = () =>
+    props.aspectRatio !== undefined && Number.isFinite(props.aspectRatio) && props.aspectRatio > 0
+      ? props.aspectRatio
+      : undefined;
   const box = () =>
-    props.width !== undefined
-      ? { width: props.width, height: props.height, fit: "contain" as const }
-      : props.full
-        ? inlineImageSize(natural(), { maxHeight: props.height })
-        : thumbImageSize(natural(), props.height, { square: props.square });
+    tileAspectRatio() !== undefined
+      ? { width: 0, height: 0, fit: "cover" as const }
+      : props.width !== undefined
+        ? { width: props.width, height: props.height, fit: "contain" as const }
+        : props.full
+          ? inlineImageSize(natural(), { maxHeight: props.height })
+          : thumbImageSize(natural(), props.height, { square: props.square });
+  const versionedTitle = () => {
+    const version = props.full ? props.version : undefined;
+    if (version === undefined || !Number.isFinite(version) || version <= 0) return undefined;
+    const title = props.label.trim() || (props.attachment ? resourceName(props.attachment).trim() : "");
+    return title ? `${title} · v${version}` : `v${version}`;
+  };
+  const tileLabel = () => {
+    if (!props.full || tileAspectRatio() === undefined) return undefined;
+    const label = props.label.trim();
+    return label !== "" && label !== t("images.loadFailed") ? label : undefined;
+  };
   const showBg = () => !props.full || natural() === null || failure() !== null;
+  const hiddenByPreview = () => {
+    const hidden = hiddenThumb();
+    return hidden !== null && hidden.thumbId === thumbId && hidden.key === key();
+  };
   const press = () => {
     const src = url();
     const attachment = props.attachment;
@@ -779,20 +975,53 @@ export function ImageThumb(props: {
       props.onPress();
       return;
     }
-    let taken = false;
-    const takeFlight = () => {
-      if (taken || !mounted || url() !== src) return null;
-      taken = true;
-      const flightKey = markerKey();
-      markerKey.set(newFlightKey());
-      return flightKey;
+    const thumbLive = () => mounted && visible() && key() === k && failure() === null && url() !== null;
+    const thumbSrc = () => (thumbLive() ? reusableUrl() : null);
+    const measure = async (): Promise<FlightRect | null> => {
+      const el = imageRef;
+      if (!el || !untracked(thumbLive)) return null;
+      let measured: Awaited<ReturnType<ViewRef["measure"]>>;
+      try {
+        measured = await el.measure();
+      } catch {
+        return null;
+      }
+      if (!measured || imageRef !== el || !untracked(thumbLive)) return null;
+      const nat = untracked(natural) ?? size;
+      if (!isValidSize(nat)) return null;
+      const { fit, innerRadius } = thumbImagePresentation(untracked(box), nat, {
+        full: props.full,
+        square: props.square,
+        aspectRatio: untracked(tileAspectRatio),
+      });
+      return paintedImageRect(measured, nat, fit, innerRadius);
     };
-    props.onPress({ key: k, size, takeFlight });
+    props.onPress({ thumbId, key: k, size, thumbSrc, measure });
   };
   return (
     <View
-      class={props.full ? "self-start" : undefined}
-      style={{ width: box().width, height: box().height, userSelect: "none" }}
+      class={props.full && tileAspectRatio() === undefined ? "self-start" : undefined}
+      style={(() => {
+        const ratio = tileAspectRatio();
+        if (ratio !== undefined) {
+          return {
+            width: "100%" as const,
+            minWidth: 0,
+            minHeight: 0,
+            aspectRatio: ratio,
+            userSelect: "none" as const,
+          };
+        }
+        const b = box();
+        return props.full && props.width === undefined
+          ? {
+              width: b.width,
+              maxWidth: "100%" as const,
+              aspectRatio: b.width / b.height,
+              userSelect: "none" as const,
+            }
+          : { width: b.width, height: b.height, userSelect: "none" as const };
+      })()}
       // A selectable TextView can consume Shift+press for selection. The mouse
       // release still reaches the embedded view; leave keyboard activation onPress.
       onMouseUp={
@@ -802,38 +1031,37 @@ export function ImageThumb(props: {
             }
           : undefined
       }
-      tooltip={failure() === null ? undefined : <TooltipText text={failureText(failure()!)} />}
+      tooltip={(() => {
+        const err = failure();
+        const text = err !== null ? failureText(err) : (versionedTitle() ?? tileLabel());
+        return text === undefined ? undefined : <TooltipText text={text} />;
+      })()}
       onContextMenu={(e) => {
         const attachment = props.attachment;
         if (!attachment) return;
         const target = { ref: attachment, surface: "tool_image" as const, live: props.live };
         const actions = props.onPin
-          ? [
-              { label: t("images.pinToRight"), onSelect: () => props.onPin?.() },
-              ...actionsFor(target).map((action) => ({
-                label: action.label,
-                disabled: !action.enabled,
-                onSelect: () => void executeResourceAction(target, action.id),
-              })),
-            ]
+          ? [{ label: t("images.pinToRight"), onSelect: () => props.onPin?.() }, ...resourceContextMenuItems(target)]
           : [];
         void DesktopMenu.popup([clipboard.menuItem(), ...actions], e.pagePosition);
       }}
     >
       <PressSurface
-        accessibilityLabel={props.label}
+        accessibilityLabel={versionedTitle() ?? props.label}
         onPress={(e) => {
           if (!e.modifiers.shift || !props.onPin) press();
           else if (!props.full || !e.clickCount) props.onPin();
         }}
-        class={`h-full w-full items-center justify-center overflow-hidden border ${failure() !== null && props.full ? "border-border bg-secondary/40" : `border-foreground/10 ${props.width !== undefined ? "bg-secondary hover:bg-secondary" : showBg() ? "bg-secondary" : "hover:bg-transparent"}`} ${props.square ? RADIUS.lg : SURFACE.card}`}
+        class={`h-full w-full items-center justify-center overflow-hidden border ${failure() !== null && props.full ? "border-border bg-secondary/40" : `border-foreground/10 ${props.width !== undefined || tileAspectRatio() !== undefined ? "bg-secondary hover:bg-secondary" : showBg() ? "bg-secondary" : "hover:bg-transparent"}`} ${props.square || tileAspectRatio() !== undefined ? RADIUS.lg : SURFACE.card}`}
       >
         <If
           when={failure() === null ? url() : null}
           else={
             <If when={failure() !== null}>
               <If when={props.full} else={<FailedMark />}>
-                <View class="max-w-full items-center justify-center gap-1.5 px-4 py-3">
+                <View
+                  class={`max-w-full items-center justify-center ${tileAspectRatio() !== undefined ? "gap-1 px-2 py-2" : "gap-1.5 px-4 py-3"}`}
+                >
                   <View class={`h-7 w-7 items-center justify-center ${RADIUS.md} bg-secondary/80`}>
                     <Icon name="fileMedia" size={16} class="text-faint" />
                   </View>
@@ -852,8 +1080,16 @@ export function ImageThumb(props: {
         >
           {(src) => {
             const loaded = mountImage();
+            let branchRef: ViewRef | null = null;
+            cleanup(() => {
+              if (branchRef !== null && imageRef === branchRef) imageRef = null;
+            });
             return (
               <Image
+                ref={(el) => {
+                  branchRef = el;
+                  imageRef = el;
+                }}
                 src={src()}
                 fadeDuration={0}
                 onLoad={({ size }) => {
@@ -871,30 +1107,24 @@ export function ImageThumb(props: {
                   if (valid()) onImageError(src(), message);
                 }}
                 style={(() => {
-                  const b = box();
-                  const nat = natural();
-                  const keepNatural = props.full && nat !== null && nat.width < b.width && nat.height < b.height;
+                  const ratio = tileAspectRatio();
+                  const nat = ratio === undefined ? natural() : null;
+                  const { keepNatural, fit } = thumbImagePresentation(box(), nat, {
+                    full: props.full,
+                    square: props.square,
+                    aspectRatio: ratio,
+                  });
                   return {
-                    width: keepNatural ? nat.width : "100%",
-                    height: keepNatural ? nat.height : "100%",
-                    objectFit: keepNatural ? "contain" : b.fit,
-                    opacity: props.dim ? 0.6 : 1,
+                    width: keepNatural && nat ? nat.width : "100%",
+                    height: keepNatural && nat ? nat.height : "100%",
+                    objectFit: fit,
+                    opacity: hiddenByPreview() ? 0 : props.dim ? 0.6 : 1,
                   };
                 })()}
               />
             );
           }}
         </If>
-        <Each of={[markerKey()]} key={(k) => k}>
-          {(k) => (
-            <View
-              sharedElement={k()}
-              importantForAccessibility="no"
-              class="absolute inset-0"
-              style={{ pointerEvents: "none" }}
-            />
-          )}
-        </Each>
       </PressSurface>
     </View>
   );
@@ -962,55 +1192,75 @@ function PreviewButton(props: {
   );
 }
 
-const closePreview = () => preview.set(null);
-
-/** The preview, over the whole window while an image is open (`openPreview`). */
+/** The preview, over the whole window while an image is open (`openPreview`). Keyed by session id so opening a new
+ * preview while an older one is closing tears down the old Dialog cleanly without remounting during paging. */
 export function ImagePreview() {
   return (
-    <If when={preview()}>
-      {(open) => {
-        const dialogOpened = signal(false);
-        return (
-          <>
-            <ModalMark onClose={closePreview} />
-            <Dialog
-              accessibilityLabel={t("images.previewTitle")}
-              animation="fade"
-              onOpen={() => dialogOpened.set(true)}
-              onCancel={closePreview}
-              onOpenChange={({ open: stays }) => {
-                if (!stays) closePreview();
-              }}
-              backdropStyle={{ backgroundColor: "rgba(12, 12, 12, 0.7)" }}
-              class={`h-full w-full ${uiFont()}`}
-            >
-              <PreviewBody
-                images={open().images}
-                index={open().index}
-                origin={open().origin}
-                dialogOpened={dialogOpened()}
-              />
-              <ToastHost />
-            </Dialog>
-          </>
-        );
-      }}
-    </If>
+    <Each of={preview() ? [preview()!] : []} key={(s) => s.id}>
+      {(open) => <PreviewDialog session={open} />}
+    </Each>
   );
 }
 
+function PreviewDialog(props: { session: () => PreviewSession }) {
+  const dialogOpened = signal(false);
+  let onEscape: (() => void) | null = null;
+  let onForceDismiss: (() => void) | null = null;
+  return (
+    <>
+      <ModalMark onClose={() => onEscape?.()} />
+      <Dialog
+        accessibilityLabel={t("images.previewTitle")}
+        animation="none"
+        closeOnEscape={false}
+        closeOnBackdropPress={false}
+        onOpen={() => dialogOpened.set(true)}
+        onCancel={() => onEscape?.()}
+        onOpenChange={({ open: stays }) => {
+          if (!stays) onForceDismiss?.();
+        }}
+        class={`h-full w-full ${uiFont()}`}
+      >
+        <PreviewBody
+          session={props.session}
+          dialogOpened={dialogOpened()}
+          registerHandlers={(handlers) => {
+            onEscape = handlers.onEscape;
+            onForceDismiss = handlers.onForceDismiss;
+          }}
+        />
+        <ToastHost />
+      </Dialog>
+    </>
+  );
+}
+
+type PreviewPhase =
+  | { kind: "arming" }
+  | { kind: "open"; paired: boolean }
+  | { kind: "closing-measure" }
+  | { kind: "closing-fly"; target: FlightRect; src: string; placeholder?: string }
+  | { kind: "closing-fade" };
+
 function PreviewBody(props: {
-  images: readonly PreviewImage[];
-  index: number;
-  origin: PreviewOrigin | null;
+  session: () => PreviewSession;
   dialogOpened: boolean;
+  registerHandlers: (handlers: { onEscape: () => void; onForceDismiss: () => void }) => void;
 }) {
-  const current = () => props.images[props.index]!;
-  const { url, failure, onImageError, mountImage } = imageSource(current);
+  const sessionId = untracked(() => props.session().id);
+  const initialOrigin = untracked(() => props.session().origin);
+  const initialReduced = untracked(reduceMotion);
+  const canTryOpenFlight = initialOrigin !== null && !initialReduced;
+  const images = () => props.session().images;
+  const index = () => props.session().index;
+  const current = () => images()[index()]!;
+  const { url, reusableUrl, failure, onImageError, mountImage } = imageSource(current);
   const key = () => keyOf(current());
-  const clipboard = imageCopy(() => props.index + ":" + key(), current, "button");
-  const origin = props.origin;
-  const localSizes = signal<ReadonlyMap<string, Size>>(new Map(origin ? [[origin.key, origin.size]] : []));
+  const pictureKey = () => `${index()}:${key()}`;
+  const clipboard = imageCopy(pictureKey, current, "button");
+  const localSizes = signal<ReadonlyMap<string, Size>>(
+    new Map(initialOrigin ? [[initialOrigin.key, initialOrigin.size]] : []),
+  );
   const naturalOf = (k: string) => localSizes().get(k) ?? sizeOf(k);
   const recordLocalSize = (k: string, size: Size) => {
     const prev = untracked(localSizes).get(k);
@@ -1048,29 +1298,107 @@ function PreviewBody(props: {
       },
     );
   });
-  const many = () => props.images.length > 1;
-  const flightKey = signal<string | null>(null);
-  const settled = signal(false);
+  const many = () => images().length > 1;
+  // NSH 0.12 isolates `sharedElement` by layout root (`Kind::Modal`), so both the start/return thumbnail proxy and
+  // the full preview `<Image>` live inside this `<Dialog>` and pair via this shared key in the same commit.
+  const flightKey = `suco-image-flight-${sessionId}`;
+  const phase = signal<PreviewPhase>(initialReduced ? { kind: "open", paired: false } : { kind: "arming" });
+  const openOriginRect = signal<FlightRect | null | undefined>(canTryOpenFlight ? undefined : null);
+  const anchorLaidOut = signal(false);
+  const shownSrc = signal<string | null>(null);
+  // A retained image can get a fresh URL. Replaced images clear this on unmount.
+  effect(() => {
+    url();
+    shownSrc.set(null);
+  });
+  let checkAtFitZoom: (() => boolean) | null = null;
+  const registerFitZoomCheck = (fn: () => boolean) => {
+    checkAtFitZoom = fn;
+    return () => {
+      if (checkAtFitZoom === fn) checkAtFitZoom = null;
+    };
+  };
   let lastLayout: Size | null = null;
-  const measuredRoom = signal<Size | null>(null);
-  const reveal = (measured?: Size) => {
+  // Undefined until the window layout is confirmed. On timeout, null allows the estimate until the next layout.
+  const measuredRoom = signal<Size | null | undefined>(undefined);
+  const room = () => measuredRoom() ?? estimatedPreviewRoom(windowSize());
+  const drawn = () => previewDrawnSize(room(), naturalOf(key()));
+  let alive = true;
+  let closeTimer: ReturnType<typeof setTimeout> | undefined;
+  const finishClose = () => {
+    if (untracked(preview)?.id === sessionId) preview.set(null);
+  };
+  cleanup(() => {
+    alive = false;
+    clearTimeout(closeTimer);
+    if (untracked(hiddenThumb) === initialOrigin) hiddenThumb.set(null);
+  });
+  // During measurement the image stays paired and visible, but no further input can change it.
+  const closeLocked = () => phase().kind !== "arming" && phase().kind !== "open";
+  const isExiting = () => phase().kind === "closing-fly" || phase().kind === "closing-fade";
+  const controlsVisible = () => phase().kind !== "arming" && !isExiting();
+  const pointerEvents = () => (closeLocked() ? ("none" as const) : ("box-none" as const));
+  const paired = () => {
+    const p = phase();
+    return p.kind === "closing-fly" || p.kind === "closing-measure" || (p.kind === "open" && p.paired);
+  };
+  effect(() => {
+    hiddenThumb.set(paired() && failure() === null ? props.session().origin : null);
+  });
+  const enterOpenWithoutFlight = () => phase.set({ kind: "open", paired: false });
+  const showImage = (nextImages: readonly PreviewImage[], nextIndex: number) => {
     batch(() => {
-      if (measured) measuredRoom.set(measured);
-      if (!settled()) {
-        settled.set(true);
-        const nextKey = props.origin?.takeFlight() ?? null;
-        if (nextKey) flightKey.set(nextKey);
-      }
+      enterOpenWithoutFlight();
+      preview.set({ id: sessionId, images: nextImages, index: nextIndex, origin: null });
     });
   };
-  const go = (step: number) => {
-    const next = props.index + step;
-    if (next >= 0 && next < props.images.length) {
-      batch(() => {
-        flightKey.set(null);
-        preview.set({ images: props.images, index: next, origin: null });
+  const startFadeClose = () => {
+    if (untracked(reduceMotion)) return finishClose();
+    phase.set({ kind: "closing-fade" });
+    closeTimer = setTimeout(finishClose, PREVIEW_FADE_OUT_MS + CLOSE_UNMOUNT_MARGIN_MS);
+  };
+  // Shared frames exclude zoom and pan transforms. A return from a transformed image would jump.
+  const atFit = () => checkAtFitZoom?.() === true && untracked(failure) === null && untracked(drawn) !== null;
+  const requestClose = (mode: "auto" | "fade" = "auto") => {
+    if (untracked(closeLocked)) return;
+    if (untracked(infoOpen)) infoOpen.set(false);
+    if (untracked(phase).kind === "arming" || untracked(reduceMotion)) return finishClose();
+    const origin = untracked(() => props.session().origin);
+    if (mode === "fade" || !origin || !untracked(paired) || !atFit()) return startFadeClose();
+    phase.set({ kind: "closing-measure" });
+    void origin.measure().then((target) => {
+      if (!alive || untracked(preview)?.id !== sessionId || untracked(phase).kind !== "closing-measure") return;
+      const full = untracked(() => {
+        const shown = shownSrc();
+        return shown !== null && reusableUrl() === shown ? shown : null;
       });
-    }
+      const thumb = untracked(origin.thumbSrc);
+      const src = full ?? thumb;
+      if (
+        !target ||
+        !src ||
+        !atFit() ||
+        untracked(reduceMotion) ||
+        !isVisibleFlightRect(target, untracked(windowSize), untracked(openOriginRect) ?? null)
+      ) {
+        startFadeClose();
+        return;
+      }
+      phase.set({ kind: "closing-fly", target, src, placeholder: thumb && src !== thumb ? thumb : undefined });
+      closeTimer = setTimeout(finishClose, RETURN_FLIGHT.settleMs + CLOSE_UNMOUNT_MARGIN_MS);
+    });
+  };
+  if (canTryOpenFlight) {
+    void initialOrigin.measure().then((rect) => {
+      if (!alive || untracked(phase).kind !== "arming") return;
+      openOriginRect.set(rect && isVisibleFlightRect(rect, untracked(windowSize)) ? rect : null);
+    });
+  }
+  const go = (step: number) => {
+    if (untracked(closeLocked)) return;
+    const list = images();
+    const next = index() + step;
+    if (next >= 0 && next < list.length) showImage(list, next);
   };
   const managedImage = () => {
     const image = current();
@@ -1081,42 +1409,61 @@ function PreviewBody(props: {
     return "attachment" in image ? (image.remove ?? null) : null;
   };
   const remove = () => {
+    if (untracked(closeLocked)) return;
     removable()?.();
-    const rest = props.images.filter((_, i) => i !== props.index);
-    if (rest.length === 0) closePreview();
-    else {
-      batch(() => {
-        flightKey.set(null);
-        preview.set({ images: rest, index: Math.min(props.index, rest.length - 1), origin: null });
-      });
-    }
+    const list = images();
+    const currentIndex = index();
+    const rest = list.filter((_, i) => i !== currentIndex);
+    if (rest.length === 0) requestClose("fade");
+    else showImage(rest, Math.min(currentIndex, rest.length - 1));
   };
   const infoOpen = signal(false);
   let infoClosedAt = 0;
   const setInfoOpen = (open: boolean) => {
+    if (open && untracked(closeLocked)) return;
     if (!open && untracked(infoOpen)) infoClosedAt = Date.now();
     infoOpen.set(open);
   };
-  const pressBackdrop = () => {
-    // The popover can close before the same click reaches the backdrop. Only dismiss one layer per click.
+  // Closing the info popover can deliver the same click to the backdrop. Escape has no such delay.
+  const dismiss = (backdrop = false) => {
+    if (untracked(closeLocked)) return;
     if (infoOpen()) setInfoOpen(false);
-    else if (Date.now() - infoClosedAt >= 200) closePreview();
+    else if (!backdrop || Date.now() - infoClosedAt >= 200) requestClose();
   };
+  const pressBackdrop = () => dismiss(true);
   dismissOnNewModal(infoOpen, () => setInfoOpen(false));
   const infoOrigin = popupOriginFor("top", "start", infoOpen);
   // The window's own Escape (the composer stops a turn with it) must not get past the preview: it closes the info
-  // first, then the preview.
-  const escape = () => (infoOpen() ? setInfoOpen(false) : closePreview());
-  cleanup(keymap.bind("mod+c", clipboard.copy, { when: "always", overFocused: true }));
+  // first, then the preview (and absorbs repeats while closing so Esc never aborts a running turn).
+  const escape = () => dismiss();
+  props.registerHandlers({ onEscape: escape, onForceDismiss: finishClose });
+  const copy = () => {
+    if (!untracked(closeLocked)) clipboard.copy();
+  };
+  cleanup(keymap.bind("mod+c", copy, { when: "always", overFocused: true }));
   cleanup(keymap.bind({ escape, left: () => go(-1), right: () => go(1) }, { when: "always" }));
-  /** The room the picture has: estimated synchronously from `windowSize()` on frame 1 so the image starts decoding at
-   * its real size bucket, then locked to the real `onLayout` bounds once macOS attaches the Dialog to its `<Window>`. */
-  const room = () => measuredRoom() ?? estimatedPreviewRoom(windowSize());
-  const drawn = () => previewDrawnSize(room(), naturalOf(key()));
-  // Fallback in case the window resized mid-open so `onLayout` never matched `estimatedPreviewRoom(windowSize())`:
-  // once Dialog reports `onOpen`, reveal using the latest measured layout so the preview never stays hidden.
+  const originThumbSrc = () => {
+    const origin = props.session().origin;
+    return origin && origin.key === key() ? origin.thumbSrc() : null;
+  };
+  // Undefined means measurement is pending, null means there is no viable start anchor.
   effect(() => {
-    if (props.dialogOpened && !untracked(settled)) untracked(() => reveal(lastLayout ?? undefined));
+    if (phase().kind !== "arming" || measuredRoom() === undefined) return;
+    const rect = openOriginRect();
+    if (rect === null || failure() !== null || reduceMotion()) enterOpenWithoutFlight();
+    else if (rect && anchorLaidOut()) phase.set({ kind: "open", paired: drawn() !== null });
+  });
+  // onOpen can precede the final window layout. A resize between the two must not leave the dialog transparent.
+  effect(() => {
+    if (!props.dialogOpened || phase().kind !== "arming") return;
+    const timer = setTimeout(() => {
+      if (!alive || untracked(phase).kind !== "arming") return;
+      batch(() => {
+        measuredRoom.set(lastLayout);
+        enterOpenWithoutFlight();
+      });
+    }, PREVIEW_ARM_FALLBACK_MS);
+    cleanup(() => clearTimeout(timer));
   });
   /** What the info button shows: the image's size in pixels once loaded, and in bytes for an attachment. */
   const info = () => {
@@ -1127,29 +1474,53 @@ function PreviewBody(props: {
       "attachment" in image ? sizeText(image.attachment.size) : null,
     ].filter((line) => line !== null);
   };
+  // The fade-only exit uses the same duration on all three layers.
+  const fadeDuration = (enterMs: number, returnMs = enterMs) => {
+    const kind = phase().kind;
+    if (kind === "closing-fade") return transitionDurationMs(PREVIEW_FADE_OUT_MS);
+    return transitionDurationMs(kind === "closing-fly" ? returnMs : enterMs);
+  };
+  const chromeStyle = () => ({
+    opacity: controlsVisible() ? 1 : 0,
+    pointerEvents: pointerEvents(),
+    transitionDuration: fadeDuration(200, 130),
+  });
   return (
     <View class="relative h-full w-full">
-      {/* Clicking any empty dark backdrop area around the picture and controls closes the preview (or closes the
-          info popover first if open). */}
-      <View class="absolute inset-0" focusable={false} accessibilityElementsHidden onPress={pressBackdrop} />
+      {/* Animated dark scrim: independent of the flying image so open/close flights stay at full opacity while the
+          backdrop coordinates cleanly underneath. */}
+      <View
+        class={`absolute inset-0 ${FADE_TRANSITION_CLASS}`}
+        style={{
+          backgroundColor: "rgba(12, 12, 12, 0.7)",
+          opacity: controlsVisible() ? 1 : 0,
+          transitionDuration: fadeDuration(canTryOpenFlight ? 240 : 180, 220),
+        }}
+        focusable={false}
+        accessibilityElementsHidden
+        onPress={pressBackdrop}
+      />
       {/* The window's controls stay over the preview at its top left: only the actions, at the right. */}
       <View
-        class="min-h-[52px] flex-row items-center justify-end gap-3 pr-3 pt-2.5"
-        style={{ pointerEvents: "box-none" }}
+        class={`min-h-[52px] flex-row items-center justify-end gap-3 pr-3 pt-2.5 ${FADE_TRANSITION_CLASS}`}
+        style={chromeStyle()}
       >
         <PreviewButton
           icon={clipboard.icon()}
           label={t("images.copyShortcut")}
           disabled={clipboard.disabled()}
-          onPress={clipboard.copy}
+          onPress={copy}
         />
         <If when={managedImage()?.threadId}>
           <BaseButton
             accessibilityLabel={t("images.pinToRight")}
             class={`h-8 flex-row items-center gap-1 ${RADIUS.lg} px-2 hover:bg-white/15`}
             onPress={() => {
+              if (untracked(closeLocked)) return;
               const image = managedImage();
-              if (image?.threadId && openAttachment(image.threadId, image.attachment, true, image.tool)) closePreview();
+              if (image?.threadId && openAttachment(image.threadId, image.attachment, true, image.tool)) {
+                requestClose("fade");
+              }
             }}
           >
             <Icon name="pin" size={16} class="text-white" />
@@ -1159,81 +1530,90 @@ function PreviewBody(props: {
         <If when={removable()}>
           <PreviewButton icon="trash" label={t("images.removeThisImage")} onPress={remove} />
         </If>
-        <PreviewButton icon="close" label={t("images.closePreview")} onPress={closePreview} />
+        <PreviewButton icon="close" label={t("images.closePreview")} onPress={() => requestClose("auto")} />
       </View>
-      <View class="flex-1 flex-row items-center pt-3" style={{ pointerEvents: "box-none" }}>
-        <View class="w-[60px] items-center" style={{ pointerEvents: "box-none" }}>
+      <View class="flex-1 flex-row items-center pt-3" style={{ pointerEvents: pointerEvents() }}>
+        <View class={`w-[60px] items-center ${FADE_TRANSITION_CLASS}`} style={chromeStyle()}>
           <If when={many()}>
             <PreviewButton
               icon="chevronLeft"
               label={t("images.previousImage")}
-              disabled={props.index === 0}
+              disabled={index() === 0}
               onPress={() => go(-1)}
             />
           </If>
         </View>
         <View
-          class="h-full flex-1 items-center justify-center"
-          style={{ pointerEvents: "box-none" }}
+          class={`h-full flex-1 items-center justify-center ${FADE_TRANSITION_CLASS}`}
+          style={{
+            opacity: isExiting() || (phase().kind === "arming" && !openOriginRect()) ? 0 : 1,
+            pointerEvents: pointerEvents(),
+            transitionDuration: fadeDuration(180),
+          }}
           onLayout={({ bounds }) => {
             const next = { width: bounds.size.width, height: bounds.size.height };
             lastLayout = next;
-            if (settled()) {
-              const prev = measuredRoom();
-              if (prev?.width === next.width && prev?.height === next.height) return;
-              measuredRoom.set(next);
-              return;
-            }
-            // Wait until the Dialog has been sized to the real <Window> (filtering out NSH 0.9's initial 390×844
-            // root-viewport pass) so the shared-element open is not immediately cancelled by the modal-resize batch.
-            if (matchesPreviewRoom(next, windowSize())) reveal(next);
+            const prev = measuredRoom();
+            if (prev === undefined && !matchesPreviewRoom(next, windowSize())) return;
+            if (prev?.width !== next.width || prev.height !== next.height) measuredRoom.set(next);
           }}
         >
-          <If
-            when={failure() === null ? null : failureText(failure()!)}
-            else={
-              <PreviewPicture
-                src={url()}
-                image={current()}
-                drawn={drawn()}
-                room={room()}
-                onBackdropPress={pressBackdrop}
-                onContextMenu={(e) => void DesktopMenu.popup([clipboard.menuItem()], e.pagePosition)}
-                flightKey={flightKey()}
-                settled={settled()}
-                onMeasured={recordLocalSize}
-                mountImage={mountImage}
-                onImageError={onImageError}
-              />
-            }
-          >
-            {(error) => (
-              <View class="items-center gap-3" onPress={() => {}}>
-                <Text class={`${uiText("sm")} text-white/80`}>{error()}</Text>
-                <BaseButton
-                  accessibilityLabel={t("common.retry")}
-                  onPress={() => retry(current(), url())}
-                  class={`${RADIUS.lg} border border-white/30 px-3 py-1.5 hover:bg-white/15`}
-                >
-                  <Text class={`${uiText("sm")} text-white`}>{t("common.retry")}</Text>
-                </BaseButton>
-              </View>
-            )}
+          <If when={phase().kind !== "closing-fly"}>
+            <If
+              when={failure() === null ? null : failureText(failure()!)}
+              else={
+                <PreviewPicture
+                  pictureKey={pictureKey()}
+                  src={url()}
+                  shownSrc={shownSrc}
+                  originThumbSrc={originThumbSrc()}
+                  image={current()}
+                  drawn={drawn()}
+                  room={room()}
+                  onBackdropPress={pressBackdrop}
+                  onContextMenu={(e) => {
+                    if (!untracked(closeLocked)) void DesktopMenu.popup([clipboard.menuItem()], e.pagePosition);
+                  }}
+                  flightKey={paired() ? flightKey : null}
+                  visible={phase().kind !== "arming"}
+                  closing={closeLocked()}
+                  onMeasured={recordLocalSize}
+                  registerFitZoomCheck={registerFitZoomCheck}
+                  mountImage={mountImage}
+                  onImageError={onImageError}
+                />
+              }
+            >
+              {(error) => (
+                <View class="items-center gap-3" onPress={() => {}}>
+                  <Text class={`${uiText("sm")} text-white/80`}>{error()}</Text>
+                  <BaseButton
+                    accessibilityLabel={t("common.retry")}
+                    onPress={() => {
+                      if (!untracked(closeLocked)) retry(current(), url());
+                    }}
+                    class={`${RADIUS.lg} border border-white/30 px-3 py-1.5 hover:bg-white/15`}
+                  >
+                    <Text class={`${uiText("sm")} text-white`}>{t("common.retry")}</Text>
+                  </BaseButton>
+                </View>
+              )}
+            </If>
           </If>
         </View>
-        <View class="w-[60px] items-center" style={{ pointerEvents: "box-none" }}>
+        <View class={`w-[60px] items-center ${FADE_TRANSITION_CLASS}`} style={chromeStyle()}>
           <If when={many()}>
             <PreviewButton
               icon="chevronRight"
               label={t("images.nextImage")}
-              disabled={props.index === props.images.length - 1}
+              disabled={index() === images().length - 1}
               onPress={() => go(1)}
             />
           </If>
         </View>
       </View>
-      <View class="min-h-[60px] flex-row items-center pb-3" style={{ pointerEvents: "box-none" }}>
-        <View class="w-[60px] items-center" style={{ pointerEvents: "box-none" }}>
+      <View class={`min-h-[60px] flex-row items-center pb-3 ${FADE_TRANSITION_CLASS}`} style={chromeStyle()}>
+        <View class="w-[60px] items-center" style={{ pointerEvents: pointerEvents() }}>
           <If when={info().length > 0}>
             <Popover
               open={infoOpen()}
@@ -1255,15 +1635,15 @@ function PreviewBody(props: {
             </Popover>
           </If>
         </View>
-        <View class="flex-1 flex-row items-center justify-center" style={{ pointerEvents: "box-none" }}>
+        <View class="flex-1 flex-row items-center justify-center" style={{ pointerEvents: pointerEvents() }}>
           <View class="max-w-full flex-row items-center gap-2 px-2 py-1" onPress={() => {}}>
             <Text class={`line-clamp-1 shrink ${uiText(13, 500)} text-white/90`}>{nameOf(current())}</Text>
             <If when={many()}>
-              <Text class={`${uiText(13)} text-white/50`}>{`${props.index + 1} / ${props.images.length}`}</Text>
+              <Text class={`${uiText(13)} text-white/50`}>{`${index() + 1} / ${images().length}`}</Text>
             </If>
           </View>
         </View>
-        <View class="w-[60px] items-center" style={{ pointerEvents: "box-none" }}>
+        <View class="w-[60px] items-center" style={{ pointerEvents: pointerEvents() }}>
           <Each of={managedImage() ? [managedImage()!] : []} key={keyOf}>
             {(image) => (
               <ResourceActionMenu
@@ -1275,65 +1655,115 @@ function PreviewBody(props: {
           </Each>
         </View>
       </View>
+      {/* Same-root start anchor inside `<Dialog>`: laid out once at the thumbnail's exact window rect while the dialog
+          is still transparent, then unmounted in the same commit that assigns `flightKey` to `PreviewPicture`. */}
+      <If when={phase().kind === "arming" ? openOriginRect() : null}>
+        {(rect) => (
+          <View
+            sharedElement={flightKey}
+            importantForAccessibility="no"
+            onLayout={({ bounds }) => {
+              if (bounds.size.width > 0 && bounds.size.height > 0) anchorLaidOut.set(true);
+            }}
+            style={flightStyle(rect())}
+          />
+        )}
+      </If>
+      {/* Unclipped same-root return image: mounts in the exact same commit that unmounts `PreviewPicture`, taking over
+          both its current mid-flight frame and spring velocity (`MountItem::FrameFrom`) back to the measured thumbnail. */}
+      <If
+        when={(() => {
+          const p = phase();
+          return p.kind === "closing-fly" ? p : null;
+        })()}
+      >
+        {(closing) => (
+          <Image
+            src={closing().src}
+            placeholder={closing().placeholder}
+            fadeDuration={0}
+            sharedElement={flightKey}
+            sharedTransition={RETURN_FLIGHT.transition}
+            accessible={false}
+            style={{ ...flightStyle(closing().target), objectFit: "cover" }}
+          />
+        )}
+      </If>
     </View>
   );
 }
 
 /** The picture, at its own shape; shows "loading" only if still decoding past `LOADING_HINT_DELAY_MS`. */
 function PreviewPicture(props: {
+  pictureKey: string;
   src: string | null;
+  shownSrc: Signal<string | null>;
+  originThumbSrc: string | null;
   image: PreviewImage;
   drawn: PreviewDrawn | null;
   room: Size | null;
   onBackdropPress: () => void;
   onContextMenu: (e: import("nsh").ContextMenuEvent) => void;
   flightKey: string | null;
-  settled: boolean;
+  visible: boolean;
+  closing: boolean;
   onMeasured: (key: string, size: Size) => void;
+  registerFitZoomCheck: (fn: () => boolean) => () => void;
   mountImage: () => (src: string) => boolean;
   onImageError: (url: string, message: string) => void;
 }) {
   const valid = deviceCache.capture();
   const key = () => keyOf(props.image);
   const sharedKey = () => (props.drawn && props.flightKey ? props.flightKey : undefined);
-  const shownSrc = signal<string | null>(null);
-  const loaded = () => props.src !== null && shownSrc() === props.src;
-  const waiting = computed(() => props.settled && (!loaded() || !props.drawn));
+  const loaded = () => props.src !== null && props.shownSrc() === props.src;
+  const waiting = computed(() => props.visible && (!loaded() || !props.drawn));
   const showLoading = signal(false);
   effect(() => {
-    key();
-    if (!waiting()) {
-      showLoading.set(false);
-      return;
-    }
+    void props.pictureKey;
     showLoading.set(false);
+    if (!waiting()) return;
     const timer = setTimeout(() => showLoading.set(true), LOADING_HINT_DELAY_MS);
     cleanup(() => clearTimeout(timer));
   });
   return (
-    <Each of={[props.src]} key={(src) => src}>
-      {(src) => {
-        const currentSrc = untracked(src);
-        cleanup(() => {
-          if (currentSrc !== null && untracked(shownSrc) === currentSrc) shownSrc.set(null);
-        });
+    <Each of={[props.pictureKey]} key={(k) => k}>
+      {() => {
         const zoom = signal(FIT_ZOOM);
         const animate = signal(false);
         const dragging = signal(false);
+        // Keep overflow unclipped until zoom is activated so shared-element open flights originating outside the
+        // inset preview room (e.g. composer thumbnails at the bottom edge) are never clipped.
+        const clipZoom = signal(false);
+        let zoomTransitionEndsAt = 0;
         const view = computed(() =>
           props.drawn && props.room ? constrainPreviewZoom(zoom(), props.drawn, props.room) : FIT_ZOOM,
         );
+        cleanup(
+          props.registerFitZoomCheck(() => {
+            const v = untracked(view);
+            return (
+              Math.abs(v.scale - 1) < 0.001 &&
+              Math.abs(v.x) < 0.5 &&
+              Math.abs(v.y) < 0.5 &&
+              Date.now() >= zoomTransitionEndsAt
+            );
+          }),
+        );
         const magnify = (factor: number, pointer: { x: number; y: number }) => {
-          if (!loaded() || !props.drawn || !props.room || factor === 1) return;
+          if (props.closing || !loaded() || !props.drawn || !props.room || factor === 1) return;
           animate.set(false);
-          zoom.set(zoomPreviewAt(view(), view().scale * factor, pointer, props.drawn, props.room));
+          zoomTransitionEndsAt = 0;
+          const next = zoomPreviewAt(view(), view().scale * factor, pointer, props.drawn, props.room);
+          if (next.scale > 1) clipZoom.set(true);
+          zoom.set(next);
         };
         let start = { x: 0, y: 0 };
         let moved = false;
+        const imageAvailable = () => props.src !== null || props.originThumbSrc !== null;
         return (
           <View
-            class="h-full w-full items-center justify-center overflow-hidden"
-            style={{ pointerEvents: "box-none" }}
+            class={`h-full w-full items-center justify-center ${clipZoom() ? "overflow-hidden" : "overflow-visible"}`}
+            style={{ pointerEvents: props.closing ? "none" : "box-none" }}
             onPinch={({ delta, position }) => magnify(1 + delta, position)}
             onWheel={({ delta, deltaMode, position }) => magnify(previewWheelFactor(delta.y, deltaMode), position)}
           >
@@ -1350,35 +1780,41 @@ function PreviewPicture(props: {
               accessibilityLabel={nameOf(props.image)}
               accessibilityValue={{ text: `${Math.round(view().scale * 100)}%` }}
               accessibilityHint={view().scale > 1 ? t("workbench.fitWindow") : t("workbench.zoomIn")}
-              class={`shrink-0 items-center justify-center ${animate() ? "transition-transform duration-150 ease-out-strong motion-reduce:transition-none" : ""}`}
+              class={`shrink-0 items-center justify-center ${animate() ? "transition-transform ease-out-strong motion-reduce:transition-none" : ""}`}
               style={{
                 translate: [view().x, view().y],
                 scale: view().scale,
                 cursor: dragging() ? "grabbing" : view().scale > 1 ? "zoom-out" : "zoom-in",
+                transitionDuration: animate() ? transitionDurationMs(ZOOM_TRANSITION_MS) : undefined,
               }}
               onTouchStart={({ pageX, pageY }) => {
                 start = { x: pageX - view().x, y: pageY - view().y };
                 moved = false;
               }}
               onTouchMove={({ pageX, pageY }) => {
-                if (!props.drawn || !props.room || view().scale <= 1) return;
+                if (props.closing || !props.drawn || !props.room || view().scale <= 1) return;
                 const x = pageX - start.x;
                 const y = pageY - start.y;
                 if (!moved && Math.hypot(x - view().x, y - view().y) < 4) return;
                 moved = true;
                 dragging.set(true);
                 animate.set(false);
+                zoomTransitionEndsAt = 0;
                 zoom.set(constrainPreviewZoom({ scale: view().scale, x, y }, props.drawn, props.room));
               }}
               onTouchEnd={() => dragging.set(false)}
               onTouchCancel={() => dragging.set(false)}
               onPress={({ position, clickCount }) => {
-                if (!loaded() || !props.drawn || !props.room || (clickCount && moved)) return;
+                if (props.closing || !loaded() || !props.drawn || !props.room || (clickCount && moved)) return;
                 animate.set(true);
+                zoomTransitionEndsAt = untracked(reduceMotion)
+                  ? 0
+                  : Date.now() + ZOOM_TRANSITION_MS + ZOOM_SETTLE_MARGIN_MS;
                 if (view().scale > 1) {
                   zoom.set(FIT_ZOOM);
                   return;
                 }
+                clipZoom.set(true);
                 // A press is local to the untransformed image. At or below fit it is centered.
                 const pointer = {
                   x: props.room.width / 2 + (clickCount ? position.x - props.drawn.width / 2 : 0) * view().scale,
@@ -1387,39 +1823,48 @@ function PreviewPicture(props: {
                 zoom.set(zoomPreviewAt(view(), 2, pointer, props.drawn, props.room));
               }}
             >
-              <If when={src()}>
-                {(url) => (
-                  <If when={props.drawn}>
-                    {(drawn) => {
-                      const markLoaded = props.mountImage();
-                      return (
-                        <Image
-                          src={url()}
-                          fadeDuration={0}
-                          sharedElement={sharedKey()}
-                          sharedTransition={sharedKey() ? SHARED_IMAGE_TRANSITION : undefined}
-                          accessible={false}
-                          onLoad={({ size }) => {
-                            if (!valid() || !markLoaded(url())) return;
-                            const k = untracked(key);
-                            props.onMeasured(k, size);
-                            rememberSize(k, size);
-                            shownSrc.set(url());
-                          }}
-                          onError={({ message }) => {
-                            if (valid()) props.onImageError(url(), message);
-                          }}
-                          style={{
-                            width: drawn().width,
-                            height: drawn().height,
-                            opacity: props.settled ? 1 : 0,
-                            objectFit: drawn().fit,
-                          }}
-                        />
-                      );
-                    }}
-                  </If>
-                )}
+              <If when={imageAvailable() && props.drawn ? props.drawn : null}>
+                {(drawn) => {
+                  const markLoaded = props.mountImage();
+                  cleanup(() => props.shownSrc.set(null));
+                  let lastPlaceholder: string | undefined;
+                  const placeholder = () => {
+                    const s = props.src;
+                    if (s !== null && untracked(props.shownSrc) === s) return lastPlaceholder;
+                    lastPlaceholder = props.originThumbSrc ?? undefined;
+                    return lastPlaceholder;
+                  };
+                  return (
+                    <Image
+                      src={props.src ?? undefined}
+                      placeholder={placeholder()}
+                      fadeDuration={0}
+                      sharedElement={sharedKey()}
+                      sharedTransition={sharedKey() ? OPEN_FLIGHT.transition : undefined}
+                      accessible={false}
+                      onLoad={({ size }) => {
+                        const loadedUrl = untracked(() => props.src);
+                        if (!loadedUrl || !valid() || !markLoaded(loadedUrl)) return;
+                        const k = untracked(key);
+                        props.onMeasured(k, size);
+                        rememberSize(k, size);
+                        props.shownSrc.set(loadedUrl);
+                      }}
+                      onError={({ message }) => {
+                        const failedUrl = untracked(() => props.src);
+                        if (failedUrl && valid()) props.onImageError(failedUrl, message);
+                      }}
+                      style={{
+                        width: drawn().width,
+                        height: drawn().height,
+                        opacity: props.visible ? 1 : 0,
+                        objectFit: drawn().fit,
+                        borderRadius: 0,
+                        borderCurve: "continuous",
+                      }}
+                    />
+                  );
+                }}
               </If>
             </View>
             <If when={showLoading() && waiting()}>
@@ -1439,6 +1884,7 @@ registerManagedCache({
   estimatedBytes: () => (attempts.size + recentGrants.size() + untracked(sizes).size + untracked(failures).size) * 128,
   onClear() {
     batch(() => {
+      hiddenThumb.set(null);
       preview.set(null);
       attempts.clear();
       recentGrants.clear();

@@ -21,8 +21,8 @@ import {
   View,
 } from "nsh";
 import { contentVisible } from "../platform/visibility.ts";
-import { ACCENTS } from "../stores/theme.ts";
-import { accent as selectedAccent } from "../stores/ui.ts";
+import { ACCENTS, resolveThemeColor, type ThemeColorToken } from "../stores/theme.ts";
+import { accent as selectedAccent, customTheme } from "../stores/ui.ts";
 import { createSharedLoop, isAppForeground } from "./motion.ts";
 import {
   RING_DELTA_HALF_SPAN,
@@ -81,8 +81,11 @@ const useRingLoop = createSharedLoop(() => {
   return loop;
 });
 
-/** An accent-tinted running ring with a smoothly orbiting, stretching arc (`color`: override CSS color). */
-export function DotMatrix(props: { size?: number; color?: string }) {
+/**
+ * An accent-tinted running ring with a smoothly orbiting, stretching arc.
+ * Pass `color` for an explicit CSS color, or `token` to track a semantic theme variable across schemes/custom themes.
+ */
+export function DotMatrix(props: { size?: number; color?: string; token?: ThemeColorToken }) {
   const visible = contentVisible();
   useRingLoop();
   const size = () => props.size ?? 12;
@@ -94,7 +97,11 @@ export function DotMatrix(props: { size?: number; color?: string }) {
         const reduced = reduceMotion();
         const frame = runningRingGeometry(width);
         if (!frame) return;
-        cx.strokeStyle = props.color ?? accent();
+        cx.strokeStyle =
+          props.color ??
+          (props.token
+            ? resolveThemeColor(props.token, colorScheme(), selectedAccent(), customTheme().theme)
+            : accent());
         cx.lineWidth = frame.lineWidth;
         cx.lineCap = "round";
 

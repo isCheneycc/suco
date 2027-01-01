@@ -3,6 +3,7 @@ import { randomUUID } from "crypto";
 import { Clipboard, signal, untracked } from "nsh";
 import { AlertDialog } from "nsh/base";
 import type {
+  Item,
   ResourceRef,
   ClientCommand,
   MessageQuestionAnswerItem,
@@ -13,20 +14,44 @@ import type {
   ProviderSnapshot,
   QueueEntry,
   RuntimeAnswer,
+  Thread,
+  Turn,
   UiSubmittedActionRef,
 } from "@suco/protocol/client";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { queueRestoreBatches, resumeQueuePlan, type ResumeQueuePlan } from "../../stores/conversation.ts";
 import { conversations } from "../../stores/conversations.ts";
-import { requestTarget, type RuntimeRequestRecord, ACTIVE_TASK_STATUSES } from "@suco/protocol/client";
-import { deviceCache, liveSessions, messageQuestionSessions, orchestration, providers } from "../../stores/host.ts";
+import {
+  ACTIVE_TASK_STATUSES,
+  requestTarget,
+  sameEffectiveModel,
+  type RuntimeRequestRecord,
+} from "@suco/protocol/client";
+import { parseNetworkTurnError } from "../../stores/errors.ts";
+import {
+  deviceCache,
+  liveSessions,
+  messageQuestionSessions,
+  orchestration,
+  orchestrationSync,
+  providers,
+} from "../../stores/host.ts";
 import type { HiddenModel } from "../../stores/hiddenModels.ts";
 import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 import { selectAutoDefaultModel } from "../../stores/providerCache.ts";
-import { providerDirectGoalClear, providerDisplayName } from "../../stores/providerMeta.ts";
+import {
+  findProvider,
+  isProviderDisabled,
+  isProviderReadyForWork,
+  providerDirectGoalClear,
+  providerDisplayName,
+  providerPermissionSupport,
+} from "../../stores/providerMeta.ts";
+import { nextTurn } from "../../stores/rewind.ts";
 import { showToast } from "../../stores/toast.ts";
 import { rememberSentDoc } from "../../stores/sentDocs.ts";
+import { getWorkspaceTrust, isTrustingWorkspace, workspaceTrustTargetFor } from "../../stores/workspaceTrust.ts";
 import {
   buildUiSubmittedActionRef,
   isThreadWritableForUiAction,
@@ -125,6 +150,109 @@ export async function refreshProvider(provider: ProviderId): Promise<void> {
 /** `projectId`: where the home page's first message will go (no thread yet). */
 export function searchFiles(threadId: string | null, projectId: string | null, query: string, limit: number) {
   return connection.request("files.search", { threadId, projectId: threadId ? null : projectId, query, limit });
+}
+
+/** Reads a turn's original permission mode and one-turn base model from its first non-steered user message. */
+export function turnRecoveryContext(
+  turn: Turn,
+  items: ReadonlyMap<string, Item> | undefined,
+): { originalPermissionMode: PermissionMode | null; oneTurnBase: ModelSelection | undefined } {
+  let message: Extract<Item, { kind: "user_message" }> | undefined;
+  if (items) {
+    for (const item of items.values()) {
+      if (item.turnId === turn.id && item.kind === "user_message" && !item.steered) {
+        if (!message || item.ordinal < message.ordinal) message = item;
+      }
+    }
+  }
+  return {
+    originalPermissionMode: turn.expectedPermissionMode ?? message?.codexRetryPermission ?? null,
+    oneTurnBase: message?.oneTurnBase,
+  };
+}
+
+/** Returns the sendable thread when `turn` is the latest continuable network-failed turn, else `null`. */
+export function continuableNetworkThread(turn: Turn): Thread | null {
+  const load = conversations().get(turn.threadId);
+  if (load?.status !== "ready" || load.state.hasNewer === true) return null;
+  const currentTurn = load.state.turns.get(turn.id);
+  if (
+    !currentTurn ||
+    currentTurn.status !== "failed" ||
+    // The Host strips native turn IDs from both live events and history. startedAt survives both.
+    currentTurn.startedAt === null ||
+    currentTurn.requestedBy !== "user" ||
+    currentTurn.taskId !== null ||
+    currentTurn.guest !== null ||
+    currentTurn.undoneAt !== null ||
+    currentTurn.handoff?.uncertain === true ||
+    parseNetworkTurnError(currentTurn.error) === null ||
+    nextTurn(load.state.turns, currentTurn) !== undefined
+  ) {
+    return null;
+  }
+
+  const state = orchestration();
+  const thread = state.threads.get(turn.threadId);
+  if (!thread || thread.archivedAt !== null || thread.contextClearPending) return null;
+  if (thread.origin === "side") {
+    const owner = thread.parentThreadId ? state.threads.get(thread.parentThreadId) : undefined;
+    if (!owner || owner.archivedAt !== null) return null;
+  }
+
+  const workspace = state.workspaces.get(thread.workspaceId);
+  if (
+    !workspace ||
+    currentTurn.workspaceId !== thread.workspaceId ||
+    currentTurn.workspaceVersion !== workspace.version ||
+    !sameEffectiveModel(currentTurn.model, thread.model)
+  ) {
+    return null;
+  }
+  const { originalPermissionMode } = turnRecoveryContext(currentTurn, load.state.items);
+  if (originalPermissionMode !== null && originalPermissionMode !== thread.permissionMode) return null;
+
+  if (
+    state.activeTurns.has(thread.id) ||
+    (state.queues.get(thread.id)?.length ?? 0) > 0 ||
+    (state.pendingRequests.get(thread.id)?.length ?? 0) > 0
+  ) {
+    return null;
+  }
+  const live = liveSessions().get(thread.id);
+  if (live?.stop != null || (live?.messageQuestions?.length ?? 0) > 0) return null;
+
+  if (connection.status().phase !== "ready" || !orchestrationSync().caughtUp) return null;
+  const scopes = connection.resourceSession()?.scopes;
+  if (connection.capabilities()?.actions.dispatch !== true || !scopes?.includes("write") || !scopes.includes("exec")) {
+    return null;
+  }
+
+  const snaps = providers();
+  if (
+    isProviderDisabled(thread.model.provider, state.settings.disabledProviders) ||
+    !isProviderReadyForWork(findProvider(snaps, thread.model.provider))
+  ) {
+    return null;
+  }
+  const permission = providerPermissionSupport(thread.model.provider, thread.permissionMode, snaps);
+  if (permission.state !== "exact" && permission.state !== "stricter") return null;
+
+  const trustTarget = workspaceTrustTargetFor(thread.model.provider, { threadId: thread.id });
+  if (trustTarget) {
+    if (isTrustingWorkspace(trustTarget.provider, trustTarget.workspaceKey)) return null;
+    const trust = getWorkspaceTrust(trustTarget);
+    if (trust?.status !== "trusted" && trust?.status !== "not_applicable") return null;
+  }
+
+  return thread;
+}
+
+/** Sends a plain localized "Continue" message via `sendMessage`, without touching composer draft, attachments, or turn override. */
+export async function continueNetworkTurn(turn: Turn): Promise<boolean> {
+  const thread = untracked(() => continuableNetworkThread(turn));
+  if (!thread) return false;
+  return sendMessage(thread.id, t("common.continue"), [], [], undefined, false, null, thread.permissionMode);
 }
 
 /**

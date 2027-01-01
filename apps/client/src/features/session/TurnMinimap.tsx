@@ -7,13 +7,13 @@ import {
   deriveMinimapTurns,
   formatMinimapPreview,
   hasMinimapSpace,
-  minimapCurrentTurnIndex,
   minimapMarkIndex,
   minimapTurnIndexFromY,
   type MinimapLayout,
   type TurnMinimapItem,
 } from "../../stores/turnMinimap.ts";
 import { conversationWidth } from "../../stores/ui.ts";
+import { createMinimapReadingTracker, type MinimapViewport } from "./minimapTracking.ts";
 
 const HIT_PAD_Y = 8;
 const HIT_WIDTH = 28;
@@ -26,9 +26,7 @@ const EMPTY_TURNS: readonly TurnMinimapItem[] = [];
 export interface TurnMinimapProps {
   active: () => boolean;
   rows: () => readonly ConversationRow[];
-  firstVisibleRowIndex: () => number | null;
-  listWidth: () => number;
-  listHeight: () => number;
+  viewport: MinimapViewport;
   onSelect: (turn: TurnMinimapItem) => void;
 }
 
@@ -61,11 +59,12 @@ function sameLayout(a: MinimapLayout | null, b: MinimapLayout | null): boolean {
 /** Minimal left-gutter turn scrubber: discrete tick marks, lazy hover preview card, and click-to-jump. */
 export function TurnMinimap(props: TurnMinimapProps) {
   const hoveredIndex = signal<number | null>(null);
+  const viewport = untracked(() => props.viewport);
 
   const turns = computed<readonly TurnMinimapItem[]>((prev) => {
-    if (!props.active() || !hasMinimapSpace(props.listWidth(), props.listHeight(), conversationWidth())) {
-      return EMPTY_TURNS;
-    }
+    if (!props.active()) return EMPTY_TURNS;
+    const { width, height } = viewport.size();
+    if (!hasMinimapSpace(width, height, conversationWidth())) return EMPTY_TURNS;
     const next = deriveMinimapTurns(props.rows());
     return prev && sameTurns(prev, next) ? prev : next;
   });
@@ -73,10 +72,11 @@ export function TurnMinimap(props: TurnMinimapProps) {
   const turnCount = computed(() => turns().length);
 
   const layout = computed<MinimapLayout | null>((prev) => {
+    const { width, height } = viewport.size();
     const next = computeMinimapLayout({
       turnCount: turnCount(),
-      listWidth: props.listWidth(),
-      listHeight: props.listHeight(),
+      listWidth: width,
+      listHeight: height,
       conversationWidth: conversationWidth(),
     });
     return prev !== undefined && sameLayout(prev, next) ? prev : next;
@@ -88,7 +88,14 @@ export function TurnMinimap(props: TurnMinimapProps) {
     return Array.from({ length: count }, (_, i) => i);
   });
 
-  const currentTurnIndex = computed(() => minimapCurrentTurnIndex(turns(), props.firstVisibleRowIndex()));
+  const enabled = computed(() => props.active() && layout() !== null);
+
+  const currentTurnIndex = createMinimapReadingTracker({
+    enabled,
+    turns,
+    turnCount,
+    viewport,
+  });
 
   const currentMarkIndex = computed(() => {
     const currentLayout = layout();
@@ -138,7 +145,7 @@ export function TurnMinimap(props: TurnMinimapProps) {
       CARD_MARGIN_Y,
       Math.min(
         Math.round(anchorY - CARD_ANCHOR_OFFSET_Y),
-        Math.max(CARD_MARGIN_Y, props.listHeight() - CARD_BOTTOM_RESERVE),
+        Math.max(CARD_MARGIN_Y, viewport.size().height - CARD_BOTTOM_RESERVE),
       ),
     );
     return {

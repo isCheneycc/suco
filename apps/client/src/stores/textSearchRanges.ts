@@ -327,6 +327,13 @@ function findMatchesInLowered(
   return ranges;
 }
 
+/** Plain question and answer labels have no hidden Markdown spans. */
+export function findPlainTextSearchRanges(text: string, query: string, limit: number): SearchTextRange[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle || !text || limit <= 0) return [];
+  return findMatchesInLowered(text, needle, limit, [{ start: 0, end: text.length }]);
+}
+
 /**
  * Document-aware variant for NSH `<TextView>` (M6 / R2-M3): filters to drawable prose intervals computed
  * directly from NSH's exact `Document::plain_text` + `search::mark` UTF-16 cursor BEFORE allocating the

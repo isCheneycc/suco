@@ -1,4 +1,4 @@
-import { cleanup, computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
+import { batch, cleanup, computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import {
   ATTACHMENT_MAX_BYTES,
   type ChangedFile,
@@ -18,6 +18,7 @@ import {
   FILE_CACHE_MAX_ENTRIES,
   FILE_CACHE_MAX_ITEM_BYTES,
 } from "../../stores/boundedCache.ts";
+import { isTransientChangesError, resolveFreshInventoryFile } from "../../stores/changes.ts";
 import { orchestration } from "../../stores/host.ts";
 import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 import { pinTab, saveFileMode, type Tab } from "../../stores/workbench.ts";
@@ -32,7 +33,22 @@ import {
 } from "../../stores/surfaceSpecs.ts";
 import { reportWorkbenchTabKind, surfaceStateKey } from "../../stores/workbenchSurfaceState.ts";
 import { ownerId, panel, updateWorkbench, workbenchOf } from "../../stores/workbenchState.ts";
-import { changesOf, diffData, fileQuery, loadChanges, readFailure, watchChanges } from "../changes/data.ts";
+import {
+  changesOf,
+  diffData,
+  hasActiveChanges,
+  isChangesPendingForContent,
+  readFailure,
+  refreshActiveChanges,
+} from "../changes/data.ts";
+import {
+  bumpWorkspaceContent,
+  contentVersionOf,
+  threadAccessFailure,
+  threadBindingKey,
+  watchWorkspaceContent,
+  workspaceWatchOf,
+} from "../changes/workspaceContent.ts";
 import { PatchView } from "../changes/PatchView.tsx";
 import { NotesBar } from "../changes/ChangesPanel.tsx";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
@@ -90,10 +106,7 @@ function cachedBodyFor(id: string): Body | undefined {
 
 function useFile(thread: () => Thread, path: () => string, refresh: () => number) {
   const visible = contentVisible();
-  const revision = computed(() => {
-    const l = changesOf(thread().id);
-    return l?.status === "ready" ? l.revision : 0;
-  });
+  const revision = computed(() => contentVersionOf(thread().id));
   const key = computed(() => JSON.stringify([thread().id, thread().createdAt, thread().workspaceId, path()]));
   const initialSession = untracked(() =>
     connection.status().phase === "ready" ? (connection.resourceSession()?.identity ?? null) : null,
@@ -172,57 +185,129 @@ function useFile(thread: () => Thread, path: () => string, refresh: () => number
   return state;
 }
 
-function changeTargetKey(q: NonNullable<ReturnType<typeof fileQuery>>): string {
-  return JSON.stringify([q.threadId, q.workspaceId, q.path]);
-}
-
-function useChange(thread: () => Thread, path: () => string) {
+function useChange(thread: () => Thread, path: () => string, refresh: () => number) {
   const visible = contentVisible();
-  const file = signal<{ key: string; value: ChangedFile } | null>(null);
-  const error = signal<Failure | null>(null);
-  const query = computed(() => fileQuery(thread(), path()));
-  const key = computed(() => JSON.stringify(query()));
+  const fetched = signal<{ targetKey: string; value: ChangedFile | null } | null>(null);
+  const fetchError = signal<Failure | null>(null);
+  const bindingKey = computed(() => threadBindingKey(orchestration(), thread().id));
+  const blocked = computed(() => threadAccessFailure(orchestration(), thread().id));
+  const contentVersion = computed(() => contentVersionOf(thread().id));
+  const watchSnap = computed(() => workspaceWatchOf(thread().workspaceId));
+  const activeInventory = computed(() => hasActiveChanges(thread().id));
+  const freshLookup = computed(() => {
+    const currentThread = thread();
+    const key = bindingKey();
+    const cv = contentVersion();
+    if (currentThread.projectId === null || key === null) return { kind: "hit" as const, file: null };
+    return resolveFreshInventoryFile({
+      load: changesOf(currentThread.id),
+      bindingKey: key,
+      path: path(),
+      contentVersion: cv,
+      activeInventory: activeInventory(),
+      pendingForContent: isChangesPendingForContent(currentThread.id, cv),
+    });
+  });
+
   let lastTargetKey: string | null = null;
   effect(() => {
     if (!visible()) return;
-    key();
-    const q = untracked(query);
-    error.set(null);
-    if (!q) {
-      lastTargetKey = null;
-      file.set(null);
-      return;
-    }
-    const targetKey = changeTargetKey(q);
+    const currentThread = thread();
+    const key = bindingKey();
+    const targetPath = path();
+    const targetKey = key ? JSON.stringify([key, targetPath]) : null;
+    const cv = contentVersion();
+    refresh();
     if (targetKey !== lastTargetKey) {
       lastTargetKey = targetKey;
-      file.set(null);
+      fetched.set(null);
+      fetchError.set(null);
     }
+    const denied = blocked();
+    if (denied || !targetKey) {
+      fetched.set(null);
+      fetchError.set(denied);
+      return;
+    }
+    if (currentThread.projectId === null) {
+      fetched.set(null);
+      fetchError.set(null);
+      return;
+    }
+    const lookup = freshLookup();
+    if (lookup.kind === "hit") {
+      fetchError.set(null);
+      fetched.set({ targetKey, value: lookup.file });
+      return;
+    }
+    if (lookup.kind === "wait") {
+      fetchError.set(null);
+      return;
+    }
+    const snap = watchSnap();
+    if (!snap || (snap.top === undefined && !snap.failed) || cv <= 0) return;
+    if (snap.top === null) {
+      fetched.set(null);
+      fetchError.set(null);
+      return;
+    }
+    if (snap.failed) {
+      const fail = readFailure(snap.error);
+      if (fail.forbidden) {
+        fetched.set(null);
+        fetchError.set(fail);
+        return;
+      }
+    }
+
+    const q = { threadId: currentThread.id, workspaceId: currentThread.workspaceId, path: targetPath, revision: cv };
     let active = true;
     cleanup(() => {
       active = false;
     });
     void diffData.change(q).then(
       (value) => {
-        if (active) file.set(value ? { key: targetKey, value } : null);
+        if (!active) return;
+        fetchError.set(null);
+        fetched.set({ targetKey, value });
       },
       (reason: unknown) => {
-        if (active) {
-          file.set(null);
-          error.set(readFailure(reason));
-        }
+        if (!active) return;
+        const fail = readFailure(reason);
+        if (fail.forbidden || !isTransientChangesError(reason)) fetched.set(null);
+        fetchError.set(fail);
       },
     );
   });
+
+  const targetKey = () => {
+    const key = bindingKey();
+    return key ? JSON.stringify([key, path()]) : null;
+  };
   return {
-    file: () => {
-      const current = file();
-      const q = query();
-      return current && q && current.key === changeTargetKey(q) ? current.value : null;
+    file: (): ChangedFile | null => {
+      if (blocked() || thread().projectId === null) return null;
+      const lookup = freshLookup();
+      if (lookup.kind === "hit") return lookup.file;
+      const current = fetched();
+      const key = targetKey();
+      if (current && key && current.targetKey === key) return current.value;
+      if (lookup.kind === "wait") {
+        const load = changesOf(thread().id);
+        if (load?.status === "ready" && load.changes.state === "ready") {
+          return load.changes.files.find((f) => f.path === path()) ?? null;
+        }
+      }
+      return null;
     },
-    error: () => {
-      const l = changesOf(thread().id);
-      return l?.status === "failed" ? l : error();
+    error: (): Failure | null => {
+      const denied = blocked();
+      if (denied) return denied;
+      if (activeInventory()) {
+        const l = changesOf(thread().id);
+        if (l?.status === "failed") return l;
+      }
+      return fetchError();
     },
   };
 }
@@ -298,7 +383,7 @@ export function renderFileArea({ tab, owner }: ViewContext) {
 }
 
 function Folder(props: { thread: Thread }) {
-  watchChanges(() => props.thread);
+  watchWorkspaceContent(() => props.thread);
   const context = signal<"loading" | "ready" | Failure>("loading");
   const retry = signal(0);
   effect(() => {
@@ -348,7 +433,7 @@ const toggle = () => updateWorkbench((s) => ({ ...s, treeOpen: !s.treeOpen }));
 function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: WorkspaceFileRef }) {
   const visible = contentVisible();
   const tree = () => workbenchOf(props.ownerId)?.treeOpen ?? false;
-  watchChanges(() => (visible() ? props.thread : null));
+  watchWorkspaceContent(() => (visible() ? props.thread : null));
   const path = () => props.resource.repoPath;
   const threadId = () => props.thread.id;
   const id = () => props.tab.id;
@@ -358,11 +443,14 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
   const pin = () => updateWorkbench((s) => pinTab(s, id()));
   const trigger = signal(0);
   const refresh = () => {
-    trigger.set(trigger() + 1);
-    void loadChanges(threadId(), true);
+    batch(() => {
+      bumpWorkspaceContent(threadId());
+      trigger.set(untracked(trigger) + 1);
+      void refreshActiveChanges(threadId(), "background");
+    });
   };
   const state = useFile(() => props.thread, path, trigger);
-  const change = useChange(() => props.thread, path);
+  const change = useChange(() => props.thread, path, trigger);
   const body = () => {
     const s = state();
     return s.status === "ready" ? s.body : null;

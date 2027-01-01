@@ -15,7 +15,6 @@ import {
   collectActiveMessageQuestionTargetKeys,
   createMessageQuestionStore,
   deriveMessageQuestionStates,
-  formatRecoveredMessageQuestionDraft,
   isMessageQuestionDraftEdited,
   messageQuestionDockId,
   messageQuestionOptionId,
@@ -23,7 +22,6 @@ import {
   nextMessageQuestionAdvanceIndex,
   parseMessageQuestionOptionIndex,
   resolveMessageQuestionStep,
-  resolveMessageQuestionTypedDraftText,
   selectThreadAndDelegatedMessageQuestions,
 } from "./messageQuestions.ts";
 import { applyEventWithChange, EMPTY_STATE, type OrchestrationState } from "./orchestrationState.ts";
@@ -179,54 +177,6 @@ describe("messageQuestions pure conversion and answer building", () => {
     assert.equal(resolveMessageQuestionStep([1, 2], 0, [1, 2]), 1);
     assert.equal(resolveMessageQuestionStep([1, 2], 2, [1, 2]), 2);
   });
-
-  test("resolveMessageQuestionTypedDraftText and formatRecoveredMessageQuestionDraft recover only non-empty handwritten text", () => {
-    const questions: MessageQuestion[] = [
-      { title: "Line 1\nLine 2", options: ["Alpha", "Beta"] },
-      { title: "Choice with active other?", options: ["One", "Two"] },
-      { title: "Blank other?", options: ["One"] },
-      { title: "Notes?", options: [] },
-      { title: "Blank notes?", options: [] },
-    ];
-    // Option selection with stale inactive otherText must NOT recover.
-    const optionWithStaleOther = selectSingleOption(setOtherText(EMPTY_QUESTION_DRAFT, "stale other", "single"), "1");
-    assert.equal(resolveMessageQuestionTypedDraftText(questions[0], optionWithStaleOther), null);
-    // Active "其他" with non-empty text recovers trimmed text.
-    const activeOther = setOtherText(
-      selectSingleOther(EMPTY_QUESTION_DRAFT),
-      "  use custom branch\nwith tests  ",
-      "single",
-    );
-    assert.equal(resolveMessageQuestionTypedDraftText(questions[1], activeOther), "use custom branch\nwith tests");
-    // Whitespace-only "其他" or free-text returns null.
-    assert.equal(
-      resolveMessageQuestionTypedDraftText(
-        questions[2],
-        setOtherText(selectSingleOther(EMPTY_QUESTION_DRAFT), "  \n ", "single"),
-      ),
-      null,
-    );
-    assert.equal(resolveMessageQuestionTypedDraftText(questions[4], setFreeText(EMPTY_QUESTION_DRAFT, "   ")), null);
-
-    const formatted = formatRecoveredMessageQuestionDraft(questions, {
-      0: optionWithStaleOther,
-      1: activeOther,
-      2: setOtherText(selectSingleOther(EMPTY_QUESTION_DRAFT), "   ", "single"),
-      3: setFreeText(EMPTY_QUESTION_DRAFT, " ship tomorrow "),
-      4: setFreeText(EMPTY_QUESTION_DRAFT, "   "),
-    });
-    assert.equal(
-      formatted,
-      "> Choice with active other?\n\nuse custom branch\nwith tests\n\n> Notes?\n\nship tomorrow",
-    );
-
-    const multilineQuoted = formatRecoveredMessageQuestionDraft(
-      questions,
-      { 0: setOtherText(selectSingleOther(EMPTY_QUESTION_DRAFT), "custom alpha", "single") },
-      [0],
-    );
-    assert.equal(multilineQuoted, "> Line 1\n> Line 2\n\ncustom alpha");
-  });
 });
 
 const Q2: MessageQuestion[] = [
@@ -355,7 +305,7 @@ describe("messageQuestions store lifecycle, ordering races, and auto-recovery", 
     assert.deepEqual(recovered2, []);
   });
 
-  test("steer_rejected keeps draft while live; when ended, recovers handwritten text and drops option-only", () => {
+  test("steer_rejected while live keeps draft intact in dock without composer recovery", () => {
     const recovered: Array<{ threadId: string; text: string }> = [];
     const store = createMessageQuestionStore(cell, {
       onRecoverDraft: (threadId, text) => recovered.push({ threadId, text }),
@@ -364,24 +314,10 @@ describe("messageQuestions store lifecycle, ordering races, and auto-recovery", 
     const live = new Map([["t1", makeLiveSession("t1", [group])]]);
     const entry = makeQueueReply("m1", "t1", "item-1", [0], { steering: true });
 
-    // Rejected while still live: option draft stays intact in dock, no recovery.
     store.updateDraft({ threadId: "t1", ...group }, 0, (d) => selectSingleOption(d, "1"));
     store.onQueueRemoved("t1", "m1", entry, "steer_rejected", live, baseState());
     assert.deepEqual(store.draftOf("t1", "item-1")?.byIndex[0]?.optionIds, ["1"]);
     assert.deepEqual(recovered, []);
-
-    // Rejected after turn ended with option-only selection: disappears with zero composer recovery.
-    store.onQueueRemoved("t1", "m1", entry, "steer_rejected", new Map([["t1", makeLiveSession("t1")]]), baseState());
-    assert.equal(store.draftOf("t1", "item-1"), undefined);
-    assert.deepEqual(recovered, []);
-
-    // Rejected after turn ended with active "其他" handwritten text: auto-recovers once into source thread.
-    store.updateDraft({ threadId: "t1", ...group }, 0, (d) =>
-      setOtherText(selectSingleOther(d), "use eu-west", "single"),
-    );
-    store.onQueueRemoved("t1", "m1", entry, "steer_rejected", new Map([["t1", makeLiveSession("t1")]]), baseState());
-    assert.equal(store.draftOf("t1", "item-1"), undefined);
-    assert.deepEqual(recovered, [{ threadId: "t1", text: "> Env?\n\nuse eu-west" }]);
   });
 
   test("partial in-flight A + handwritten B on turn end: B recovers once; A settles cleanly across confirm, reject, uncertain, and RPC error", () => {
@@ -610,15 +546,25 @@ describe("messageQuestions store lifecycle, ordering races, and auto-recovery", 
     const store = createMessageQuestionStore(cell, {
       onRecoverDraft: (threadId, text) => recovered.push({ threadId, text }),
     });
-    const g1 = makeGroup("item-1", [{ title: "First?", options: [] }], { ordinal: 2 });
+    const g1 = makeGroup(
+      "item-1",
+      [
+        { title: "First?", options: [] },
+        { title: "Blank?", options: ["Option"] },
+        { title: "Notes?", options: [] },
+      ],
+      { ordinal: 2 },
+    );
     const g2 = makeGroup("item-2", [{ title: "Second?", options: ["A", "B"] }], { ordinal: 5 });
     const g3 = makeGroup("item-3", [{ title: "Option only?", options: ["X", "Y"] }], { ordinal: 6 });
     const live = new Map([["t1", makeLiveSession("t1", [g1, g2, g3])]]);
 
     // Edit g2 BEFORE g1 to prove recovery sorts by ordinal ASC rather than Map insertion order.
     store.updateDraft({ threadId: "t1", ...g2 }, 0, (d) => setOtherText(selectSingleOther(d), "second text", "single"));
+    store.updateDraft({ threadId: "t1", ...g1 }, 2, (d) => setFreeText(d, "  extra note  "));
+    store.updateDraft({ threadId: "t1", ...g1 }, 1, (d) => setOtherText(selectSingleOther(d), "  ", "single"));
     store.updateDraft({ threadId: "t1", ...g1 }, 0, (d) => setFreeText(d, "first text"));
-    store.updateDraft({ threadId: "t1", ...g3 }, 0, (d) => selectSingleOption(d, "0"));
+    store.updateDraft({ threadId: "t1", ...g3 }, 0, (d) => selectSingleOption(setOtherText(d, "stale", "single"), "0"));
 
     // Active collapse keys only track live groups.
     assert.equal(collectActiveMessageQuestionTargetKeys(live).has(messageQuestionTargetKey("t1", "item-2")), true);
@@ -627,7 +573,9 @@ describe("messageQuestions store lifecycle, ordering races, and auto-recovery", 
     // Turn ends: g1 & g2 recover in ordinal order as one combined call; option-only g3 vanishes silently.
     store.reconcile(new Map([["t1", makeLiveSession("t1")]]), baseState());
     assert.equal(store.drafts().size, 0);
-    assert.deepEqual(recovered, [{ threadId: "t1", text: "> First?\n\nfirst text\n\n> Second?\n\nsecond text" }]);
+    assert.deepEqual(recovered, [
+      { threadId: "t1", text: "> First?\n\nfirst text\n\n> Notes?\n\nextra note\n\n> Second?\n\nsecond text" },
+    ]);
     recovered.length = 0;
 
     // Rollback past ordinal drops draft without recovery; rollback after ordinal leaves it alone.

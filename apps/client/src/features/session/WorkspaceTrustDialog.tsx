@@ -115,7 +115,7 @@ export function WorkspaceTrustDialog() {
                 <Button
                   size="sm"
                   variant="primary"
-                  label={busy() ? t("workspaceTrust.trusting") : t("workspaceTrust.trustAction")}
+                  label={t("workspaceTrust.trustAction")}
                   busy={busy()}
                   disabled={!prompt().confirmationToken}
                   onPress={() => void confirm()}

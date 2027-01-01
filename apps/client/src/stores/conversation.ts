@@ -1,4 +1,5 @@
 import {
+  isQuestionReplyEntry,
   type Item,
   type LiveItem,
   MAX_CLIENT_FRAME_BYTES,
@@ -624,11 +625,6 @@ export type ToolOutcome = { status: "declined" | "interrupted"; n: number };
  * `paused`: held until the user goes on. `next`: runs once the turn ends. `waiting`: after another.
  */
 export type QueuedStatus = "steering" | "preparing" | "paused" | "next" | "waiting";
-
-/** True when a queue entry is a targeted message-question reply (never an ordinary queued follow-up). */
-export function isQuestionReplyEntry(entry: Pick<QueueEntry, "questionReply">): boolean {
-  return entry.questionReply !== undefined;
-}
 
 /** True when `entries` holds at least one ordinary queued follow-up (excluding targeted message-question replies). */
 export function hasOrdinaryQueuedMessages(entries: readonly QueueEntry[] | undefined): boolean {

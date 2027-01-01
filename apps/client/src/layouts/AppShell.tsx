@@ -4,7 +4,7 @@
 // widths are remembered.
 import { uiFont, uiText } from "../platform/fonts.ts";
 import { t } from "../platform/i18n.ts";
-import { cleanup, computed, effect, signal, Text, untracked, View, windowSize } from "nsh";
+import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
 import type { Thread } from "@suco/protocol/client";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { Drawer, IconButton, ToastHost } from "../components/index.ts";
@@ -26,19 +26,10 @@ import { onMcpLogin, orchestration, orchestrationSync } from "../stores/host.ts"
 import { scheduleConversationPrune } from "../stores/conversations.ts";
 import { connection } from "../services/host.ts";
 import { showToast } from "../stores/toast.ts";
-import {
-  drawers,
-  layout,
-  mainView,
-  openHome,
-  SIDE_PANEL,
-  SIDEBAR,
-  updateLayout,
-  updateSessionLayout,
-} from "../stores/ui.ts";
+import { drawers, layout, mainView, openHome, SIDEBAR, updateLayout } from "../stores/ui.ts";
 import { WorkbenchPanel } from "../features/workbench/WorkbenchPanel.tsx";
-import { visibleConversation } from "../stores/workbenchState.ts";
-import { MAIN_MIN } from "../stores/workbenchLayout.ts";
+import { recordRightPanelResize, visibleConversation } from "../stores/workbenchState.ts";
+import { MAIN_MIN, WORKBENCH } from "../stores/workbenchLayout.ts";
 import { watchLocalServices } from "../features/localServices/data.ts";
 import { watchWorkbench } from "../features/side/side.ts";
 import { activePane, bindPaneKeys, dispatchPaneKey } from "../features/session/panes.ts";
@@ -107,9 +98,6 @@ const keptSideFills = computed<boolean>((previous) => {
   return sessionShown() ? sideFills() : (previous ?? false);
 });
 const keptRightWidth = computed<number>((previous) => (sessionShown() ? panel().width : (previous ?? panel().width)));
-const keptRightBounds = computed<{ min: number }>((previous) =>
-  sessionShown() ? panel().bounds : (previous ?? panel().bounds),
-);
 // Keep the docked right panel mounted while hidden on Home/Archived (unless narrow drawer mode takes over)
 // so returning to the session avoids cold-mounting WorkbenchPanel or RightPanel. While showing a session,
 // always honor live docked/maximized layout (including narrow-screen maximized workbench).
@@ -300,12 +288,11 @@ export function AppShell() {
                       </ResizablePanel>
                       <ResizablePanel
                         size={keptSideFills() ? null : keptRightWidth()}
-                        minSize={keptRightBounds().min}
+                        minSize={WORKBENCH.min}
                         fixed={!keptSideFills()}
                         visible={keptRightDocked()}
                         onResize={({ size }) => {
-                          if (!sessionShown() || sideFills() || !rightDocked()) return;
-                          updateSessionLayout(thread().id, { rightWidth: size });
+                          if (sessionShown()) recordRightPanelResize(thread().id, size);
                         }}
                       >
                         <If when={keptWorkbenchMounted()}>
@@ -377,7 +364,7 @@ export function AppShell() {
           />
         </ResizablePanel>
         {/* The conversation and, docked, the right panel beside it (their own group, under their top bar). */}
-        <ResizablePanel minSize={MAIN_MIN + (rightDocked() && !sideFills() ? panel().bounds.min : 0)}>
+        <ResizablePanel minSize={MAIN_MIN + (rightDocked() && !sideFills() ? WORKBENCH.min : 0)}>
           {main()}
         </ResizablePanel>
       </ResizablePanelGroup>
@@ -393,7 +380,7 @@ export function AppShell() {
       <Drawer
         open={panel().drawer && currentThread() !== undefined}
         side="right"
-        width={Math.min(SIDE_PANEL.size, windowSize().width - 48)}
+        width={panel().drawerWidth}
         label={t("sidebar.workbench")}
         onClose={collapseWorkbench}
         onEscape={visibleConversation() ? () => dispatchPaneKey("side", "escape") : undefined}

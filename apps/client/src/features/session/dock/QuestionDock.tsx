@@ -29,7 +29,6 @@ import {
   distinctQuestionHeader,
   EMPTY_QUESTION_DRAFT,
   finishPauseRequest,
-  formatSettledQuestionAnswer,
   isAutoResolvePaused,
   isQuestionAnswered,
   nextAutoAdvanceStep,
@@ -49,7 +48,7 @@ import {
   type UserInputDockDraft,
   type UserInputRequest,
 } from "../../../stores/promptDock.ts";
-import { userInputQuestionText } from "../../../stores/requestSpecs.ts";
+import { formatSettledQuestionAnswer, userInputQuestionText } from "../../../stores/requestSpecs.ts";
 import {
   CollapsedPromptBar,
   DockActionButton,
@@ -61,6 +60,7 @@ import {
 import type { PromptQueueNav } from "./promptRegistry.tsx";
 import { pauseAutoResolve } from "../actions.ts";
 import { activePane, ownsKeys, type Pane, paneEditorFocused, paneFindOpen } from "../panes.ts";
+import { QuestionReplyBubble, type QuestionReplyBubbleItem } from "../QuestionReplyBubble.tsx";
 import { t } from "../../../platform/i18n.ts";
 
 export interface QuestionDockProps {
@@ -965,11 +965,30 @@ export function SettledQuestionCard(props: { record: RuntimeRequestRecord }) {
     props.record.status === "answered" &&
     props.record.answer?.kind === "user_input" &&
     props.record.answer.action === "submit";
-  const showDelivery = () =>
-    props.record.deliveryStatus === "failed" ||
-    props.record.deliveryStatus === "uncertain" ||
-    props.record.deliveryStatus === "pending";
+  const showDelivery = computed(
+    () =>
+      props.record.deliveryStatus === "failed" ||
+      props.record.deliveryStatus === "uncertain" ||
+      props.record.deliveryStatus === "pending",
+  );
   const answers = () => (props.record.answer?.kind === "user_input" ? props.record.answer.answers : {});
+  const items = computed<QuestionReplyBubbleItem[]>(() => {
+    const request = req();
+    if (!request || !submitted()) return [];
+    const map = answers();
+    return request.questions.map((q) => {
+      const entry = Object.hasOwn(map, q.id) ? map[q.id] : undefined;
+      const summary = formatSettledQuestionAnswer(q, entry);
+      const header = distinctQuestionHeader(q);
+      const question = userInputQuestionText(q);
+      return {
+        question: header ? t("dock.questionHeaderPrefix", { header, question }) : question,
+        answer: summary.text,
+        secret: summary.secret,
+        empty: summary.empty,
+      };
+    });
+  });
 
   return (
     <If when={req()}>
@@ -991,48 +1010,10 @@ export function SettledQuestionCard(props: { record: RuntimeRequestRecord }) {
             </View>
           }
         >
-          <View class="w-full min-w-0 items-end">
-            <View class={`max-w-[78%] min-w-0 ${RADIUS["2xl"]} rounded-br-sm bg-secondary px-3.5 py-2.5`}>
-              <Each of={r().questions} key={(q) => q.id}>
-                {(q, idx) => {
-                  const summary = () => {
-                    const map = answers();
-                    const entry = Object.hasOwn(map, q().id) ? map[q().id] : undefined;
-                    return formatSettledQuestionAnswer(q(), entry);
-                  };
-                  const questionPrompt = () => {
-                    const header = distinctQuestionHeader(q());
-                    const question = userInputQuestionText(q());
-                    return header ? t("dock.questionHeaderPrefix", { header, question }) : question;
-                  };
-                  return (
-                    <View class={idx() > 0 ? "mt-2 border-t border-border/50 pt-2 gap-0.5" : "gap-0.5"}>
-                      <Text class={`${uiText("xs", 400, 16)} text-muted-foreground`}>{questionPrompt()}</Text>
-                      <View class="flex-row items-center gap-1.5">
-                        <If when={summary().secret}>
-                          <Icon name="lock" size={12} class="shrink-0 text-faint" />
-                        </If>
-                        <View selectable class="min-w-0 shrink">
-                          <Text
-                            class={`${uiText(13.5, summary().empty || summary().secret ? 400 : 500, 19)} ${
-                              summary().empty || summary().secret ? "text-faint" : "text-foreground"
-                            }`}
-                          >
-                            {summary().text}
-                          </Text>
-                        </View>
-                      </View>
-                    </View>
-                  );
-                }}
-              </Each>
-              <If when={showDelivery()}>
-                <View class="mt-2 flex-row justify-end border-t border-border/50 pt-1.5">
-                  <SettledStatus record={props.record} />
-                </View>
-              </If>
-            </View>
-          </View>
+          <QuestionReplyBubble
+            items={items()}
+            footer={showDelivery() ? <SettledStatus record={props.record} /> : null}
+          />
         </If>
       )}
     </If>

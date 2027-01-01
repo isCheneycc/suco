@@ -1,15 +1,4 @@
-import {
-  Animated,
-  AnimatedValue,
-  cleanup,
-  computed,
-  effect,
-  type LayoutAnimationAnimation,
-  lifecycle,
-  reduceMotion,
-  signal,
-  untracked,
-} from "nsh";
+import { Animated, AnimatedValue, cleanup, computed, effect, lifecycle, reduceMotion, signal, untracked } from "nsh";
 import { contentVisible } from "../platform/visibility.ts";
 import { windowOpen } from "../stores/ui.ts";
 import type { PopupSide } from "./popupLayout.ts";
@@ -56,15 +45,6 @@ export const PRESS_ICON =
 
 /** Actions that show while their row is hovered: a quick fade in, so passing the pointer over a list does not flash. */
 export const HOVER_REVEAL = "transition-opacity duration-75 ease-out-strong";
-
-/** Shared-element transition for an image thumbnail opening into the full-window preview: shares the `ease-drawer`
- * curve (`[0.32, 0.72, 0, 1]`) defined in `nsh.json`'s `tailwind.ease.drawer`, with a fixed bezier duration (no spring
- * tail) to align with the preview Dialog's fade. */
-export const SHARED_IMAGE_TRANSITION: LayoutAnimationAnimation = {
-  type: "bezier",
-  bezier: [0.32, 0.72, 0, 1],
-  duration: 240,
-};
 
 export type { PopupSide } from "./popupLayout.ts";
 export type PopupAlign = "start" | "center" | "end";

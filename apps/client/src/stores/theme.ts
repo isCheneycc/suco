@@ -774,6 +774,23 @@ export function composeTheme(
   };
 }
 
+/** Any semantic color variable key available in both light and dark palettes. */
+export type ThemeColorToken = keyof typeof BUILT_THEME.cssVars.light;
+
+/**
+ * Resolves the concrete color string for a semantic theme token under the active appearance, accent, and
+ * custom `theme.json` overrides (used by Canvas indicators such as `DotMatrix` inside busy buttons).
+ */
+export function resolveThemeColor(
+  token: ThemeColorToken,
+  scheme: Scheme,
+  selectedAccent: AccentId = DEFAULT_ACCENT,
+  custom: CustomTheme = {},
+): string {
+  const value = composeTheme(selectedAccent, custom)?.cssVars[scheme]?.[token];
+  return typeof value === "string" ? value : BUILT_THEME.cssVars[scheme][token];
+}
+
 /** Opening the file for the first time must not introduce any overrides. */
 export function themeFileSeed(current: string): string {
   return current.trim() ? current : "{}\n";

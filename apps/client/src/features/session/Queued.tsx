@@ -2,15 +2,10 @@
 import { uiText } from "../../platform/fonts.ts";
 import { signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import { canSteerInto, displayReferences, type QueueEntry } from "@suco/protocol/client";
+import { canSteerInto, displayReferences, isQuestionReplyEntry, type QueueEntry } from "@suco/protocol/client";
 import { HOVER_REVEAL, Icon, IconButton, ProviderIcon, TooltipText } from "../../components/index.ts";
 import { queuedSystemNotice } from "../../stores/childNotice.ts";
-import {
-  classifyHeldQueue,
-  isProviderChangedPause,
-  isQuestionReplyEntry,
-  type QueuedStatus,
-} from "../../stores/conversation.ts";
+import { classifyHeldQueue, isProviderChangedPause, type QueuedStatus } from "../../stores/conversation.ts";
 import { orchestration } from "../../stores/host.ts";
 import { modelDisplayName } from "../../stores/modelNames.ts";
 import { showToast } from "../../stores/toast.ts";
@@ -102,11 +97,12 @@ function QueuedQuestionReply(props: { entry: QueueEntry; status: QueuedStatus })
   };
 
   return (
-    <View class="w-full min-w-0 gap-2">
+    <View class="w-full min-w-0 gap-1">
       <UserMessage
         id={entry().id}
         threadId={entry().threadId}
         text={entry().text}
+        questionReply={entry().questionReply}
         references={[]}
         resources={entry().resources}
         inlineAssets={entry().inlineAssets}
@@ -203,7 +199,7 @@ function QueuedBubble(props: { flightRow?: FlightRow; entry: QueueEntry; status:
               ? t("queued.pausedSkillCheckFailed")
               : statusText(props.status);
   return (
-    <View class="group w-full min-w-0 gap-2">
+    <View class="group w-full min-w-0 gap-1">
       <UserMessage
         id={entry().id}
         threadId={entry().threadId}

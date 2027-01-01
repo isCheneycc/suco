@@ -17,7 +17,7 @@ import {
   SKILL_DESCRIPTION_MAX_LENGTH,
   validateMessageSkillMentions,
 } from "@suco/protocol/client";
-import { compareNameMatches, matchName, NAME_MATCH_RANK, type NameMatch } from "@suco/shared";
+import { compareNameMatches, matchName, NAME_MATCH_RANK, type NameMatch, scanMarkdownFences } from "@suco/shared";
 import type { FavoriteModel } from "./favoriteModels.ts";
 import { tr } from "./i18n.ts";
 import { sessionSpans, withoutProvider } from "./mentions.ts";
@@ -1355,6 +1355,45 @@ export function paragraphsFromLines(text: string, emptyLine = ""): string {
 const QUOTE = /^\s{0,3}(>\s?)+/;
 const quoted = (line: string) => line.replace(QUOTE, "");
 const quoteDepth = (line: string) => (QUOTE.exec(line)?.[0].match(/>/g) ?? []).length;
+
+/** Code lines in the source editor, keeping list/quote fence boundaries aligned with the reader. */
+export function sourceCodeLines(lines: readonly string[]): Set<number> {
+  const code = new Set<number>();
+  if (lines.some((line) => line.includes("```") || line.includes("~~~"))) {
+    let index = 0;
+    for (const part of scanMarkdownFences(lines.join("\n"))) {
+      if (part.kind === "fence") {
+        for (let n = 0; n < part.rawLines.length; n++) code.add(index++);
+      } else index++;
+    }
+  }
+  let paragraph = false;
+  let listIndent = 0;
+  let depth = 0;
+  for (const [index, line] of lines.entries()) {
+    const nextDepth = quoteDepth(line);
+    if (nextDepth !== depth) {
+      depth = nextDepth;
+      paragraph = false;
+      listIndent = 0;
+    }
+    const body = quoted(line);
+    if (!body.trim()) {
+      paragraph = false;
+      continue;
+    }
+    // A marker on the opening fence also owns the indentation of subsequent list prose.
+    const marker = /^ {0,3}(?:[-*+]|\d+[.)])[ \t]+/.exec(body);
+    if (marker) listIndent = marker[0].length;
+    else if (body.search(/\S/) < listIndent) listIndent = 0;
+    const content = body.slice(listIndent);
+    if (code.has(index)) paragraph = false;
+    else if (INDENTED.test(content)) {
+      if (!paragraph) code.add(index);
+    } else paragraph = !BLOCK_LINE.test(content);
+  }
+  return code;
+}
 
 /**
  * Markdown for showing: a line followed by another (not a new block) keeps its break, which Markdown would drop;

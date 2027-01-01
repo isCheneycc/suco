@@ -7,7 +7,10 @@ import { estimateConversationBytes } from "./conversationBudget.ts";
 import { checkHistoryProgress } from "./historyLoader.ts";
 import { compactHistoryWork } from "./historyWorkRuns.ts";
 
-export const HISTORY_WINDOW_PAGE_SIZE = 100;
+// Sized for `toolOutput: "defer"` (protocol max 500; Host enforces a 1 MiB soft byte budget per page while
+// preserving oversized single anchors): collapsed coding-agent turns typically span many underlying items,
+// so 250 items give a meaningfully deeper cold-open tail in a single round trip.
+export const HISTORY_WINDOW_PAGE_SIZE = 250;
 export const DEFAULT_LOAD_UNTIL_MAX_ENTRIES = 4000;
 export const DEFAULT_LOAD_UNTIL_MAX_BYTES = 24 * 1024 * 1024;
 

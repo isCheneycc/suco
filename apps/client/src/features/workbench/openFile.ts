@@ -10,7 +10,7 @@ import { ownerId, shownTab, updateWorkbench, workbench } from "../../stores/work
 import { pinTab } from "../../stores/workbench.ts";
 import { doublePress, initialTree, type FilePress } from "../../stores/fileTree.ts";
 import { createFileResolveCache, createLatestRequestGuard } from "../../stores/fileResolveCache.ts";
-import { changesOf } from "../changes/data.ts";
+import { contentVersionOf } from "../changes/workspaceContent.ts";
 import { executeResourceAction } from "../resources/executor.ts";
 import { workspaceTarget } from "../resources/registry.ts";
 
@@ -47,9 +47,8 @@ deviceCache.onClear(() => {
 
 function resolveCacheKey(threadId: string, path: string): string {
   const w = binding(threadId);
-  const changes = changesOf(threadId);
-  const changesRevision = changes?.status === "ready" ? changes.revision : 0;
-  return JSON.stringify([threadId, w?.id ?? "", w?.version ?? 0, changesRevision, untracked(fileFocus), path]);
+  const contentVersion = untracked(() => contentVersionOf(threadId));
+  return JSON.stringify([threadId, w?.id ?? "", w?.version ?? 0, contentVersion, untracked(fileFocus), path]);
 }
 
 export async function resolveThreadFile(threadId: string, path: string): Promise<FileResolution> {
