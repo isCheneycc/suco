@@ -63,6 +63,7 @@
     "emptySessions": "还没有会话",
     "noSessions": "没有会话",
     "archived": "已归档",
+    "hidden": "已隐藏",
     "pinned": "置顶",
     "showMore": "显示更多",
     "groupEmpty": "这个分组里还没有对话",
@@ -84,6 +85,8 @@
     "groupMoreActions": "分组「%{name}」的更多操作",
     "projectMoreActions": "项目「%{name}」的更多操作",
     "renameProject": "重命名项目",
+    "hideProject": "隐藏项目",
+    "hideProjectNamed": "隐藏项目「%{name}」",
     "removeProject": "移除项目",
     "newSessionInProject": "在此项目中新建对话",
     "sessionTitleInput": "会话标题",
@@ -179,6 +182,8 @@
     "pickerLabel": "新对话的项目",
     "alreadyAdded": "这个文件夹已添加为项目",
     "added": "已添加项目「%{name}」",
+    "hiddenDone": "已隐藏项目「%{name}」",
+    "restored": "已重新显示项目「%{name}」",
     "renameTitle": "重命名项目",
     "renameFailed": "重命名项目失败",
     "removeFailed": "移除项目失败",
@@ -1274,6 +1279,9 @@
     "workingDirectory": "工作目录",
     "worktreeDirectory": "%{name} · Worktree",
     "writableScope": "可写范围",
+    "folderTrust": "目录信任",
+    "folderUntrusted": "未信任",
+    "trustFolderA11y": "让 %{provider} 信任此目录",
     "subAgentsSection": "子 Agent",
     "mcpSection": "MCP",
     "mcpGlobalConfig": "全局配置",
@@ -1562,7 +1570,9 @@
     "locateMessageFailed": "定位消息失败：%{error}",
     "locateTaskFailed": "定位 #%{number} 失败：%{error}",
     "locateMessageNotFound": "对话里找不到这条消息",
-    "locateTaskNotFound": "对话里找不到 #%{number}"
+    "locateTaskNotFound": "对话里找不到 #%{number}",
+    "deliverablesTruncated": "已显示前 %{shown} 项产物，共 %{total} 项",
+    "deliverablesTruncatedNamed": "#%{number} 已显示前 %{shown} 项产物，共 %{total} 项"
   },
   "tools": {
     "computer": {
@@ -2025,6 +2035,7 @@
       "suco": "Suco 命令",
       "native": "原生命令",
       "skills": "Skills",
+      "models": "模型",
       "model": "交给模型",
       "file": "文件",
       "thread": "会话"
@@ -2069,7 +2080,8 @@
     "chooseEffort": "%{model} 推理强度，当前为%{effort}",
     "tabSwitchMode": "Tab 切换模式",
     "tabInsertFile": "Tab 插入文件",
-    "enterSelect": "Enter 选中"
+    "enterSelect": "Enter 选中",
+    "untrustedFolder": "%{provider} 未信任此目录"
   },
   "elicitation": {
     "form": "表单",
@@ -2485,9 +2497,10 @@
     "loadingOlder": "正在加载更早的消息…",
     "loadingNewer": "正在加载更新的消息…",
     "stalledHistory": "未能取得更早的记录",
-    "historyScrollbarA11y": "会话历史滚动条",
     "historyScrollbarPageUpA11y": "向上翻页",
-    "historyScrollbarPageDownA11y": "向下翻页"
+    "historyScrollbarPageDownA11y": "向下翻页",
+    "turnMinimapA11y": "回合导航",
+    "turnMinimapUntitledUser": "用户消息"
   },
   "message": {
     "diagram": "图形",
@@ -2534,12 +2547,20 @@
     "turnUndone": "已撤销本回合改动",
     "followUpGuest": "追问它",
     "forkFromHere": "从此处分叉",
-    "rollbackToHere": "回滚到此处"
+    "rollbackToHere": "回滚到此处",
+    "turnDeliveriesA11y": "本回合交付产物",
+    "turnDeliveriesMore": "+%{count}",
+    "turnDeliveriesMoreA11y": {
+      "one": "另有 %{count} 项交付产物",
+      "other": "另有 %{count} 项交付产物"
+    }
   },
   "resources": {
     "openExternalImage": "打开外部图片",
     "reasons": {
       "outside_scope": "超出可访问范围",
+      "invalid_reference": "无效的资源链接",
+      "binding_truncated": "此消息中的资源链接数量超出上限",
       "remote_environment": "远程环境无法在本地访达中打开",
       "resource_missing": "文件已不存在或已被移除",
       "resource_tampered": "文件内容已损坏或与历史记录不一致",
@@ -2721,5 +2742,14 @@
     "hideSource": "收起原文",
     "copySource": "复制原文",
     "flowchartA11y": "流程图"
+  },
+  "workspaceTrust": {
+    "dialogTitle": "让 %{provider} 信任此目录？",
+    "notNow": "暂不",
+    "trustAction": "信任",
+    "trusting": "信任中…",
+    "pendingReloadToast": "已信任目录，当前回复结束后生效",
+    "trustFailed": "信任目录失败：%{error}",
+    "trustFailedGeneric": "未能确认目录已信任，请重试"
   }
 }

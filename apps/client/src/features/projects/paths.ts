@@ -1,5 +1,6 @@
 // Folders the user names to add as projects: picked, dropped from the file manager, or pasted. Pure, so
 // node:test covers it.
+import type { Project, Workspace } from "@suco/protocol/client";
 
 /** Whether a dropped or pasted `file:` URL is a folder's: the file manager ends a folder's URL with `/`. */
 export function isFolderUrl(uri: string): boolean {
@@ -36,4 +37,47 @@ export function folderName(path: string): string {
   return name === "" || name === "~" ? path : name;
 }
 
-const trimSlash = (path: string) => (path.length > 1 ? path.replace(/\/+$/, "") : path);
+const trimSlash = (path: string) => (path.length > 1 ? path.replace(/\/+$/, "") || "/" : path);
+
+const TAKEN_PROJECT_SUFFIX = / is already project ([^\s]+)$/;
+
+function normalizeComparablePath(raw: string, homeDir?: string): string {
+  let path = raw;
+  if (homeDir) {
+    const home = trimSlash(homeDir);
+    if (path === "~") path = home;
+    else if (path.startsWith("~/")) path = home === "/" ? path.slice(1) : `${home}${path.slice(1)}`;
+  }
+  return trimSlash(path);
+}
+
+/**
+ * Resolves the existing project when the Host rejects `project.create` with `project_path_taken`:
+ * first reads the project id at the end of the Host's error message (verified against `projects`),
+ * then falls back to matching `path` (expanding `~` with `homeDir`) against default workspace paths
+ * only when a single unique project matches.
+ */
+export function findTakenProject(
+  projects: ReadonlyMap<string, Project>,
+  workspaces: ReadonlyMap<string, Workspace>,
+  path: string,
+  errorMessage?: string,
+  homeDir?: string,
+): Project | null {
+  const match = errorMessage ? TAKEN_PROJECT_SUFFIX.exec(errorMessage) : null;
+  if (match) {
+    const byId = projects.get(match[1]!);
+    if (byId) return byId;
+  }
+  const target = normalizeComparablePath(path, homeDir);
+  if (target === "") return null;
+  let found: Project | null = null;
+  for (const project of projects.values()) {
+    const wsPath = workspaces.get(project.defaultWorkspaceId)?.path;
+    if (wsPath !== undefined && normalizeComparablePath(wsPath) === target) {
+      if (found !== null) return null;
+      found = project;
+    }
+  }
+  return found;
+}

@@ -46,6 +46,7 @@ import { deviceCache, onOrchestrationEvent, onOrchestrationReset, orchestration 
 import { SEEN_SINCE, seenFailures } from "../../stores/liveStripState.ts";
 import { modelDisplayName, modelNamePending } from "../../stores/modelNames.ts";
 import {
+  allOrderedProjectIds,
   buildSidebar,
   containerThreadIds,
   groupKey,
@@ -69,9 +70,11 @@ import {
 } from "../../stores/sidebarDrag.ts";
 import {
   folds,
+  hiddenProjects,
   mainView,
   openHomeInProject,
   openThread,
+  revealRow,
   rowDensity,
   sidebarMode,
   sidebarOrder,
@@ -85,6 +88,7 @@ import {
   archiveThread,
   deleteGroup,
   deleteThread,
+  hideEmptyProject,
   moveToGroup,
   openNewGroup,
   openRenameGroup,
@@ -108,8 +112,6 @@ const headerStyle = (first?: boolean) => ({
 
 /** The thread whose title is being edited in place. */
 const renaming = signal<string | null>(null);
-/** A row to scroll to once it is listed (`header:<group key>`): a project found from ⌘K. */
-export const revealRow = signal<string | null>(null);
 
 /** The user's groups, oldest first (as the sidebar lists them). */
 const sortedGroups = () =>
@@ -270,10 +272,13 @@ function UserGroupHeader(props: {
   );
 }
 
-function ProjectMenuItems(props: { project: Project }) {
+function ProjectMenuItems(props: { project: Project; empty: boolean }) {
   return (
     <>
       <MenuRow label={t("sidebar.renameProject")} icon="edit" onSelect={() => void renameProject(props.project)} />
+      <If when={props.empty}>
+        <MenuRow label={t("sidebar.hideProject")} icon="eyeOff" onSelect={() => hideEmptyProject(props.project)} />
+      </If>
       <MenuDivider />
       <MenuRow
         label={t("sidebar.removeProject")}
@@ -323,6 +328,7 @@ function GroupHeaderRow(props: {
   newLabel: string;
   onNew: () => void;
   paddingRight: number;
+  leadingAction?: JSX.Element;
   moreButton?: JSX.Element;
   suppressHover?: boolean;
   settled?: boolean;
@@ -357,6 +363,7 @@ function GroupHeaderRow(props: {
         style={{ pointerEvents: showControls() ? "auto" : "none" }}
         class={`absolute right-1 flex-row items-center gap-0.5 ${props.moreOpen ? "opacity-100" : showControls() ? "opacity-0 group-hover:opacity-100" : "opacity-0"} ${HOVER_REVEAL}`}
       >
+        {props.leadingAction}
         {props.moreButton}
         <IconButton
           label={props.newLabel}
@@ -380,6 +387,7 @@ function GroupHeaderRow(props: {
 function ProjectGroupHeader(props: {
   project: Project;
   collapsed: boolean;
+  empty: boolean;
   first?: boolean;
   suppressHover?: boolean;
   settled?: boolean;
@@ -405,22 +413,39 @@ function ProjectGroupHeader(props: {
           moreOpen={moreOpen()}
           newLabel={t("sidebar.newSessionInProject")}
           onNew={() => newConversationIn(props.project)}
-          paddingRight={62}
+          paddingRight={props.empty ? 88 : 62}
           suppressHover={props.suppressHover}
           settled={props.settled}
+          leadingAction={
+            <If when={props.empty}>
+              <IconButton
+                label={t("sidebar.hideProjectNamed", { name: props.project.name })}
+                icon="eyeOff"
+                size="xs"
+                iconSize={16}
+                tooltip={props.suppressHover || moreOpen() ? undefined : t("sidebar.hideProject")}
+                tooltipPlacement="bottom"
+                onPress={() => {
+                  if (untracked(moreOpen)) moreOpen.set(false);
+                  hideEmptyProject(props.project);
+                }}
+                class="hover:bg-foreground/10 hover:text-muted-foreground"
+              />
+            </If>
+          }
           moreButton={
             <MoreButton
               label={t("sidebar.projectMoreActions", { name: props.project.name })}
               open={moreOpen()}
               onOpenChange={moreOpen.set}
             >
-              <ProjectMenuItems project={props.project} />
+              <ProjectMenuItems project={props.project} empty={props.empty} />
             </MoreButton>
           }
         />
       }
     >
-      <ProjectMenuItems project={props.project} />
+      <ProjectMenuItems project={props.project} empty={props.empty} />
     </RowContextMenu>
   );
 }
@@ -1169,6 +1194,7 @@ function Row(props: {
           <ProjectGroupHeader
             project={r().project}
             collapsed={r().collapsed}
+            empty={r().threadCount === 0}
             first={props.first}
             suppressHover={isDragging?.()}
             settled={settled?.()}
@@ -1230,7 +1256,7 @@ const REORDER_ANIMATION = {
   update: { type: "bezier" as const, bezier: [0.23, 1, 0.32, 1] as [number, number, number, number], duration: 200 },
 };
 
-export function ThreadList() {
+export function ThreadList(props: { active?: boolean } = {}) {
   // Same-thread search need not change mainView. A deleted or reset target must not be reopened
   // even if its id reappears before the scheduled frame.
   effect(() => {
@@ -1269,6 +1295,7 @@ export function ThreadList() {
       ...folds(),
       mode: sidebarMode(),
       order: sidebarOrder(),
+      hiddenProjects: hiddenProjects(),
       unreadCompleted: completed(),
       unreadFailed,
       seenFailures: seenFailures(),
@@ -1301,6 +1328,7 @@ export function ThreadList() {
 
   const dragController = createSidebarDragController({
     getIndex: () => untracked(dragIndex),
+    getAllProjectIds: () => allOrderedProjectIds(untracked(orchestration), sidebarOrderStore.read()),
     getAllContainerThreadIds: (containerKey) =>
       containerThreadIds(untracked(orchestration), containerKey, {
         mode: untracked(sidebarMode),
@@ -1330,15 +1358,26 @@ export function ThreadList() {
     controller: dragController,
   };
 
-  let list: ListRef | undefined;
-  // A row asked for (`revealRow`) is scrolled to the top once it is listed.
+  const list = signal<ListRef | undefined>(undefined);
+  let revealFrame: number | null = null;
+  cleanup(() => {
+    if (revealFrame !== null) cancelAnimationFrame(revealFrame);
+    revealFrame = null;
+  });
+  // Only the visible sidebar (docked or drawer) consumes `revealRow`, scrolling once its List has mounted and laid out.
   effect(() => {
+    if (props.active === false) return;
     const key = revealRow();
+    const listRef = list();
     const index = key === null ? -1 : sections().rows.findIndex((row) => row.key === key);
-    if (index < 0 || !list) return;
+    if (index < 0 || !listRef) return;
     untracked(() => {
       revealRow.set(null);
-      list?.scrollToIndex({ index, viewPosition: 0 });
+      if (revealFrame !== null) cancelAnimationFrame(revealFrame);
+      revealFrame = requestAnimationFrame(() => {
+        revealFrame = null;
+        listRef.scrollToIndex({ index, viewPosition: 0 });
+      });
     });
   });
   return (
@@ -1363,7 +1402,7 @@ export function ThreadList() {
         )}
       </If>
       <List
-        ref={(r) => (list = r)}
+        ref={(r) => list.set(r)}
         each={sections().rows}
         keyExtractor={(row) => row.key}
         estimatedItemSize={sidebar().itemSize}

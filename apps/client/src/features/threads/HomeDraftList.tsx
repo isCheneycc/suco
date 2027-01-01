@@ -15,13 +15,9 @@ import {
 import { t, tp } from "../../platform/i18n.ts";
 import { homeDraftPreviewText, type HomeDraft } from "../../stores/homeDrafts.ts";
 import { orchestration } from "../../stores/host.ts";
+import { isHomeDraftImageAttachment } from "../../stores/pendingAttachments.ts";
 import { mainView, openHomeDraft } from "../../stores/ui.ts";
-import { attachmentsOf, type PendingAttachment } from "../session/ComposerAttachments.tsx";
-import { showsAsImage } from "../session/Images.tsx";
-
-const IMAGE_NAME = /\.(png|jpe?g|gif|webp)$/i;
-const isImageAttachment = (entry: PendingAttachment) =>
-  entry.status === "ready" ? showsAsImage(entry.attachment) : IMAGE_NAME.test(entry.name);
+import { attachmentsOf } from "../session/ComposerAttachments.tsx";
 
 function HomeDraftCard(props: { draft: HomeDraft }) {
   const hovered = signal(false);
@@ -38,7 +34,7 @@ function HomeDraftCard(props: { draft: HomeDraft }) {
     if (text) return text;
     const list = attachments();
     if (list.length === 0) return t("session.untitled");
-    if (list.every(isImageAttachment)) {
+    if (list.every(isHomeDraftImageAttachment)) {
       return tp("sidebar.draftImageCount.one", "sidebar.draftImageCount.other", list.length);
     }
     if (list.length === 1) return list[0]!.name;

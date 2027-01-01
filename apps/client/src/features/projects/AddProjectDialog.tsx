@@ -3,7 +3,7 @@
 import { uiFont, uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
 import { ModalMark } from "../../platform/modals.ts";
-import { signal, Text, View } from "nsh";
+import { effect, signal, Text, untracked, View } from "nsh";
 import { Dialog, Input } from "nsh/base";
 import { FileDialog } from "nsh/desktop";
 import { Button, Icon, IconButton, RADIUS, SURFACE } from "../../components/index.ts";
@@ -11,37 +11,48 @@ import { addProject, addProjectDialog } from "./actions.ts";
 import { pastedPath, pathOfFileUrl } from "./paths.ts";
 
 const open = () => addProjectDialog() !== null;
+const close = () => addProjectDialog.set(null);
 
 export function AddProjectDialog() {
   const typed = signal("");
   const error = signal<string | null>(null);
   const busy = signal(false);
   const hovering = signal(false);
-  const close = () => {
-    addProjectDialog.set(null);
-    typed.set("");
-    error.set(null);
-    busy.set(false);
-  };
+  // Every opening starts clean; a late response from an earlier opening is ignored.
+  effect(() => {
+    void addProjectDialog()?.opening;
+    untracked(() => {
+      typed.set("");
+      error.set(null);
+      busy.set(false);
+      hovering.set(false);
+    });
+  });
   const add = async (path: string | null) => {
-    if (!path || busy()) return;
+    const state = addProjectDialog();
+    if (!state || !path || busy()) return;
     busy.set(true);
     error.set(null);
-    const onAdded = addProjectDialog()?.onAdded ?? null;
-    const result = await addProject(path);
+    const isCurrent = () => addProjectDialog()?.opening === state.opening;
+    const result = await addProject(path, { isCurrent });
+    if (!isCurrent()) return;
     busy.set(false);
     if ("error" in result) {
       error.set(result.error);
       return;
     }
     close();
-    onAdded?.(result.projectId);
+    state.onAdded?.(result.projectId);
   };
   const pick = async () => {
+    const state = addProjectDialog();
+    if (!state || busy()) return;
     try {
       const folder = await FileDialog.openFolder({ title: t("projects.addTitle"), buttonLabel: t("projects.add") });
+      if (addProjectDialog()?.opening !== state.opening) return;
       await add(folder);
     } catch (e) {
+      if (addProjectDialog()?.opening !== state.opening) return;
       error.set(t("settings.data.pickerFailed", { error: e instanceof Error ? e.message : String(e) }));
     }
   };
@@ -79,6 +90,7 @@ export function AddProjectDialog() {
           <Input
             accessibilityLabel={t("projects.folderPathLabel")}
             placeholder={t("projects.folderPathPlaceholder")}
+            spellCheck={false}
             value={typed()}
             onChange={({ value }) => typed.set(value)}
             onSubmit={() => void add(pastedPath(typed()))}

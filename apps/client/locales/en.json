@@ -63,6 +63,7 @@
     "emptySessions": "No sessions yet",
     "noSessions": "No sessions",
     "archived": "Archived Sessions",
+    "hidden": "Hidden",
     "pinned": "Pinned",
     "showMore": "Show more",
     "groupEmpty": "No sessions in this group yet",
@@ -84,6 +85,8 @@
     "groupMoreActions": "More actions for group \"%{name}\"",
     "projectMoreActions": "More actions for project \"%{name}\"",
     "renameProject": "Rename Project",
+    "hideProject": "Hide Project",
+    "hideProjectNamed": "Hide project \"%{name}\"",
     "removeProject": "Remove Project",
     "newSessionInProject": "New Session in This Project",
     "sessionTitleInput": "Session title",
@@ -179,6 +182,8 @@
     "pickerLabel": "Project for new session",
     "alreadyAdded": "This folder is already added as a project",
     "added": "Added project \"%{name}\"",
+    "hiddenDone": "Hidden project \"%{name}\"",
+    "restored": "Restored project \"%{name}\"",
     "renameTitle": "Rename Project",
     "renameFailed": "Failed to rename project",
     "removeFailed": "Failed to remove project",
@@ -1274,6 +1279,9 @@
     "workingDirectory": "Working Directory",
     "worktreeDirectory": "%{name} · Worktree",
     "writableScope": "Writable Scope",
+    "folderTrust": "Folder Trust",
+    "folderUntrusted": "Untrusted",
+    "trustFolderA11y": "Trust this folder in %{provider}",
     "subAgentsSection": "Subagents",
     "mcpSection": "MCP",
     "mcpGlobalConfig": "Global config",
@@ -1562,7 +1570,9 @@
     "locateMessageFailed": "Failed to locate message: %{error}",
     "locateTaskFailed": "Failed to locate #%{number}: %{error}",
     "locateMessageNotFound": "Message not found in conversation",
-    "locateTaskNotFound": "#%{number} not found in conversation"
+    "locateTaskNotFound": "#%{number} not found in conversation",
+    "deliverablesTruncated": "Showing first %{shown} of %{total} deliverables",
+    "deliverablesTruncatedNamed": "#%{number}: showing first %{shown} of %{total} deliverables"
   },
   "tools": {
     "computer": {
@@ -2025,6 +2035,7 @@
       "suco": "Suco Commands",
       "native": "Provider Commands",
       "skills": "Skills",
+      "models": "Models",
       "model": "Hand Off to Model",
       "file": "Files",
       "thread": "Sessions"
@@ -2069,7 +2080,8 @@
     "chooseEffort": "%{model} reasoning effort, currently %{effort}",
     "tabSwitchMode": "Tab to switch mode",
     "tabInsertFile": "Tab to insert file",
-    "enterSelect": "Enter to select"
+    "enterSelect": "Enter to select",
+    "untrustedFolder": "%{provider} doesn’t trust this folder"
   },
   "elicitation": {
     "form": "Form",
@@ -2485,9 +2497,10 @@
     "loadingOlder": "Loading older messages…",
     "loadingNewer": "Loading newer messages…",
     "stalledHistory": "Could not retrieve earlier records",
-    "historyScrollbarA11y": "Session history scrollbar",
     "historyScrollbarPageUpA11y": "Scroll up a page",
-    "historyScrollbarPageDownA11y": "Scroll down a page"
+    "historyScrollbarPageDownA11y": "Scroll down a page",
+    "turnMinimapA11y": "Turn navigation",
+    "turnMinimapUntitledUser": "User message"
   },
   "message": {
     "diagram": "Diagram",
@@ -2534,12 +2547,20 @@
     "turnUndone": "Turn changes undone",
     "followUpGuest": "Follow up",
     "forkFromHere": "Fork from here",
-    "rollbackToHere": "Roll back to here"
+    "rollbackToHere": "Roll back to here",
+    "turnDeliveriesA11y": "Turn deliverables",
+    "turnDeliveriesMore": "+%{count}",
+    "turnDeliveriesMoreA11y": {
+      "one": "%{count} more deliverable",
+      "other": "%{count} more deliverables"
+    }
   },
   "resources": {
     "openExternalImage": "Open external image",
     "reasons": {
       "outside_scope": "Outside accessible scope",
+      "invalid_reference": "Invalid resource link",
+      "binding_truncated": "Too many resource links in this message",
       "remote_environment": "Remote files cannot be opened in local Finder",
       "resource_missing": "File no longer exists or was removed",
       "resource_tampered": "File is corrupted or does not match history",
@@ -2721,5 +2742,14 @@
     "hideSource": "Hide source",
     "copySource": "Copy source",
     "flowchartA11y": "Flowchart"
+  },
+  "workspaceTrust": {
+    "dialogTitle": "Trust this folder in %{provider}?",
+    "notNow": "Not Now",
+    "trustAction": "Trust",
+    "trusting": "Trusting…",
+    "pendingReloadToast": "Folder trusted. Changes take effect after the current reply.",
+    "trustFailed": "Failed to trust folder: %{error}",
+    "trustFailedGeneric": "Could not confirm folder trust. Please try again."
   }
 }

@@ -17,7 +17,7 @@ import { orchestration, providers } from "../../stores/host.ts";
 import { providerDisplayName } from "../../stores/providerMeta.ts";
 import { descendantsOf, topRowOf } from "../../stores/sidebarModel.ts";
 import { dismissToast, showToast } from "../../stores/toast.ts";
-import { expandThreadChildren, mainView, openHome, openThread } from "../../stores/ui.ts";
+import { expandThreadChildren, hideProject, mainView, openHome, openThread, unhideProject } from "../../stores/ui.ts";
 
 /** Why `run` failed: the rejection code for a refused command, else `null`. */
 type Outcome = { ok: true } | { ok: false; reason: string | null };
@@ -259,6 +259,19 @@ export async function renameProject(project: Project) {
 
 export function removeProject(project: Project): Promise<void> {
   return confirmDeletion({ kind: "project", project });
+}
+
+/** Hides an empty project from the sidebar with an undo toast (project and archived sessions stay intact). */
+export function hideEmptyProject(project: Project): void {
+  if (!hideProject(project.id)) return;
+  showToast(t("projects.hiddenDone", { name: project.name }), {
+    action: {
+      label: t("threads.undo"),
+      run: () => {
+        if (untracked(orchestration).projects.has(project.id)) unhideProject(project.id);
+      },
+    },
+  });
 }
 
 // ---------- sidebar groups ----------

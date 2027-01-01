@@ -34,8 +34,8 @@ import { tasksUnder } from "../../stores/sidebarModel.ts";
 import { showToast } from "../../stores/toast.ts";
 import {
   appearance,
-  expandGroup,
   favoriteModels,
+  hiddenProjects,
   mainView,
   openArchived,
   openHome,
@@ -48,8 +48,9 @@ import {
 import {
   overviewFloatingShown,
   compact,
+  revealProjectInSidebar,
+  showSidebar,
   showTab,
-  sidebarShown,
   toggleRightPanel,
   toggleSidebar,
 } from "../../layouts/panels.ts";
@@ -64,7 +65,6 @@ import { openSideChat } from "../side/sideChat.ts";
 import { canNameModels, focusComposer, insertModelTag, mentionableProviders } from "../../stores/composerPort.ts";
 import { taskModelLabel } from "../../stores/modelNames.ts";
 import { openNewGroup } from "../threads/actions.ts";
-import { revealRow } from "../threads/ThreadList.tsx";
 import { openFork } from "../session/rewindActions.ts";
 import { closePalette, paletteOpen } from "./actions.ts";
 
@@ -106,9 +106,9 @@ function modelChoices(): ModelChoice[] | null {
 }
 
 /** The sidebar listed `mode`'s way, and shown when it was hidden. */
-function showSidebarAs(mode: "grouped" | "byProject" | "revealProject") {
+function showSidebarAs(mode: "grouped" | "byProject") {
   setSidebarMode(mode);
-  if (!sidebarShown()) toggleSidebar();
+  showSidebar();
 }
 
 const COMMANDS: Record<PaletteCommand, () => void> = {
@@ -214,6 +214,7 @@ export function CommandPalette() {
         resolveOwnerSideChatAvailability(thread, state.threads, providers()).kind !== "unavailable",
       shortcuts: shortcuts(),
       sidebarMode: sidebarMode(),
+      hiddenProjects: hiddenProjects(),
     });
   });
   /** Rows by id, for `renderItem` (which gets the item's id and label alone). */
@@ -293,9 +294,7 @@ export function CommandPalette() {
       case "revealProject": {
         // A project removed while the palette was open: nothing to show.
         if (!orchestration().projects.has(action.projectId)) return;
-        showSidebarAs("revealProject");
-        expandGroup(action.projectId);
-        revealRow.set(`header:${action.projectId}`);
+        revealProjectInSidebar(action.projectId, { byProject: true });
         return;
       }
       case "openMessage":
