@@ -946,8 +946,8 @@ describe("suco.homeDrafts persistence, migration, and failure recovery", () => {
     assert.equal(lateAfterClear.evicted, null);
   });
 
-  test("Round-3 P1-03 & P2-02: lossless delete stays lossless across subsequent flush() under ENOSPC, and legacy home migration is idempotent", async () => {
-    // P1-03: Two 2,000-char thread drafts + legacy "home"; ENOSPC rejects large writes, accepts small writes.
+  test("Round-3 P1-03 & P2-02: lossless delete stays lossless across subsequent flush() under ERR_NSH_QUOTA_EXCEEDED, and legacy home migration is idempotent", async () => {
+    // P1-03: Two 2,000-char thread drafts + legacy "home"; app quota rejects large writes, accepts small writes.
     const text2k = "甲".repeat(2000);
     const backing = new Map<string, string>();
     let enforceQuotaLimit = false;
@@ -957,7 +957,7 @@ describe("suco.homeDrafts persistence, migration, and failure recovery", () => {
       },
       async setItem(key, value) {
         if (enforceQuotaLimit && new TextEncoder().encode(value).length > 8000) {
-          throw new Error("ENOSPC: no space left on device");
+          throw Object.assign(new Error("storage is full: exceeds quota"), { code: "ERR_NSH_QUOTA_EXCEEDED" });
         }
         backing.set(key, value);
       },
@@ -1064,11 +1064,21 @@ describe("suco.homeDrafts persistence, migration, and failure recovery", () => {
     assert.deepEqual(writes, ["1", "3"]);
   });
 
-  test("P1-05 & P2-03: rejects 'deadline exceeded' as quota error, preserves thread drafts on EIO during legacy cleanup, and migrates near-64KiB legacy drafts even after retry", async () => {
+  test("P1-05 & P2-03: rejects transient and disk I/O errors as quota errors, preserves thread drafts on EIO during legacy cleanup, and migrates near-64KiB legacy drafts even after retry", async () => {
     assert.equal(isQuotaStorageError(new Error("deadline exceeded")), false);
     assert.equal(isQuotaStorageError(new Error("EIO: disk busy")), false);
     assert.equal(isQuotaStorageError(new Error("QuotaExceededError")), true);
-    assert.equal(isQuotaStorageError(new Error("ENOSPC: no space left on device")), true);
+    assert.equal(
+      isQuotaStorageError(Object.assign(new Error("storage is full"), { code: "ERR_NSH_QUOTA_EXCEEDED" })),
+      true,
+    );
+    assert.equal(isQuotaStorageError(new Error("ENOSPC: no space left on device")), false);
+    assert.equal(
+      isQuotaStorageError(
+        Object.assign(new Error("the app's storage could not be written: Disk quota exceeded"), { code: "EDQUOT" }),
+      ),
+      false,
+    );
 
     // P1-05 Path A: "deadline exceeded" on first write must NOT shrink/truncate home drafts.
     const timeoutStorage = memoryStorage({}, { failNextWrite: new Error("deadline exceeded") });
@@ -1263,7 +1273,7 @@ describe("suco.homeDrafts persistence, migration, and failure recovery", () => {
   });
 
   test("Round-4 P1-02 & P2-01: in-flight ordinary write cannot degrade a newer lossless delete/migration or leak migration marker, and marker survives deleting last migrated draft", async () => {
-    // Repro A (`drafts.ts`): ordinary write starts -> lossless delete joins -> ordinary write fails with ENOSPC.
+    // Repro A (`drafts.ts`): ordinary write starts -> lossless delete joins -> ordinary write fails with ERR_NSH_QUOTA_EXCEEDED.
     const text2k = "甲".repeat(2000);
     const draftBacking = new Map<string, string>();
     let pauseNext = false;
@@ -1282,7 +1292,7 @@ describe("suco.homeDrafts persistence, migration, and failure recovery", () => {
           });
         }
         if (rejectLarge && bytes > 5000) {
-          throw new Error("ENOSPC: no space left on device");
+          throw Object.assign(new Error("storage is full: exceeds quota"), { code: "ERR_NSH_QUOTA_EXCEEDED" });
         }
         draftBacking.set(key, value);
       },
@@ -1296,7 +1306,7 @@ describe("suco.homeDrafts persistence, migration, and failure recovery", () => {
     await d1.set(threadDraftKey("A"), { source: false, json: paragraph(text2k) }, text2k, { immediate: true });
     await d1.set(threadDraftKey("B"), { source: false, json: paragraph(text2k) }, text2k, { immediate: true });
 
-    // Start an ordinary write that blocks, then join a lossless delete of HOME_DRAFT_KEY, then fail with ENOSPC.
+    // Start an ordinary write that blocks, then join a lossless delete of HOME_DRAFT_KEY, then fail with ERR_NSH_QUOTA_EXCEEDED.
     pauseNext = true;
     rejectLarge = true;
     const ordinaryWrite = d1.set(threadDraftKey("B"), { source: false, json: paragraph(text2k + "!") }, text2k + "!", {
@@ -1313,7 +1323,7 @@ describe("suco.homeDrafts persistence, migration, and failure recovery", () => {
     assert.equal(dCheck.get(threadDraftKey("A"))?.text.length, 2000);
     assert.equal(dCheck.get(threadDraftKey("B"))?.text.length, 2000);
 
-    // Repro B (`homeDrafts.ts`): ordinary write on X overlaps with migrateLegacyHomeDraft(L) under ENOSPC.
+    // Repro B (`homeDrafts.ts`): ordinary write on X overlaps with migrateLegacyHomeDraft(L) under ERR_NSH_QUOTA_EXCEEDED.
     const homeBacking = new Map<string, string>();
     let pauseHome = false;
     let releaseHome: (() => void) | null = null;
@@ -1330,7 +1340,7 @@ describe("suco.homeDrafts persistence, migration, and failure recovery", () => {
           });
         }
         if (limitHomeBytes > 0 && new TextEncoder().encode(value).length > limitHomeBytes) {
-          throw new Error("ENOSPC: no space left on device");
+          throw Object.assign(new Error("storage is full: exceeds quota"), { code: "ERR_NSH_QUOTA_EXCEEDED" });
         }
         homeBacking.set(key, value);
       },
@@ -1354,7 +1364,7 @@ describe("suco.homeDrafts persistence, migration, and failure recovery", () => {
     releaseHome!();
     await ordHomeWrite;
     const migOk = await migPromise;
-    assert.equal(migOk, false, "migration must fail cleanly under ENOSPC");
+    assert.equal(migOk, false, "migration must fail cleanly under ERR_NSH_QUOTA_EXCEEDED");
 
     // Disk MUST NOT have leaked `legacyHomeMigrated` when L was not persisted!
     const parsedAfterFail = parseHomeDraftsStorage(homeBacking.get(HOME_DRAFTS_STORAGE_KEY) ?? null);
@@ -1362,7 +1372,7 @@ describe("suco.homeDrafts persistence, migration, and failure recovery", () => {
     assert.equal(parsedAfterFail.legacyHomeMigrated, null);
     const hRestart = createHomeDraftPersistence({ storage: homeStorage, now: () => 2000 });
     await hRestart.load();
-    // Under ENOSPC, retrying migration must still return false (never claiming L was migrated!).
+    // Under ERR_NSH_QUOTA_EXCEEDED, retrying migration must still return false (never claiming L was migrated!).
     assert.equal(await hRestart.migrateLegacyHomeDraft(legacyL), false);
 
     // P2-01: Once space returns, migrate succeeds; if old "home" key survives and user deletes the last
@@ -1390,7 +1400,7 @@ describe("suco.homeDrafts persistence, migration, and failure recovery", () => {
     await hB.flush();
     assert.equal(p2Storage.map.has(HOME_DRAFTS_STORAGE_KEY), false);
 
-    // Round-5 P1-01: Clearing the migration marker with non-empty drafts under ENOSPC must stay lossless across
+    // Round-5 P1-01: Clearing the migration marker with non-empty drafts under ERR_NSH_QUOTA_EXCEEDED must stay lossless across
     // subsequent ordinary flush() calls, preserving every draft intact and only removing the marker once space returns.
     const markerBacking = new Map<string, string>();
     let markerLimitBytes = 0;
@@ -1400,7 +1410,7 @@ describe("suco.homeDrafts persistence, migration, and failure recovery", () => {
       },
       async setItem(key, value) {
         if (markerLimitBytes > 0 && new TextEncoder().encode(value).length > markerLimitBytes) {
-          throw new Error("ENOSPC: no space left on device");
+          throw Object.assign(new Error("storage is full: exceeds quota"), { code: "ERR_NSH_QUOTA_EXCEEDED" });
         }
         markerBacking.set(key, value);
       },
@@ -1429,7 +1439,7 @@ describe("suco.homeDrafts persistence, migration, and failure recovery", () => {
     const fullBytes = new TextEncoder().encode(markerBacking.get(HOME_DRAFTS_STORAGE_KEY)!).length;
     assert.ok(fullBytes > 8000);
 
-    // Trigger ENOSPC just below full payload size (smaller degraded writes would succeed if allowed!).
+    // Trigger ERR_NSH_QUOTA_EXCEEDED just below full payload size (smaller degraded writes would succeed if allowed!).
     markerLimitBytes = Math.floor(fullBytes * 0.75);
     await hMarker.clearLegacyHomeMigrationMarker();
     await hMarker.flush();
@@ -1437,16 +1447,16 @@ describe("suco.homeDrafts persistence, migration, and failure recovery", () => {
     // Subsequent ordinary flush() must remain lossless!
     await hMarker.flush();
     assert.equal(hMarker.isDirty(), true);
-    const parsedDuringEnospc = parseHomeDraftsStorage(markerBacking.get(HOME_DRAFTS_STORAGE_KEY) ?? null);
-    assert.equal(parsedDuringEnospc.status, "ok");
-    assert.equal(parsedDuringEnospc.drafts.length, 2);
+    const parsedDuringQuota = parseHomeDraftsStorage(markerBacking.get(HOME_DRAFTS_STORAGE_KEY) ?? null);
+    assert.equal(parsedDuringQuota.status, "ok");
+    assert.equal(parsedDuringQuota.drafts.length, 2);
     assert.equal(
-      parsedDuringEnospc.drafts.find((d) => d.text.startsWith("l"))?.text.length,
+      parsedDuringQuota.drafts.find((d) => d.text.startsWith("l"))?.text.length,
       4000,
       "migrated draft L must remain untruncated",
     );
     assert.equal(
-      parsedDuringEnospc.drafts.find((d) => d.text.startsWith("X"))?.text.length,
+      parsedDuringQuota.drafts.find((d) => d.text.startsWith("X"))?.text.length,
       2000,
       "existing draft X must not be evicted",
     );
@@ -1602,5 +1612,98 @@ describe("suco.homeDrafts persistence, migration, and failure recovery", () => {
       parsed1.drafts.map((d) => d.id),
       ["a"],
     );
+  });
+
+  test("NSH 0.12 Storage semantics: ENOSPC/EDQUOT disk flush failure keeps full home drafts in memory without lossy shrinking", async () => {
+    // Models NSH 0.12 FileStorage: `setItem` keeps the full value in memory before rejecting with `ENOSPC` / `EDQUOT`,
+    // and any subsequent successful write flushes all in-memory entries to disk.
+    const memory = new Map<string, string>();
+    const disk = new Map<string, string>();
+    let flushError: Error | null = null;
+    let setCalls = 0;
+    let maxFlushedBytes = Infinity;
+
+    const storage: DraftStorage = {
+      async getItem(key) {
+        return memory.get(key) ?? null;
+      },
+      async setItem(key, value) {
+        setCalls++;
+        memory.set(key, value);
+        if (flushError && new TextEncoder().encode(value).length > maxFlushedBytes) {
+          throw flushError;
+        }
+        for (const [k, v] of memory) disk.set(k, v);
+      },
+      async removeItem(key) {
+        memory.delete(key);
+        if (flushError) throw flushError;
+        disk.delete(key);
+      },
+    };
+
+    const events: string[] = [];
+    const h = createHomeDraftPersistence({
+      storage,
+      debounceMs: 0,
+      now: () => 1000,
+      onError: (what) => events.push(what),
+    });
+    await h.load();
+
+    const parkedText = "甲".repeat(2000);
+    const activeText = "乙".repeat(2000);
+    await h.updateState(
+      (s) =>
+        openBlankHomeDraft(
+          setDraftDoc(s, s.activeId, { source: false, json: paragraph(parkedText) }, parkedText, 1001).state,
+          {
+            onHome: true,
+            hasAttachments: () => false,
+            parkingDefaultProjectId: null,
+            newId: () => "second",
+            now: 1002,
+          },
+        ).state,
+      { persist: "immediate" },
+    );
+
+    // Path 1: disk fails for full payload (even if a smaller shrunk payload would fit!).
+    // Must NOT shrink/evict parked draft; must emit "save" error (not "degraded") and keep dirty=true.
+    setCalls = 0;
+    maxFlushedBytes = 6000;
+    flushError = Object.assign(
+      new Error("the app's storage could not be written: No space left on device (os error 28)"),
+      { code: "ENOSPC" },
+    );
+    await h.updateState(
+      (s) => setDraftDoc(s, s.activeId, { source: false, json: paragraph(activeText) }, activeText, 1003).state,
+      { persist: "immediate" },
+    );
+    assert.equal(setCalls, 1, "ENOSPC must NOT issue smaller fallback writes");
+    assert.equal(h.isDirty(), true);
+    assert.deepEqual(events, ["save"]);
+
+    // Path 2: disk rejects EVERY write with EDQUOT (whose OS message contains "Disk quota exceeded").
+    // NSH memory must keep the full payload untouched so a later flush of another key persists complete drafts!
+    setCalls = 0;
+    maxFlushedBytes = 0;
+    flushError = Object.assign(new Error("the app's storage could not be written: Disk quota exceeded (os error 69)"), {
+      code: "EDQUOT",
+    });
+    await h.flush();
+    assert.equal(setCalls, 1, "EDQUOT must NOT overwrite NSH in-memory storage with shrunk drafts");
+    assert.equal(h.isDirty(), true);
+    assert.deepEqual(events, ["save", "save"]);
+
+    // Another unrelated Storage write succeeds once disk recovers -> NSH flushes full in-memory home drafts intact.
+    flushError = null;
+    maxFlushedBytes = Infinity;
+    await storage.setItem("suco.unrelated", "ok");
+    const persisted = parseHomeDraftsStorage(disk.get(HOME_DRAFTS_STORAGE_KEY) ?? null);
+    assert.equal(persisted.status, "ok");
+    assert.equal(persisted.drafts.length, 1);
+    assert.equal(persisted.drafts[0]?.text, parkedText, "parked home draft must survive untruncated");
+    assert.equal(persisted.scratch?.text, activeText, "active scratch home draft must survive untruncated");
   });
 });

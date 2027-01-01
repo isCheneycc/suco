@@ -17,10 +17,14 @@ import {
   Text,
   untracked,
   View,
+  type ViewRef,
 } from "nsh";
+import type { FlightRow } from "./SendFlightOverlay.tsx";
 import { Button as BaseButton, TextView, type TextViewDocument, type TextViewRange } from "nsh/base";
 import {
   type ContentBlockEnvelope,
+  type FailedAssetBinding,
+  type InlineAssetBinding,
   type ResourceRef,
   canRetryCodex,
   sameEffectiveModel,
@@ -59,6 +63,7 @@ import {
   toolLabel,
 } from "../../stores/toolDisplay.ts";
 import { CODE_FOLD_LINES, toolRunning } from "../../stores/conversation.ts";
+import { visibleIncomingAttachments } from "../../stores/turnDeliveries.ts";
 import { reasoningPreview } from "../../stores/episodes.ts";
 import { conversations } from "../../stores/conversations.ts";
 import { exactTime, relativeTime } from "../home/time.ts";
@@ -132,6 +137,7 @@ import { AssistantContentBlocks } from "./blocks/AssistantContentBlocks.tsx";
 import type { LivePresentationHooks } from "./rowRegistry.tsx";
 import { needsDeferredOutput, ToolOutputBody, toToolOutputTarget, useDeferredOutputs } from "./ToolOutput.tsx";
 import { createThreadUiActionPort } from "./uiActionPort.ts";
+import { TurnDeliveriesBar } from "./TurnDeliveriesBar.tsx";
 
 const MESSAGE_ENTER_EASING = Easing.bezier(0.23, 1, 0.32, 1);
 
@@ -192,7 +198,7 @@ function legacyKnownSkills(
  * (inline code spans stay untouched so `@model` selection offsets remain exact). Its HTML shows as text and `$`
  * as itself (a skill, a price), not a formula.
  */
-function MessageText(props: {
+export interface MessageTextProps {
   /** The message (or queue entry) it shows: its code blocks keep their state by it. */
   owner: string;
   document: TextViewDocument;
@@ -203,7 +209,9 @@ function MessageText(props: {
   inlineMaxWidth?: () => number;
   searchQuery?: string | null;
   searchActive?: boolean;
-}) {
+}
+
+export function MessageText(props: MessageTextProps) {
   const folder = () => threadFolder(props.threadId);
   const searchMatches = computed<TextViewRange[] | undefined>(() => {
     const query = props.searchQuery?.trim();
@@ -277,13 +285,25 @@ function MessageText(props: {
   );
 }
 
+export const USER_BUBBLE_RADIUS = `${RADIUS["2xl"]} rounded-br-sm`;
+export const USER_BUBBLE_PADDING = "px-4 py-[10.5px]";
+export const userBubbleSurfaceClass = (waiting?: boolean) => (waiting ? "bg-secondary/55" : "bg-secondary");
+export const userBubbleContentClass = (waiting?: boolean) => (waiting ? "opacity-60" : "");
+
 export function UserMessage(props: {
+  flightRow?: FlightRow;
   /** The message's id (a queued one's entry id). */
   id: string;
   threadId: string;
   text: string;
   references: readonly string[];
   resources: readonly ResourceRef[];
+  /** Closed inline asset bindings extracted from prose (`user_message` / `QueueEntry`). */
+  inlineAssets?: readonly InlineAssetBinding[];
+  /** Persisted failure reasons for `suco://` candidates rejected at persistence/queue time. */
+  failedAssets?: readonly FailedAssetBinding[];
+  /** True when inline asset targets exceeded the per-message binding cap. */
+  assetBindingTruncated?: boolean;
   /** Explicit persisted skill selections (`undefined` on legacy records written before skill tracking). */
   skills?: readonly MessageSkillMention[];
   provider: ProviderId | undefined;
@@ -296,6 +316,9 @@ export function UserMessage(props: {
   livePresentation?: LivePresentationHooks;
 }) {
   const active = contentVisible();
+  let bubbleRef: ViewRef | undefined;
+  const flight = props.flightRow;
+  const flightGen = computed(() => flight?.scope.match(props.threadId, props.id, Boolean(props.waiting)) ?? null);
   const enterProgress = new AnimatedValue(1);
   const enterOpacity = enterProgress.interpolate({ inputRange: [0, 1], outputRange: [0.25, 1] });
   const enterY = enterProgress.interpolate({ inputRange: [0, 1], outputRange: [4, 0] });
@@ -306,6 +329,16 @@ export function UserMessage(props: {
     enterAnim = null;
     enterProgress.set(1);
   };
+  const startEnter = () => {
+    enterProgress.set(0);
+    enterAnim = Animated.timing(enterProgress, {
+      toValue: 1,
+      duration: 180,
+      easing: MESSAGE_ENTER_EASING,
+    });
+    void enterAnim.start();
+  };
+  let fallbackId: string | null = null;
   cleanup(stopEnter);
   effect(() => {
     const id = props.id;
@@ -317,14 +350,10 @@ export function UserMessage(props: {
     if (id === lastEnterId) return;
     lastEnterId = id;
     stopEnter();
+    fallbackId = null;
     if (props.livePresentation?.consumeUserEntrance(id)) {
-      enterProgress.set(0);
-      enterAnim = Animated.timing(enterProgress, {
-        toValue: 1,
-        duration: 180,
-        easing: MESSAGE_ENTER_EASING,
-      });
-      void enterAnim.start();
+      if (untracked(flightGen) !== null) fallbackId = id;
+      else startEnter();
     }
   });
   // Only legacy messages (`skills === undefined`) that may contain a legacy skill token consult workspace commands.
@@ -396,14 +425,23 @@ export function UserMessage(props: {
     });
     cleanup(unbind);
   });
-  // Delivered links are already inline. Their pins aren't additional user attachments.
+  // Incoming messages keep explicit shared attachments visible while awaiting release (when inline links are
+  // degraded to plain text) and deduct interactive inline equivalents once released (R2-M3).
   const incoming = () => props.session?.kind === "incoming";
-  const attachments = () => (incoming() ? [] : props.resources);
+  const attachments = () =>
+    incoming()
+      ? props.waiting
+        ? props.resources
+        : visibleIncomingAttachments(props.resources, props.inlineAssets)
+      : props.resources;
   const workspacePath = computed(() => threadFolder(props.threadId));
   const assetContext = computed<MarkdownContext>(() => ({
     threadId: props.threadId,
     workspacePath: workspacePath(),
-    resources: attachments(),
+    resources: props.resources,
+    inlineAssets: props.inlineAssets,
+    failedAssets: props.failedAssets,
+    assetBindingTruncated: props.assetBindingTruncated,
   }));
   const bubbleInlineMaxWidth = signal(INLINE_REF_BUBBLE_MAX_WIDTH);
   const updateBubbleInlineMaxWidth = (rowWidth: number) => {
@@ -414,6 +452,49 @@ export function UserMessage(props: {
   };
   const hasText = () => shownText(props.text, props.references) !== "";
   const signedAttachments = () => props.fromParent && !hasText();
+  // The native list recycles same-kind cells. A new generation needs a fresh measure even
+  // if the new bubble has exactly the old dimensions and emits no new onLayout.
+  if (flight)
+    effect(() => {
+      const gen = flightGen();
+      if (gen === null) return;
+      stopEnter();
+      const id = untracked(() => props.id);
+      const fallback = () => {
+        if (fallbackId === id && active() && isAppForeground() && !reduceMotion()) startEnter();
+      };
+      const frame = requestAnimationFrame(() => {
+        if (untracked(flightGen) !== gen) return;
+        // Attachment-only sends have no text bubble to wait for.
+        if (!hasText()) {
+          flight.scope.cancel(gen);
+          fallback();
+          return;
+        }
+        flight.scope.measure(
+          gen,
+          flight.row,
+          () => bubbleRef,
+          () => {
+            const inlineWidth = bubbleInlineMaxWidth();
+            return {
+              owner: id,
+              document: doc(),
+              commands: commands(),
+              threadId: props.threadId,
+              context: assetContext(),
+              pendingDelivery: incoming() && !!props.waiting,
+              inlineMaxWidth: () => inlineWidth,
+            };
+          },
+          fallback,
+        );
+      });
+      cleanup(() => {
+        cancelAnimationFrame(frame);
+        flight.scope.cancel(gen);
+      });
+    });
   return (
     <View
       class="w-full min-w-0 items-end gap-1.5"
@@ -425,7 +506,20 @@ export function UserMessage(props: {
       </If>
       <If when={hasText() || props.fromParent}>
         <View
-          class={`max-w-[78%] min-w-0 gap-1 ${RADIUS["2xl"]} rounded-br-sm px-4 py-[10.5px] ${props.waiting ? "bg-secondary/55" : "bg-secondary"}`}
+          ref={(node) => {
+            bubbleRef = node;
+          }}
+          onLayout={({ bounds }) => {
+            const gen = untracked(flightGen);
+            if (gen !== null) flight?.scope.onBubbleLayout(gen, bounds.size);
+          }}
+          style={{
+            visibility: flightGen() !== null ? "hidden" : "visible",
+            pointerEvents: flightGen() !== null ? "none" : "auto",
+          }}
+          disabled={flightGen() !== null}
+          accessibilityElementsHidden={flightGen() !== null}
+          class={`max-w-[78%] min-w-0 gap-1 ${USER_BUBBLE_RADIUS} ${USER_BUBBLE_PADDING} ${userBubbleSurfaceClass(props.waiting)}`}
         >
           <If when={props.session?.kind === "incoming" ? props.session : null}>
             {(sender) => (
@@ -470,11 +564,11 @@ export function UserMessage(props: {
             }
           >
             <View
-              selectable
+              selectable={flightGen() === null}
               onSelectionChange={({ text, start }) => {
                 if (active()) selection.set({ text, start });
               }}
-              class={props.waiting ? "opacity-60" : ""}
+              class={userBubbleContentClass(props.waiting)}
             >
               <MessageText
                 owner={props.id}
@@ -820,6 +914,11 @@ export function AssistantRow(props: {
   turnId: string;
   threadId: string;
   text: string;
+  resources?: readonly ResourceRef[];
+  presentedAssets?: readonly number[];
+  assetTargets?: readonly string[];
+  failedAssets?: readonly FailedAssetBinding[];
+  assetBindingTruncated?: boolean;
   blocks?: readonly ContentBlockEnvelope[];
   partialSnapshot?: true;
   streaming?: boolean;
@@ -1056,12 +1155,22 @@ export function AssistantRow(props: {
     props.livePresentation?.seedOwnerBlocks(props.id, stableBlockKeys);
   };
 
+  const finalReply = () =>
+    props.resources || props.presentedAssets !== undefined
+      ? { resources: props.resources, presentedAssets: props.presentedAssets }
+      : null;
+
   return (
     <View class="group" style={{ transform: [{ translateY: liftY }] }}>
       <Markdown
         text={pacedText()}
         threadId={props.threadId}
+        turnId={props.turnId}
         owner={props.id}
+        resources={props.resources}
+        assetTargets={props.assetTargets}
+        failedAssets={props.failedAssets}
+        assetBindingTruncated={props.assetBindingTruncated}
         recordedOnly={props.partialSnapshot === true}
         streaming={props.streaming}
         presentationStreaming={!props.streaming && catchingUp()}
@@ -1103,7 +1212,7 @@ export function AssistantRow(props: {
                   </View>
                 }
               >
-                {(turn) => <TurnEnd turn={turn()} reply={props.text} />}
+                {(turn) => <TurnEnd turn={turn()} reply={props.text} finalReply={finalReply()} />}
               </If>
             </If>
           </View>
@@ -1120,6 +1229,7 @@ export function AssistantRow(props: {
  * seen by its model.
  */
 export function ItemRow(props: {
+  flightRow?: FlightRow;
   item: Item;
   liveOutput: string | null;
   end?: Turn;
@@ -1154,6 +1264,7 @@ export function ItemRow(props: {
           >
             <View>
               <UserMessage
+                flightRow={props.flightRow}
                 session={m().session}
                 fromParent={m().origin === "agent" && !m().session}
                 id={m().id}
@@ -1161,6 +1272,9 @@ export function ItemRow(props: {
                 text={m().text}
                 references={displayReferences(m())}
                 resources={m().resources}
+                inlineAssets={m().inlineAssets}
+                failedAssets={m().failedAssets}
+                assetBindingTruncated={m().assetBindingTruncated}
                 skills={m().skills}
                 provider={turnProvider(m().threadId, m().turnId)}
                 searchQuery={props.searchQuery}
@@ -1217,6 +1331,11 @@ export function ItemRow(props: {
             turnId={m().turnId}
             threadId={m().threadId}
             text={m().text}
+            resources={m().resources}
+            presentedAssets={m().presentedAssets}
+            assetTargets={m().assetTargets}
+            failedAssets={m().failedAssets}
+            assetBindingTruncated={m().assetBindingTruncated}
             blocks={m().blocks}
             partialSnapshot={m().partialSnapshot}
             commentary={props.commentary}
@@ -1330,7 +1449,14 @@ function stoppedText(turn: Turn): string {
  * A finished turn's end: what went wrong or why it stopped, always; its actions (copy the reply it ends
  * with, fork, rollback) and how long ago it ended, on hovering the reply (`reply`) or this row.
  */
-export function TurnEnd(props: { turn: Turn; reply?: string }) {
+export function TurnEnd(props: {
+  turn: Turn;
+  reply?: string;
+  finalReply?: {
+    readonly resources?: readonly ResourceRef[];
+    readonly presentedAssets?: readonly number[];
+  } | null;
+}) {
   const conflict = () => props.turn.model.provider === "codex" && isCodexWriterConflict(props.turn.error);
   const retrying = signal(false);
   const retry = async (mode: "resume" | "fresh") => {
@@ -1415,6 +1541,7 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
       <If when={props.turn.undoneAt !== null}>
         <Text class={`${uiText("xs")} text-faint`}>{t("message.turnUndone")}</Text>
       </If>
+      <TurnDeliveriesBar turn={props.turn} finalReply={props.finalReply} />
       <View class="-ml-1.5 h-7 flex-row items-center gap-1.5">
         {/* A guest's reply: the next message goes to it too, straight, not through the conversation's
             model. Shown without hovering: it is how the user goes on with that model. */}

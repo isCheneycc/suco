@@ -94,7 +94,9 @@ export type MenuEntry =
 
 /** The group title a menu entry shows under. */
 export function entryGroup(entry: MenuEntry): string {
-  if (entry.kind === "suco") return tr("composerMenu.group.suco");
+  if (entry.kind === "suco") {
+    return entry.action.type === "model" ? tr("composerMenu.group.models") : tr("composerMenu.group.suco");
+  }
   if (entry.group) return entry.group;
   switch (entry.tag.kind) {
     case "command":
@@ -633,9 +635,26 @@ export function filterMenuEntries(
   });
   matches.sort((a, b) => compareNameMatches(a.match, b.match) || a.index - b.index);
   return {
-    entries: matches.slice(0, cap).map((m) => m.entry),
+    entries: groupByFirstAppearance(matches.slice(0, cap).map((m) => m.entry)),
     truncated: matches.length > cap,
   };
+}
+
+/**
+ * Clusters entries by `entryGroup` in order of each group's first appearance while preserving the relative order
+ * inside each group. Keeps the overall best match at index 0 and ensures every group heading renders at most once.
+ */
+function groupByFirstAppearance(entries: readonly MenuEntry[]): MenuEntry[] {
+  const byGroup = new Map<string, MenuEntry[]>();
+  for (const entry of entries) {
+    const group = entryGroup(entry);
+    const bucket = byGroup.get(group);
+    if (bucket) bucket.push(entry);
+    else byGroup.set(group, [entry]);
+  }
+  const grouped: MenuEntry[] = [];
+  for (const bucket of byGroup.values()) grouped.push(...bucket);
+  return grouped;
 }
 
 /**

@@ -4,7 +4,8 @@ import { rememberSpeed } from "./SpeedControl.tsx";
 // does nothing. While a turn runs, a message queues behind it (the Host keeps the queue); the queue shows
 // above the box with edit, delete and "send now". Esc stops the turn; a stop the provider does not confirm shows a
 // notice with "force stop". Also includes the `/` `@` menus, history and resources.
-import { cleanup, Clipboard, computed, effect, signal, Text, untracked, View } from "nsh";
+import { cleanup, Clipboard, computed, effect, signal, Text, untracked, View, type ViewRef } from "nsh";
+import { sendFlightScope } from "./SendFlightOverlay.tsx";
 import {
   AlertDialog,
   Button as BaseButton,
@@ -168,6 +169,18 @@ import {
   providerPermissionOverride,
 } from "../../stores/providerMeta.ts";
 import { commandTargetFor } from "../../stores/workspaceCommands.ts";
+import {
+  activeTrustPrompt,
+  dismissedWorkspaceTrustKeys,
+  ensureWorkspaceTrust,
+  getWorkspaceTrust,
+  isLocalDesktopSession,
+  isTrustingWorkspace,
+  openWorkspaceTrustDialog,
+  workspaceTrustTargetFor,
+} from "../../stores/workspaceTrust.ts";
+import { canGrantWorkspaceTrust, shouldPromptWorkspaceTrust } from "../../stores/workspaceTrustLogic.ts";
+import { onboardingOpen } from "../../stores/onboardingState.ts";
 import { visibleModelsForProvider } from "../../stores/hiddenModels.ts";
 import {
   composerSource,
@@ -1375,12 +1388,14 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
     };
   };
 
+  let cardRef: ViewRef | undefined;
   const renderSlot = (
     slot: () => { thread: Thread | null; homeDraftId: string | null; source: boolean },
     selected: () => boolean,
     slotVisible: () => boolean,
   ) => (
     <ComposerEditorSlot
+      cardRef={() => cardRef}
       thread={slot().thread}
       homeDraftId={slot().homeDraftId}
       pane={pane}
@@ -1439,6 +1454,9 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
       <ComposerDock thread={props.thread} pane={pane} onPopStash={handlePopStash} />
       <View class="gap-1.5">
         <View
+          ref={(node) => {
+            cardRef = node;
+          }}
           class={`relative gap-1 ${SURFACE.composer} px-3 pb-2 pt-2.5 ${
             softYield() ? "border-border/60 shadow-composer-soft" : "border-border shadow-composer"
           }`}
@@ -1614,6 +1632,7 @@ function jsonEquals(a: unknown, b: unknown): boolean {
 
 /** The editor slot bound to one draft/mode: owns the RichEditor session, menus, and draft persistence. */
 function ComposerEditorSlot(props: {
+  cardRef: () => ViewRef | undefined;
   thread: Thread | null;
   homeDraftId: string | null;
   pane: Pane;
@@ -1632,6 +1651,8 @@ function ComposerEditorSlot(props: {
   onBlur: () => void;
   onSession: (handle: ComposerSessionHandle) => () => void;
 }) {
+  const flight = sendFlightScope();
+  let editorRef: ViewRef | undefined;
   const homeDraftId = untracked(() => props.homeDraftId);
   const key: ComposerKey = untracked(() => (props.thread ? props.thread.id : homeComposerKey(homeDraftId!)));
   const currentDraftRev = (): number | null =>
@@ -1886,6 +1907,8 @@ function ComposerEditorSlot(props: {
         const isSteer = steer && running();
         const messageId = newMessageId();
         notifyPaneSend(pane, thread.id, messageId);
+        const releaseOrigin = flight?.begin(thread.id, messageId, props.cardRef(), editorRef);
+        let sent = false;
         try {
           if (
             await sendMessage(
@@ -1901,6 +1924,7 @@ function ComposerEditorSlot(props: {
               messageId,
             )
           ) {
+            sent = true;
             // Read further up, the user sees where the message went (yields to active turn anchor when already positioned).
             scrollPaneToEnd(pane, thread.id, { reason: "send", messageId, steer: isSteer });
             // Only what this send was: a recall made while it was on its way stays, draft and all.
@@ -1914,6 +1938,7 @@ function ComposerEditorSlot(props: {
             consumeTurnOverride(thread.id, record);
           }
         } finally {
+          if (!sent) releaseOrigin?.();
           finishPaneSend(pane, thread.id, messageId);
           finishSend(key, token);
         }
@@ -2298,6 +2323,51 @@ function ComposerEditorSlot(props: {
       orchestration().settings.disabledProviders,
     );
   };
+  const effectiveTrustProvider = computed<ProviderId | null>(() => effectiveTarget().model?.provider ?? null);
+  const effectiveRoutedToSide = computed<boolean>(() => effectiveTarget().routedToSide);
+  const effectiveTrustTarget = computed(() => {
+    const provider = effectiveTrustProvider();
+    const ctx = skillContext(effectiveRoutedToSide());
+    return workspaceTrustTargetFor(provider, { threadId: ctx.threadId, projectId: ctx.projectId });
+  });
+
+  effect(() => {
+    if (!props.visible() || !props.selected()) return;
+    const target = effectiveTrustTarget();
+    if (!target) return;
+    void ensureWorkspaceTrust(target);
+  });
+  effect(() => {
+    const target = effectiveTrustTarget();
+    const entry = target ? getWorkspaceTrust(target) : null;
+    const shouldPrompt = shouldPromptWorkspaceTrust({
+      visible: props.visible() && props.selected(),
+      isLocalDesktop: isLocalDesktopSession(),
+      modalOpen: modalOpen(),
+      onboardingOpen: onboardingOpen(),
+      hasActivePrompt: activeTrustPrompt() !== null,
+      provider: target?.provider ?? null,
+      workspaceKey: target?.workspaceKey ?? null,
+      entry,
+      dismissedKeys: dismissedWorkspaceTrustKeys(),
+      granting: target ? isTrustingWorkspace(target.provider, target.workspaceKey) : false,
+    });
+    if (!shouldPrompt || !target || !canGrantWorkspaceTrust(entry)) return;
+    untracked(() =>
+      openWorkspaceTrustDialog(
+        {
+          provider: target.provider,
+          target: target.rpcTarget,
+          targetPath: entry.targetPath ?? target.workspacePath,
+          workspaceName: target.workspaceName,
+          workspaceKey: target.workspaceKey,
+          confirmationToken: entry.confirmationToken,
+          commandTarget: effectiveCommandTarget(),
+        },
+        { auto: true },
+      ),
+    );
+  });
 
   effect(() => {
     if (!props.visible()) return;
@@ -2348,6 +2418,7 @@ function ComposerEditorSlot(props: {
     workspaceKey: skillWorkspaceKey,
     provider: effectiveProvider,
     commandTarget: effectiveCommandTarget,
+    trustTarget: effectiveTrustTarget,
     disabledProviders: () => orchestration().settings.disabledProviders,
     suco: () => {
       const current = selection();
@@ -2674,7 +2745,13 @@ function ComposerEditorSlot(props: {
   return (
     <>
       {/* Share one grid cell so a wrapped suggestion sizes the editor without entering its document. */}
-      <View class="w-full min-w-0" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)" }}>
+      <View
+        ref={(node) => {
+          editorRef = node;
+        }}
+        class="w-full min-w-0"
+        style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)" }}
+      >
         <If when={shownSuggestion()}>
           {(text) => (
             <Text

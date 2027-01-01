@@ -34,6 +34,7 @@ import {
 } from "../../stores/historyWorkRows.ts";
 import { isToggled, rememberWorkPosition, workPosition } from "./expanded.ts";
 import { useHistoryDetails } from "./historyDetails.ts";
+import { historyWheel } from "./historyPaging.ts";
 import { Reasoning, ToolCallRow } from "./Message.tsx";
 import { HistoryDetailError, needsDeferredOutput } from "./ToolOutput.tsx";
 
@@ -239,6 +240,7 @@ export function HistoryWorkList<TOuter extends EpisodeWorkOuterEntry | ToolGroup
   const threadId = untracked(() => props.threadId);
   const foldKey = untracked(() => props.foldKey);
   const { store, version, getWorkChunkItems } = useHistoryDetails();
+  const observeWheel = historyWheel();
 
   let lastSyncedRows = untracked(() => props.rows);
   untracked(() => store.syncRows(lastSyncedRows, foldKey));
@@ -517,6 +519,7 @@ export function HistoryWorkList<TOuter extends EpisodeWorkOuterEntry | ToolGroup
       initialScrollAtEnd={untracked(() => props.live === true)}
       // NSH routes wheel observations to the nearest listener. Leave native scrolling here and cancel in-flight reveal.
       onWheel={(e) => {
+        observeWheel(e);
         if (e.delta.y !== 0) cancelReveal(true);
       }}
       onScrollDragStart={() => cancelReveal(true)}

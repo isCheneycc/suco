@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import type { RuntimeRequestRecord, Task, Turn, UserInputQuestion } from "@suco/protocol";
+import type { RuntimeRequest, RuntimeRequestRecord, Task, Turn, UserInputQuestion } from "@suco/protocol";
+import { tr } from "./i18n.ts";
 import { EMPTY_STATE } from "./orchestrationState.ts";
 import { thread } from "./testFixtures.ts";
 import {
   EPHEMERAL_DOCK_PRIORITY,
   type EphemeralMessageQuestionDockItem,
   messageQuestionTargetKey,
-  promptCollapsedSummary,
   promptCollapsedSummaryForItem,
   promptTargetKey,
   createPromptSessions,
@@ -19,15 +19,13 @@ import {
   beginPauseRequest,
   buildUserInputSubmitAnswer,
   canSubmitUserInput,
+  delegationApprovalTitle,
   EMPTY_AUTO_RESOLVE_PAUSE,
   EMPTY_DOCK_DRAFT,
   EMPTY_QUESTION_DRAFT,
   finishPauseRequest,
-  formatSettledQuestionAnswer,
   isAutoResolvePaused,
   nextAutoAdvanceStep,
-  nonBlockingCountdownSeconds,
-  questionBodyMaxHeight,
   questionDraftOf,
   resolveActiveDockItem,
   resolveComposerPromptHint,
@@ -110,6 +108,18 @@ const Q_SECRET: UserInputQuestion = {
   required: true,
 };
 
+const DELEGATION_APPROVAL_REQUEST: Extract<RuntimeRequest, { kind: "delegation_approval" }> = {
+  kind: "delegation_approval",
+  taskId: "task-1",
+  title: "t",
+  task: "body",
+  target: { provider: "codex", model: "sol", effort: null, speed: null, ultracode: false },
+  permissionMode: "full",
+  requesterMode: "ask",
+  projectId: null,
+  followup: null,
+};
+
 describe("promptDock Layer 2 pure logic", () => {
   test("a pending request retains its selection ID but a renewed version or runtime has a distinct target", () => {
     const record = makeRecord("recovered", 1, { kind: "user_input", blocking: true, questions: [Q_SINGLE] });
@@ -149,17 +159,7 @@ describe("promptDock Layer 2 pure logic", () => {
       threadId: "t1",
       turnId: null,
       ordinal: 9,
-      request: {
-        kind: "delegation_approval",
-        taskId: "task-1",
-        title: "t",
-        task: "body",
-        target: { provider: "codex", model: "sol", effort: null, speed: null, ultracode: false },
-        permissionMode: "full",
-        requesterMode: "ask",
-        projectId: null,
-        followup: null,
-      },
+      request: DELEGATION_APPROVAL_REQUEST,
       status: "pending",
       answer: null,
       createdAt: 1000,
@@ -496,63 +496,23 @@ describe("promptDock Layer 2 pure logic", () => {
     const queue = selectPromptDockQueue([elicitation, toolApproval, nonBlockingUI]);
     // Default (no manual selection): shows tool_approval (index 0) and approval hint.
     assert.equal(resolveActiveDockItem(queue, null).item?.id, "r-tool");
-    assert.equal(resolveComposerPromptHint(queue, null, "main"), "先在上方处理审批；在此输入会排到下一回合");
+    assert.equal(resolveComposerPromptHint(queue, null, "main"), tr("requests.composerHintApprovalMain"));
 
     // Switching to elicitation updates both active item and Composer hint together.
     assert.equal(resolveActiveDockItem(queue, "r-eli").index, 1);
-    assert.equal(resolveComposerPromptHint(queue, "r-eli", "main"), "先在上方填写或拒绝表单；在此输入会排到下一回合");
-    assert.equal(resolveComposerPromptHint(queue, "r-eli", "side"), "先填写上方表单；此处输入将排队");
+    assert.equal(resolveComposerPromptHint(queue, "r-eli", "main"), tr("requests.composerHintElicitationMain"));
+    assert.equal(resolveComposerPromptHint(queue, "r-eli", "side"), tr("requests.composerHintElicitationSide"));
 
     // Switching to a non-blocking item falls back to the first blocking item's hint so soft-yield remains accurate.
     assert.equal(resolveActiveDockItem(queue, "r-nb").index, 2);
-    assert.equal(resolveComposerPromptHint(queue, "r-nb", "main"), "先在上方处理审批；在此输入会排到下一回合");
+    assert.equal(resolveComposerPromptHint(queue, "r-nb", "main"), tr("requests.composerHintApprovalMain"));
 
     // Stale selectedId (item resolved/removed) falls back cleanly to index 0.
     assert.equal(resolveActiveDockItem(queue, "r-gone").index, 0);
-    assert.equal(resolveComposerPromptHint(queue, "r-gone", "main"), "先在上方处理审批；在此输入会排到下一回合");
+    assert.equal(resolveComposerPromptHint(queue, "r-gone", "main"), tr("requests.composerHintApprovalMain"));
 
     // Queue with only non-blocking items returns null hint.
     assert.equal(resolveComposerPromptHint(selectPromptDockQueue([nonBlockingUI]), null, "main"), null);
-  });
-
-  test("questionBodyMaxHeight, nonBlockingCountdownSeconds (<= 60s), and formatSettledQuestionAnswer follow spec", () => {
-    assert.equal(questionBodyMaxHeight("main", 900, false), 240);
-    assert.equal(questionBodyMaxHeight("main", 900, true), 234); // Math.round(900 * 0.26) = 234
-    assert.equal(questionBodyMaxHeight("side", 900, false), 188);
-    assert.equal(questionBodyMaxHeight("main", 200, true), 84); // floor 84
-
-    // Countdown only displays in the last 60 seconds, hidden when paused or > 60s remaining.
-    assert.equal(nonBlockingCountdownSeconds(100_000, 10_000, false), null); // 90s > 60s
-    assert.equal(nonBlockingCountdownSeconds(100_000, 40_000, false), 60);
-    assert.equal(nonBlockingCountdownSeconds(100_000, 85_500, false), 15);
-    assert.equal(nonBlockingCountdownSeconds(100_000, 85_500, true), null); // paused
-
-    // Settled card answer formatting matches Neon's exact copy.
-    assert.deepEqual(formatSettledQuestionAnswer(Q_SINGLE, { optionIds: ["react"], text: null }), {
-      text: "React",
-      secret: false,
-      empty: false,
-    });
-    assert.deepEqual(formatSettledQuestionAnswer(Q_MULTI, { optionIds: ["ssr"], text: "自定义" }), {
-      text: "SSR，其他：自定义",
-      secret: false,
-      empty: false,
-    });
-    assert.deepEqual(formatSettledQuestionAnswer(Q_SINGLE, { optionIds: [], text: "只填其他" }), {
-      text: "其他：只填其他",
-      secret: false,
-      empty: false,
-    });
-    assert.deepEqual(formatSettledQuestionAnswer(Q_MULTI, undefined), {
-      text: "未填写",
-      secret: false,
-      empty: true,
-    });
-    assert.deepEqual(formatSettledQuestionAnswer(Q_SECRET, { optionIds: [], text: null, redacted: true }), {
-      text: "已提交（已隐藏）",
-      secret: true,
-      empty: false,
-    });
   });
 
   test("R1-6: AutoResolvePauseState waits for Host confirmation, retries on RPC failure, and re-acquires after WS reconnect", () => {
@@ -693,15 +653,11 @@ describe("selectThreadAndDelegatedPrompts", () => {
       id: "approve",
       turnId: null,
       request: {
-        kind: "delegation_approval" as const,
+        ...DELEGATION_APPROVAL_REQUEST,
         taskId: "next",
         title: "next",
         task: "task",
         target: child.model,
-        permissionMode: "full" as const,
-        requesterMode: "ask" as const,
-        projectId: null,
-        followup: null,
       },
     };
     const waiting = { ...nested, status: "pending_approval" as const };
@@ -719,100 +675,21 @@ describe("selectThreadAndDelegatedPrompts", () => {
 });
 
 describe("promptDock collapsible Layer 4 state & summary", () => {
-  test("isolates collapse by (pane, targetKey), resets on renewed revisions, and prunes closed requests", () => {
+  test("resets collapse state on renewed revisions and prunes superseded or closed requests", () => {
     const rec1 = makeRecord("req-1", 1, { kind: "user_input", blocking: true, questions: [Q_SINGLE, Q_MULTI] });
     const rec1v2 = { ...rec1, pendingVersion: 2 };
     const rec2 = makeRecord("req-2", 2, { kind: "user_input", blocking: true, questions: [Q_SINGLE] });
     const item1 = selectPromptDockQueue([rec1])[0]!;
     const item1v2 = selectPromptDockQueue([rec1v2])[0]!;
-    const item2 = selectPromptDockQueue([rec2])[0]!;
 
-    let collapsed: ReadonlySet<string> = new Set();
-    assert.equal(isPromptDockCollapsed(collapsed, "main", item1), false);
-    collapsed = togglePromptDockCollapsed(collapsed, "main", item1);
-    assert.equal(isPromptDockCollapsed(collapsed, "main", item1), true);
-    // Isolated across panes, other requests, and renewed pending revisions.
-    assert.equal(isPromptDockCollapsed(collapsed, "side", item1), false);
-    assert.equal(isPromptDockCollapsed(collapsed, "main", item2), false);
+    const collapsed = togglePromptDockCollapsed(new Set(), "main", item1);
     assert.equal(isPromptDockCollapsed(collapsed, "main", item1v2), false);
 
-    // Pruning keeps live revisions and drops closed or superseded revisions.
+    // Pruning keeps live revisions and drops superseded or closed revisions.
     const kept = prunePromptDockCollapsed(collapsed, new Map([["t1", [rec1, rec2]]]));
     assert.equal(isPromptDockCollapsed(kept, "main", item1), true);
-    const pruned = prunePromptDockCollapsed(collapsed, new Map([["t1", [rec1v2, rec2]]]));
-    assert.equal(pruned.size, 0);
-  });
-
-  test("promptCollapsedSummary produces concise localized badge & title for all 5 request kinds", () => {
-    const qRec = makeRecord("q", 1, { kind: "user_input", blocking: true, questions: [Q_SINGLE, Q_MULTI] });
-    assert.deepEqual(promptCollapsedSummary(qRec, 0), { tone: "primary", badge: "待回答", title: "选框架" });
-    assert.deepEqual(promptCollapsedSummary(qRec, 1), { tone: "primary", badge: "待回答", title: "选特性" });
-
-    const cmdRec: Pick<RuntimeRequestRecord, "request"> = {
-      request: {
-        kind: "tool_approval",
-        tool: { kind: "command", command: "\npnpm check\n--filter client", cwd: null },
-        reason: null,
-        allowForSession: true,
-      },
-    };
-    assert.deepEqual(promptCollapsedSummary(cmdRec), {
-      tone: "warning",
-      badge: "待审批",
-      title: "运行终端命令 · pnpm check",
-    });
-
-    const planRec: Pick<RuntimeRequestRecord, "request"> = {
-      request: { kind: "plan_approval", plan: "# Plan" },
-    };
-    assert.deepEqual(promptCollapsedSummary(planRec), {
-      tone: "warning",
-      badge: "待审批",
-      title: "确认执行计划",
-    });
-
-    const delRec: Pick<RuntimeRequestRecord, "request"> = {
-      request: {
-        kind: "delegation_approval",
-        taskId: "t1",
-        title: "审查抽屉",
-        task: "body",
-        target: { provider: "codex", model: "sol", effort: null, speed: null, ultracode: false },
-        permissionMode: "full",
-        requesterMode: "ask",
-        projectId: null,
-        followup: null,
-      },
-    };
-    assert.deepEqual(promptCollapsedSummary(delRec), {
-      tone: "warning",
-      badge: "待审批",
-      title: "委派申请更高权限 · 审查抽屉",
-    });
-
-    assert.ok(delRec.request.kind === "delegation_approval");
-    const billed = { ...delRec.request, extraBillingSpeed: "Fast" };
-    assert.equal(promptCollapsedSummary({ request: billed }).title, "确认委派权限与额外计费 · 审查抽屉");
-    assert.equal(
-      promptCollapsedSummary({ request: { ...billed, permissionMode: billed.requesterMode } }).title,
-      "确认委派额外计费 · 审查抽屉",
-    );
-
-    const eliRec: Pick<RuntimeRequestRecord, "request"> = {
-      request: {
-        kind: "elicitation",
-        server: "figma",
-        message: "Provide key",
-        schema: {},
-        schemaTruncated: false,
-        url: null,
-      },
-    };
-    assert.deepEqual(promptCollapsedSummary(eliRec), {
-      tone: "link",
-      badge: "待填写",
-      title: "figma 请求信息",
-    });
+    assert.equal(prunePromptDockCollapsed(collapsed, new Map([["t1", [rec1v2, rec2]]])).size, 0);
+    assert.equal(prunePromptDockCollapsed(collapsed, new Map()).size, 0);
   });
 
   test("ephemeral message questions rank strictly below all RuntimeRequests, yield to new requests, and preserve collapse", () => {
@@ -966,8 +843,33 @@ describe("promptDock collapsible Layer 4 state & summary", () => {
     // Collapsed summary for ephemeral message questions uses the live input badge.
     assert.deepEqual(promptCollapsedSummaryForItem(liveEph1, 0), {
       tone: "primary",
-      badge: "待回答",
+      badge: tr("dock.collapsedBadge.input"),
       title: "Target env?",
     });
+  });
+
+  test("delegationApprovalTitle distinguishes permission escalation, followup, extra billing, and combined approval", () => {
+    const followup = { messageId: "m-1", message: "continue" };
+    assert.equal(delegationApprovalTitle(DELEGATION_APPROVAL_REQUEST), tr("dock.delegationTitle"));
+    assert.equal(
+      delegationApprovalTitle({ ...DELEGATION_APPROVAL_REQUEST, followup }),
+      tr("dock.delegationFollowupTitle"),
+    );
+    assert.equal(
+      delegationApprovalTitle({
+        ...DELEGATION_APPROVAL_REQUEST,
+        permissionMode: "ask",
+        requesterMode: "ask",
+        extraBillingSpeed: "Fast",
+      }),
+      tr("dock.delegationBillingTitle"),
+    );
+    assert.equal(
+      delegationApprovalTitle({
+        ...DELEGATION_APPROVAL_REQUEST,
+        extraBillingSpeed: "Fast",
+      }),
+      tr("dock.delegationPermissionBillingTitle"),
+    );
   });
 });

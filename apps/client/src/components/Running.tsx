@@ -14,7 +14,6 @@ import {
   Easing,
   effect,
   type JSX,
-  lifecycle,
   reduceMotion,
   signal,
   Text,
@@ -23,7 +22,8 @@ import {
 } from "nsh";
 import { contentVisible } from "../platform/visibility.ts";
 import { ACCENTS } from "../stores/theme.ts";
-import { accent as selectedAccent, windowOpen } from "../stores/ui.ts";
+import { accent as selectedAccent } from "../stores/ui.ts";
+import { createSharedLoop, isAppForeground } from "./motion.ts";
 import {
   RING_DELTA_HALF_SPAN,
   RING_MIN_HALF_SPAN,
@@ -41,10 +41,6 @@ const accent = () => {
   return colorScheme() === "dark" ? chosen.dark.color : chosen.light.color;
 };
 
-/** Whether the app window is open and active in the foreground. */
-export const isAppForeground = () => windowOpen() && lifecycle() === "active";
-const appForeground = isAppForeground;
-
 const TAU = Math.PI * 2;
 const RING_STRETCH_EASING = Easing.bezier(0.42, 0, 0.58, 1);
 const ringOrbit = new AnimatedValue(0);
@@ -53,58 +49,42 @@ const ringHalfSpan = ringStretch.mul(RING_DELTA_HALF_SPAN).add(RING_MIN_HALF_SPA
 const ringStartAngle = ringOrbit.sub(ringHalfSpan);
 const ringEndAngle = ringOrbit.add(ringHalfSpan);
 
-let ringUsers = 0;
-let ringLoop: { start(): Promise<unknown>; stop(): void } | null = null;
-
-function useRingAnimation() {
-  const visible = contentVisible();
-  effect(() => {
-    if (!visible() || !appForeground() || reduceMotion()) return;
-    ringUsers++;
-    if (ringLoop === null) {
-      ringOrbit.set(0);
-      ringStretch.set(0);
-      ringLoop = Animated.loop(
-        Animated.parallel([
-          Animated.timing(ringOrbit, {
-            toValue: TAU,
-            duration: RING_PERIOD_MS,
-            easing: "linear",
-            frameRate: 60,
-          }),
-          Animated.sequence([
-            Animated.timing(ringStretch, {
-              toValue: 1,
-              duration: RING_PERIOD_MS / 2,
-              easing: RING_STRETCH_EASING,
-              frameRate: 60,
-            }),
-            Animated.timing(ringStretch, {
-              toValue: 0,
-              duration: RING_PERIOD_MS / 2,
-              easing: RING_STRETCH_EASING,
-              frameRate: 60,
-            }),
-          ]),
-        ]),
-        { resetBeforeIteration: true },
-      );
-      void ringLoop.start();
-    }
-    cleanup(() => {
-      ringUsers--;
-      if (ringUsers === 0 && ringLoop !== null) {
-        ringLoop.stop();
-        ringLoop = null;
-      }
-    });
-  });
-  return visible;
-}
+const useRingLoop = createSharedLoop(() => {
+  ringOrbit.set(0);
+  ringStretch.set(0);
+  const loop = Animated.loop(
+    Animated.parallel([
+      Animated.timing(ringOrbit, {
+        toValue: TAU,
+        duration: RING_PERIOD_MS,
+        easing: "linear",
+        frameRate: 60,
+      }),
+      Animated.sequence([
+        Animated.timing(ringStretch, {
+          toValue: 1,
+          duration: RING_PERIOD_MS / 2,
+          easing: RING_STRETCH_EASING,
+          frameRate: 60,
+        }),
+        Animated.timing(ringStretch, {
+          toValue: 0,
+          duration: RING_PERIOD_MS / 2,
+          easing: RING_STRETCH_EASING,
+          frameRate: 60,
+        }),
+      ]),
+    ]),
+    { resetBeforeIteration: true },
+  );
+  void loop.start();
+  return loop;
+});
 
 /** An accent-tinted running ring with a smoothly orbiting, stretching arc (`color`: override CSS color). */
 export function DotMatrix(props: { size?: number; color?: string }) {
-  const visible = useRingAnimation();
+  const visible = contentVisible();
+  useRingLoop();
   const size = () => props.size ?? 12;
   return (
     <Canvas
@@ -148,43 +128,24 @@ const SHIMMER_CONTINUOUS_SWEEP_MS = 1600;
 const SHIMMER_MASK = "linear-gradient(90deg, transparent, #000 50%, transparent)";
 
 const shimmerPhase = new AnimatedValue(0);
-let shimmerUsers = 0;
-let shimmerLoop: { start(): Promise<unknown>; stop(): void } | null = null;
 
-function useShimmerPhase(active: () => boolean) {
-  const visible = contentVisible();
-  // Converge playback conditions into a boolean `computed` so high-frequency row updates
-  // (e.g. 16ms `messageRows.patch`) never re-run the loop effect or reset phase while still active.
-  const playing = computed(() => active() && visible() && appForeground() && !reduceMotion());
-  effect(() => {
-    if (!playing()) return;
-    shimmerUsers++;
-    if (shimmerLoop === null) {
-      shimmerPhase.set(0);
-      shimmerLoop = Animated.loop(
-        Animated.sequence([
-          Animated.timing(shimmerPhase, {
-            toValue: 1,
-            duration: SHIMMER_CONTINUOUS_SWEEP_MS,
-            easing: "linear",
-            frameRate: 30,
-          }),
-          Animated.delay(SHIMMER_PAUSE),
-        ]),
-        { resetBeforeIteration: true },
-      );
-      void shimmerLoop.start();
-    }
-    cleanup(() => {
-      shimmerUsers--;
-      if (shimmerUsers === 0 && shimmerLoop !== null) {
-        shimmerLoop.stop();
-        shimmerLoop = null;
-      }
-    });
-  });
-  return playing;
-}
+const useShimmerPhase = createSharedLoop(() => {
+  shimmerPhase.set(0);
+  const loop = Animated.loop(
+    Animated.sequence([
+      Animated.timing(shimmerPhase, {
+        toValue: 1,
+        duration: SHIMMER_CONTINUOUS_SWEEP_MS,
+        easing: "linear",
+        frameRate: 30,
+      }),
+      Animated.delay(SHIMMER_PAUSE),
+    ]),
+    { resetBeforeIteration: true },
+  );
+  void loop.start();
+  return loop;
+});
 
 /**
  * Single-line continuous shimmer surface reusing the exact mask geometry of `ShimmerText`, driven by a shared
@@ -252,7 +213,7 @@ export function ShimmerText(props: { text: string; class: string; lightClass: st
   const counterX = computed(() => bandX().mul(-1));
   effect(() => {
     const w = sweepWidth();
-    if (!visible() || !appForeground() || w <= 0) return;
+    if (!visible() || !isAppForeground() || w <= 0) return;
     progress.set(0);
     const sweep = Animated.loop(
       Animated.sequence([
@@ -311,37 +272,20 @@ const orbWobble = orbCycle.interpolate({
   outputRange: [-0.12, 0.12, -0.12],
 });
 
-let orbUsers = 0;
-let orbLoop: { start(): Promise<unknown>; stop(): void } | null = null;
-
-function useOrbAnimation() {
-  const visible = contentVisible();
-  effect(() => {
-    if (!visible() || !appForeground() || reduceMotion()) return;
-    orbUsers++;
-    if (orbLoop === null) {
-      orbCycle.set(0);
-      orbLoop = Animated.loop(
-        Animated.timing(orbCycle, {
-          toValue: 1,
-          duration: ORB_CYCLE_MS,
-          easing: "linear",
-          frameRate: 30,
-        }),
-        { resetBeforeIteration: true },
-      );
-      void orbLoop.start();
-    }
-    cleanup(() => {
-      orbUsers--;
-      if (orbUsers === 0 && orbLoop !== null) {
-        orbLoop.stop();
-        orbLoop = null;
-      }
-    });
-  });
-  return visible;
-}
+const useOrbLoop = createSharedLoop(() => {
+  orbCycle.set(0);
+  const loop = Animated.loop(
+    Animated.timing(orbCycle, {
+      toValue: 1,
+      duration: ORB_CYCLE_MS,
+      easing: "linear",
+      frameRate: 30,
+    }),
+    { resetBeforeIteration: true },
+  );
+  void loop.start();
+  return loop;
+});
 
 const orbTone = (dark: boolean, ink: number) => {
   const tone = Math.round(dark ? 88 + ink * 158 : 20 + (1 - ink) * 182);
@@ -350,7 +294,8 @@ const orbTone = (dark: boolean, ink: number) => {
 
 /** A model thinking before anything shows: particles running on tilted orbits around a dotted sphere (zero JS ticks). */
 export function ThinkingOrb(props: { size?: number }) {
-  const visible = useOrbAnimation();
+  const visible = contentVisible();
+  useOrbLoop();
   const size = () => props.size ?? 24;
   return (
     <Canvas

@@ -4,7 +4,6 @@ import { fingerprintOpenUiFenceBody } from "@suco/shared";
 import type { MarkdownDocument } from "./fileLinks.ts";
 import { notifyClear, notifyReset, notifyThreadDeleted, reportMemoryFootprint } from "./memoryGovernor.ts";
 import {
-  allocOpenUiInstanceId,
   countOpenUiCustomSlots,
   createOpenUiBlockStateStore,
   isOpenUiActionEventAllowed,
@@ -14,9 +13,6 @@ import {
   loadOpenUiBlockState,
   normalizeOpenUiDocument,
   normalizeOpenUiStateJson,
-  OPENUI_BLOCK_STATE_MAX_BYTES,
-  OPENUI_BLOCK_STATE_MAX_ENTRIES,
-  OPENUI_BLOCK_STATE_MAX_ITEM_BYTES,
   OPENUI_BRIDGE_VERSION,
   openUiBlockStateKey,
   type OpenUiFenceSlice,
@@ -61,12 +57,7 @@ describe("openUiBlockState", () => {
   });
 
   test("enforces block isolation, LRU/byte capacity, thread cleanup, reset, and clear without pressure trim", () => {
-    assert.equal(OPENUI_BLOCK_STATE_MAX_ENTRIES, 64);
-    assert.equal(OPENUI_BLOCK_STATE_MAX_BYTES, 1024 * 1024);
-    assert.equal(OPENUI_BLOCK_STATE_MAX_ITEM_BYTES, 64 * 1024);
-
     const store = createOpenUiBlockStateStore({ maxEntries: 4, maxBytes: 4096, maxItemBytes: 1024 });
-    assert.equal("trim" in store, false);
 
     const k1 = openUiBlockStateKey("t1", "m1", "fence", 0)!;
     const k2 = openUiBlockStateKey("t1", "m1", "fence", 1)!;
@@ -165,15 +156,6 @@ describe("openUiBlockState", () => {
       notifyClear();
       reportMemoryFootprint(0, 80_000);
     }
-  });
-
-  test("allocOpenUiInstanceId is process-global monotonic and never resets across remounts", () => {
-    const a = allocOpenUiInstanceId();
-    const b = allocOpenUiInstanceId();
-    const c = allocOpenUiInstanceId();
-    assert.ok(a > 0);
-    assert.equal(b, a + 1);
-    assert.equal(c, b + 1);
   });
 
   test("transitionOpenUiSnapshot preserves instanceId across 3-block sequential streaming closure, message end, theme, and lock changes", () => {

@@ -13,13 +13,7 @@ import { drawers, mainView, openThread } from "../../stores/ui.ts";
 import { locateTask } from "../delegations/locate.ts";
 import { delegationView } from "../delegations/view.ts";
 import { taskModelLabel } from "../../stores/modelNames.ts";
-import {
-  flushWorkbenchReadingSnapshot,
-  reconcileWorkbenches,
-  shownTab,
-  visibleConversation,
-  workbenchOf,
-} from "../../stores/workbenchState.ts";
+import { reconcileWorkbenches, shownTab, visibleConversation } from "../../stores/workbenchState.ts";
 import { activePane, focusPane, rightDomain } from "../session/panes.ts";
 
 export { SEEN_SINCE, seenFailures };
@@ -49,14 +43,6 @@ export function openDelegation(task: Task, independent = false): void {
     if (owner !== main) openThread(owner);
     else if (drawers().sidebar) drawers.set({ ...drawers(), sidebar: false });
     const sourceThreadId = task.requesterThreadId;
-    // Flush the live reading position of an inspecting delegations tab before `openTab` detaches it into a child tab.
-    if (independent) {
-      const stack = untracked(() => workbenchOf(owner));
-      const inspecting = stack?.tabs.find(
-        (tab) => tab.kind === "delegations" && tab.inspectedChildId === task.childThreadId,
-      );
-      if (inspecting) flushWorkbenchReadingSnapshot(owner, inspecting.id);
-    }
     // `showWorkbenchTab` eagerly calls `openConversation(childThreadId)` inside this batch before mount.
     showWorkbenchTab(
       independent

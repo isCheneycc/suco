@@ -2,7 +2,13 @@
 // Zero NSH imports so all drag rules and controller transitions are exhaustively testable under `node:test`.
 import { isPlainObject } from "./clientStorage.ts";
 import { groupKey, NO_PROJECT_GROUP, SIDEBAR_PAGE_SIZE, type SidebarRow } from "./sidebarModel.ts";
-import { type DropSide, reorderIds, reorderVisibleIds, type SidebarOrderStore } from "./sidebarOrder.ts";
+import {
+  type DropSide,
+  mergeVisibleOrder,
+  reorderIds,
+  reorderVisibleIds,
+  type SidebarOrderStore,
+} from "./sidebarOrder.ts";
 
 export type SidebarSectionKind = "group" | "project" | "noProject";
 
@@ -411,6 +417,8 @@ const defaultScheduleLeave: LeaveScheduler = (fn) => {
 /** Injectable collaborators for `createSidebarDragController` (Dependency Inversion). */
 export interface SidebarDragControllerDeps {
   getIndex(): SidebarDragIndex;
+  /** Returns all ordered project ids (including hidden empty projects) so reordering preserves hidden order. */
+  getAllProjectIds?(): readonly string[];
   /** Returns all ordered top-level thread ids in `containerKey` (including rows past the "Show more" page). */
   getAllContainerThreadIds(containerKey: string): readonly string[];
   /** Current pagination limit for `containerKey` (defaults to `SIDEBAR_PAGE_SIZE`). */
@@ -496,8 +504,11 @@ export function createSidebarDragController(deps: SidebarDragControllerDeps) {
   const commitPlan = (payload: SidebarDragPayload, plan: SidebarDropPlan) => {
     const index = deps.getIndex();
     if (payload.kind === "project" && plan.kind === "project") {
-      const next = reorderIds(index.projectIds, payload.projectId, plan.targetId, plan.side);
-      if (next === index.projectIds) return;
+      const nextVisible = reorderIds(index.projectIds, payload.projectId, plan.targetId, plan.side);
+      if (nextVisible === index.projectIds) return;
+      const allIds = deps.getAllProjectIds?.();
+      const next = allIds ? mergeVisibleOrder(allIds, nextVisible) : nextVisible;
+      if (allIds && next === allIds) return;
       deps.onBeforeCommit?.(`header:${payload.projectId}`);
       deps.orderStore.reorderProjects(next);
       return;

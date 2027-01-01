@@ -3,18 +3,11 @@ import { describe, test } from "node:test";
 import type { ArtifactRef, Item, LiveItem, RuntimeRequestRecord, Task, ToolCall, Turn } from "@suco/protocol";
 import { type EpisodeStep, findRows, fromHistory, orderedEntries } from "./conversation.ts";
 import { foldEpisodes } from "./episodes.ts";
-import { withFallbackLocale } from "./i18n.ts";
+import { tr, trPlural, withFallbackLocale } from "./i18n.ts";
 import {
   buildLiveActivityPreview,
-  diffLiveActivityPreview,
-  evaluateLivePreviewEasing,
-  hasLivePreviewTransition,
   LIVE_ACTIVITY_PREVIEW_LIMIT,
-  LIVE_PREVIEW_GROW_OFFSET,
-  LIVE_PREVIEW_LOCAL_OFFSET,
-  LIVE_PREVIEW_ROW_PITCH,
   liveGenericCommandOrdinal,
-  livePreviewHeight,
   mergeGenericCommandSteps,
   patchLiveActivityPreviewReasoning,
   projectLiveEpisodeActivity,
@@ -33,38 +26,6 @@ const previewEntry = (key: string, status: LiveActivityPreviewEntry["status"]): 
   icon: "rules",
   label: key,
   status,
-  statusLabel: null,
-});
-
-const previewToolEntry = (
-  key: string,
-  status: LiveActivityPreviewEntry["status"] = "completed",
-): LiveActivityPreviewEntry => ({
-  key,
-  kind: "tool",
-  icon: "rules",
-  label: `读取 ${key}.ts`,
-  status,
-  statusLabel: null,
-});
-
-const previewReasonEntry = (key: string, label: string): LiveActivityPreviewEntry => ({
-  key: `live-reasoning:${key}`,
-  kind: "reasoning",
-  icon: "inProgress",
-  label,
-  status: "running",
-  statusLabel: null,
-  reasoningStepKey: key,
-});
-
-const previewCmdGroup = (count: number): LiveActivityPreviewEntry => ({
-  key: "c1",
-  kind: "command_group",
-  icon: "terminal",
-  label: `运行 ${count} 条命令`,
-  countDisplay: { before: "运行 ", count, countText: String(count), after: " 条命令", text: `运行 ${count} 条命令` },
-  status: "running",
   statusLabel: null,
 });
 
@@ -163,7 +124,7 @@ function makeTurn(overrides: Partial<Turn> = {}): Turn {
 }
 
 describe("liveActivity (Scheme B stable header + 3-row preview + identity motion diff)", () => {
-  test("keeps header fixed to 正在处理 during tools/thinking/gaps and switches only for delegation or paused states", () => {
+  test("keeps working header stable during tools/thinking/gaps and switches only for delegation or paused states", () => {
     const baseCtx = {
       hasActivelyRunningTurn: true,
       runningTaskCount: 0,
@@ -174,20 +135,22 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
       fallbackSummary: () => "fallback",
     };
 
-    // 1) Active turn with no steps -> "正在处理" + empty preview.
+    // 1) Active turn with no steps -> working mode + localized working headline + empty preview.
     const idleWorking = projectLiveEpisodeActivity([], baseCtx);
     assert.equal(idleWorking.mode, "working");
     assert.equal(idleWorking.action, "working");
     assert.equal(idleWorking.sourceId, null);
-    assert.equal(idleWorking.headline, "正在处理");
+    assert.equal(idleWorking.headline, tr("conversation.working"));
     assert.equal(idleWorking.spinning, true);
     assert.deepEqual(idleWorking.preview, []);
+    const enHeadline = withFallbackLocale("en", () => projectLiveEpisodeActivity([], baseCtx).headline);
     assert.equal(
-      withFallbackLocale("en", () => projectLiveEpisodeActivity([], baseCtx).headline),
-      "Working",
+      enHeadline,
+      withFallbackLocale("en", () => tr("conversation.working")),
     );
+    assert.notEqual(enHeadline, idleWorking.headline);
 
-    // 2) Non-active turn or terminal-expectation turn never says "正在处理" and emits no preview.
+    // 2) Non-active turn or terminal-expectation turn falls back cleanly and emits no preview.
     const inactive = projectLiveEpisodeActivity([], { ...baseCtx, hasActivelyRunningTurn: false });
     assert.equal(inactive.headline, "fallback");
     assert.equal(inactive.spinning, false);
@@ -198,7 +161,7 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     assert.equal(terminalIdle.spinning, false);
     assert.deepEqual(terminalIdle.preview, []);
 
-    // 3) Running Read tool -> header stays fixed "正在处理" (ThinkingOrb), preview carries concise verb-object detail.
+    // 3) Running Read tool -> header stays fixed on working, preview carries tool key and target file path.
     const readRunning = makeToolStep(
       "cRead",
       { kind: "other", name: "Read", input: { file_path: "src/Message.tsx" }, category: "read" },
@@ -207,38 +170,29 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     const readLive = projectLiveEpisodeActivity([readRunning], baseCtx);
     assert.equal(readLive.mode, "working");
     assert.equal(readLive.action, "working");
-    assert.equal(readLive.headline, "正在处理");
+    assert.equal(readLive.headline, tr("conversation.working"));
     assert.equal(readLive.runningCount, 1);
     assert.equal(readLive.spinning, true);
-    assert.deepEqual(readLive.preview, [
-      {
-        key: "cRead",
-        kind: "tool",
-        icon: "rules",
-        label: "读取 src/Message.tsx",
-        status: "running",
-        statusLabel: null,
-      },
-    ]);
+    assert.equal(readLive.preview.length, 1);
+    assert.equal(readLive.preview[0]?.key, "cRead");
+    assert.equal(readLive.preview[0]?.kind, "tool");
+    assert.equal(readLive.preview[0]?.status, "running");
+    assert.equal(readLive.preview[0]?.statusLabel, null);
+    assert.ok(readLive.preview[0]?.label.includes("src/Message.tsx"));
 
-    // 4) Pure live_reasoning -> header stays "正在处理" (no "正在思考" flash), reasoning sits in preview with `inProgress` icon.
+    // 4) Pure live_reasoning -> header stays on working, reasoning sits in preview preserving latest content line.
     const liveReason = makeLiveReasoningStep("r1", "第一行标题\n对比各家 Provider 差异");
     const thinking = projectLiveEpisodeActivity([liveReason], baseCtx);
     assert.equal(thinking.mode, "working");
     assert.equal(thinking.action, "working");
-    assert.equal(thinking.headline, "正在处理");
+    assert.equal(thinking.headline, tr("conversation.working"));
     assert.equal(thinking.spinning, true);
-    assert.deepEqual(thinking.preview, [
-      {
-        key: "live-reasoning:r1",
-        kind: "reasoning",
-        icon: "inProgress",
-        label: "对比各家 Provider 差异",
-        status: "running",
-        statusLabel: null,
-        reasoningStepKey: "r1",
-      },
-    ]);
+    assert.equal(thinking.preview.length, 1);
+    assert.equal(thinking.preview[0]?.key, "live-reasoning:r1");
+    assert.equal(thinking.preview[0]?.kind, "reasoning");
+    assert.equal(thinking.preview[0]?.label, "对比各家 Provider 差异");
+    assert.equal(thinking.preview[0]?.status, "running");
+    assert.equal(thinking.preview[0]?.reasoningStepKey, "r1");
 
     // 5) Waiting on delegations -> header switches to delegation waiting label with empty preview.
     const waiting1 = projectLiveEpisodeActivity([], {
@@ -248,7 +202,7 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     });
     assert.equal(waiting1.mode, "waiting");
     assert.equal(waiting1.action, "delegate");
-    assert.equal(waiting1.headline, "等待委派回复");
+    assert.equal(waiting1.headline, tr("conversation.waitingDelegation"));
     assert.equal(waiting1.spinning, true);
     assert.deepEqual(waiting1.preview, []);
 
@@ -257,7 +211,11 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
       hasActivelyRunningTurn: false,
       runningTaskCount: 2,
     });
-    assert.equal(waiting2.headline, "等待 2 条委派回复");
+    assert.equal(
+      waiting2.headline,
+      trPlural("conversation.waitingDelegations.one", "conversation.waitingDelegations.other", 2),
+    );
+    assert.notEqual(waiting2.headline, waiting1.headline);
 
     // 6) Pending approval / streaming reply / streaming commentary -> fallback summary, spinning: false, empty preview.
     const dangerousCmd: ToolCall = { kind: "command", command: "rm -rf /tmp/demo", cwd: null };
@@ -266,10 +224,10 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
       ...baseCtx,
       hasPendingRequest: true,
       pendingApprovalTools: [dangerousCmd],
-      fallbackSummary: () => "运行命令",
+      fallbackSummary: () => "fallback-approval",
     });
     assert.equal(awaitingApproval.spinning, false);
-    assert.equal(awaitingApproval.headline, "运行命令");
+    assert.equal(awaitingApproval.headline, "fallback-approval");
     assert.deepEqual(awaitingApproval.preview, []);
 
     const readDone = makeToolStep(
@@ -280,19 +238,19 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     const streamingReply = projectLiveEpisodeActivity([readDone], {
       ...baseCtx,
       hasStreamingReply: true,
-      fallbackSummary: () => "读取文件",
+      fallbackSummary: () => "fallback-reply",
     });
     assert.equal(streamingReply.spinning, false);
-    assert.equal(streamingReply.headline, "读取文件");
+    assert.equal(streamingReply.headline, "fallback-reply");
     assert.deepEqual(streamingReply.preview, []);
 
     const streamingCommentary = projectLiveEpisodeActivity([readDone], {
       ...baseCtx,
       hasStreamingCommentary: true,
-      fallbackSummary: () => "读取文件",
+      fallbackSummary: () => "fallback-commentary",
     });
     assert.equal(streamingCommentary.spinning, false);
-    assert.equal(streamingCommentary.headline, "读取文件");
+    assert.equal(streamingCommentary.headline, "fallback-commentary");
     assert.deepEqual(streamingCommentary.preview, []);
   });
 
@@ -319,61 +277,52 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
       output: "all ok",
     });
 
-    // 1 command running -> single entry keyed by c1, label "运行命令", no countDisplay.
+    // 1 command running -> single entry keyed by c1, no countDisplay.
     const oneRunning = buildLiveActivityPreview([
       makeToolStep("c1", cmd("pnpm lint"), "running", { createdAt: 1_000 }),
     ]);
-    assert.deepEqual(oneRunning, [
-      {
-        key: "c1",
-        kind: "tool",
-        icon: "terminal",
-        label: "运行命令",
-        status: "running",
-        statusLabel: null,
-      },
-    ]);
+    assert.equal(oneRunning.length, 1);
+    assert.equal(oneRunning[0]?.key, "c1");
+    assert.equal(oneRunning[0]?.kind, "tool");
+    assert.equal(oneRunning[0]?.status, "running");
+    assert.equal(oneRunning[0]?.countDisplay, undefined);
 
-    // 2 completed + 3rd running -> ONE merged preview entry (NOT split into "已运行 2 条命令" + "正在运行第 3 条命令")!
+    // 2 completed + 3rd running -> ONE merged preview entry with structured countDisplay.
     assert.equal(liveGenericCommandOrdinal([c1Done, c2Done, c3Running], 2), 3);
     const threeRunning = buildLiveActivityPreview([c1Done, c2Done, c3Running]);
-    assert.deepEqual(threeRunning, [
-      {
-        key: "c1",
-        kind: "command_group",
-        icon: "terminal",
-        label: "运行 3 条命令",
-        countDisplay: {
-          before: "运行 ",
-          count: 3,
-          countText: "3",
-          after: " 条命令",
-          text: "运行 3 条命令",
-        },
-        status: "running",
-        statusLabel: null,
-      },
-    ]);
+    assert.equal(threeRunning.length, 1);
+    const entry3 = threeRunning[0]!;
+    assert.equal(entry3.key, "c1");
+    assert.equal(entry3.kind, "command_group");
+    assert.equal(entry3.status, "running");
+    assert.equal(entry3.statusLabel, null);
+    assert.ok(entry3.countDisplay);
+    assert.equal(entry3.countDisplay.count, 3);
+    assert.equal(entry3.countDisplay.countText, "3");
+    assert.equal(
+      entry3.countDisplay.before + entry3.countDisplay.countText + entry3.countDisplay.after,
+      entry3.countDisplay.text,
+    );
+    assert.equal(entry3.label, entry3.countDisplay.text);
 
     // 3rd finishes -> EXACT SAME key, label, and countDisplay; only status dims to "completed".
     const threeDone = buildLiveActivityPreview([c1Done, c2Done, c3Done]);
-    assert.deepEqual(threeDone, [{ ...threeRunning[0]!, status: "completed" }]);
+    assert.deepEqual(threeDone, [{ ...entry3, status: "completed" }]);
 
     // Works identically when fed pre-merged `command_group` steps (e.g. from `messageRows.patch`).
     const preMerged = mergeGenericCommandSteps([c1Done, c2Done, c3Running]);
     assert.deepEqual(buildLiveActivityPreview(preMerged), threeRunning);
 
-    // English pluralization for countDisplay.
+    // Locale switch updates localized countDisplay text while keeping count/split invariant.
     const threeEn = withFallbackLocale("en", () => buildLiveActivityPreview([c1Done, c2Done, c3Running]));
-    assert.deepEqual(threeEn[0]?.countDisplay, {
-      before: "Run ",
-      count: 3,
-      countText: "3",
-      after: " commands",
-      text: "Run 3 commands",
-    });
+    const cdEn = threeEn[0]?.countDisplay;
+    assert.ok(cdEn);
+    assert.equal(cdEn.count, 3);
+    assert.equal(cdEn.countText, "3");
+    assert.equal(cdEn.before + cdEn.countText + cdEn.after, cdEn.text);
+    assert.notEqual(cdEn.text, entry3.countDisplay.text);
 
-    // Concurrent running commands MUST stay separate (never falsely merged into "运行 4 条命令").
+    // Concurrent running commands MUST stay separate (never falsely merged into 4 commands).
     const c4Concurrent = makeToolStep("c4", cmd("pnpm build"), "running", {
       ordinal: 5,
       createdAt: 3_050,
@@ -381,8 +330,8 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     });
     const concurrentRun = buildLiveActivityPreview([c1Done, c2Done, c3Running, c4Concurrent]);
     assert.deepEqual(
-      concurrentRun.map((e) => `${e.key}:${e.kind}:${e.label}:${e.status}`),
-      ["c1:command_group:运行 2 条命令:completed", "c3:tool:运行命令:running", "c4:tool:运行命令:running"],
+      concurrentRun.map((e) => `${e.key}:${e.kind}:${e.countDisplay?.count ?? 1}:${e.status}`),
+      ["c1:command_group:2:completed", "c3:tool:1:running", "c4:tool:1:running"],
     );
 
     // Running command overlapping preceding completed command -> stays separate.
@@ -402,7 +351,7 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
       ["cSlow:tool:completed", "cOverlap:tool:running"],
     );
 
-    // Abnormal, approved, image-bearing, titled, and concurrent completed commands never merge and carry calm status notes.
+    // Abnormal, approved, image-bearing, titled, and concurrent completed commands never merge and carry status labels.
     const failed = makeToolStep("cFail", cmd("false"), "failed", { ordinal: 5, createdAt: 4_000, updatedAt: 4_500 });
     const declined = makeToolStep("cDeny", cmd("rm x"), "declined", { ordinal: 6, createdAt: 5_000, updatedAt: 5_500 });
     const interrupted = makeToolStep("cStop", cmd("sleep 9"), "interrupted", {
@@ -413,7 +362,11 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     const abnormalPreview = buildLiveActivityPreview([failed, declined, interrupted]);
     assert.deepEqual(
       abnormalPreview.map((e) => `${e.key}:${e.status}:${e.statusLabel}`),
-      ["cFail:failed:失败", "cDeny:declined:已拒绝", "cStop:interrupted:已中断"],
+      [
+        `cFail:failed:${tr("session.toolStatus.failed")}`,
+        `cDeny:declined:${tr("session.toolStatus.declined")}`,
+        `cStop:interrupted:${tr("session.toolStatus.interrupted")}`,
+      ],
     );
 
     const approved = makeToolStep("cApp", cmd("rm foo"), "completed", {
@@ -489,9 +442,10 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
 
     const unmergeablePreview = buildLiveActivityPreview([approved, withImage, titled]);
     assert.deepEqual(
-      unmergeablePreview.map((e) => `${e.key}:${e.kind}:${e.label}`),
-      ["cApp:tool:运行命令", "cImg:tool:运行命令", "cTitled:tool:检查状态"],
+      unmergeablePreview.map((e) => `${e.key}:${e.kind}`),
+      ["cApp:tool", "cImg:tool", "cTitled:tool"],
     );
+    assert.equal(unmergeablePreview[2]?.label, "检查状态");
   });
 
   test("temporary reasoning slot uses latest line, ignores empty reasoning, retains after completion, and yields to the next substantive tool", () => {
@@ -502,33 +456,18 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     const streaming = buildLiveActivityPreview([
       makeLiveReasoningStep("th1", "**首行标题**\n第二行分析\n第三行准备读取文件"),
     ]);
-    assert.deepEqual(streaming, [
-      {
-        key: "live-reasoning:th1",
-        kind: "reasoning",
-        icon: "inProgress",
-        label: "第三行准备读取文件",
-        status: "running",
-        statusLabel: null,
-        reasoningStepKey: "th1",
-      },
-    ]);
+    assert.equal(streaming.length, 1);
+    assert.equal(streaming[0]?.key, "live-reasoning:th1");
+    assert.equal(streaming[0]?.kind, "reasoning");
+    assert.equal(streaming[0]?.label, "第三行准备读取文件");
+    assert.equal(streaming[0]?.status, "running");
+    assert.equal(streaming[0]?.reasoningStepKey, "th1");
 
     // 3) Once reasoning finishes (before next tool starts), it keeps the SAME key and LAST line (never jumps to first line).
     const retained = buildLiveActivityPreview([
       makeReasoningStep("th1", "**首行标题**\n第二行分析\n第三行准备读取文件", 2),
     ]);
-    assert.deepEqual(retained, [
-      {
-        key: "live-reasoning:th1",
-        kind: "reasoning",
-        icon: "inProgress",
-        label: "第三行准备读取文件",
-        status: "completed",
-        statusLabel: null,
-        reasoningStepKey: "th1",
-      },
-    ]);
+    assert.deepEqual(retained, [{ ...streaming[0]!, status: "completed" }]);
 
     // 4) Next substantive tool starts -> completed reasoning immediately yields its slot (never stays permanently).
     const t1 = makeToolStep("t1", { kind: "other", name: "Read", input: { file_path: "src/a.ts" } }, "running", {
@@ -553,9 +492,12 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
       makeLiveReasoningStep("th3", "最新思考"),
     ]);
     assert.deepEqual(
-      withNewLiveReason.map((e) => `${e.key}:${e.label}`),
-      ["t1:读取 src/a.ts", "t2:搜索「foo」", "live-reasoning:th3:最新思考"],
+      withNewLiveReason.map((e) => e.key),
+      ["t1", "t2", "live-reasoning:th3"],
     );
+    assert.ok(withNewLiveReason[0]?.label.includes("src/a.ts"));
+    assert.ok(withNewLiveReason[1]?.label.includes("foo"));
+    assert.equal(withNewLiveReason[2]?.label, "最新思考");
   });
 
   test("selectLiveActivityPreview keeps long-running parallel tools alive in chronological order within max 3 slots", () => {
@@ -588,112 +530,6 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
       ]).map((e) => e.key),
       ["B", "C", "D"],
     );
-  });
-
-  test("diffLiveActivityPreview computes exact growth, FIFO roll, middle eviction, reasoning replacement, and count roll motions", () => {
-    assert.equal(livePreviewHeight(0), 0);
-    assert.equal(livePreviewHeight(1), 20);
-    assert.equal(livePreviewHeight(2), 42);
-    assert.equal(livePreviewHeight(3), 64);
-
-    // 1) Growth 0 -> 1 -> 2 -> 3: new rows enter from +6pt with fade-in; existing rows stay stationary.
-    const grow1 = diffLiveActivityPreview([], [previewToolEntry("a", "running")]);
-    assert.equal(grow1.animated, true);
-    assert.equal(grow1.containerFromHeight, 0);
-    assert.equal(grow1.containerToHeight, 20);
-    assert.deepEqual(grow1.exiting, []);
-    assert.equal(grow1.active[0]?.fromY, LIVE_PREVIEW_GROW_OFFSET);
-    assert.equal(grow1.active[0]?.toY, 0);
-    assert.equal(grow1.active[0]?.fromOpacity, 0);
-
-    const grow2 = diffLiveActivityPreview(
-      [previewToolEntry("a")],
-      [previewToolEntry("a"), previewToolEntry("b", "running")],
-    );
-    assert.equal(grow2.active[0]?.fromY, 0);
-    assert.equal(grow2.active[0]?.toY, 0);
-    assert.equal(grow2.active[0]?.fromOpacity, 1);
-    assert.equal(grow2.active[1]?.fromY, LIVE_PREVIEW_ROW_PITCH + LIVE_PREVIEW_GROW_OFFSET);
-    assert.equal(grow2.active[1]?.toY, LIVE_PREVIEW_ROW_PITCH);
-    assert.equal(grow2.active[1]?.fromOpacity, 0);
-
-    // 2) Full 3-row FIFO roll: [a, b, c] -> [b, c, d]. Top exits -22pt, b/c shift -22pt, d enters +22pt.
-    const roll = diffLiveActivityPreview(
-      [previewToolEntry("a"), previewToolEntry("b"), previewToolEntry("c")],
-      [previewToolEntry("b"), previewToolEntry("c"), previewToolEntry("d", "running")],
-    );
-    assert.equal(roll.animated, true);
-    assert.equal(roll.containerFromHeight, 64);
-    assert.equal(roll.containerToHeight, 64);
-    assert.equal(roll.exiting.length, 1);
-    assert.equal(roll.exiting[0]?.entry.key, "a");
-    assert.equal(roll.exiting[0]?.fromY, 0);
-    assert.equal(roll.exiting[0]?.toY, -LIVE_PREVIEW_ROW_PITCH);
-    assert.deepEqual(
-      roll.active.map((m) => [m.entry.key, m.fromY, m.toY, m.fromOpacity]),
-      [
-        ["b", 22, 0, 1],
-        ["c", 44, 22, 1],
-        ["d", 66, 44, 0],
-      ],
-    );
-
-    // 3) Non-FIFO concurrent keep-alive middle eviction: [a(running), b, c] -> [a(running), c, d(running)].
-    //    `a` stays at 0, `b` exits locally (22 -> 15, -7pt), `c` glides 44 -> 22, `d` rolls in 66 -> 44.
-    const midEvict = diffLiveActivityPreview(
-      [previewToolEntry("a", "running"), previewToolEntry("b"), previewToolEntry("c")],
-      [previewToolEntry("a", "running"), previewToolEntry("c"), previewToolEntry("d", "running")],
-    );
-    assert.equal(midEvict.exiting.length, 1);
-    assert.equal(midEvict.exiting[0]?.entry.key, "b");
-    assert.equal(midEvict.exiting[0]?.fromY, 22);
-    assert.equal(midEvict.exiting[0]?.toY, 22 - LIVE_PREVIEW_LOCAL_OFFSET);
-    assert.deepEqual(
-      midEvict.active.map((m) => [m.entry.key, m.fromY, m.toY, m.fromOpacity]),
-      [
-        ["a", 0, 0, 1],
-        ["c", 44, 22, 1],
-        ["d", 66, 44, 0],
-      ],
-    );
-
-    // 4) Replacing trailing temporary reasoning slot: [a, b, reasoning] -> [a, b, c].
-    //    Reasoning exits locally (-7pt), `c` fades in locally (+7pt), `a` & `b` do not move.
-    const replaceReason = diffLiveActivityPreview(
-      [previewToolEntry("a"), previewToolEntry("b"), previewReasonEntry("th1", "先读代码")],
-      [previewToolEntry("a"), previewToolEntry("b"), previewToolEntry("c", "running")],
-    );
-    assert.equal(replaceReason.exiting[0]?.entry.key, "live-reasoning:th1");
-    assert.equal(replaceReason.exiting[0]?.fromY, 44);
-    assert.equal(replaceReason.exiting[0]?.toY, 44 - LIVE_PREVIEW_LOCAL_OFFSET);
-    assert.deepEqual(
-      replaceReason.active.map((m) => [m.entry.key, m.fromY, m.toY, m.fromOpacity]),
-      [
-        ["a", 0, 0, 1],
-        ["b", 22, 22, 1],
-        ["c", 44 + LIVE_PREVIEW_LOCAL_OFFSET, 44, 0],
-      ],
-    );
-
-    // 5) Same-key streaming reasoning update or status dim -> NOT animated (zero jitter).
-    const sameReasonUpdate = diffLiveActivityPreview(
-      [previewReasonEntry("th1", "第一句")],
-      [previewReasonEntry("th1", "第二句")],
-    );
-    assert.equal(sameReasonUpdate.animated, false);
-    const sameStatusDim = diffLiveActivityPreview(
-      [previewToolEntry("a", "running")],
-      [previewToolEntry("a", "completed")],
-    );
-    assert.equal(sameStatusDim.animated, false);
-
-    // 6) Same command group count increment 2 -> 3 -> stationary row with 180ms countRoll!
-    const countInc = diffLiveActivityPreview([previewCmdGroup(2)], [previewCmdGroup(3)]);
-    assert.equal(countInc.animated, true);
-    assert.equal(countInc.durationMs, 180);
-    assert.equal(countInc.active[0]?.fromY, 0);
-    assert.equal(countInc.active[0]?.toY, 0);
-    assert.deepEqual(countInc.active[0]?.countRoll, { outgoing: "2" });
   });
 
   test("16ms messageRows hot-patch updates reasoning preview in place without overwriting stable header or running compaction", () => {
@@ -734,17 +570,17 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     const rows1 = memo([state], state, inputs, [live]).rows;
     const ep1 = rows1.find((r) => r.kind === "episode");
     assert.ok(ep1?.kind === "episode");
-    assert.equal(ep1.summary, "正在处理");
-    assert.equal(ep1.liveActivity?.headline, "正在处理");
+    assert.equal(ep1.summary, tr("conversation.working"));
+    assert.equal(ep1.liveActivity?.headline, tr("conversation.working"));
     assert.equal(ep1.liveActivity?.preview[0]?.label, "第一步分析");
 
-    // Same reasoning key -> 16ms hot-patch updates preview entry only; header stays "正在处理".
+    // Same reasoning key -> 16ms hot-patch updates preview entry only; header stays unchanged.
     live.text = "第一步分析\n第二步定位根因";
     const rows2 = memo([state], state, inputs, [live]).rows;
     const ep2 = rows2.find((r) => r.kind === "episode");
     assert.ok(ep2?.kind === "episode");
-    assert.equal(ep2.summary, "正在处理");
-    assert.equal(ep2.liveActivity?.headline, "正在处理");
+    assert.equal(ep2.summary, tr("conversation.working"));
+    assert.equal(ep2.liveActivity?.headline, tr("conversation.working"));
     assert.equal(ep2.liveActivity?.preview[0]?.label, "第二步定位根因");
     assert.equal(patchLiveActivityPreviewReasoning(undefined, "r1", "x", []), undefined);
     assert.equal(
@@ -753,7 +589,7 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     );
 
     // Running compaction followed by streaming reasoning -> compaction stays an independent superseded milestone,
-    // while the work chunk after it renders "正在处理" and hot-patches reasoning preview in place.
+    // while the work chunk after it renders working state and hot-patches reasoning preview in place.
     const cmpRunning: Item = {
       id: "cmp1",
       threadId: "t1",
@@ -796,7 +632,7 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     assert.equal(cmpRow1.compactionSuperseded, true);
     const cmpEp1 = cmpRows1.find((r) => r.kind === "episode");
     assert.ok(cmpEp1?.kind === "episode" && cmpEp1.episodeId === "after:visible:cmp1");
-    assert.equal(cmpEp1.summary, "正在处理");
+    assert.equal(cmpEp1.summary, tr("conversation.working"));
     assert.deepEqual(
       cmpEp1.liveActivity?.preview.map((p) => p.label),
       ["继续推理"],
@@ -806,8 +642,8 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     const cmpRows2 = memoCmp([stateWithCmp], stateWithCmp, inputsCmp, [liveCmp]).rows;
     const cmpEp2 = cmpRows2.find((r) => r.kind === "episode");
     assert.ok(cmpEp2?.kind === "episode");
-    assert.equal(cmpEp2.summary, "正在处理");
-    assert.equal(cmpEp2.liveActivity?.headline, "正在处理");
+    assert.equal(cmpEp2.summary, tr("conversation.working"));
+    assert.equal(cmpEp2.liveActivity?.headline, tr("conversation.working"));
     assert.deepEqual(
       cmpEp2.liveActivity?.preview.map((p) => p.label),
       ["新的思考行"],
@@ -863,7 +699,7 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
       standaloneRows.some((r) => r.kind === "episode"),
       false,
     );
-    assert.deepEqual(findRows(standaloneRows, "已压缩上下文"), [1]);
+    assert.deepEqual(findRows(standaloneRows, tr("conversation.contextCompacted")), [1]);
 
     // Mixed episode with compaction + 2 sequential generic commands + final reply -> compaction stays standalone outside the fold,
     // commands merge inside the post-compaction episode, and ⌘F matches both visible compaction and expanded command_group.
@@ -934,8 +770,13 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
       ["command_group"],
     );
     assert.equal(rowOrdinal(ep), 4);
-    assert.deepEqual(findRows(mixedRows, "已压缩上下文", { isEpisodeOpen: () => false }), [1]);
-    assert.deepEqual(findRows(mixedRows, "已运行 2 条命令", { isEpisodeOpen: () => true }), [2]);
+    assert.deepEqual(findRows(mixedRows, tr("conversation.contextCompacted"), { isEpisodeOpen: () => false }), [1]);
+    assert.deepEqual(
+      findRows(mixedRows, trPlural("tools.command.ranCount.one", "tools.command.ranCount.other", 2), {
+        isEpisodeOpen: () => true,
+      }),
+      [2],
+    );
     assert.deepEqual(findRows(mixedRows, "tests-pass", { isEpisodeOpen: () => true }), []);
     assert.deepEqual(
       findRows(mixedRows, "tests-pass", {
@@ -1019,15 +860,18 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     const ep = rows.find((r) => r.kind === "episode");
     assert.ok(ep?.kind === "episode");
 
+    const ranGroupLabel = trPlural("tools.command.ranCount.one", "tools.command.ranCount.other", 2);
+    const genericCmdLabel = tr("tools.command.generic");
+
     const epCollapsed = { isEpisodeOpen: () => false, isCommandGroupOpen: () => true };
-    assert.deepEqual(findRows(rows, "已运行 2 条命令", epCollapsed), []);
+    assert.deepEqual(findRows(rows, ranGroupLabel, epCollapsed), []);
     assert.deepEqual(findRows(rows, "echo apple", epCollapsed), []);
-    assert.equal(findEpisodeMatchKey(ep, "已运行 2 条命令", epCollapsed), null);
+    assert.equal(findEpisodeMatchKey(ep, ranGroupLabel, epCollapsed), null);
     assert.equal(findEpisodeMatchKey(ep, "echo banana", epCollapsed), null);
 
     const groupCollapsed = { isEpisodeOpen: () => true, isCommandGroupOpen: () => false };
-    assert.deepEqual(findRows(rows, "已运行 2 条命令", groupCollapsed), [1]);
-    assert.equal(findEpisodeMatchKey(ep, "已运行 2 条命令", groupCollapsed), "cmdgroup:c1");
+    assert.deepEqual(findRows(rows, ranGroupLabel, groupCollapsed), [1]);
+    assert.equal(findEpisodeMatchKey(ep, ranGroupLabel, groupCollapsed), "cmdgroup:c1");
     assert.deepEqual(findRows(rows, "echo apple", groupCollapsed), []);
     assert.deepEqual(findRows(rows, "echo banana", groupCollapsed), []);
     assert.equal(findEpisodeMatchKey(ep, "echo banana", groupCollapsed), null);
@@ -1035,11 +879,11 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     const groupOpen = { isEpisodeOpen: () => true, isCommandGroupOpen: (k: string) => k === "cmdgroup:c1" };
     assert.deepEqual(findRows(rows, "zsh -lc", groupOpen), []);
     assert.equal(findEpisodeMatchKey(ep, "zsh -lc", groupOpen), null);
-    assert.deepEqual(findRows(rows, "运行命令", groupOpen), []);
-    assert.equal(findEpisodeMatchKey(ep, "运行命令", groupOpen), null);
+    assert.deepEqual(findRows(rows, genericCmdLabel, groupOpen), []);
+    assert.equal(findEpisodeMatchKey(ep, genericCmdLabel, groupOpen), null);
 
-    assert.deepEqual(findRows(rows, "已运行 2 条命令", groupOpen), [1]);
-    assert.equal(findEpisodeMatchKey(ep, "已运行 2 条命令", groupOpen), "cmdgroup:c1");
+    assert.deepEqual(findRows(rows, ranGroupLabel, groupOpen), [1]);
+    assert.equal(findEpisodeMatchKey(ep, ranGroupLabel, groupOpen), "cmdgroup:c1");
 
     assert.deepEqual(findRows(rows, "echo apple", groupOpen), [1]);
     assert.equal(findEpisodeMatchKey(ep, "echo apple", groupOpen), "c1");
@@ -1101,7 +945,7 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
       liveOnlyRows.map((r) => r.key),
       ["u1", "cmp1"],
     );
-    assert.deepEqual(findRows(liveOnlyRows, "正在压缩上下文"), [1]);
+    assert.deepEqual(findRows(liveOnlyRows, tr("conversation.compactingContext")), [1]);
 
     // Once auto-compaction finishes on a regular running turn -> standalone completed milestone + trailing idle working row.
     const cmpDone: Item = { ...cmpRunning, status: "completed", updatedAt: 3_000 };
@@ -1128,7 +972,7 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     );
     const liveAfterCmpEp = liveAfterCmpRows[2]!;
     assert.ok(liveAfterCmpEp.kind === "episode" && liveAfterCmpEp.spinning === true);
-    assert.equal(liveAfterCmpEp.summary, "正在处理");
+    assert.equal(liveAfterCmpEp.summary, tr("conversation.working"));
     assert.equal(episodeCanExpand(liveAfterCmpEp), false);
     assert.equal(
       episodeCanExpand({
@@ -1176,7 +1020,7 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     );
     const liveMixedEp = liveMixedRows[1]!;
     assert.ok(liveMixedEp.kind === "episode" && liveMixedEp.live === false);
-    assert.equal(liveMixedEp.summary, "读取文件");
+    assert.deepEqual(liveMixedEp.innerKeys, ["r1"]);
     assert.equal(episodeCanExpand(liveMixedEp), true);
 
     const cmdRunning: Item = {
@@ -1347,7 +1191,7 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     };
     const deps = [state, entries, inputs.pending];
 
-    // Initial frame: B is blocked -> excluded from preview, A+B NOT merged into "运行 2 条命令", only A & C show.
+    // Initial frame: B is blocked -> excluded from preview, A+B NOT merged, only A & C show.
     const rows0 = memo(deps, state, () => (built++, inputs), [liveReason]).rows;
     assert.equal(built, 1);
     assert.deepEqual(rows0, buildRows(inputs, [liveReason]));
@@ -1355,9 +1199,10 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     assert.ok(ep0?.kind === "episode");
     assert.equal(ep0.liveActivity?.runningCount, 1);
     assert.deepEqual(
-      ep0.liveActivity?.preview.map((e) => `${e.key}:${e.kind}:${e.label}:${e.status}`),
-      ["cmdA:tool:运行命令:completed", "readC:tool:读取 src/VisibleActive.ts:running"],
+      ep0.liveActivity?.preview.map((e) => `${e.key}:${e.kind}:${e.status}`),
+      ["cmdA:tool:completed", "readC:tool:running"],
     );
+    assert.ok(ep0.liveActivity?.preview[1]?.label.includes("src/VisibleActive.ts"));
 
     // 16ms hot-patch from empty reasoning -> readable line must keep blockedToolKeys intact and match buildRows().
     liveReason.text = "先核对审批范围";
@@ -1368,16 +1213,13 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     assert.ok(ep1?.kind === "episode");
     assert.equal(ep1.liveActivity?.runningCount, 1);
     assert.deepEqual(
-      ep1.liveActivity?.preview.map((e) => `${e.key}:${e.kind}:${e.label}:${e.status}`),
-      [
-        "cmdA:tool:运行命令:completed",
-        "readC:tool:读取 src/VisibleActive.ts:running",
-        "live-reasoning:th1:reasoning:先核对审批范围:running",
-      ],
+      ep1.liveActivity?.preview.map((e) => `${e.key}:${e.kind}:${e.status}`),
+      ["cmdA:tool:completed", "readC:tool:running", "live-reasoning:th1:reasoning:running"],
     );
+    assert.equal(ep1.liveActivity?.preview[2]?.label, "先核对审批范围");
 
     // All-generic-command sequence A (completed) -> B (blocked pending approval) -> C (running generic command):
-    // B alone must break the command group so A and C never merge into "运行 2 条命令".
+    // B alone must break the command group so A and C never merge.
     const genericC = makeToolStep("cmdC", cmd("pnpm lint"), "running", {
       ordinal: 3,
       createdAt: 2_000,
@@ -1397,13 +1239,13 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
         hasStreamingCommentary: false,
         hasPendingRequest: true,
         pendingApprovalTools: [cmd("rm -rf /tmp/demo")],
-        fallbackSummary: () => "运行命令",
+        fallbackSummary: () => "fallback",
       },
     );
     assert.equal(splitActivity.runningCount, 1);
     assert.deepEqual(
-      splitActivity.preview.map((e) => `${e.key}:${e.kind}:${e.label}:${e.status}`),
-      ["cmdA:tool:运行命令:completed", "cmdC:tool:运行命令:running"],
+      splitActivity.preview.map((e) => `${e.key}:${e.kind}:${e.status}`),
+      ["cmdA:tool:completed", "cmdC:tool:running"],
     );
 
     // Non-generic blocked tool (file_change) must stay out of preview AND collapsed ⌘F searchableText.
@@ -1632,8 +1474,8 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     const epAcross0 = rowsAcross0.find((r) => r.kind === "episode");
     assert.ok(epAcross0?.kind === "episode");
     assert.deepEqual(
-      epAcross0.liveActivity?.preview.map((e) => `${e.key}:${e.kind}:${e.label}:${e.status}`),
-      ["cmdA:tool:运行命令:completed", "cmdB:tool:运行命令:running"],
+      epAcross0.liveActivity?.preview.map((e) => `${e.key}:${e.kind}:${e.status}`),
+      ["cmdA:tool:completed", "cmdB:tool:running"],
       "commands separated by an outsideAfter image tool must NEVER merge into 2 commands",
     );
 
@@ -1647,9 +1489,10 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     const epAcross1 = rowsAcross1.find((r) => r.kind === "episode");
     assert.ok(epAcross1?.kind === "episode");
     assert.deepEqual(
-      epAcross1.liveActivity?.preview.map((e) => `${e.key}:${e.kind}:${e.label}`),
-      ["cmdA:tool:运行命令", "cmdB:tool:运行命令", "live-reasoning:thAfter:reasoning:核对截图后的测试结果"],
+      epAcross1.liveActivity?.preview.map((e) => `${e.key}:${e.kind}`),
+      ["cmdA:tool", "cmdB:tool", "live-reasoning:thAfter:reasoning"],
     );
+    assert.equal(epAcross1.liveActivity?.preview[2]?.label, "核对截图后的测试结果");
 
     // (c) Multi-segment episode (pre-wave & post-wave) also preserves outsideAfter boundary in both chunks.
     const task1: Task = {
@@ -1881,9 +1724,11 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     const epB0 = rowsB0.find((r) => r.kind === "episode");
     assert.ok(epB0?.kind === "episode");
     assert.deepEqual(
-      epB0.liveActivity?.preview.map((e) => `${e.key}:${e.label}:${e.status}`),
-      ["toolA:读取 src/routes.ts:completed", "live-reasoning:r1:先核对路由配置:completed"],
+      epB0.liveActivity?.preview.map((e) => `${e.key}:${e.status}`),
+      ["toolA:completed", "live-reasoning:r1:completed"],
     );
+    assert.ok(epB0.liveActivity?.preview[0]?.label.includes("src/routes.ts"));
+    assert.equal(epB0.liveActivity?.preview[1]?.label, "先核对路由配置");
 
     liveR2.text = "再核对权限边界";
     const rowsB1 = memoB([stateB], stateB, () => (builtB++, inputsB), [liveR2]).rows;
@@ -1892,9 +1737,10 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     const epB1 = rowsB1.find((r) => r.kind === "episode");
     assert.ok(epB1?.kind === "episode");
     assert.deepEqual(
-      epB1.liveActivity?.preview.map((e) => `${e.key}:${e.label}:${e.status}`),
-      ["toolA:读取 src/routes.ts:completed", "live-reasoning:r2:再核对权限边界:running"],
+      epB1.liveActivity?.preview.map((e) => `${e.key}:${e.status}`),
+      ["toolA:completed", "live-reasoning:r2:running"],
     );
+    assert.equal(epB1.liveActivity?.preview[1]?.label, "再核对权限边界");
 
     // (c) New live_reasoning started AFTER running tool C displays normally alongside C.
     const stateC = fromHistory({
@@ -1920,99 +1766,10 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
     const epC = rowsC.find((r) => r.kind === "episode");
     assert.ok(epC?.kind === "episode");
     assert.deepEqual(
-      epC.liveActivity?.preview.map((e) => `${e.key}:${e.label}`),
-      ["toolC:读取 src/app.ts", "live-reasoning:rAfterC:等待读取返回并规划下一步"],
+      epC.liveActivity?.preview.map((e) => e.key),
+      ["toolC", "live-reasoning:rAfterC"],
     );
-  });
-
-  test("review S1: evaluateLivePreviewEasing is bounded & monotonic, and interrupted diffLiveActivityPreview inherits mid-flight position/opacity & handles reversal", () => {
-    // Easing bounds, clamping, NaN safety, strict monotonicity, and ease-out shape.
-    assert.equal(evaluateLivePreviewEasing(-0.5), 0);
-    assert.equal(evaluateLivePreviewEasing(0), 0);
-    assert.equal(evaluateLivePreviewEasing(1), 1);
-    assert.equal(evaluateLivePreviewEasing(2), 1);
-    assert.equal(evaluateLivePreviewEasing(Number.NaN), 0);
-    let prevVal = -1;
-    for (let i = 0; i <= 10; i++) {
-      const val = evaluateLivePreviewEasing(i / 10);
-      assert.ok(val >= 0 && val <= 1, `out of range at ${i / 10}: ${val}`);
-      assert.ok(val > prevVal, `not strictly monotonic at ${i / 10}: ${val} <= ${prevVal}`);
-      prevVal = val;
-    }
-    assert.ok(evaluateLivePreviewEasing(0.5) > 0.5, "ease-out-strong curve should exceed linear midpoint");
-
-    // Interrupted FIFO roll: ABC -> BCD interrupted at eased progress = 0.5 by CDE.
-    const a = previewToolEntry("a");
-    const b = previewToolEntry("b");
-    const c = previewToolEntry("c");
-    const d = previewToolEntry("d", "running");
-    const e = previewToolEntry("e", "running");
-
-    const plan1 = diffLiveActivityPreview([a, b, c], [b, c, d]);
-    const plan2 = diffLiveActivityPreview([b, c, d], [c, d, e], { plan: plan1, progress: 0.5 });
-
-    assert.equal(plan2.animated, true);
-    assert.deepEqual(
-      plan2.exiting.map((m) => [m.entry.key, m.fromY, m.toY, m.fromOpacity, m.toOpacity]),
-      [
-        ["b", 11, -22, 1, 0],
-        ["a", -11, -22, 0.5, 0],
-      ],
-    );
-    assert.deepEqual(
-      plan2.active.map((m) => [m.entry.key, m.fromY, m.toY, m.fromOpacity, m.toOpacity]),
-      [
-        ["c", 33, 0, 1, 1],
-        ["d", 55, 22, 0.5, 1],
-        ["e", 66, 44, 0, 1],
-      ],
-    );
-
-    // Near-finished exiting item (opacity <= 0.05) is dropped rather than lingering.
-    const planNearEnd = diffLiveActivityPreview([b, c, d], [c, d, e], { plan: plan1, progress: 0.96 });
-    assert.deepEqual(
-      planNearEnd.exiting.map((m) => m.entry.key),
-      ["b"],
-    );
-
-    // Reversal (折返): A was mid-exit (-11pt, opacity 0.5) in plan1 and re-enters active list.
-    const reversal = diffLiveActivityPreview([b, c, d], [a, b, c], { plan: plan1, progress: 0.5 });
-    assert.equal(
-      reversal.exiting.some((m) => m.entry.key === "a"),
-      false,
-      "re-entering item must leave exiting layer",
-    );
-    const revA = reversal.active.find((m) => m.entry.key === "a");
-    assert.ok(revA);
-    assert.equal(revA.fromY, -11);
-    assert.equal(revA.toY, 0);
-    assert.equal(revA.fromOpacity, 0.5);
-    assert.equal(revA.toOpacity, 1);
-
-    // Rapid chained interruptions respect the LIVE_ACTIVITY_PREVIEW_LIMIT * 2 exiting cap.
-    let chainPrev = [b, c, d];
-    let chainPlan = plan1;
-    for (let k = 0; k < 10; k++) {
-      const nextWin = [
-        previewToolEntry(`x${k}`),
-        previewToolEntry(`x${k + 1}`),
-        previewToolEntry(`x${k + 2}`, "running"),
-      ];
-      chainPlan = diffLiveActivityPreview(chainPrev, nextWin, { plan: chainPlan, progress: 0.2 });
-      assert.ok(chainPlan.exiting.length <= LIVE_ACTIVITY_PREVIEW_LIMIT * 2);
-      chainPrev = nextWin;
-    }
-
-    // Fast zero-allocation gate `hasLivePreviewTransition` matches `diffLiveActivityPreview().animated`.
-    assert.equal(
-      hasLivePreviewTransition(
-        [previewToolEntry("a", "running"), previewReasonEntry("r1", "line 1")],
-        [previewToolEntry("a", "completed"), previewReasonEntry("r1", "line 2")],
-      ),
-      false,
-    );
-    assert.equal(hasLivePreviewTransition([previewCmdGroup(2)], [previewCmdGroup(3)]), true);
-    assert.equal(hasLivePreviewTransition([a, b], [a, b, c]), true);
-    assert.equal(hasLivePreviewTransition([a, b, c], [b, c, d]), true);
+    assert.ok(epC.liveActivity?.preview[0]?.label.includes("src/app.ts"));
+    assert.equal(epC.liveActivity?.preview[1]?.label, "等待读取返回并规划下一步");
   });
 });

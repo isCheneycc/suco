@@ -14,7 +14,7 @@ import {
   trimConversationToTail,
   type ConversationProtectionTier,
 } from "./conversationBudget.ts";
-import { HISTORY_TAIL, historyIsDeep, historyNeedsTrim } from "./historyPaging.ts";
+import { historyIsDeep } from "./historyPaging.ts";
 
 function makeDeepZeros(count: number, nesting: number): unknown {
   let node: unknown = Array.from({ length: count }, () => 0);
@@ -464,18 +464,51 @@ describe("M1 & S2 regression coverage", () => {
     );
     assert.equal(withOpenUiSearchBytes - baseBytes, 64 + entry.rawHash.length * 2 + entry.text.length * 2);
   });
+
+  test("estimateConversationBytes accounts for failedAssets on user and assistant messages", () => {
+    const failed = [{ target: "suco://ref/123-4", reason: "outside_scope" as const }];
+    const expectedDelta = 48 + failed[0]!.target.length * 2 + failed[0]!.reason.length * 2;
+
+    const assistantBase = makeItem("t-1", "t-1-turn-1", 1, "reply");
+    const assistantDelta =
+      estimateConversationBytes(
+        makeSingleItemState({
+          ...(assistantBase as Extract<Item, { kind: "assistant_message" }>),
+          failedAssets: failed,
+        }),
+      ) - estimateConversationBytes(makeSingleItemState(assistantBase));
+    assert.equal(assistantDelta, expectedDelta);
+
+    const userBase: Extract<Item, { kind: "user_message" }> = {
+      id: "t-1-u-1",
+      threadId: "t-1",
+      turnId: "t-1-turn-1",
+      ordinal: 1,
+      kind: "user_message",
+      text: "hello",
+      resources: [],
+      origin: "user",
+      taskId: null,
+      references: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const userDelta =
+      estimateConversationBytes(makeSingleItemState({ ...userBase, failedAssets: failed })) -
+      estimateConversationBytes(makeSingleItemState(userBase));
+    assert.equal(userDelta, expectedDelta);
+  });
 });
 
-test("idle history trim preserves the visible floor, with headroom before the next trim", () => {
+test("tail trim respects minOrdinal floor and historyIsDeep detects deep conversations", () => {
   const state = makeConversation("history", 1600, 10);
+  const tailLimits = { maxEntries: 200, maxBytes: 2 * 1024 * 1024 };
   assert.ok(historyIsDeep(state));
-  assert.ok(historyNeedsTrim(state));
-  const next = trimConversationToTail(state, { ...HISTORY_TAIL, minOrdinal: 1300 });
+  const next = trimConversationToTail(state, { ...tailLimits, minOrdinal: 1300 });
   assert.equal(next.oldestOrdinal, 1300);
   assert.equal(next.items.size, 301);
-  assert.ok(!historyNeedsTrim(next));
   assert.ok(!historyIsDeep(next));
-  assert.equal(trimConversationToTail(state, HISTORY_TAIL).items.size, 200);
+  assert.equal(trimConversationToTail(state, tailLimits).items.size, 200);
   assert.ok(historyIsDeep(makeConversation("big", 10, 1024 * 1024)));
 });
 
@@ -523,7 +556,7 @@ describe("long running turn capping and proactive background tail limits", () =>
     assert.equal(trimmedNoPending.turns.get("long-run"), runningTurn);
   });
 
-  test("pruneConversationsWithBudget proactively caps an oversized background running turn even below global byte cap", () => {
+  test("pruneConversationsWithBudget proactively caps oversized background turns while sparing hot slots under global budget, then falls back in cold -> background -> hot order and evicts demoted cold entries", () => {
     const order = new ProtectedLruOrder();
     const runningTurn = makeTurn("bg-run", 1, "running");
     const items = new Map<string, Item>();
@@ -540,20 +573,30 @@ describe("long running turn capping and proactive background tail limits", () =>
       hasMore: false,
       oldestOrdinal: 1,
     };
+    const hotState = makeConversation("hot-1", 30, 200);
     const activeState = makeConversation("active-1", 30, 200);
     type Load = { status: "ready"; state: ConversationState; olderError: unknown | null };
     const map = new Map<string, Load>([
       ["bg-1", { status: "ready", state: bgState, olderError: null }],
+      ["hot-1", { status: "ready", state: hotState, olderError: null }],
       ["active-1", { status: "ready", state: activeState, olderError: null }],
     ]);
     order.touch("bg-1");
+    order.touch("hot-1");
     order.touch("active-1");
 
-    const result = pruneConversationsWithBudget(map, order, {
-      classify: (id) => (id === "active-1" ? "active" : "background"),
+    const tiers: Record<string, ConversationProtectionTier> = {
+      "bg-1": "background",
+      "hot-1": "hot",
+      "active-1": "active",
+    };
+
+    // Below global budget: Step 1.5 proactively caps `background` only; `hot` and `active` stay untouched.
+    const underGlobal = pruneConversationsWithBudget(map, order, {
+      classify: (id) => tiers[id]!,
       replaceState: (load, nextState) => ({ ...load, state: nextState }),
       maxUnprotected: 12,
-      maxTotalBytes: 16 * 1024 * 1024, // huge global budget
+      maxTotalBytes: 32 * 1024 * 1024,
       tailMaxEntries: 10,
       tailMaxBytes: 100_000,
       allowTrimRunningTurn: true,
@@ -561,10 +604,43 @@ describe("long running turn capping and proactive background tail limits", () =>
       perEntryTailTriggerBytes: 500_000,
     });
 
-    assert.deepEqual(result.trimmed, ["bg-1"]);
-    assert.equal(result.next.get("bg-1")!.state.items.size, 10);
-    assert.equal(result.next.get("bg-1")!.state.turns.get("bg-run"), runningTurn);
-    // Active conversation is untouched.
-    assert.equal(result.next.get("active-1")!.state, activeState);
+    assert.deepEqual(underGlobal.trimmed, ["bg-1"]);
+    assert.equal(underGlobal.next.get("bg-1")!.state.items.size, 10);
+    assert.equal(underGlobal.next.get("bg-1")!.state.turns.get("bg-run"), runningTurn);
+    assert.equal(underGlobal.next.get("hot-1")!.state, hotState);
+    assert.equal(underGlobal.next.get("active-1")!.state, activeState);
+
+    // Above global budget: Step 3 trims `hot` as fallback when total bytes exceed `maxTotalBytes`.
+    const hotFallback = pruneConversationsWithBudget(underGlobal.next, order, {
+      classify: (id) => tiers[id]!,
+      replaceState: (load, nextState) => ({ ...load, state: nextState }),
+      maxUnprotected: 12,
+      maxTotalBytes:
+        estimateConversationBytes(activeState) +
+        estimateConversationBytes(underGlobal.next.get("bg-1")!.state) +
+        12_000,
+      tailMaxEntries: 5,
+      tailMaxBytes: 10_000,
+      allowTrimRunningTurn: true,
+      perEntryTailTriggerEntries: 20,
+      perEntryTailTriggerBytes: 500_000,
+    });
+
+    assert.deepEqual(hotFallback.evicted, []);
+    assert.ok(hotFallback.trimmed.includes("hot-1"));
+    assert.equal(hotFallback.next.get("hot-1")!.state.items.size, 5);
+    assert.equal(hotFallback.next.get("active-1")!.state, activeState);
+
+    // Once unmounted from the warm slot pool and demoted to `cold`, normal eviction reclaims it.
+    tiers["hot-1"] = "cold";
+    const demoted = pruneConversationsWithBudget(hotFallback.next, order, {
+      classify: (id) => tiers[id]!,
+      replaceState: (load, nextState) => ({ ...load, state: nextState }),
+      maxUnprotected: 0,
+      maxTotalBytes: 32 * 1024 * 1024,
+    });
+
+    assert.deepEqual(demoted.evicted, ["hot-1"]);
+    assert.equal(demoted.next.has("hot-1"), false);
   });
 });

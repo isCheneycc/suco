@@ -1,19 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { type ChangedFile, FILE_CONFLICT_SHOW_MS, type FileConflict } from "@suco/protocol";
-import {
-  diffRows,
-  effectiveChangesScope,
-  LatestRequests,
-  otherTouchers,
-  overlapEntries,
-  patchLines,
-  quoteLines,
-  sameDiffTarget,
-  scopeFiles,
-  threadConflicts,
-  touchAffectsThread,
-} from "./changes.ts";
+import { FILE_CONFLICT_SHOW_MS, type FileConflict } from "@suco/protocol";
+import { diffRows, LatestRequests, patchLines, quoteLines, threadConflicts } from "./changes.ts";
 import {
   applyEvent,
   EMPTY_STATE,
@@ -22,19 +10,6 @@ import {
   type OrchestrationState,
 } from "./orchestrationState.ts";
 import { thread } from "./testFixtures.ts";
-
-const file = (path: string, touchers: string[] = [], mine = false): ChangedFile => ({
-  path,
-  oldPath: null,
-  status: "modified",
-  staged: false,
-  unstaged: true,
-  added: 1,
-  removed: 0,
-  binary: false,
-  touchedBy: touchers.map((threadId, i) => ({ threadId, touchedAt: 100 - i })),
-  mine,
-});
 
 const conflict = (threadId: string, otherThreadId: string, path: string, at: number): FileConflict => ({
   threadId,
@@ -55,26 +30,6 @@ function state(conflicts: FileConflict[], archived: string[] = []): Orchestratio
 }
 
 describe("changes Tab", () => {
-  test("全部改动 lists every file; 本会话 those the conversation changed, by the Host's own record", () => {
-    // b.ts: the conversation is past the eight latest who changed it, yet it did change it.
-    const files = [file("a.ts", ["a"], true), file("b.ts", ["b"], true), file("c.ts", ["a"])];
-    assert.deepEqual(
-      scopeFiles(files, "all").map((f) => f.path),
-      ["a.ts", "b.ts", "c.ts"],
-    );
-    assert.deepEqual(
-      scopeFiles(files, "thread").map((f) => f.path),
-      ["a.ts", "b.ts"],
-    );
-    assert.deepEqual(scopeFiles([file("c.ts")], "thread"), []);
-    const s = state([]);
-    assert.deepEqual(
-      otherTouchers(file("x", ["a", "b", "gone"]), "a", s).map((t) => t.threadId),
-      ["b"],
-      "the conversation itself and deleted ones are left out",
-    );
-  });
-
   test("parallel edits by file, latest first, without archived or gone conversations or old ones", () => {
     const now = 10 * FILE_CONFLICT_SHOW_MS;
     const s = state(
@@ -100,28 +55,6 @@ describe("changes Tab", () => {
     );
     const archivedC = state([conflict("a", "c", "x.ts", now)], ["c"]);
     assert.deepEqual(threadConflicts(archivedC, "a", now), [], "an archived other conversation is not shown");
-  });
-
-  test("overlap scope falls back to all when overlaps clear, and overlapEntries joins live Git entries without dropping clean files", () => {
-    assert.equal(effectiveChangesScope("overlap", true), "overlap");
-    assert.equal(effectiveChangesScope("overlap", false), "all");
-    assert.equal(effectiveChangesScope("thread", false), "thread");
-    assert.equal(effectiveChangesScope("all", false), "all");
-
-    const now = 10 * FILE_CONFLICT_SHOW_MS;
-    const groups = threadConflicts(
-      state([conflict("a", "b", "dirty.ts", now - 5), conflict("a", "c", "clean.ts", now - 1)]),
-      "a",
-      now,
-    );
-    const entries = overlapEntries(groups, [file("dirty.ts", ["a", "b"], true), file("unrelated.ts", ["a"], true)]);
-    assert.deepEqual(
-      entries.map((e) => [e.group.path, e.file?.path ?? null, e.group.others.map((o) => o.threadId)]),
-      [
-        ["clean.ts", null, ["c"]],
-        ["dirty.ts", "dirty.ts", ["b"]],
-      ],
-    );
   });
 
   test("parallel edits follow the stream: added, told, and gone with their conversation or project", () => {
@@ -189,16 +122,6 @@ describe("changes Tab", () => {
     assert.equal(latest.isLatest("t2", other), false);
   });
 
-  test("a Git refresh keeps the diff target only for the same session, workspace and rename pair", () => {
-    const query = { threadId: "a", workspaceId: "w", path: "new.ts", oldPath: "old.ts", revision: 1 };
-    const refresh = { ...query, revision: 2 };
-    assert.ok(sameDiffTarget(query, refresh));
-    assert.ok(!sameDiffTarget(query, { ...refresh, threadId: "b" }));
-    assert.ok(!sameDiffTarget(query, { ...refresh, workspaceId: "other" }));
-    assert.ok(!sameDiffTarget(query, { ...refresh, path: "other.ts" }));
-    assert.ok(!sameDiffTarget(query, { ...refresh, oldPath: null }));
-  });
-
   test("a patch's rows and lines by side, for a diff's height and a note's quote", () => {
     const patch = [
       "diff --git a/f.ts b/f.ts",
@@ -232,11 +155,4 @@ describe("changes Tab", () => {
       ],
     );
   });
-});
-
-test("cross-project conflict participants refresh their open changes", () => {
-  const event = { projectId: "p2", conflicts: [conflict("other", "here", "sub/a", 2)] };
-  assert.equal(touchAffectsThread("here", "p1", event), true);
-  assert.equal(touchAffectsThread("unrelated", "p1", event), false);
-  assert.equal(touchAffectsThread("same", "p2", event), true);
 });

@@ -5,6 +5,7 @@ import {
   EMPTY_SIDEBAR_ORDER,
   forgetThreadOrder,
   isSidebarOrderEmpty,
+  mergeVisibleOrder,
   parseSidebarOrder,
   promoteThreadInOrderedContainer,
   removeGroupFromOrder,
@@ -87,6 +88,21 @@ describe("sidebarOrder", () => {
     assert.equal(reorderIds(base, "a", "a", "before"), base);
     assert.equal(reorderIds(base, "missing", "b", "before"), base);
     assert.equal(reorderIds(base, "a", "missing", "after"), base);
+  });
+
+  test("mergeVisibleOrder slots reordered visible items back while anchoring hidden items at their original indices", () => {
+    const full = ["c", "b", "a"];
+    assert.deepEqual(mergeVisibleOrder(full, ["a", "c"]), ["a", "b", "c"]);
+    // No-op returns exact same reference
+    assert.equal(mergeVisibleOrder(full, ["c", "a"]), full);
+
+    // Multiple hidden items at head, middle, and tail stay at indices 0, 2, 5
+    const mixed = ["h1", "a", "h2", "b", "c", "h3"];
+    assert.deepEqual(mergeVisibleOrder(mixed, ["c", "a", "b"]), ["h1", "c", "h2", "a", "b", "h3"]);
+
+    // Empty or unknown visible list leaves full unchanged by reference
+    assert.equal(mergeVisibleOrder(full, []), full);
+    assert.equal(mergeVisibleOrder(full, ["unknown"]), full);
   });
 
   test("mutation helpers return same reference on unchanged order and prune empty containers", () => {

@@ -2,10 +2,15 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { OrchestrationEvent, ThreadHistory } from "@suco/protocol";
 import type { ConversationState } from "./conversation.ts";
-import { createHistoryLoader } from "./historyLoader.ts";
+import { checkHistoryProgress, createHistoryLoader, STALLED_HISTORY } from "./historyLoader.ts";
+import { didHistoryAdvance, needsEmptyHistoryRecovery } from "./historyPaging.ts";
 
 function setup() {
-  const reads: { id: string; done: (sequence: number) => void; fail: (error: unknown) => void }[] = [];
+  const reads: {
+    id: string;
+    done: (sequence: number, patch?: Partial<ThreadHistory>) => void;
+    fail: (error: unknown) => void;
+  }[] = [];
   const ready = new Map<string, ConversationState>();
   const warmed: { id: string; state: ConversationState }[] = [];
   const loading: string[] = [];
@@ -16,7 +21,8 @@ function setup() {
         reads.push({
           id,
           fail,
-          done: (sequence) => resolve({ threadId: id, turns: [], items: [], requests: [], hasMore: false, sequence }),
+          done: (sequence, patch) =>
+            resolve({ threadId: id, turns: [], items: [], requests: [], hasMore: false, sequence, ...patch }),
         }),
       ),
     {
@@ -113,4 +119,56 @@ test("only the most recently prefetched page is retained and invokes warmed call
   assert.equal(ready.get("a")?.sequence, 4);
   // Non-speculative load must not trigger warmed.
   assert.equal(warmed.length, 2);
+});
+
+test("didHistoryAdvance checks strict older cursor progress", () => {
+  assert.equal(didHistoryAdvance(100, 50, true), true);
+  assert.equal(didHistoryAdvance(100, 100, true), false);
+  assert.equal(didHistoryAdvance(100, 120, true), false);
+  assert.equal(didHistoryAdvance(100, null, true), false);
+  assert.equal(didHistoryAdvance(100, 100, false), true);
+  assert.equal(didHistoryAdvance(null, 50, true), true);
+});
+
+test("every non-terminal page must supply a strictly older cursor, and speculative stalls cannot be promoted as empty", async () => {
+  for (const [before, oldestOrdinal] of [
+    [null, null],
+    [20, null],
+    [20, 20],
+    [20, 21],
+  ] as const) {
+    assert.throws(
+      () => checkHistoryProgress({ hasMore: true, oldestOrdinal }, before),
+      (e) => e === STALLED_HISTORY,
+    );
+  }
+  checkHistoryProgress({ hasMore: true, oldestOrdinal: 10 }, 20);
+  checkHistoryProgress({ hasMore: false, oldestOrdinal: 20 }, 20);
+  checkHistoryProgress({ hasMore: false, oldestOrdinal: null }, null);
+
+  const { loader, reads, ready, warmed, failures } = setup();
+  const warm = loader.load("thread", true);
+  reads[0]!.done(0, { hasMore: true });
+  await warm;
+  assert.equal(ready.size, 0);
+  assert.equal(warmed.length, 0);
+  assert.deepEqual(failures, []);
+
+  const open = loader.load("thread");
+  reads[1]!.done(0, { hasMore: true });
+  await open;
+  assert.equal(ready.size, 0);
+  assert.deepEqual(failures, [STALLED_HISTORY]);
+
+  const retry = loader.load("thread");
+  reads[2]!.done(0, { hasMore: false });
+  await retry;
+  assert.equal(ready.get("thread")?.hasMore, false);
+});
+
+test("needsEmptyHistoryRecovery distinguishes rollback from forward trim", () => {
+  assert.equal(needsEmptyHistoryRecovery(501, 501), true);
+  assert.equal(needsEmptyHistoryRecovery(501, 450), true);
+  assert.equal(needsEmptyHistoryRecovery(501, 550), false);
+  assert.equal(needsEmptyHistoryRecovery(null, 401), false);
 });

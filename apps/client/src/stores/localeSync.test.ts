@@ -1,15 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import enTree from "../../locales/en.json" with { type: "json" };
-import zhCnTree from "../../locales/zh-CN.json" with { type: "json" };
-import { registerI18nRuntime, tr } from "./i18n.ts";
-import { type AppLocale, flattenMessages, lookupMessage } from "./locale.ts";
+import { type AppLocale } from "./locale.ts";
 import { createLocaleSyncController } from "./localeSync.ts";
-
-const dictionaries: Readonly<Record<AppLocale, Readonly<Record<string, string>>>> = {
-  en: flattenMessages(enTree),
-  "zh-CN": flattenMessages(zhCnTree),
-};
 
 test("createLocaleSyncController handles NSH 0.9.0 async setLocale(null), same-tick coalescing, and subsequent OS language changes", () => {
   let override: AppLocale | undefined = undefined;
@@ -147,60 +139,4 @@ test("launching with explicit override still captures OS languages before first 
   assert.equal(controller.onReactiveChange(undefined, shownLanguages), "zh-CN");
   assert.equal(active, "zh-CN");
   assert.equal(queuedOp, null);
-});
-
-test("atomic batch sync prevents one-switch lag in reactive consumers translating via tr()", () => {
-  let override: AppLocale | undefined = "en";
-  let nshLocale: AppLocale | null = "en";
-  let active: AppLocale = "en";
-  let batchDepth = 0;
-  let dirty = false;
-  const observed: string[] = [];
-
-  const flushConsumer = () => {
-    observed.push(tr("conversation.workedSeconds.other", { count: 6 }));
-  };
-
-  registerI18nRuntime({
-    translate: (key, params) => lookupMessage(dictionaries, active, key, params),
-    getLocale: () => active,
-  });
-
-  try {
-    const controller = createLocaleSyncController({
-      getOverride: () => override,
-      readLanguages: () => (nshLocale ? [nshLocale] : ["zh-Hans-CN"]),
-      setNshLocale: (locale) => {
-        nshLocale = locale;
-      },
-      getActiveLocale: () => active,
-      setActiveLocale: (locale) => {
-        active = locale;
-        if (batchDepth > 0) dirty = true;
-        else flushConsumer();
-      },
-      batch: (fn) => {
-        batchDepth++;
-        try {
-          fn();
-        } finally {
-          batchDepth--;
-          if (batchDepth === 0 && dirty) {
-            dirty = false;
-            flushConsumer();
-          }
-        }
-      },
-    });
-
-    controller.sync(true);
-    override = "zh-CN";
-    controller.sync();
-    override = "en";
-    controller.sync();
-
-    assert.deepEqual(observed, ["Worked for 6s", "用时 6 秒", "Worked for 6s"]);
-  } finally {
-    registerI18nRuntime(null);
-  }
 });

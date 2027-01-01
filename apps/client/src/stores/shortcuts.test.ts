@@ -86,9 +86,11 @@ test("a shortcut may not take a typing key, Escape, the system's or the editor's
   assert.equal(check("ctrl+alt+n"), null);
   assert.deepEqual(check("escape"), { kind: "fixed" });
   assert.deepEqual(check("mod+escape"), { kind: "fixed" });
-  assert.deepEqual(check("mod+q"), { kind: "reserved", use: "退出应用" });
-  assert.deepEqual(check("cmd+v"), { kind: "reserved", use: "粘贴" });
-  assert.deepEqual(check("mod+enter"), { kind: "reserved", use: "发送或插话" });
+  for (const reserved of ["mod+q", "cmd+v", "mod+enter"]) {
+    const problem = check(reserved);
+    assert.equal(problem?.kind, "reserved", reserved);
+    assert.ok(problem.use.length > 0, reserved);
+  }
   assert.deepEqual(check("mod+kk"), { kind: "invalid" });
 });
 
@@ -104,10 +106,10 @@ test("a key another shortcut has is refused, or taken from it when asked to repl
   assert.equal(replaced.bindings.newChat, "mod+k");
   assert.equal(replaced.bindings.palette, null, "the other one is left without a key");
   // Replacing never takes what may not be taken.
-  assert.deepEqual(rebind(DEFAULT_BINDINGS, "newChat", "mod+c", { replace: true }), {
-    ok: false,
-    problem: { kind: "reserved", use: "复制" },
-  });
+  const reservedRebind = rebind(DEFAULT_BINDINGS, "newChat", "mod+c", { replace: true });
+  assert.equal(reservedRebind.ok, false);
+  assert.equal(reservedRebind.problem.kind, "reserved");
+  assert.ok(reservedRebind.problem.use.length > 0);
   // The global shortcut shares the keys too.
   assert.deepEqual(checkBinding(DEFAULT_BINDINGS, "find", "alt+space"), { kind: "conflict", with: "summon" });
 });

@@ -11,15 +11,10 @@ import { countDocumentCustomBlocks, type MarkdownDocument } from "./fileLinks.ts
 import {
   CODE_FOLD_LINES,
   createStreamingFenceIndexTracker,
-  isTrailingUnclosedFence,
-  matchesFenceOccurrence,
   projectStreamingMarkdown,
-  ROW_SPECS,
-  rowCellKind,
   rowContainsKey,
   rowIsEmpty,
   rowOrdinal,
-  rowPrefetchMarkdown,
   rowSearchableText,
   markdownFenceState,
 } from "./rowSpecs.ts";
@@ -33,6 +28,14 @@ function makeUiBlockFence(n: number): string {
     fallbackText: `FenceFallback-${n}`,
     root: { type: "card", title: `FenceCard-${n}`, children: [{ type: "text", content: `FenceBody-${n}` }] },
   })}\n\`\`\``;
+}
+
+function textBody(label: string): string {
+  return JSON.stringify({ version: 1, fallbackText: label, root: { type: "text", content: label } });
+}
+
+function uiFence(body: string, closed = true, lang = "suco-ui"): string {
+  return closed ? `\`\`\`${lang}\n${body}\n\`\`\`` : `\`\`\`${lang}\n${body}`;
 }
 
 function makeTurn(overrides: Record<string, unknown> = {}) {
@@ -78,9 +81,8 @@ function assistantRow(id: string, text: string, blocks?: readonly ContentBlockEn
   };
 }
 
-describe("ROW_SPECS exhaustive descriptors", () => {
-  test("covers all ConversationRow kinds and resolves cellKind, isEmpty, containsKey, prefetchMarkdown", () => {
-    assert.equal(Object.keys(ROW_SPECS).length, 17);
+describe("ROW_SPECS descriptors", () => {
+  test("resolves aggregated-row member lookup and switch row visibility", () => {
     const activity: ConversationRow = {
       kind: "activity",
       key: "c1",
@@ -93,37 +95,8 @@ describe("ROW_SPECS exhaustive descriptors", () => {
       recent: [],
       images: [],
     };
-    assert.equal(rowCellKind(activity), "activity");
     assert.equal(rowContainsKey(activity, "c2"), true);
-    assert.equal(rowIsEmpty(activity), false);
-    assert.equal(rowPrefetchMarkdown(activity), null);
-
-    const aRow = assistantRow("a1", "hello markdown");
-    assert.equal(rowCellKind(aRow), "assistant");
-    assert.equal(rowIsEmpty(aRow), false);
-    assert.equal(rowContainsKey(aRow, "a1"), true);
-    assert.equal(rowContainsKey(aRow, "other"), false);
-    assert.equal(rowPrefetchMarkdown(aRow), "hello markdown");
-
-    const liveAssistant: ConversationRow = {
-      kind: "live",
-      key: "live-a",
-      live: {
-        threadId: "t1",
-        turnId: "turn-1",
-        itemId: "live-a",
-        kind: "assistant_message",
-        text: "streaming",
-        truncated: false,
-      },
-    };
-    assert.equal(rowCellKind(liveAssistant), "assistant");
-    assert.equal(rowPrefetchMarkdown(liveAssistant), null);
-
-    const emptyThinking: ConversationRow = { kind: "thinking", key: "thinking", turn: null };
-    const activeThinking: ConversationRow = { kind: "thinking", key: "thinking", turn: makeTurn() as never };
-    assert.equal(rowIsEmpty(emptyThinking), true);
-    assert.equal(rowIsEmpty(activeThinking), false);
+    assert.equal(rowContainsKey(activity, "other"), false);
 
     const emptySwitch: ConversationRow = {
       kind: "switch",
@@ -151,7 +124,7 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     assert.equal(rowIsEmpty(fullHandoffSwitch), false);
   });
 
-  test("M2 + M13: delegates to projectAssistantSearchText across legacy suco-ui fences and structured item.blocks with shared 4-block budget", () => {
+  test("M2 + M13: delegates to projectAssistantSearchText across legacy suco-ui fences and structured item.blocks with shared 4-block budget without evaluating legacy expressions", () => {
     const text = [makeUiBlockFence(1), makeUiBlockFence(2), makeUiBlockFence(3)].join("\n\n");
     assert.equal(countNativeUiCandidateFences(text), 3);
 
@@ -203,6 +176,35 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     assert.ok(searchable.includes("Block5FallbackOnly"));
     assert.ok(searchable.includes("FutureVendorFallback"));
     assert.equal(searchable.includes("should-not-search"), false);
+
+    // Within-budget legacy expression fences and structured blocks project fallbackText without evaluating expressions.
+    const exprFence = `\`\`\`suco-ui\n${JSON.stringify({
+      version: 1,
+      fallbackText: "Amdahl ReadOnly Summary",
+      initialState: { p: 0.8, cores: 4 },
+      computed: { speedup: "1 / ((1 - p) + p / cores)" },
+      root: { type: "metric", label: "Amdahl", value: "{{fixed(speedup, 2)}}x" },
+    })}\n\`\`\``;
+    const exprBlocks: ContentBlockEnvelope[] = [
+      { type: "vendor.noop", version: 1, payload: {}, fallbackText: "VendorSkip" },
+      {
+        type: "suco.ui",
+        version: 1,
+        payload: {
+          version: 1,
+          initialState: { a: 6, b: 7 },
+          computed: { prod: "a * b" },
+          root: { type: "text", content: "Product={{prod}}" },
+        },
+        fallbackText: "ProductFallback",
+      },
+    ];
+    const exprSearchable = rowSearchableText(assistantRow("a-readonly", exprFence, exprBlocks));
+    assert.ok(exprSearchable.includes("Amdahl ReadOnly Summary"));
+    assert.equal(exprSearchable.includes("2.50x"), false);
+    assert.ok(exprSearchable.includes("VendorSkip"));
+    assert.ok(exprSearchable.includes("ProductFallback"));
+    assert.equal(exprSearchable.includes("Product=42"), false);
   });
 
   test("degrades malformed ```suco-ui blocks to fallbackText for search without throwing", () => {
@@ -230,7 +232,7 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     const tracker = createStreamingFenceIndexTracker();
     const first = tracker.claim(slot, "suco-ui", "");
     assert.equal(first.index, 1);
-    assert.equal(isTrailingUnclosedFence(slot, "suco-ui", "", first.index), true);
+    assert.equal(markdownFenceState(slot, { language: "suco-ui", occurrenceIndex: first.index, code: "" }), "open");
     const closed = open + "`";
     const next = projectStreamingMarkdown(closed);
     assert.equal(next.text, closed);
@@ -262,26 +264,6 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     assert.equal(closed.text, open + "~");
     assert.equal(markdownFenceState(closed, slot), "stale");
     assert.equal(markdownFenceState(closed, { ...slot, code: '{"root":{"type":"text","content":"x"}\n}' }), "closed");
-  });
-
-  test("M4: isTrailingUnclosedFence handles 0/1/2 partial closing backticks and disambiguates duplicate blocks by occurrenceIndex", () => {
-    const json = '{"type":"card","title":"Same"}';
-
-    // 0, 1, and 2 trailing closing backticks are ALL still unclosed while streaming!
-    assert.equal(isTrailingUnclosedFence(`\`\`\`suco-ui\n${json}`, "suco-ui", json, 0), true);
-    assert.equal(isTrailingUnclosedFence(`\`\`\`suco-ui\n${json}\n\``, "suco-ui", json, 0), true);
-    assert.equal(isTrailingUnclosedFence(`\`\`\`suco-ui\n${json}\n\`\``, "suco-ui", json, 0), true);
-    // Without occurrenceIndex, partial backticks are also recognized as matching the unclosed trailing fence.
-    assert.equal(isTrailingUnclosedFence(`\`\`\`suco-ui\n${json}\n\``, "suco-ui", json), true);
-    assert.equal(isTrailingUnclosedFence(`\`\`\`suco-ui\n${json}\n\`\``, "suco-ui", json), true);
-
-    // Once the 3rd closing backtick arrives, the fence is closed!
-    assert.equal(isTrailingUnclosedFence(`\`\`\`suco-ui\n${json}\n\`\`\``, "suco-ui", json, 0), false);
-
-    // Duplicate identical blocks: block 0 is closed, block 1 is still streaming unclosed!
-    const dupStreaming = `\`\`\`suco-ui\n${json}\n\`\`\`\n\n\`\`\`suco-ui\n${json}\n\`\``;
-    assert.equal(isTrailingUnclosedFence(dupStreaming, "suco-ui", json, 0), false);
-    assert.equal(isTrailingUnclosedFence(dupStreaming, "suco-ui", json, 1), true);
   });
 
   test("R2-M5: unresolved streaming fence returns -1 (ineligible for native budget) and finalized AST counts custom blocks accurately", () => {
@@ -378,171 +360,128 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     assert.ok(shortText.includes("FlowNode-4"), "all 4 real blocks keep their native budget");
   });
 
-  test("R3-M2: streaming tracker never double-claims the same budget slot for duplicate or entity-escaped fences", () => {
-    const body = JSON.stringify({
-      version: 1,
-      fallbackText: "dup",
-      root: { type: "text", content: "dup" },
-    });
-    const source = [
-      "```suco-ui\n" + body + "\n```",
-      ...Array.from({ length: 5 }, () => "```suco&#45;ui\n" + body + "\n```"),
+  test("streaming tracker prevents duplicate and entity-escaped fences from double-consuming budget slots", () => {
+    const dupBody = textBody("dup");
+    // Closed fence + 5 entity-escaped duplicates: only slot 0 is claimed; releasing permits clean reclaim.
+    const closedSource = [
+      uiFence(dupBody),
+      ...Array.from({ length: 5 }, () => uiFence(dupBody, true, "suco&#45;ui")),
     ].join("\n\n");
-
     const tracker = createStreamingFenceIndexTracker();
-    const claims = Array.from({ length: 6 }, () => tracker.claim(source, "suco-ui", body));
+    const closedClaims = Array.from({ length: 6 }, () => tracker.claim(closedSource, "suco-ui", dupBody));
     assert.deepEqual(
-      claims.map((c) => c.index),
+      closedClaims.map((c) => c.index),
       [0, -1, -1, -1, -1, -1],
     );
-    assert.equal(claims.filter((c) => isCandidateFenceWithinSharedBudget(source, "suco-ui", c.index, true)).length, 1);
-
-    // Releasing the first claim allows a subsequent replacement mount to cleanly reclaim slot 0.
-    claims[0]!.release();
-    const reclaimed = tracker.claim(source, "suco-ui", body);
+    assert.equal(
+      closedClaims.filter((c) => isCandidateFenceWithinSharedBudget(closedSource, "suco-ui", c.index, true)).length,
+      1,
+    );
+    closedClaims[0]!.release();
+    const reclaimed = tracker.claim(closedSource, "suco-ui", dupBody);
     assert.equal(reclaimed.index, 0);
     reclaimed.release();
-    for (const c of claims.slice(1)) c.release();
-  });
+    for (const c of closedClaims.slice(1)) c.release();
 
-  test("Stage 5.2: streaming tracker supports overlap-mount handoff for growing/closing unclosed fences while preserving R3-M2", () => {
-    const tracker = createStreamingFenceIndexTracker();
-
-    // 1. Growing trailing unclosed fence: new replacement node mounts BEFORE old node's cleanup(release).
-    const body1 = '{"version":1,"root":{"type":"card","title":"Step 1"';
-    const src1 = `\`\`\`suco-ui\n${body1}`;
-    const c1 = tracker.claim(src1, "suco-ui", body1);
-    assert.equal(c1.index, 0);
-
-    const body2 = '{"version":1,"root":{"type":"card","title":"Step 1","children":[{"type":"text","content":"Hi"}]';
-    const src2 = `\`\`\`suco-ui\n${body2}`;
-    const c2 = tracker.claim(src2, "suco-ui", body2);
-    assert.equal(c2.index, 0, "growing unclosed fence must keep slot 0 even before prior node releases");
-
-    // Old node releases after replacement mounted; slot 0 stays owned by c2.
-    c1.release();
-
-    // 2. Closing backticks arrive; new closed node mounts BEFORE unclosed c2 releases.
-    const bodyFinal =
-      '{"version":1,"fallbackText":"ok","root":{"type":"card","title":"Step 1","children":[{"type":"text","content":"Hi"}]}}';
-    const srcFinal = `\`\`\`suco-ui\n${bodyFinal}\n\`\`\``;
-    const cFinal = tracker.claim(srcFinal, "suco-ui", bodyFinal);
-    assert.equal(cFinal.index, 0, "closing handoff must inherit slot 0 before prior unclosed node releases");
-    c2.release();
-
-    // 3. Once closed, trailing prose growth MUST NOT allow a duplicate/entity-escaped fence to re-claim slot 0 (R3-M2).
-    const srcWithProse = `${srcFinal}\n\n\`\`\`suco&#45;ui\n${bodyFinal}\n\`\`\`\nTrailing prose`;
-    const dupClosed = tracker.claim(srcWithProse, "suco-ui", bodyFinal);
-    assert.equal(dupClosed.index, -1, "closed slot 0 must reject overlapping duplicate claims even after text grows");
-    cFinal.release();
-
-    // 4. R3-M2 on UNCLOSED fence: same-snapshot entity-escaped duplicates cannot double-claim the unclosed slot.
-    const tracker2 = createStreamingFenceIndexTracker();
-    const unclosedDupBody = '{"version":1,"root":{"type":"text","content":"dup"}}';
-    const unclosedAttack = [
-      `\`\`\`suco&#45;ui\n${unclosedDupBody}\n\`\`\``,
-      `\`\`\`suco&#45;ui\n${unclosedDupBody}\n\`\`\``,
-      `\`\`\`suco-ui\n${unclosedDupBody}`,
+    // Unclosed fence + same-snapshot entity-escaped duplicates cannot double-claim the unclosed slot.
+    const unclosedSource = [
+      uiFence(dupBody, true, "suco&#45;ui"),
+      uiFence(dupBody, true, "suco&#45;ui"),
+      uiFence(dupBody, false),
     ].join("\n\n");
-    const attackClaims = Array.from({ length: 3 }, () => tracker2.claim(unclosedAttack, "suco-ui", unclosedDupBody));
+    const unclosedTracker = createStreamingFenceIndexTracker();
+    const unclosedClaims = Array.from({ length: 3 }, () => unclosedTracker.claim(unclosedSource, "suco-ui", dupBody));
     assert.deepEqual(
-      attackClaims.map((c) => c.index),
+      unclosedClaims.map((c) => c.index),
       [0, -1, -1],
     );
-    for (const c of attackClaims) c.release();
+    for (const c of unclosedClaims) c.release();
 
-    // 5. Two fences (closed slot 0 + growing unclosed slot 1): overlap growth of slot 1 stays on slot 1.
-    const tracker3 = createStreamingFenceIndexTracker();
-    const f0 = '{"version":1,"root":{"type":"text","content":"A"}}';
+    // 3 closed fences + 1 unclosed fence closing with unchanged body + 5th entity-escaped fence -> stays capped at 4.
+    const bodies = ["B0", "B1", "B2", "B3"].map(textBody);
+    const frame1 = [uiFence(bodies[0]!), uiFence(bodies[1]!), uiFence(bodies[2]!), uiFence(bodies[3]!, false)].join(
+      "\n\n",
+    );
+    const budgetTracker = createStreamingFenceIndexTracker();
+    const active = bodies.map((b) => budgetTracker.claim(frame1, "suco-ui", b));
+    assert.deepEqual(
+      active.map((c) => c.index),
+      [0, 1, 2, 3],
+    );
+    const frame2 = `${frame1}\n\`\`\`\n\n${uiFence(bodies[3]!, true, "suco&#45;ui")}`;
+    const spoof5 = budgetTracker.claim(frame2, "suco-ui", bodies[3]!);
+    assert.equal(spoof5.index, -1);
+    assert.equal(
+      [...active, spoof5].filter((c) => isCandidateFenceWithinSharedBudget(frame2, "suco-ui", c.index, true)).length,
+      4,
+    );
+    for (const c of [...active, spoof5]) c.release();
+  });
+
+  test("streaming tracker preserves slot ownership across growth, closure, and old-to-new consumer handoff", () => {
+    const tracker = createStreamingFenceIndexTracker();
+    const partial1 = '{"version":1,"root":{"type":"card","title":"Step 1"';
+    const partial2 = '{"version":1,"root":{"type":"card","title":"Step 1","children":[{"type":"text","content":"Hi"}]';
+    const finalBody =
+      '{"version":1,"fallbackText":"ok","root":{"type":"card","title":"Step 1","children":[{"type":"text","content":"Hi"}]}}';
+
+    // Growing unclosed fence and closing backticks hand off slot 0 before prior consumer releases.
+    const c1 = tracker.claim(uiFence(partial1, false), "suco-ui", partial1);
+    const c2 = tracker.claim(uiFence(partial2, false), "suco-ui", partial2);
+    assert.deepEqual([c1.index, c2.index], [0, 0]);
+    c1.release();
+
+    const srcFinal = uiFence(finalBody);
+    const cFinal = tracker.claim(srcFinal, "suco-ui", finalBody);
+    assert.equal(cFinal.index, 0);
+    c2.release();
+
+    // Once closed, trailing prose growth must not let a duplicate entity-escaped fence re-claim slot 0.
+    const srcWithProse = `${srcFinal}\n\n${uiFence(finalBody, true, "suco&#45;ui")}\nTrailing prose`;
+    assert.equal(tracker.claim(srcWithProse, "suco-ui", finalBody).index, -1);
+    cFinal.release();
+
+    // Simultaneous grow-close of fence 0 + newly opened fence 1 with identical final body keeps [0, 1] order
+    // and delayed release of evicted old0 stays an idempotent no-op.
+    const handoffTracker = createStreamingFenceIndexTracker();
+    const partial0 = '{"version":1,"root":{"type":"text","content":"Same"';
+    const finalSame = textBody("Same");
+    const snapB = [uiFence(finalSame), uiFence(finalSame, false)].join("\n\n");
+    const old0 = handoffTracker.claim(uiFence(partial0, false), "suco-ui", partial0);
+    const new0 = handoffTracker.claim(snapB, "suco-ui", finalSame);
+    const new1 = handoffTracker.claim(snapB, "suco-ui", finalSame);
+    assert.deepEqual([old0.index, new0.index, new1.index], [0, 0, 1]);
+    old0.release();
+    assert.equal(handoffTracker.claim(snapB, "suco-ui", finalSame).index, -1);
+    new0.release();
+    new1.release();
+
+    // Closed slot 0 + growing unclosed slot 1 keeps replacement on slot 1.
+    const multiTracker = createStreamingFenceIndexTracker();
+    const f0 = textBody("A");
     const f1a = '{"version":1,"root":{"type":"text","content":"B"';
     const f1b = '{"version":1,"root":{"type":"text","content":"BC"';
-    const twoA = `\`\`\`suco-ui\n${f0}\n\`\`\`\n\n\`\`\`suco-ui\n${f1a}`;
-    const twoB = `\`\`\`suco-ui\n${f0}\n\`\`\`\n\n\`\`\`suco-ui\n${f1b}`;
-    const s0 = tracker3.claim(twoA, "suco-ui", f0);
-    const s1a = tracker3.claim(twoA, "suco-ui", f1a);
-    const s1b = tracker3.claim(twoB, "suco-ui", f1b);
-    assert.equal(s0.index, 0);
-    assert.equal(s1a.index, 1);
-    assert.equal(s1b.index, 1);
+    const twoA = [uiFence(f0), uiFence(f1a, false)].join("\n\n");
+    const twoB = [uiFence(f0), uiFence(f1b, false)].join("\n\n");
+    const s0 = multiTracker.claim(twoA, "suco-ui", f0);
+    const s1a = multiTracker.claim(twoA, "suco-ui", f1a);
+    const s1b = multiTracker.claim(twoB, "suco-ui", f1b);
+    assert.deepEqual([s0.index, s1a.index, s1b.index], [0, 1, 1]);
     s1a.release();
     s1b.release();
     s0.release();
   });
 
-  test("Stage 5b-2 (M2): blocks unchanged-body 5th entity-escaped fence on slot 3 closure and preserves [0, 1] order on simultaneous grow-close + identical-body open", () => {
-    // Astra counterexample 1: 3 closed fences + 1 unclosed fence with complete body -> [0, 1, 2, 3].
-    // Next frame: fence 3 closes (body unchanged) + 5th entity-escaped `suco&#45;ui` with same body arrives -> MUST return -1!
-    const tracker1 = createStreamingFenceIndexTracker();
-    const b0 = '{"version":1,"fallbackText":"0","root":{"type":"text","content":"B0"}}';
-    const b1 = '{"version":1,"fallbackText":"1","root":{"type":"text","content":"B1"}}';
-    const b2 = '{"version":1,"fallbackText":"2","root":{"type":"text","content":"B2"}}';
-    const b3 = '{"version":1,"fallbackText":"3","root":{"type":"text","content":"B3"}}';
-
-    const frame1 = [
-      `\`\`\`suco-ui\n${b0}\n\`\`\``,
-      `\`\`\`suco-ui\n${b1}\n\`\`\``,
-      `\`\`\`suco-ui\n${b2}\n\`\`\``,
-      `\`\`\`suco-ui\n${b3}`,
-    ].join("\n\n");
-
-    const c0 = tracker1.claim(frame1, "suco-ui", b0);
-    const c1 = tracker1.claim(frame1, "suco-ui", b1);
-    const c2 = tracker1.claim(frame1, "suco-ui", b2);
-    const c3 = tracker1.claim(frame1, "suco-ui", b3);
-    assert.deepEqual([c0.index, c1.index, c2.index, c3.index], [0, 1, 2, 3]);
-
-    const frame2 = `${frame1}\n\`\`\`\n\n\`\`\`suco&#45;ui\n${b3}\n\`\`\``;
-    const c5Spoof = tracker1.claim(frame2, "suco-ui", b3);
-    assert.equal(c5Spoof.index, -1, "entity-escaped 5th fence must NOT steal slot 3 when fence 3 body did not change");
-    assert.equal(
-      [c0, c1, c2, c3, c5Spoof].filter((c) => isCandidateFenceWithinSharedBudget(frame2, "suco-ui", c.index, true))
-        .length,
-      4,
-    );
-    c0.release();
-    c1.release();
-    c2.release();
-    c3.release();
-    c5Spoof.release();
-
-    // Astra counterexample 2: fence 0 grows & closes while fence 1 opens with the exact same final body.
-    // Replacement node for fence 0 mounts before old fence 0 releases -> takes 0 (stale takeover); new fence 1 takes 1!
-    const tracker2 = createStreamingFenceIndexTracker();
-    const partial0 = '{"version":1,"root":{"type":"text","content":"Same"';
-    const finalSame = '{"version":1,"fallbackText":"same","root":{"type":"text","content":"Same"}}';
-    const snapA = `\`\`\`suco-ui\n${partial0}`;
-    const snapB = `\`\`\`suco-ui\n${finalSame}\n\`\`\`\n\n\`\`\`suco-ui\n${finalSame}`;
-
-    const old0 = tracker2.claim(snapA, "suco-ui", partial0);
-    assert.equal(old0.index, 0);
-
-    const new0 = tracker2.claim(snapB, "suco-ui", finalSame);
-    const new1 = tracker2.claim(snapB, "suco-ui", finalSame);
-    assert.equal(new0.index, 0, "growing/closing fence 0 replacement must reclaim slot 0 before fence 1");
-    assert.equal(new1.index, 1, "newly opened identical-body fence 1 must receive slot 1");
-
-    // Delayed release of evicted old0 MUST be an idempotent no-op leaving new0 owning slot 0.
-    old0.release();
-    const extraDup = tracker2.claim(snapB, "suco-ui", finalSame);
-    assert.equal(extraDup.index, -1, "slot 0 must stay owned by new0 after old0 releases");
-    new0.release();
-    new1.release();
-  });
-
-  test("Stage 5c-2 (M2-R2): revocable StreamingFenceClaim synchronously revokes entity-escaped slot 3 takeover and preserves exact 4-block invariant", () => {
+  test("preempting an authorized slot synchronously revokes the displaced claim with zero dual-active overlap", () => {
     const tracker = createStreamingFenceIndexTracker();
-    const bodyA = '{"version":1,"fallbackText":"A","root":{"type":"text","content":"A"}}';
-    const bodyB = '{"version":1,"fallbackText":"B","root":{"type":"text","content":"B"}}';
-    const bodyC = '{"version":1,"fallbackText":"C","root":{"type":"text","content":"C"}}';
-    const bodyD = '{"version":1,"fallbackText":"D","root":{"type":"text","content":"D"}}';
+    const [bodyA, bodyB, bodyC, bodyD] = ["A", "B", "C", "D"].map(textBody) as [string, string, string, string];
 
-    // Frame 1: 3 closed fences + entity-escaped `suco&#45;ui` D + real unclosed `suco-ui` D.
     const frame1 = [
-      `\`\`\`suco-ui\n${bodyA}\n\`\`\``,
-      `\`\`\`suco-ui\n${bodyB}\n\`\`\``,
-      `\`\`\`suco-ui\n${bodyC}\n\`\`\``,
-      `\`\`\`suco&#45;ui\n${bodyD}\n\`\`\``,
-      `\`\`\`suco-ui\n${bodyD}`,
+      uiFence(bodyA),
+      uiFence(bodyB),
+      uiFence(bodyC),
+      uiFence(bodyD, true, "suco&#45;ui"),
+      uiFence(bodyD, false),
     ].join("\n\n");
 
     const c0 = tracker.claim(frame1, "suco-ui", bodyA);
@@ -556,33 +495,37 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     assert.equal(c4Pending.isActive(), false);
 
     let spoofRevokedEvents = 0;
+    let sawDualActiveDuringPreemption = false;
     const unsubSpoof = c3Spoof.subscribeRevoke(() => {
       spoofRevokedEvents += 1;
-      assert.equal(c3Spoof.isActive(), false, "isActive() must already be false when revoke listener runs");
+      if (c3Spoof.isActive()) sawDualActiveDuringPreemption = true;
     });
 
-    // Frame 2: real unclosed `suco-ui` D appends trailing space and closes; entity-escaped block stays unchanged.
+    // Frame 2: real 5th fence appends trailing space and closes, preempting slot 3 from the entity-escaped spoof.
     const bodyDFinal = `${bodyD} `;
     const frame2 = [
-      `\`\`\`suco-ui\n${bodyA}\n\`\`\``,
-      `\`\`\`suco-ui\n${bodyB}\n\`\`\``,
-      `\`\`\`suco-ui\n${bodyC}\n\`\`\``,
-      `\`\`\`suco&#45;ui\n${bodyD}\n\`\`\``,
-      `\`\`\`suco-ui\n${bodyDFinal}\n\`\`\``,
+      uiFence(bodyA),
+      uiFence(bodyB),
+      uiFence(bodyC),
+      uiFence(bodyD, true, "suco&#45;ui"),
+      uiFence(bodyDFinal),
     ].join("\n\n");
 
     const c3Real = tracker.claim(frame2, "suco-ui", bodyDFinal);
     assert.equal(c3Real.index, 3);
     assert.equal(c3Real.isActive(), true);
-    assert.equal(c3Spoof.isActive(), false, "entity-escaped claim on slot 3 must be synchronously revoked");
+    assert.equal(c3Spoof.isActive(), false);
     assert.equal(spoofRevokedEvents, 1);
+    assert.equal(sawDualActiveDuringPreemption, false);
 
+    const activeSlot3 = [c3Spoof, c3Real].filter((c) => c.isActive());
+    assert.equal(activeSlot3.length, 1, "slot 3 must never have two simultaneously active claims");
     const activeEligible = [c0, c1, c2, c3Spoof, c4Pending, c3Real].filter(
       (c) => c.isActive() && isCandidateFenceWithinSharedBudget(frame2, "suco-ui", c.index, true),
     );
     assert.equal(activeEligible.length, 4, "active eligible native blocks must stay strictly capped at 4");
 
-    // Delayed release & unsubscribe on revoked claim are strictly idempotent and must not disturb c3Real.
+    // Delayed release/unsubscribe and late subscribe on the revoked claim stay idempotent without disturbing c3Real.
     unsubSpoof();
     unsubSpoof();
     c3Spoof.release();
@@ -590,15 +533,13 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     assert.equal(c3Real.isActive(), true);
     assert.equal(tracker.claim(frame2, "suco-ui", bodyDFinal).index, -1);
 
-    // Subscribing after revocation returns a no-op unsubscribe without firing again.
     let lateCalls = 0;
-    const lateUnsub = c3Spoof.subscribeRevoke(() => {
+    c3Spoof.subscribeRevoke(() => {
       lateCalls += 1;
-    });
-    lateUnsub();
+    })();
     assert.equal(lateCalls, 0);
 
-    // tracker.clear() synchronously revokes remaining active claims and is idempotent on repeat calls.
+    // tracker.clear() synchronously revokes all remaining active claims once.
     let realRevokes = 0;
     c3Real.subscribeRevoke(() => {
       realRevokes += 1;
@@ -608,115 +549,6 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     assert.equal(c0.isActive(), false);
     assert.equal(c3Real.isActive(), false);
     assert.equal(realRevokes, 1);
-  });
-
-  test("Stage 5c-2 (M2-R2): unclosed fence matching aligns with NSH single-trailing-newline strip for 0/1/2/3 trailing newlines", () => {
-    const body = '{"version":1,"root":{"type":"card","title":"Live","children":[{"type":"text","content":"OK"}]';
-    const tracker = createStreamingFenceIndexTracker();
-    const claims: ReturnType<typeof tracker.claim>[] = [];
-
-    for (const trailingNewlines of [0, 1, 2, 3]) {
-      const sourceText = `\`\`\`suco-ui\n${body}${"\n".repeat(trailingNewlines)}`;
-      // Matches NSH `incremental.rs:1304-1315`, which strips at most one trailing `\n` from streaming fence text.
-      const nshCode = trailingNewlines > 0 ? `${body}${"\n".repeat(trailingNewlines - 1)}` : body;
-
-      assert.equal(
-        isTrailingUnclosedFence(sourceText, "suco-ui", nshCode, 0),
-        true,
-        `expected isTrailingUnclosedFence=true with ${trailingNewlines} trailing newlines`,
-      );
-      assert.equal(
-        isTrailingUnclosedFence(sourceText, "suco-ui", nshCode),
-        true,
-        `expected indexless isTrailingUnclosedFence=true with ${trailingNewlines} trailing newlines`,
-      );
-
-      // Fresh tracker check for every trailing newline count.
-      const isolated = createStreamingFenceIndexTracker();
-      const single = isolated.claim(sourceText, "suco-ui", nshCode);
-      assert.equal(single.index, 0, `expected index 0 for ${trailingNewlines} trailing newlines`);
-      assert.equal(single.isActive(), true);
-      single.release();
-
-      // Continuous streaming check on one shared tracker (0 -> 1 keeps unchanged code; 2 & 3 advance code and revoke prior).
-      if (trailingNewlines !== 1) {
-        const nextClaim = tracker.claim(sourceText, "suco-ui", nshCode);
-        assert.equal(nextClaim.index, 0, `progressive stream failed at ${trailingNewlines} trailing newlines`);
-        assert.equal(nextClaim.isActive(), true);
-        claims.push(nextClaim);
-      }
-    }
-
-    assert.equal(claims.filter((c) => c.isActive()).length, 1);
-    assert.equal(claims[claims.length - 1]!.isActive(), true);
-    for (const c of claims) c.release();
-
-    // Partial closing backticks after a trailing blank line also stay matched and unclosed.
-    const withBlankAndPartialTick = `\`\`\`suco-ui\n${body}\n\n\``;
-    const partialTracker = createStreamingFenceIndexTracker();
-    const partialClaim = partialTracker.claim(withBlankAndPartialTick, "suco-ui", `${body}\n`);
-    assert.equal(partialClaim.index, 0);
-    assert.equal(isTrailingUnclosedFence(withBlankAndPartialTick, "suco-ui", `${body}\n`, 0), true);
-    partialClaim.release();
-  });
-
-  test("Stage 4/5: rowSearchableText projects legacy read-only summaries and static root flowcharts without evaluating legacy expressions", () => {
-    const fenceJson = JSON.stringify({
-      version: 1,
-      fallbackText: "Amdahl ReadOnly Summary",
-      initialState: { p: 0.8, cores: 4 },
-      computed: { speedup: "1 / ((1 - p) + p / cores)" },
-      root: { type: "metric", label: "Amdahl", value: "{{fixed(speedup, 2)}}x" },
-    });
-    const text = `\`\`\`suco-ui\n${fenceJson}\n\`\`\``;
-    const blocks: ContentBlockEnvelope[] = [
-      { type: "vendor.noop", version: 1, payload: {}, fallbackText: "VendorSkip" },
-      {
-        type: "suco.ui",
-        version: 1,
-        payload: {
-          version: 1,
-          initialState: { a: 6, b: 7 },
-          computed: { prod: "a * b" },
-          root: { type: "text", content: "Product={{prod}}" },
-        },
-        fallbackText: "ProductFallback",
-      },
-    ];
-
-    const row = assistantRow("a-readonly", text, blocks);
-    const searchable = rowSearchableText(row);
-    assert.ok(searchable.includes("Amdahl ReadOnly Summary"));
-    assert.equal(searchable.includes("2.50x"), false);
-    assert.ok(searchable.includes("VendorSkip"));
-    assert.ok(searchable.includes("ProductFallback"));
-    assert.equal(searchable.includes("Product=42"), false);
-  });
-
-  test("matchesFenceOccurrence suppresses stale truncated streaming snapshots on fence close while keeping in-place & broken-JSON closes active", () => {
-    const partialCode = '{"version":1,"root":{"type":"text","content":"He';
-    const finalCode = '{"version":1,"root":{"type":"text","content":"Hello"}}';
-    const brokenCode = '{"version":1,"root":{"type":"text","content":"broken';
-
-    const closedSource = `\`\`\`suco-ui\n${finalCode}\n\`\`\``;
-    const closedWithTrailingProse = `${closedSource}\n\nDone!`;
-    const brokenClosedSource = `\`\`\`suco-ui\n${brokenCode}\n\`\`\``;
-
-    // Stale streaming snapshot whose body was superseded when closing backticks + tail JSON arrived -> false (suppressed).
-    assert.equal(matchesFenceOccurrence(closedSource, "suco-ui", partialCode, 0), false);
-    assert.equal(matchesFenceOccurrence(closedWithTrailingProse, "suco-ui", partialCode, 0), false);
-
-    // Seamless in-place close where body did not change -> true (transitions without unmount).
-    assert.equal(matchesFenceOccurrence(closedSource, "suco-ui", finalCode, 0), true);
-    assert.equal(matchesFenceOccurrence(closedWithTrailingProse, "suco-ui", finalCode, 0), true);
-
-    // Genuinely broken closed JSON still matches fence 0 -> true (degrades to fallback card normally).
-    assert.equal(matchesFenceOccurrence(brokenClosedSource, "suco-ui", brokenCode, 0), true);
-
-    // Out-of-bounds / negative indices and missing source -> false.
-    assert.equal(matchesFenceOccurrence(closedSource, "suco-ui", finalCode, 1), false);
-    assert.equal(matchesFenceOccurrence(closedSource, "suco-ui", finalCode, -1), false);
-    assert.equal(matchesFenceOccurrence(undefined, "suco-ui", finalCode, 0), false);
   });
 
   test("OpenUI ⌘F search uses Host transient openUiSearch matching rawHash and hides raw DSL during streaming", () => {

@@ -1,33 +1,19 @@
-// Policy for browsing only. Explicit find/locate jumps stop at their target instead of a viewport budget.
+// Unidirectional older-history paging policy for browsing. Explicit find/locate jumps use `loadUntil` instead.
 import type { ConversationRow, ConversationState } from "./conversation.ts";
 import { estimateConversationBytes } from "./conversationBudget.ts";
 import { findRowAfterWindowChange } from "./historyAnchor.ts";
-import { viewportTrimLimitsForPressure, exceedsWindowBudget } from "./historyWindow.ts";
-import type { MemoryPressureLevel } from "./memoryGovernor.ts";
 
 const MIB = 1024 * 1024;
-export const HISTORY_IDLE_MS = 20_000;
-export const HISTORY_TRIM_SETTLE_MS = 1_500;
-const defaults = viewportTrimLimitsForPressure("normal");
-export const HISTORY_TAIL = { maxEntries: defaults.targetEntries, maxBytes: defaults.targetBytes };
 
 export function historyIsDeep(state: ConversationState): boolean {
   return state.items.size + state.requests.size >= 1500 || estimateConversationBytes(state) >= 8 * MIB;
 }
 
-// Keep some distance between the trim threshold and the retention target to avoid churn.
-export function historyNeedsTrim(state: ConversationState, level: MemoryPressureLevel = "normal"): boolean {
-  return exceedsWindowBudget(state, viewportTrimLimitsForPressure(level));
-}
-
-export type HistoryDirection = "older" | "newer";
-export type HistoryDemand = "opening" | "up" | "down" | "explicit";
+export type HistoryDemand = "opening" | "up" | "explicit";
 export type HistoryPressure = "normal" | "high" | "deep" | "critical";
 
 export interface HistoryWindow {
   top: number;
-  /** Distance from the bottom of real content (excluding artificial footer/spacer). Derived when omitted. */
-  bottom?: number;
   viewport: number;
   /** Excludes any artificial trailing space. */
   content: number;
@@ -35,28 +21,27 @@ export interface HistoryWindow {
 }
 
 /**
- * Prefetch trigger distance (pt) from the target edge.
- * Memory pressure only tightens speculative prefetch distance — it never dead-ends scrolling or requires a manual button.
+ * Prefetch trigger distance (pt) from the top edge when browsing older history.
+ * Memory pressure only tightens speculative prefetch distance — it never dead-ends scrolling.
  */
 export function historyPrefetchThreshold(viewport: number, pressure: HistoryPressure): number {
   if (!Number.isFinite(viewport) || viewport <= 0) return 1;
   switch (pressure) {
     case "normal":
-      return viewport;
+      return 2 * viewport;
     case "high":
     case "deep":
-      return Math.max(1, Math.round(viewport * 0.4));
+      return viewport;
     case "critical":
       return 1;
   }
 }
 
 /**
- * Maximum consecutive pages fetched in a single burst without content moving past the prefetch threshold.
+ * Maximum consecutive older pages fetched in a single burst without content moving past the prefetch threshold.
  * - `opening`: fills the first screen across ALL pressure tiers (up to 3 collapsed pages per open).
  * - `explicit`: single-page retry after a fetch failure.
- * - `up` / `down`: bounded per continuous gesture so collapsed short pages cannot cause an unbounded loop;
- *   a fresh user gesture starts a new burst.
+ * - `up`: bounded per continuous gesture so collapsed short pages cannot cause an unbounded loop.
  */
 export function historyBurstLimit(demand: HistoryDemand, pressure: HistoryPressure): number {
   if (demand === "opening") return 3;
@@ -85,19 +70,17 @@ export function historyStep(
   if (demand === "opening") {
     return pages >= historyBurstLimit("opening", pressure) ? "pause" : "load";
   }
-  const edgeDistance = demand === "down" ? (window.bottom ?? Math.max(0, content - top - viewport)) : top;
   const threshold = historyPrefetchThreshold(viewport, pressure);
   // A wheel/key event can arrive before its scroll sample. Only the start of an active approach can wait for it.
-  if (!window.empty && edgeDistance > threshold) {
-    return (demand === "up" || demand === "down") && pages === 0 ? "wait" : "stop";
+  if (!window.empty && top > threshold) {
+    return demand === "up" && pages === 0 ? "wait" : "stop";
   }
   if (pages >= historyBurstLimit(demand, pressure)) return "pause";
   return "load";
 }
 
-/** Verifies that a completed page fetch made strict cursor progress (or reached the terminal boundary). */
+/** Verifies that a completed older-page fetch made strict backward cursor progress (or reached the start). */
 export function didHistoryAdvance(
-  direction: HistoryDirection,
   beforeCursor: number | null,
   afterCursor: number | null,
   stillHasMore: boolean,
@@ -105,17 +88,7 @@ export function didHistoryAdvance(
   if (!stillHasMore) return true;
   if (afterCursor === null) return false;
   if (beforeCursor === null) return true;
-  return direction === "older" ? afterCursor < beforeCursor : afterCursor > beforeCursor;
-}
-
-/** Keep the whole visible exchange, including any work folded into its first visible row. */
-export function visibleHistoryFloor(rows: readonly ConversationRow[], firstKey: string): number | null {
-  const index = rows.findIndex((row) => row.key === firstKey);
-  for (let i = index; i >= 0; i--) {
-    const row = rows[i]!;
-    if (row.kind === "item" && row.item.kind === "user_message" && !row.steered) return row.item.ordinal;
-  }
-  return null;
+  return afterCursor < beforeCursor;
 }
 
 /** Must match NSH 0.11.1 `nsh-js/src/list.rs` `FULL_KEY_DIFF_LIMIT`. */
@@ -125,8 +98,6 @@ export const NATIVE_LIST_KEY_DIFF_LIMIT = 4096;
  * Whether NSH's array + `keyExtractor` diff (`ListDiff::splice` or `ListDiff::new_partial` -> `reorder_sparse`)
  * natively preserves `anchorKey`'s measurement and scroll anchor across `beforeRows -> afterRows`:
  * - Unchanged prefix, shifted suffix, and single-end mutations preserve every surviving row natively.
- * - Two-sided sliding-window mutations preserve every surviving in-order row when both sides of the changed
- *   middle stay within `NATIVE_LIST_KEY_DIFF_LIMIT` (4096).
  * - Returns `false` when `anchorKey` disappeared/changed (e.g. a merged fold), moved past its surviving neighbors,
  *   or fell inside a changed middle larger than `NATIVE_LIST_KEY_DIFF_LIMIT`.
  */
@@ -183,13 +154,6 @@ export function canNativeListPreserveRow(
   const prevSurvived = prevKey !== null && afterRows.some((row) => row.key === prevKey);
   const nextSurvived = nextKey !== null && afterRows.some((row) => row.key === nextKey);
   return !prevSurvived && !nextSurvived;
-}
-
-/** An adjacent page or trim can replace a partial fold's synthetic key. Follow any surviving member of that fold. */
-export function mergedHistoryIndex(first: ConversationRow, rows: readonly ConversationRow[]): number | null {
-  if (rows.some((row) => row.key === first.key)) return null;
-  const index = findRowAfterWindowChange(first, rows);
-  return index < 0 ? null : index;
 }
 
 type Position = { index: number; offset: number } | null;
@@ -293,78 +257,4 @@ export function createHistoryBoundary() {
 /** A rollback retains the cursor. Trimming advances it, and must not start a backfill. */
 export function needsEmptyHistoryRecovery(previous: number | null, current: number | null): boolean {
   return previous !== null && current !== null && current <= previous;
-}
-
-export interface VisibleRow {
-  readonly key: string;
-  readonly index: number;
-}
-
-export interface VisibleKeyRebindCandidate {
-  readonly first: VisibleRow;
-  readonly last: VisibleRow;
-  readonly firstRowKey: string;
-  readonly lastRowKey: string;
-}
-
-/**
- * Detects a stale `(first, last)` visible range whose indices still exist in `rows` while at least one
- * bound row key no longer matches (the NSH index-only `onViewableItemsChange` deduplication case).
- * Returns `null` when aligned (fast path for normal/streaming frames) or when indices are out of bounds.
- */
-export function captureVisibleKeyRebind(
-  rows: readonly ConversationRow[],
-  first: VisibleRow | undefined,
-  last: VisibleRow | undefined,
-): VisibleKeyRebindCandidate | null {
-  if (!first || !last) return null;
-  if (!Number.isInteger(first.index) || !Number.isInteger(last.index)) return null;
-  if (first.index < 0 || last.index < first.index || last.index >= rows.length) return null;
-  const firstRow = rows[first.index]!;
-  const lastRow = rows[last.index]!;
-  if (firstRow.key === first.key && lastRow.key === last.key) return null;
-  return {
-    first,
-    last,
-    firstRowKey: firstRow.key,
-    lastRowKey: lastRow.key,
-  };
-}
-
-/**
- * Validates that a deferred `list.measureScrollPosition()` confirms a captured stale visible range before
- * rebinding its row keys:
- * - Native `first` / `last` did not change while waiting (native did not already re-report).
- * - The rows at `first.index` / `last.index` kept the exact keys captured when measurement started.
- * - The native measurement is valid and its top row index equals `captured.first.index`.
- */
-export function resolveVisibleKeyRebind(
-  captured: VisibleKeyRebindCandidate,
-  current: {
-    readonly rows: readonly ConversationRow[];
-    readonly first: VisibleRow | undefined;
-    readonly last: VisibleRow | undefined;
-  },
-  measured: Position,
-): { readonly first: VisibleRow; readonly last: VisibleRow } | null {
-  if (!measured || !Number.isInteger(measured.index) || !Number.isFinite(measured.offset)) return null;
-  if (measured.index !== captured.first.index) return null;
-  if (
-    !current.first ||
-    !current.last ||
-    current.first.index !== captured.first.index ||
-    current.first.key !== captured.first.key ||
-    current.last.index !== captured.last.index ||
-    current.last.key !== captured.last.key
-  ) {
-    return null;
-  }
-  const curFirstRow = current.rows[captured.first.index];
-  const curLastRow = current.rows[captured.last.index];
-  if (!curFirstRow || !curLastRow) return null;
-  if (curFirstRow.key !== captured.firstRowKey || curLastRow.key !== captured.lastRowKey) return null;
-  return {
-    first: { index: captured.first.index, key: curFirstRow.key },
-    last: { index: captured.last.index, key: curLastRow.key },
-  };
 }

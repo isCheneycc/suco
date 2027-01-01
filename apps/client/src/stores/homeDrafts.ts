@@ -1918,7 +1918,7 @@ export function createHomeDraftPersistence(options: HomeDraftPersistenceOptions)
 
     /**
      * Losslessly clears the persisted legacy-migration marker once `HOME_DRAFT_KEY` is confirmed absent from
-     * `suco.drafts` (P2-01, Round-5 P1-01). Uses lossless persistence so ENOSPC never shrinks saved drafts.
+     * `suco.drafts` (P2-01, Round-5 P1-01). Uses lossless persistence so quota shrinking never truncates or evicts saved drafts.
      */
     clearLegacyHomeMigrationMarker(): Promise<void> {
       if (migratedLegacyFingerprint === null) {

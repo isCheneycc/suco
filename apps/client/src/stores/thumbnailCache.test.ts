@@ -729,13 +729,31 @@ describe("resolveThumbnailAuthTransition", () => {
   });
 });
 
+async function flushMicrotasks(turns = 8): Promise<void> {
+  for (let i = 0; i < turns; i++) await Promise.resolve();
+}
+
 describe("createBoundedWorkQueue", () => {
   test("caps concurrency, deduplicates keys, and drops oldest queued items when flooded", async () => {
     const queue = createBoundedWorkQueue({ maxConcurrent: 2, maxQueued: 2 });
     const started: string[] = [];
     const resolvers = new Map<string, () => void>();
+    const startNotifiers = new Map<string, () => void>();
+    const startedGates = new Map<string, Promise<void>>();
+    const waitStarted = (id: string) => {
+      let gate = startedGates.get(id);
+      if (!gate) {
+        gate = new Promise<void>((resolve) => {
+          startNotifiers.set(id, resolve);
+        });
+        startedGates.set(id, gate);
+      }
+      return gate;
+    };
     const makeTask = (id: string) => () => {
       started.push(id);
+      waitStarted(id);
+      startNotifiers.get(id)!();
       return new Promise<void>((resolve) => {
         resolvers.set(id, resolve);
       });
@@ -750,19 +768,19 @@ describe("createBoundedWorkQueue", () => {
     assert.equal(queue.enqueue("d", makeTask("d")), true);
     assert.equal(queue.enqueue("e", makeTask("e")), true);
 
-    await Promise.resolve();
+    await Promise.all([waitStarted("a"), waitStarted("b")]);
     assert.deepEqual(started, ["a", "b"]);
     assert.deepEqual(queue.stats(), { running: 2, queued: 2 });
 
     resolvers.get("a")!();
     resolvers.get("b")!();
-    await new Promise((r) => setTimeout(r, 10));
+    await Promise.all([waitStarted("e"), waitStarted("d")]);
 
     // Newest queued ("e") and ("d") ran; dropped ("c") never started.
     assert.deepEqual(started, ["a", "b", "e", "d"]);
     resolvers.get("e")!();
     resolvers.get("d")!();
-    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks();
     assert.deepEqual(queue.stats(), { running: 0, queued: 0 });
   });
 });

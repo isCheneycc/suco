@@ -335,18 +335,35 @@ function reduce(state: OrchestrationState, event: OrchestrationEvent | UnknownEv
       const entry = event.payload.entry;
       return updateQueue(state, entry.threadId, (entries) => [...entries, entry].toSorted(byPosition));
     }
-    case "queue.edited":
-      return updateQueue(
-        state,
-        event.payload.threadId,
-        patchEntries([event.payload.entryId], {
-          text: event.payload.text,
-          preparing: false,
-          ...(event.payload.session ? { session: event.payload.session } : {}),
-          ...(event.payload.references ? { references: event.payload.references } : {}),
-          ...(event.payload.skills !== undefined ? { skills: event.payload.skills } : {}),
+    case "queue.edited": {
+      const p = event.payload;
+      return updateQueue(state, p.threadId, (entries) =>
+        entries.map((e) => {
+          if (e.id !== p.entryId) return e;
+          const next: QueueEntry = {
+            ...e,
+            text: p.text,
+            preparing: false,
+            ...(p.session ? { session: p.session } : {}),
+            ...(p.references ? { references: p.references } : {}),
+            ...(p.skills !== undefined ? { skills: p.skills } : {}),
+          };
+          if (p.inlineAssets !== undefined) {
+            if (p.inlineAssets.length > 0) next.inlineAssets = p.inlineAssets;
+            else delete next.inlineAssets;
+          }
+          if (p.failedAssets !== undefined) {
+            if (p.failedAssets.length > 0) next.failedAssets = p.failedAssets;
+            else delete next.failedAssets;
+          }
+          if (p.assetBindingTruncated !== undefined) {
+            if (p.assetBindingTruncated) next.assetBindingTruncated = true;
+            else delete next.assetBindingTruncated;
+          }
+          return next;
         }),
       );
+    }
     case "queue.removed":
       return updateQueue(state, event.payload.threadId, removeEntry(event.payload.entryId));
     case "queue.prepareRequested":

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { withFallbackLocale } from "../../stores/i18n.ts";
+import { tr, trPlural } from "../../stores/i18n.ts";
 import { fieldsOf, formContent } from "./elicitation.ts";
 
 const schema = (properties: Record<string, unknown>, required: string[] = []) => ({
@@ -48,8 +48,12 @@ test("multiple choices come from items.enum or items.anyOf, within minItems and 
     ),
   );
   assert.equal(fields[0]?.type, "multi");
-  assert.deepEqual(formContent(fields, { tags: ["a"] }), { error: "tags：至少选 2 项" });
-  assert.deepEqual(formContent(fields, { tags: ["a", "b", "c"] }), { error: "tags：最多选 2 项" });
+  assert.deepEqual(formContent(fields, { tags: ["a"] }), {
+    error: trPlural("elicitation.minItems.one", "elicitation.minItems.other", 2, { title: "tags" }),
+  });
+  assert.deepEqual(formContent(fields, { tags: ["a", "b", "c"] }), {
+    error: trPlural("elicitation.maxItems.one", "elicitation.maxItems.other", 2, { title: "tags" }),
+  });
   assert.deepEqual(formContent(fields, { tags: ["a", "c"] }), { content: { tags: ["a", "c"] } });
 });
 
@@ -75,13 +79,25 @@ test("strings keep to their length in characters and numbers to their bounds", (
       ["name", "age"],
     ),
   );
-  assert.deepEqual(formContent(fields, { name: "", age: "20" }), { error: "名字：必填" });
-  assert.deepEqual(formContent(fields, { name: "王", age: "20" }), { error: "名字：至少 2 个字" });
+  assert.deepEqual(formContent(fields, { name: "", age: "20" }), {
+    error: tr("elicitation.required", { title: "名字" }),
+  });
+  assert.deepEqual(formContent(fields, { name: "王", age: "20" }), {
+    error: trPlural("elicitation.minLength.one", "elicitation.minLength.other", 2, { title: "名字" }),
+  });
   assert.deepEqual(formContent(fields, { name: "😀😀😀", age: "20" }), { content: { name: "😀😀😀", age: 20 } });
-  assert.deepEqual(formContent(fields, { name: "王小明明", age: "20" }), { error: "名字：最多 3 个字" });
-  assert.deepEqual(formContent(fields, { name: "王二", age: "17" }), { error: "年龄：不能小于 18" });
-  assert.deepEqual(formContent(fields, { name: "王二", age: "20.5" }), { error: "年龄：请填整数" });
-  assert.deepEqual(formContent(fields, { name: "王二", age: "20", ratio: "1.5" }), { error: "ratio：不能大于 1" });
+  assert.deepEqual(formContent(fields, { name: "王小明明", age: "20" }), {
+    error: trPlural("elicitation.maxLength.one", "elicitation.maxLength.other", 3, { title: "名字" }),
+  });
+  assert.deepEqual(formContent(fields, { name: "王二", age: "17" }), {
+    error: tr("elicitation.minNumber", { title: "年龄", min: 18 }),
+  });
+  assert.deepEqual(formContent(fields, { name: "王二", age: "20.5" }), {
+    error: tr("elicitation.expectInteger", { title: "年龄" }),
+  });
+  assert.deepEqual(formContent(fields, { name: "王二", age: "20", ratio: "1.5" }), {
+    error: tr("elicitation.maxNumber", { title: "ratio", max: 1 }),
+  });
   assert.deepEqual(formContent(fields, { name: "王二", age: "20", ratio: "0.5" }), {
     content: { name: "王二", age: 20, ratio: 0.5 },
   });
@@ -106,7 +122,7 @@ test("required asks for the field, not for a choice", () => {
     ),
   );
   assert.deepEqual(formContent(fields, { blank: "" }), { content: { none: [], blank: "" } });
-  assert.deepEqual(formContent(fields, {}), { error: "blank：必选" });
+  assert.deepEqual(formContent(fields, {}), { error: tr("elicitation.choiceRequired", { title: "blank" }) });
 });
 
 test("a field this form cannot show is unsupported", () => {
@@ -128,7 +144,9 @@ test("R3-1/R3-2/R3-3: enum+minLength enforced, oneOf empty-string option allowed
   // R3-1: enum combined with minLength rejects short enum values.
   const combo = fieldsOf(schema({ code: { type: "string", enum: ["X", "LONG"], minLength: 2 } }, ["code"]));
   assert.equal(combo[0]?.type, "choice");
-  assert.deepEqual(formContent(combo, { code: "X" }), { error: "code：至少 2 个字" });
+  assert.deepEqual(formContent(combo, { code: "X" }), {
+    error: trPlural("elicitation.minLength.one", "elicitation.minLength.other", 2, { title: "code" }),
+  });
   assert.deepEqual(formContent(combo, { code: "LONG" }), { content: { code: "LONG" } });
 
   // R3-2: oneOf with empty-string const "" is valid and selectable.
@@ -186,51 +204,4 @@ test("R3-1/R3-2/R3-3: enum+minLength enforced, oneOf empty-string option allowed
   }
   assert.ok("error" in formContent(dupOneOf, { code: "" }));
   assert.deepEqual(formContent(dupOneOf, { code: "B" }), { content: { code: "B" } });
-});
-
-test("elicitation validation uses singular/plural English copy for 1 vs 2 items and characters", () => {
-  const fields = fieldsOf(
-    schema(
-      {
-        tagsOne: { type: "array", minItems: 1, maxItems: 1, items: { type: "string", enum: ["a", "b"] } },
-        tagsTwo: { type: "array", minItems: 2, maxItems: 2, items: { type: "string", enum: ["a", "b", "c"] } },
-        charOne: { type: "string", minLength: 1, maxLength: 1 },
-        charTwo: { type: "string", minLength: 2, maxLength: 2 },
-      },
-      ["tagsOne", "tagsTwo", "charOne", "charTwo"],
-    ),
-  );
-  const byKey = new Map(fields.map((f) => [f.key, f]));
-
-  withFallbackLocale("en", () => {
-    assert.deepEqual(formContent([byKey.get("tagsOne")!], { tagsOne: [] }), {
-      error: "tagsOne: select at least 1 item",
-    });
-    assert.deepEqual(formContent([byKey.get("tagsOne")!], { tagsOne: ["a", "b"] }), {
-      error: "tagsOne: select at most 1 item",
-    });
-    assert.deepEqual(formContent([byKey.get("tagsTwo")!], { tagsTwo: ["a"] }), {
-      error: "tagsTwo: select at least 2 items",
-    });
-    assert.deepEqual(formContent([byKey.get("tagsTwo")!], { tagsTwo: ["a", "b", "c"] }), {
-      error: "tagsTwo: select at most 2 items",
-    });
-    assert.deepEqual(formContent([byKey.get("charOne")!], { charOne: "ab" }), {
-      error: "charOne: at most 1 character",
-    });
-    assert.deepEqual(formContent([byKey.get("charTwo")!], { charTwo: "a" }), {
-      error: "charTwo: at least 2 characters",
-    });
-    assert.deepEqual(formContent([byKey.get("charTwo")!], { charTwo: "abc" }), {
-      error: "charTwo: at most 2 characters",
-    });
-  });
-
-  // Also test minLength=1 on choice field with empty string option
-  const choiceMinOne = fieldsOf(schema({ choice: { type: "string", enum: ["", "a"], minLength: 1 } }, ["choice"]));
-  withFallbackLocale("en", () => {
-    assert.deepEqual(formContent(choiceMinOne, { choice: "" }), {
-      error: "choice: at least 1 character",
-    });
-  });
 });

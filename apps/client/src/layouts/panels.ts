@@ -1,6 +1,16 @@
 import { batch, signal, untracked, windowSize } from "nsh";
 import { openConversation } from "../stores/conversations.ts";
-import { drawers, layout, type RightTab, SIDEBAR_DRAWER_BELOW, updateLayout } from "../stores/ui.ts";
+import {
+  drawers,
+  expandGroup,
+  layout,
+  type RightTab,
+  revealRow,
+  setSidebarMode,
+  SIDEBAR_DRAWER_BELOW,
+  unhideProject,
+  updateLayout,
+} from "../stores/ui.ts";
 import {
   activateTab,
   closeTab,
@@ -44,6 +54,20 @@ export function toggleSidebar() {
   if (!narrow()) return updateLayout({ sidebarOpen: !layout().sidebarOpen });
   if (panel().drawer) collapseWorkbench();
   drawers.set({ sidebar: !drawers().sidebar });
+}
+
+export function showSidebar() {
+  if (!sidebarShown()) toggleSidebar();
+}
+
+export function revealProjectInSidebar(projectId: string, options: { byProject?: boolean } = {}) {
+  batch(() => {
+    unhideProject(projectId);
+    if (options.byProject) setSidebarMode("revealProject");
+    showSidebar();
+    expandGroup(projectId);
+    revealRow.set(`header:${projectId}`);
+  });
 }
 
 function takeWorkbenchFocus() {

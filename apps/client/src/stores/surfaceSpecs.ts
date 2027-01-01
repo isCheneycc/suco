@@ -56,22 +56,6 @@ export type Tab = TabRequest & {
 export type TabOf<K extends Tab["kind"]> = Extract<Tab, { kind: K }>;
 export type TabRequestOf<K extends TabRequest["kind"]> = Extract<TabRequest, { kind: K }>;
 
-export interface SavedReadingPosition {
-  readonly targetThreadId: string;
-  readonly y: number | null;
-  /** Stable row key + in-row offset captured via `ListRef.measureScrollPosition()` for height-resilient restore. */
-  readonly anchorKey?: string;
-  readonly anchorOffset?: number;
-  /** Real member key inside a folded row so restore survives fold-key changes across page merges/trims. */
-  readonly anchorMemberKey?: string;
-  /** Entry ordinal of the anchored row so `historyReader` can seek directly on cold mount. */
-  readonly anchorOrdinal?: number;
-  readonly far?: boolean;
-  readonly fresh?: boolean;
-  readonly endMessage?: string | null;
-  readonly endRow?: string | null;
-}
-
 export const SHARED_FILE_SLOT = "workspace-file";
 export const SHARED_DELEGATIONS_SLOT = "delegations";
 export const SHARED_CHANGES_SLOT = "changes";
@@ -285,7 +269,6 @@ export interface SurfaceSpec<K extends Tab["kind"] = Tab["kind"]> {
   readonly kind: K;
   readonly retentionClass: (tab: TabOf<K>, resolvedKind?: WorkbenchResolvedKind) => WorkbenchRetentionClass;
   readonly slotKey: (ownerId: string, tab: TabOf<K>) => string;
-  readonly isSharedSlot: (tab: TabOf<K>) => boolean;
   readonly conversationId: (tab: TabOf<K>) => string | null;
   readonly supportsFileMode: boolean;
   readonly keepsFileTree: boolean;
@@ -303,7 +286,6 @@ export const SURFACE_SPECS = {
     kind: "file",
     retentionClass: fileRetentionClass,
     slotKey: (ownerId, tab) => (isLiveWorkspaceFileTab(tab) ? SHARED_FILE_SLOT : uniqueSlotKey(ownerId, tab, null)),
-    isSharedSlot: (tab) => isLiveWorkspaceFileTab(tab),
     conversationId: () => null,
     supportsFileMode: true,
     keepsFileTree: true,
@@ -318,7 +300,6 @@ export const SURFACE_SPECS = {
     kind: "image",
     retentionClass: () => "unmount",
     slotKey: (ownerId, tab) => uniqueSlotKey(ownerId, tab, null),
-    isSharedSlot: () => false,
     conversationId: () => null,
     supportsFileMode: true,
     keepsFileTree: false,
@@ -333,7 +314,6 @@ export const SURFACE_SPECS = {
     kind: "pdf",
     retentionClass: () => "unmount",
     slotKey: (ownerId, tab) => uniqueSlotKey(ownerId, tab, null),
-    isSharedSlot: () => false,
     conversationId: () => null,
     supportsFileMode: true,
     keepsFileTree: false,
@@ -348,7 +328,6 @@ export const SURFACE_SPECS = {
     kind: "external",
     retentionClass: externalRetentionClass,
     slotKey: (ownerId, tab) => uniqueSlotKey(ownerId, tab, null),
-    isSharedSlot: () => false,
     conversationId: () => null,
     supportsFileMode: true,
     keepsFileTree: false,
@@ -363,7 +342,6 @@ export const SURFACE_SPECS = {
     kind: "folder",
     retentionClass: () => "unmount",
     slotKey: (ownerId, tab) => uniqueSlotKey(ownerId, tab, null),
-    isSharedSlot: () => false,
     conversationId: () => null,
     supportsFileMode: false,
     keepsFileTree: true,
@@ -379,7 +357,6 @@ export const SURFACE_SPECS = {
     retentionClass: (tab) => (tab.inspectedChildId !== null ? "conversation" : "unmount"),
     slotKey: (ownerId, tab) =>
       tab.inspectedChildId === null ? SHARED_DELEGATIONS_SLOT : uniqueSlotKey(ownerId, tab, tab.inspectedChildId),
-    isSharedSlot: (tab) => tab.inspectedChildId === null,
     conversationId: (tab) => tab.inspectedChildId,
     supportsFileMode: false,
     keepsFileTree: false,
@@ -394,7 +371,6 @@ export const SURFACE_SPECS = {
     kind: "child",
     retentionClass: () => "conversation",
     slotKey: (ownerId, tab) => uniqueSlotKey(ownerId, tab, tab.targetThreadId),
-    isSharedSlot: () => false,
     conversationId: (tab) => tab.targetThreadId,
     supportsFileMode: false,
     keepsFileTree: false,
@@ -409,7 +385,6 @@ export const SURFACE_SPECS = {
     kind: "side",
     retentionClass: () => "conversation",
     slotKey: (ownerId, tab) => uniqueSlotKey(ownerId, tab, tab.targetThreadId),
-    isSharedSlot: () => false,
     conversationId: (tab) => tab.targetThreadId,
     supportsFileMode: false,
     keepsFileTree: false,
@@ -424,7 +399,6 @@ export const SURFACE_SPECS = {
     kind: "changes",
     retentionClass: () => "grace-heavy",
     slotKey: () => SHARED_CHANGES_SLOT,
-    isSharedSlot: () => true,
     conversationId: () => null,
     supportsFileMode: false,
     keepsFileTree: false,
@@ -449,10 +423,6 @@ export function surfaceRetentionClass(tab: Tab, resolvedKind?: WorkbenchResolved
 
 export function surfaceSlotKey(ownerId: string, tab: Tab): string {
   return specForKind(tab.kind).slotKey(ownerId, tab);
-}
-
-export function surfaceIsSharedSlot(tab: Tab): boolean {
-  return specForKind(tab.kind).isSharedSlot(tab);
 }
 
 export function isSharedWorkbenchSlot(slotKey: string): boolean {

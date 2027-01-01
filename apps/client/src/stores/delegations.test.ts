@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import type { RuntimeRequestRecord, Task, Thread } from "@suco/protocol";
+import {
+  TASK_DELIVERABLES_MAX,
+  type ResourceRef,
+  type RuntimeRequestRecord,
+  type Task,
+  type Thread,
+} from "@suco/protocol";
 import {
   buildDelegationRows,
   childWasMade,
@@ -10,6 +16,7 @@ import {
   type DelegationView,
   locateStep,
   matchesQuery,
+  taskDeliverablesTruncation,
   taskElapsedMs,
   taskErrorProvider,
   taskSelection,
@@ -249,32 +256,26 @@ describe("delegations Tab", () => {
 const ready = (
   oldestOrdinal: number | null,
   hasMore: boolean,
-  more: { loadingOlder?: boolean; olderError?: string } = {},
+  more: {
+    loadingOlder?: boolean;
+    olderError?: string;
+    historyWorkRuns?: readonly {
+      threadId: string;
+      turnId: string;
+      firstId: string;
+      lastId: string;
+      firstOrdinal: number;
+      lastOrdinal: number;
+      toolCount: number;
+    }[];
+  } = {},
 ) =>
   ({
     status: "ready",
-    state: { hasMore, oldestOrdinal },
+    state: { hasMore, oldestOrdinal, ...(more.historyWorkRuns ? { historyWorkRuns: more.historyWorkRuns } : {}) },
     loadingOlder: more.loadingOlder ?? false,
     olderError: more.olderError ?? null,
   }) as const;
-
-const detachedReady = (
-  oldestOrdinal: number | null,
-  newestOrdinal: number | null,
-  opts: { hasMore?: boolean; loadingOlder?: boolean; loadingNewer?: boolean; newerError?: string | null } = {},
-) => ({
-  status: "ready" as const,
-  state: {
-    hasMore: opts.hasMore ?? true,
-    oldestOrdinal,
-    hasNewer: true,
-    newestOrdinal,
-  },
-  loadingOlder: opts.loadingOlder ?? false,
-  olderError: null,
-  loadingNewer: opts.loadingNewer ?? false,
-  newerError: opts.newerError ?? null,
-});
 
 describe("side panel order", () => {
   test("goes through the Tab's order with every group open, whatever is folded", () => {
@@ -324,20 +325,21 @@ describe("locate in the conversation", () => {
     });
   });
 
-  test("handles detached windows with hasNewer in both directions and reports newer errors", () => {
-    assert.deepEqual(locateStep(detachedReady(100, 200), 150), { kind: "show" });
-    assert.deepEqual(locateStep(detachedReady(100, 200), 50), { kind: "loadOlder" });
-    assert.deepEqual(locateStep(detachedReady(100, 200), 250), { kind: "loadNewer" });
-    assert.deepEqual(locateStep(detachedReady(100, 200, { loadingNewer: true }), 250), { kind: "wait" });
-    assert.deepEqual(locateStep(detachedReady(100, 200, { loadingNewer: true }), 50), { kind: "wait" });
-    assert.deepEqual(locateStep(detachedReady(100, 200, { newerError: "net" }), 250), {
-      kind: "failed",
-      error: "net",
-      retry: "older",
+  test("target inside a compacted historyWorkRun returns show directly", () => {
+    const withRun = ready(10, true, {
+      historyWorkRuns: [
+        {
+          threadId: "p",
+          turnId: "turn-1",
+          firstId: "c10",
+          lastId: "c60",
+          firstOrdinal: 10,
+          lastOrdinal: 60,
+          toolCount: 51,
+        },
+      ],
     });
-    // Beginning of thread (`hasMore: false`, `hasNewer: true`): older target shows (notFound), newer target loads newer.
-    assert.deepEqual(locateStep(detachedReady(10, 100, { hasMore: false }), 5), { kind: "show" });
-    assert.deepEqual(locateStep(detachedReady(10, 100, { hasMore: false }), 250), { kind: "loadNewer" });
+    assert.deepEqual(locateStep(withRun, 35), { kind: "show" });
   });
 });
 
@@ -388,4 +390,47 @@ test("taskErrorProvider prefers failed result turn provider, then live child thr
   assert.equal(taskErrorProvider(t, "codex", "antigravity"), "antigravity");
   assert.equal(taskErrorProvider(t, "antigravity", undefined), "antigravity");
   assert.equal(taskErrorProvider(t, undefined, undefined), "codex");
+});
+
+test("taskDeliverablesTruncation uses TASK_DELIVERABLES_MAX fallback and suppresses non-overflow counts", () => {
+  const sampleRef: ResourceRef = {
+    kind: "workspace_file",
+    environmentId: "env",
+    workspaceId: "w",
+    repoPath: "a.txt",
+    name: "a.txt",
+    mime: "text/plain",
+    size: 1,
+  };
+  assert.equal(taskDeliverablesTruncation({ totalDeliverables: 12 }), null);
+  assert.equal(taskDeliverablesTruncation({ deliverablesTruncated: true, totalDeliverables: undefined }), null);
+  // Regression guard: omitted `resources` falls back to TASK_DELIVERABLES_MAX so `total <= shown` never inverts.
+  assert.equal(
+    taskDeliverablesTruncation({ deliverablesTruncated: true, totalDeliverables: TASK_DELIVERABLES_MAX }),
+    null,
+  );
+  assert.equal(
+    taskDeliverablesTruncation({ deliverablesTruncated: true, totalDeliverables: TASK_DELIVERABLES_MAX - 1 }),
+    null,
+  );
+  assert.deepEqual(
+    taskDeliverablesTruncation({ deliverablesTruncated: true, totalDeliverables: TASK_DELIVERABLES_MAX + 3 }),
+    { shown: TASK_DELIVERABLES_MAX, total: TASK_DELIVERABLES_MAX + 3 },
+  );
+  assert.deepEqual(
+    taskDeliverablesTruncation({
+      deliverablesTruncated: true,
+      totalDeliverables: 5,
+      resources: [sampleRef, sampleRef],
+    }),
+    { shown: 2, total: 5 },
+  );
+  assert.equal(
+    taskDeliverablesTruncation({
+      deliverablesTruncated: true,
+      totalDeliverables: 2,
+      resources: [sampleRef, sampleRef],
+    }),
+    null,
+  );
 });

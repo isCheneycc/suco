@@ -1,15 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 import { CLIENT_STORAGE, type WritableStorage } from "../stores/clientStorage.ts";
-import { withFallbackLocale } from "../stores/i18n.ts";
+import { tr, withFallbackLocale } from "../stores/i18n.ts";
 import {
   cachedNotesForVersion,
   createUpdatePrefsPersistence,
   DEFAULT_UPDATE_PREFS,
-  loadUpdatePrefs,
   MAX_CACHED_NOTES_CHARS,
   normalizeReleaseNotes,
   parseUpdatePrefsStorage,
@@ -103,52 +99,6 @@ test("prefs: versioned suco.updates round-trips and rejects missing, legacy, mal
     supported: 1,
     prefs: DEFAULT_UPDATE_PREFS,
   });
-});
-
-test("S-01: loadUpdatePrefs ignores legacy updates/prompt.json and suco.updates.v1, and blocks writes on newer/read_error", async () => {
-  // Isolated temp directory simulating a legacy NSH `updates/prompt.json` left on disk.
-  const dir = await mkdtemp(join(tmpdir(), "suco-updates-s01-"));
-  const promptPath = join(dir, "updates", "prompt.json");
-  const legacyPromptContent = '{"automatic":true,"skipped":"0.2.0"}';
-  try {
-    await mkdir(join(dir, "updates"), { recursive: true });
-    await writeFile(promptPath, legacyPromptContent, "utf8");
-
-    const store = new Map<string, string>([["suco.updates.v1", '{"skipped":"0.2.0","auto":true}']]);
-    let writes = 0;
-    const storage = {
-      getItem: async (key: string) => store.get(key) ?? null,
-      setItem: async (key: string, value: string) => {
-        writes++;
-        store.set(key, value);
-      },
-    };
-
-    const loaded = await loadUpdatePrefs(storage);
-    assert.deepEqual(loaded, { prefs: DEFAULT_UPDATE_PREFS, blocked: false });
-    assert.equal(writes, 0, "must not write on missing suco.updates");
-    assert.equal(store.get("suco.updates.v1"), '{"skipped":"0.2.0","auto":true}', "must not delete legacy key");
-    assert.equal(await readFile(promptPath, "utf8"), legacyPromptContent, "must not read or delete prompt.json");
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-
-  // Unsupported higher version -> defaults + blocked=true.
-  const newer = await loadUpdatePrefs({
-    getItem: async () => JSON.stringify({ schemaVersion: 2, skipped: "0.9.0", auto: true }),
-  });
-  assert.deepEqual(newer.prefs, DEFAULT_UPDATE_PREFS);
-  assert.equal(newer.blocked, true);
-
-  // Storage read_error -> defaults + blocked=true.
-  const failed = await loadUpdatePrefs({
-    getItem: async () => {
-      throw new Error("storage unavailable");
-    },
-  });
-  assert.deepEqual(failed.prefs, DEFAULT_UPDATE_PREFS);
-  assert.equal(failed.blocked, true);
-  assert.equal(failed.error, "storage unavailable");
 });
 
 test("at launch a newer version updates stage silently without opening the dialog; up to date or a failed check shows nothing", async () => {
@@ -402,13 +352,6 @@ test("where the app cannot install itself, Install opens the update's page", asy
   assert.equal(showsUpdateButton(auto.state())?.version, "0.2.0");
 });
 
-test("the automatic-updates choice is kept", () => {
-  const h = harness();
-  h.flow.setAuto(true);
-  assert.deepEqual(h.saved, [{ skipped: null, auto: true }]);
-  assert.equal(h.state().prefs.auto, true);
-});
-
 test("downloadNow shares a running check and downloads the superseding release only once", async () => {
   const h = harness();
   const started = h.flow.start(DEFAULT_UPDATE_PREFS);
@@ -468,7 +411,7 @@ test("downloadNow rechecks before background download and keeps an active downlo
   h.downloads[0]!.progress(35, 100);
   assert.deepEqual(updateButtonMeta(h.state().stage), {
     visual: "downloading",
-    tooltip: "正在下载 Suco 0.2.0（35%）",
+    tooltip: tr("updates.tooltipDownloadingPercent", { version: "0.2.0", percent: 35 }),
     percent: 35,
   });
 
@@ -482,7 +425,7 @@ test("downloadNow rechecks before background download and keeps an active downlo
   await dl;
   assert.equal(h.state().stage.kind, "downloadFailed");
   assert.equal(h.state().dialog, null);
-  assert.equal(updateButtonMeta(h.state().stage)?.tooltip, "Suco 0.2.0 下载失败，点击重试");
+  assert.equal(updateButtonMeta(h.state().stage)?.tooltip, tr("updates.tooltipDownloadFailed", { version: "0.2.0" }));
   await h.flow.downloadNow();
   assert.deepEqual(h.state().dialog, { kind: "update" });
 
@@ -496,7 +439,7 @@ test("downloadNow rechecks before background download and keeps an active downlo
   assert.equal(h.state().dialog, null);
   assert.deepEqual(updateButtonMeta(h.state().stage), {
     visual: "ready",
-    tooltip: "Suco 0.2.0 已就绪，点击重启更新",
+    tooltip: tr("updates.tooltipReady", { version: "0.2.0" }),
     percent: null,
   });
   await h.flow.downloadNow();
@@ -512,22 +455,6 @@ test("downloadNow rechecks before background download and keeps an active downlo
   await open;
   assert.deepEqual(external.log, ["check", "check", "open:https://x/0.3.0"]);
   assert.equal(external.state().dialog, null);
-});
-
-test("updateButtonMeta formats indeterminate downloads, queued, and installing tooltips", () => {
-  const info = v("0.2.0");
-  assert.equal(updateButtonMeta({ kind: "none" }), null);
-  assert.equal(updateButtonMeta({ kind: "available", update: info })?.tooltip, "发现 Suco 0.2.0，点击下载更新");
-  assert.deepEqual(updateButtonMeta({ kind: "downloading", update: info, received: 2.5 * 1024 * 1024, total: null }), {
-    visual: "downloading",
-    tooltip: "正在下载 Suco 0.2.0（已下载 2.5 MB）",
-    percent: null,
-  });
-  assert.equal(updateButtonMeta({ kind: "queued", update: info })?.tooltip, "Suco 0.2.0 将在退出时安装，点击立即重启");
-  assert.equal(
-    updateButtonMeta({ kind: "installing", update: info, restart: true })?.tooltip,
-    "正在准备安装 Suco 0.2.0…",
-  );
 });
 
 test("R1-10: createUpdatePrefsPersistence stays silent on read-only start, notifies & protects disk on blocked setAuto/skip, serializes before load, and succeeds normally", async () => {

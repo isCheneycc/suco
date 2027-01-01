@@ -556,6 +556,7 @@ export function ProviderCliSettings(
                 readonly={locked()}
                 autoFocus
                 selectTextOnFocus
+                spellCheck={false}
                 onChange={({ value }) => edit(value)}
                 onSubmit={submit}
                 class={

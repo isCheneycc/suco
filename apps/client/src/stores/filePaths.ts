@@ -54,20 +54,3 @@ export function relativePosixPath(
   for (let i = shared; i < toParts.length; i++) relParts.push(toParts[i]!);
   return relParts.length === 0 ? "." : relParts.join("/");
 }
-
-/** Computes absolute/relative copy targets for inline file links rendered without an active `threadId`. */
-export function fallbackFileCopyTargets(
-  path: string,
-  folder: string | null,
-  line?: number,
-): { absolutePath: string | null; relativePath: string | null } {
-  const withLine = (target: string) => (line !== undefined ? `${target}:${line}` : target);
-  if (path.startsWith("/") || path.startsWith("~/")) {
-    return { absolutePath: withLine(resolveEditorPath(path, folder) ?? path), relativePath: null };
-  }
-  const abs = resolveEditorPath(path, folder);
-  return {
-    absolutePath: abs ? withLine(abs) : null,
-    relativePath: withLine(path),
-  };
-}

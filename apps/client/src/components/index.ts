@@ -5,12 +5,14 @@ export { Choice } from "./Choice.tsx";
 export { Drawer } from "./Drawer.tsx";
 export { Icon, type IconName, type IconSize } from "./Icon.tsx";
 export { IconButton, type IconButtonSize } from "./IconButton.tsx";
-export { ContinuousShimmer, DotMatrix, isAppForeground, ShimmerText, ThinkingOrb } from "./Running.tsx";
+export { ContinuousShimmer, DotMatrix, ShimmerText, ThinkingOrb } from "./Running.tsx";
 export { TooltipText } from "./Tooltip.tsx";
 export { SucoLogo, SucoMark } from "./SucoMark.tsx";
 export { ProviderIcon } from "./ProviderIcon.tsx";
 export {
+  createSharedLoop,
   HOVER_REVEAL,
+  isAppForeground,
   POPUP_ENDING,
   POPUP_FADE_ENDING,
   POPUP_FADE_STARTING,

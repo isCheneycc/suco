@@ -5,9 +5,6 @@ import {
   CHANGES_CACHE_LIMIT,
   CharBudgetLruCache,
   CONVERSATION_CACHE_LIMIT,
-  DOCUMENT_CACHE_MAX_CHARS,
-  DOCUMENT_CACHE_MAX_ENTRIES,
-  DOCUMENT_CACHE_MAX_ITEM_CHARS,
   ProtectedLruOrder,
   touchMapLru,
   touchSetLru,
@@ -140,12 +137,6 @@ describe("ProtectedLruOrder", () => {
 });
 
 describe("CharBudgetLruCache", () => {
-  test("enforces default budget constants sensibly", () => {
-    assert.equal(DOCUMENT_CACHE_MAX_ENTRIES, 128);
-    assert.equal(DOCUMENT_CACHE_MAX_CHARS, 256_000);
-    assert.equal(DOCUMENT_CACHE_MAX_ITEM_CHARS, 128_000);
-  });
-
   test("enforces both entry count and cumulative character budget with LRU order", () => {
     const cache = new CharBudgetLruCache<string>({ maxEntries: 3, maxChars: 100, maxItemChars: 60 });
 

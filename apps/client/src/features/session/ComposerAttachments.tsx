@@ -3,7 +3,19 @@ import { deviceCache } from "../../stores/host.ts";
 // the composer. Each is sent to the Host as soon as it is added; the message carries what the Host kept. They
 // stay with the conversation's draft while the user looks elsewhere.
 import { uiText } from "../../platform/fonts.ts";
-import { computed, Picker, signal, Text, View } from "nsh";
+import {
+  Animated,
+  AnimatedValue,
+  cleanup,
+  colorScheme,
+  computed,
+  effect,
+  Picker,
+  reduceMotion,
+  signal,
+  Text,
+  View,
+} from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import {
   ATTACHMENT_FOLDER_REASON,
@@ -15,8 +27,9 @@ import {
   MESSAGE_MAX_ATTACHMENTS,
   PASTE_ATTACHMENT_BYTES,
 } from "@suco/protocol/client";
+import { sniffImageMime } from "@suco/shared";
 import { openAttachment } from "../workbench/openFile.ts";
-import { PressSurface, HOVER_REVEAL, Icon, IconButton, TooltipText } from "../../components/index.ts";
+import { createSharedLoop, PressSurface, HOVER_REVEAL, Icon, IconButton, TooltipText } from "../../components/index.ts";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { showToast } from "../../stores/toast.ts";
@@ -25,12 +38,16 @@ import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
 import { FILE_CATEGORY_TONE, fileCategory, fileIcon, resourceMetaPath } from "../../stores/filePresentation.ts";
 import { ImageThumb, openPreview, showsAsImage, sizeText, type PreviewOrigin } from "./Images.tsx";
 import { canPopStashAttachments } from "../../stores/composerStash.ts";
+import {
+  collectUnusedLocalUrls,
+  isImageFileName,
+  isPendingImage,
+  pendingLocalUrl,
+  type PendingAttachment,
+} from "../../stores/pendingAttachments.ts";
 import { t, tp } from "../../platform/i18n.ts";
 
-export type PendingAttachment =
-  | { localId: number; name: string; status: "uploading" }
-  | { localId: number; name: string; status: "ready"; attachment: ResourceRef; localUrl?: string }
-  | { localId: number; name: string; status: "failed"; error: unknown };
+export type { PendingAttachment } from "../../stores/pendingAttachments.ts";
 
 /** By composer (thread id, or the home page's key). */
 const pending = signal<ReadonlyMap<unknown, readonly PendingAttachment[]>>(new Map());
@@ -52,10 +69,9 @@ function update(key: unknown, change: (list: readonly PendingAttachment[]) => re
   const next = new Map(pending());
   const previous = next.get(key) ?? [];
   const list = change(previous);
-  for (const e of previous)
-    if (e.status === "ready" && e.localUrl && !list.includes(e)) URL.revokeObjectURL(e.localUrl);
   if (list.length > 0) next.set(key, list);
   else next.delete(key);
+  revokeUnusedUrls(previous, next.values());
   pending.set(next);
   if (list !== previous) {
     for (const listener of attachmentMutationListeners) listener(key);
@@ -97,30 +113,46 @@ function add(key: unknown, name: string, keep: () => Promise<UserInputRef>, byte
     showToast(t("attachments.maxCount", { count: MESSAGE_MAX_ATTACHMENTS }), { tone: "error" });
     return;
   }
+  const currentDevice = deviceCache.capture();
+  const detectedMime = bytes ? sniffImageMime(bytes) : undefined;
+  const isImage = bytes ? detectedMime !== undefined : isImageFileName(name);
+  const initialLocalUrl =
+    bytes && detectedMime ? URL.createObjectURL(new Blob([bytes], { type: detectedMime })) : undefined;
   const localId = ++nextLocalId;
-  update(key, (list) => [...list, { localId, name, status: "uploading" }]);
+  update(key, (list) => [
+    ...list,
+    { localId, name, status: "uploading", isImage, ...(initialLocalUrl ? { localUrl: initialLocalUrl } : {}) },
+  ]);
   // By its own id, wherever it is now: the home page's resources move to the new conversation meanwhile. `null`
   // takes it away.
   const settle = (entry: PendingAttachment | null) => {
     const next = new Map(pending());
+    const replaced: PendingAttachment[] = [];
     for (const [owner, list] of next) {
       if (!list.some((e) => e.localId === localId)) continue;
+      for (const e of list) if (e.localId === localId) replaced.push(e);
       const kept = list.flatMap((e) => (e.localId !== localId ? [e] : entry ? [entry] : []));
       if (kept.length > 0) next.set(owner, kept);
       else next.delete(owner);
     }
+    if (replaced.length === 0) return;
+    revokeUnusedUrls(replaced, next.values());
     pending.set(next);
   };
   keep().then(
     (attachment) => {
-      if (![...pending().values()].some((list) => list.some((e) => e.localId === localId))) return;
-      const localUrl =
-        bytes && showsAsImage(attachment)
-          ? URL.createObjectURL(new Blob([bytes], { type: attachment.mime }))
-          : undefined;
-      settle({ localId, name: attachment.name, status: "ready", attachment, localUrl });
+      if (!currentDevice() || ![...pending().values()].some((list) => list.some((e) => e.localId === localId))) return;
+      const localUrl = showsAsImage(attachment) ? initialLocalUrl : undefined;
+      settle({
+        localId,
+        name: attachment.name,
+        status: "ready",
+        attachment,
+        ...(localUrl ? { localUrl } : {}),
+      });
     },
     (error: unknown) => {
+      if (!currentDevice()) return;
       // A folder whose URL did not say so (no trailing `/`, a link to one, an app bundle): the Host told.
       if (error instanceof RequestError && error.reason === ATTACHMENT_FOLDER_REASON) {
         settle(null);
@@ -201,15 +233,10 @@ export function moveAttachments(from: unknown, to: unknown): void {
   const kept = list.slice(0, room);
   const dropped = list.slice(room);
   const merged = [...current, ...kept];
-  const activeUrls = new Set(merged.flatMap((e) => (e.status === "ready" && e.localUrl ? [e.localUrl] : [])));
-  for (const e of dropped) {
-    if (e.status === "ready" && e.localUrl && !activeUrls.has(e.localUrl)) {
-      URL.revokeObjectURL(e.localUrl);
-    }
-  }
   next.delete(from);
   if (merged.length > 0) next.set(to, merged);
   else next.delete(to);
+  revokeUnusedUrls(dropped, next.values());
   pending.set(next);
 }
 
@@ -217,13 +244,7 @@ function revokeUnusedUrls(
   dropped: readonly PendingAttachment[],
   remaining: Iterable<readonly PendingAttachment[]>,
 ): void {
-  const active = new Set<string>();
-  for (const list of remaining) {
-    for (const e of list) if (e.status === "ready" && e.localUrl) active.add(e.localUrl);
-  }
-  for (const e of dropped) {
-    if (e.status === "ready" && e.localUrl && !active.has(e.localUrl)) URL.revokeObjectURL(e.localUrl);
-  }
+  for (const url of collectUnusedLocalUrls(dropped, remaining)) URL.revokeObjectURL(url);
 }
 
 /** Moves only the `sent` ready attachments from `from` to `to`, keeping any newer attachments added during send on `from`. */
@@ -343,19 +364,109 @@ function pathOfFileUrl(uri: string): string | null {
   }
 }
 
-/** Names the providers take as images: shown as one while it uploads (the Host's bytes say for sure). */
-const IMAGE_NAME = /\.(png|jpe?g|gif|webp)$/i;
+/** Delay before showing the uploading shimmer so fast local uploads (<180 ms) never flash. */
+const UPLOAD_SHIMMER_DELAY_MS = 180;
+const UPLOAD_SHIMMER_BAND = 96;
+const UPLOAD_SHIMMER_OFFSET = 84;
+const UPLOAD_SHIMMER_TRAVEL = 120;
+const UPLOAD_SHIMMER_SWEEP_MS = 950;
+const UPLOAD_SHIMMER_PAUSE_MS = 350;
+// Wide 96×48 strip with zero-alpha outer margins (0–26% and 74–100%) so the 108deg diagonal sheen
+// reaches exact 0 alpha well before the vertical edges of the moving box (no clipped vertical seam).
+const uploadShimmerGradient = (peakAlpha: number) =>
+  `linear-gradient(108deg, rgba(255, 255, 255, 0) 0%, rgba(255, 255, 255, 0) 26%, rgba(255, 255, 255, ${peakAlpha}) 50%, rgba(255, 255, 255, 0) 74%, rgba(255, 255, 255, 0) 100%)`;
+const UPLOAD_SHIMMER_PREVIEW_GRADIENT = uploadShimmerGradient(0.5);
+const UPLOAD_SHIMMER_DARK_SURFACE_GRADIENT = uploadShimmerGradient(0.2);
+const UPLOAD_SHIMMER_LIGHT_SURFACE_GRADIENT = uploadShimmerGradient(0.82);
 
-/** An image to show as a thumbnail: one the Host keeps as an image, or one on its way. */
-const isImage = (e: PendingAttachment) =>
-  e.status === "ready" ? showsAsImage(e.attachment) : e.status === "uploading" && IMAGE_NAME.test(e.name);
+const uploadShimmerPhase = new AnimatedValue(0);
+
+const useUploadShimmerPhase = createSharedLoop(() => {
+  uploadShimmerPhase.set(0);
+  const loop = Animated.loop(
+    Animated.sequence([
+      Animated.timing(uploadShimmerPhase, {
+        toValue: 1,
+        duration: UPLOAD_SHIMMER_SWEEP_MS,
+        easing: "easeInOut",
+        frameRate: 30,
+      }),
+      Animated.delay(UPLOAD_SHIMMER_PAUSE_MS),
+    ]),
+    { resetBeforeIteration: true },
+  );
+  void loop.start();
+  return loop;
+});
 
 /** How many images the composer shows; the rest are one button that opens the preview at the next. */
 const IMAGES_SHOWN = 6;
 
+const canRenderThumb = (entry: PendingAttachment) =>
+  entry.status === "ready" || (entry.status === "uploading" && entry.localUrl !== undefined);
+
+/**
+ * Delayed uploading indicator overlaid on a 48×48 composer image tile (both local-byte previews and
+ * fallback tiles without local bytes). Stays hidden for `UPLOAD_SHIMMER_DELAY_MS` so fast loopback
+ * uploads complete silently, then sweeps a synchronized shimmer (or shows a static icon under reduced motion).
+ */
+function UploadShimmerOverlay(props: { active: () => boolean; hasPreview: () => boolean }) {
+  const shown = signal(false);
+  effect(() => {
+    if (!props.active()) {
+      shown.set(false);
+      return;
+    }
+    const timer = setTimeout(() => shown.set(true), UPLOAD_SHIMMER_DELAY_MS);
+    cleanup(() => clearTimeout(timer));
+  });
+  const playing = useUploadShimmerPhase(shown);
+  const sweepX = uploadShimmerPhase.mul(UPLOAD_SHIMMER_TRAVEL).sub(UPLOAD_SHIMMER_OFFSET);
+  const bandGradient = () =>
+    props.hasPreview()
+      ? UPLOAD_SHIMMER_PREVIEW_GRADIENT
+      : colorScheme() === "dark"
+        ? UPLOAD_SHIMMER_DARK_SURFACE_GRADIENT
+        : UPLOAD_SHIMMER_LIGHT_SURFACE_GRADIENT;
+  return (
+    <If when={shown()}>
+      <View
+        importantForAccessibility="no-hide-descendants"
+        accessibilityElementsHidden
+        style={{ pointerEvents: "none" }}
+        class={`absolute inset-0 items-center justify-center overflow-hidden rounded-lg corner-squircle ${
+          props.hasPreview() ? "bg-black/22" : "bg-black/[0.04] dark:bg-transparent"
+        }`}
+      >
+        <If
+          when={playing()}
+          else={
+            <If when={reduceMotion()}>
+              <If when={props.hasPreview()} else={<Icon name="inProgress" size={14} class="text-muted-foreground" />}>
+                <View class="h-5 w-5 items-center justify-center rounded-full bg-black/55">
+                  <Icon name="inProgress" size={12} class="text-white" />
+                </View>
+              </If>
+            </If>
+          }
+        >
+          <View
+            class="absolute inset-y-0 left-0"
+            style={{
+              width: UPLOAD_SHIMMER_BAND,
+              backgroundImage: bandGradient(),
+              transform: [{ translateX: sweepX }],
+            }}
+          />
+        </If>
+      </View>
+    </If>
+  );
+}
+
 /** The composer's images, above its text: each opens the preview, or is removed. */
 export function ComposerImages(props: { composerKey: unknown }) {
-  const images = () => attachmentsOf(props.composerKey).filter(isImage);
+  const images = () => attachmentsOf(props.composerKey).filter(isPendingImage);
   const more = () => images().length - IMAGES_SHOWN;
   /** The ones the preview pages through: those kept already, each removable from it. */
   const kept = () => images().flatMap((e) => (e.status === "ready" ? [e] : []));
@@ -374,33 +485,46 @@ export function ComposerImages(props: { composerKey: unknown }) {
       <View class="flex-row flex-wrap gap-2 px-1 pb-1.5 pt-1">
         <Each of={images().slice(0, IMAGES_SHOWN)} key={(e) => e.localId}>
           {(entry) => (
-            <View class="group relative">
+            <View
+              class="group relative"
+              tooltip={
+                entry().status === "uploading" ? (
+                  <TooltipText text={t("attachments.uploadingNamed", { name: entry().name })} />
+                ) : undefined
+              }
+            >
               <If
-                when={entry().status === "ready" ? entry() : null}
+                when={canRenderThumb(entry())}
                 else={
                   <View
                     accessibilityLabel={t("attachments.uploadingNamed", { name: entry().name })}
-                    tooltip={<TooltipText text={t("attachments.uploadingNamed", { name: entry().name })} />}
-                    class="h-12 w-12 items-center justify-center rounded-lg corner-squircle bg-secondary"
-                  >
-                    <Icon name="attach" size={16} class="text-faint" />
-                  </View>
+                    class="h-12 w-12 rounded-lg corner-squircle border border-foreground/10 bg-secondary"
+                  />
                 }
               >
-                {(ready) => {
-                  const e = ready() as Extract<PendingAttachment, { status: "ready" }>;
-                  return (
-                    <ImageThumb
-                      attachment={e.attachment}
-                      localUrl={e.localUrl}
-                      height={48}
-                      square
-                      label={t("attachments.previewNamed", { name: e.name })}
-                      onPress={(origin) => open(e.localId, origin)}
-                    />
-                  );
-                }}
+                <ImageThumb
+                  attachment={(() => {
+                    const e = entry();
+                    return e.status === "ready" ? e.attachment : undefined;
+                  })()}
+                  localUrl={pendingLocalUrl(entry())}
+                  height={48}
+                  square
+                  label={
+                    entry().status === "ready"
+                      ? t("attachments.previewNamed", { name: entry().name })
+                      : t("attachments.uploadingNamed", { name: entry().name })
+                  }
+                  onPress={(origin) => {
+                    const e = entry();
+                    if (e.status === "ready") open(e.localId, origin);
+                  }}
+                />
               </If>
+              <UploadShimmerOverlay
+                active={() => entry().status === "uploading"}
+                hasPreview={() => canRenderThumb(entry())}
+              />
               <BaseButton
                 accessibilityLabel={t("attachments.removeNamed", { name: entry().name })}
                 tooltip={<TooltipText text={t("attachments.remove")} />}
@@ -455,7 +579,7 @@ function AttachmentIcon(props: { source: PendingAttachment | ResourceRef }) {
 
 /** The resources above the composer's text that are not images, each with its state and a remove button. */
 export function AttachmentBar(props: { composerKey: unknown }) {
-  const list = () => attachmentsOf(props.composerKey).filter((e) => !isImage(e));
+  const list = () => attachmentsOf(props.composerKey).filter((e) => !isPendingImage(e));
   return (
     <If when={list().length > 0}>
       <View class="flex-row flex-wrap gap-1.5 px-1 pb-1">
@@ -527,8 +651,9 @@ export function SentAttachments(props: { threadId: string; resources: readonly R
 }
 
 deviceCache.onClear(() => {
-  for (const list of pending().values())
-    for (const e of list) if (e.status === "ready" && e.localUrl) URL.revokeObjectURL(e.localUrl);
+  const all: PendingAttachment[] = [];
+  for (const list of pending().values()) all.push(...list);
+  revokeUnusedUrls(all, []);
   pending.set(new Map());
   reserved.clear();
 });

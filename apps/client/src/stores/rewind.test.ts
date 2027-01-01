@@ -1,28 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { RpcResult, Turn } from "@suco/protocol";
-import { withFallbackLocale } from "./i18n.ts";
+import { tr } from "./i18n.ts";
 import {
   canConfirmRollback,
   canReleaseFrozen,
   classifyFileCheckError,
-  formatSlowRewindTiming,
   forkUnderAllowed,
   initialRollbackFileCheck,
   matchesRollbackDialog,
   nextTurn,
   PendingRollbacks,
   resendModel,
-  resolvedRestoredFileCount,
   resolveRollbackFileCheck,
   rewindOpenings,
-  rollbackCommittedToast,
-  rollbackDescription,
-  rollbackFileLines,
-  rollbackScopeChangedMessage,
   rollbackSettlement,
-  rollbackSummary,
-  SLOW_REWIND_MS,
   turnFinished,
 } from "./rewind.ts";
 import { thread } from "./testFixtures.ts";
@@ -30,81 +22,6 @@ import { thread } from "./testFixtures.ts";
 const MODEL = { provider: "claude", model: "m", effort: null, speed: null, ultracode: false } as const;
 const turn = (id: string, ordinal: number, patch: Partial<Turn> = {}): Turn =>
   ({ id, threadId: "t1", ordinal, status: "completed", model: MODEL, guest: null, ...patch }) as Turn;
-
-test("the rollback line says how many turns go, with no middle dot", () => {
-  const line = rollbackSummary(2);
-  assert.equal(line, "将丢弃 2 轮对话，无法恢复。");
-  assert.ok(!line.includes("·"));
-});
-
-test("a plain rollback only describes the loss, removed files when checked, and any file limitation", () => {
-  const plain = { turns: 2, edit: false, hasAttachments: false, filesUnavailable: null };
-  assert.equal(rollbackDescription(plain), "将丢弃 2 轮对话，无法恢复。");
-  assert.equal(
-    rollbackDescription({
-      ...plain,
-      restoringFiles: [{ path: "a.ts", action: "restore" }],
-    }),
-    "将丢弃 2 轮对话，无法恢复。",
-  );
-  assert.equal(
-    rollbackDescription({
-      ...plain,
-      restoringFiles: [
-        { path: "a.ts", action: "remove" },
-        { path: "b.ts", action: "remove" },
-      ],
-    }),
-    "将丢弃 2 轮对话，无法恢复。这 2 个新建文件也将被删除。",
-  );
-  assert.equal(
-    rollbackDescription({
-      ...plain,
-      restoringFiles: [
-        { path: "a.ts", action: "restore" },
-        { path: "b.ts", action: "remove" },
-      ],
-    }),
-    "将丢弃 2 轮对话，无法恢复。其中 1 个新建文件也将被删除。",
-  );
-  assert.equal(
-    rollbackDescription({ ...plain, hasAttachments: true, filesUnavailable: "回合结束后文件已有外部修改" }),
-    "将丢弃 2 轮对话，无法恢复。本次无法恢复文件：回合结束后文件已有外部修改。",
-  );
-});
-
-test("edit and resend explains composer refill, file removal, and file availability in one paragraph", () => {
-  const edit = { turns: 1, edit: true, hasAttachments: false, filesUnavailable: null };
-  assert.equal(rollbackDescription(edit), "将丢弃 1 轮对话，无法恢复。原消息会放回输入框，改好后可直接发送。");
-  assert.equal(
-    rollbackDescription({ ...edit, hasAttachments: true }),
-    "将丢弃 1 轮对话，无法恢复。原消息及附件会放回输入框，改好后可直接发送。",
-  );
-  assert.equal(
-    rollbackDescription({
-      ...edit,
-      hasAttachments: true,
-      restoringFiles: [{ path: "01.txt", action: "remove" }],
-    }),
-    "将丢弃 1 轮对话，无法恢复。这 1 个新建文件也将被删除。原消息及附件会放回输入框，改好后可直接发送。",
-  );
-  for (const filesUnavailable of ["存在无法确认归属的文件改动", "存在无法确认归属的文件改动。"]) {
-    assert.equal(
-      rollbackDescription({ ...edit, filesUnavailable }),
-      "将丢弃 1 轮对话，无法恢复。原消息会放回输入框，改好后可直接发送。本次无法恢复文件：存在无法确认归属的文件改动。",
-    );
-  }
-  withFallbackLocale("en", () => {
-    assert.equal(
-      rollbackDescription({
-        ...edit,
-        filesUnavailable: "回合结束后文件已有外部修改",
-        filesUnavailableReason: "restore_external",
-      }),
-      "This will discard 1 turn permanently. The original message will be placed back in the composer so you can edit and resend. Files cannot be restored: Files were modified externally after this turn.",
-    );
-  });
-});
 
 test("only a finished turn is rolled back to or forked from; 回滚到此处 cuts at the next loaded turn", () => {
   assert.equal(turnFinished(turn("a", 1, { status: "running" })), false);
@@ -172,28 +89,11 @@ test("PendingRollbacks keeps watched entry until idle check reports none or comm
   assert.deepEqual(tracker.readyToCheck(), []);
 });
 
-test("rollback file lines include every action and the full path, even after the fifth entry", () => {
-  for (const n of [6, 1000]) {
-    const paths = Array.from({ length: n }, (_, i) => ({
-      path: `src/${"a".repeat(200)}/${i}`,
-      action: "restore" as const,
-    }));
-    const lines = rollbackFileLines([...paths.slice(0, -1), { path: paths.at(-1)!.path, action: "remove" }]);
-    assert.equal(lines.length, n);
-    assert.equal(lines[0], `恢复 ${paths[0]!.path}`);
-    assert.equal(lines.at(-1), `删除 ${paths.at(-1)!.path}`);
-  }
-});
-
 test("only committed rollbacks restore the draft, partial and unknown require distinct warnings", () => {
   assert.deepEqual(rollbackSettlement("committed"), { apply: true, warning: null });
   assert.deepEqual(rollbackSettlement("not_started"), { apply: false, warning: null });
-  for (const status of ["partial", "unknown"] as const) {
-    const result = rollbackSettlement(status);
-    assert.equal(result.apply, false);
-    assert.ok(result.warning);
-    assert.match(result.warning, /核对文件/);
-  }
+  assert.deepEqual(rollbackSettlement("partial"), { apply: false, warning: tr("rewind.settlementPartial") });
+  assert.deepEqual(rollbackSettlement("unknown"), { apply: false, warning: tr("rewind.settlementUnknown") });
   assert.notEqual(rollbackSettlement("partial").warning, rollbackSettlement("unknown").warning);
 });
 
@@ -312,50 +212,6 @@ test("matchesRollbackDialog rejects closed, reopened, switched-thread, and scope
   assert.equal(matchesRollbackDialog({ ...open, opening: 4 }, target), false);
   assert.equal(matchesRollbackDialog({ ...open, threadId: "t2" }, target), false);
   assert.equal(matchesRollbackDialog({ ...open, preview: { scope: "2:turn-1:4" } }, target), false);
-});
-
-test("rollbackCommittedToast covers open and hidden outcomes for both edit-resend and pure rollback", () => {
-  assert.equal(rollbackCommittedToast({ edit: true, files: null, hidden: false }), null);
-  assert.equal(rollbackCommittedToast({ edit: true, files: null, hidden: true }), "已回滚，原消息已放回输入框");
-  assert.equal(rollbackCommittedToast({ edit: true, files: 2, hidden: false }), "已回滚，并恢复了 2 个文件");
-  assert.equal(rollbackCommittedToast({ edit: true, files: 2, hidden: true }), "已回滚，并恢复了 2 个文件");
-  assert.equal(rollbackCommittedToast({ edit: false, files: null, hidden: false }), "已回滚");
-  assert.equal(rollbackCommittedToast({ edit: false, files: null, hidden: true }), "已回滚");
-  assert.equal(rollbackCommittedToast({ edit: false, files: 1, hidden: true }), "已回滚，并恢复了 1 个文件");
-  withFallbackLocale("en", () => {
-    assert.equal(rollbackCommittedToast({ edit: false, files: 1, hidden: true }), "Rolled back and restored 1 file");
-    assert.equal(rollbackCommittedToast({ edit: false, files: null, hidden: true }), "Rolled back");
-    assert.equal(
-      rollbackCommittedToast({ edit: true, files: null, hidden: true }),
-      "Rolled back; original message restored to composer",
-    );
-  });
-});
-
-test("slow rewind timing logs only >= 150ms operations with safe numeric and enum fields", () => {
-  assert.equal(SLOW_REWIND_MS, 150);
-  assert.equal(
-    formatSlowRewindTiming({ stage: "preview", mode: "edit", openMs: 20, totalMs: 149.9, deferred: true }),
-    null,
-  );
-  assert.equal(
-    formatSlowRewindTiming({
-      stage: "confirm",
-      mode: "rollback",
-      totalMs: Number.NaN,
-      restoreFiles: false,
-      hidden: false,
-    }),
-    null,
-  );
-  assert.equal(
-    formatSlowRewindTiming({ stage: "preview", mode: "edit", openMs: 18.4, totalMs: 150, deferred: true }),
-    "[client] slow rewind preview: mode=edit openMs=18 totalMs=150 deferred=true",
-  );
-  assert.equal(
-    formatSlowRewindTiming({ stage: "confirm", mode: "rollback", totalMs: 318.6, restoreFiles: true, hidden: true }),
-    "[client] slow rewind confirm: mode=rollback totalMs=319 restoreFiles=true hidden=true",
-  );
 });
 
 test("PendingRollbacks supports pure rollback payloads alongside edit-and-resend without duplicate claims", () => {
@@ -501,46 +357,4 @@ test("PendingRollbacks releases reservations once on clearIfIdle, claim throw, d
   assert.equal(releases.get("op-keep"), 1);
   tracker.clear();
   assert.equal(releases.get("op-keep"), 1);
-});
-
-test("rollback_scope_changed requests a new review when visible and reports no rollback when hidden", () => {
-  assert.equal(rollbackScopeChangedMessage(true), "对话有了新内容，请重新确认回滚范围");
-  assert.equal(rollbackScopeChangedMessage(false), "对话有了新内容，本次未回滚，请重新发起");
-  withFallbackLocale("en", () => {
-    assert.equal(
-      rollbackScopeChangedMessage(true),
-      "The conversation changed. Please review the rollback scope again.",
-    );
-    assert.equal(
-      rollbackScopeChangedMessage(false),
-      "The conversation changed, so this rollback did not run. Please start it again.",
-    );
-  });
-});
-
-test("resolvedRestoredFileCount prefers direct rollback result and falls back to confirmed plan on status commit", () => {
-  assert.equal(resolvedRestoredFileCount(1, 3), 1, "direct non-null result wins");
-  assert.equal(resolvedRestoredFileCount(null, 3), null, "direct explicit null wins");
-  assert.equal(resolvedRestoredFileCount(undefined, 3), 3, "status commit uses confirmed plan count");
-  assert.equal(resolvedRestoredFileCount(undefined, null), null, "status commit without file restore stays null");
-
-  const statusCommittedWithFiles = resolvedRestoredFileCount(undefined, 2);
-  assert.equal(
-    rollbackCommittedToast({ edit: true, files: statusCommittedWithFiles, hidden: true }),
-    "已回滚，并恢复了 2 个文件",
-  );
-  assert.equal(
-    rollbackCommittedToast({ edit: false, files: statusCommittedWithFiles, hidden: true }),
-    "已回滚，并恢复了 2 个文件",
-  );
-  withFallbackLocale("en", () => {
-    assert.equal(
-      rollbackCommittedToast({ edit: true, files: resolvedRestoredFileCount(undefined, 1), hidden: true }),
-      "Rolled back and restored 1 file",
-    );
-    assert.equal(
-      rollbackCommittedToast({ edit: false, files: resolvedRestoredFileCount(undefined, 2), hidden: true }),
-      "Rolled back and restored 2 files",
-    );
-  });
 });

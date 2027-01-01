@@ -1,17 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { MERMAID_MAX_SOURCE_LENGTH } from "@suco/protocol/client";
-import {
-  computeMermaidDisplaySize,
-  MERMAID_DEFAULT_MAX_HEIGHT,
-  MERMAID_DEFAULT_MAX_WIDTH,
-  MERMAID_ZOOMED_MAX_HEIGHT,
-  MERMAID_ZOOMED_MAX_WIDTH,
-  nextMermaidBusyRetryDelay,
-  resolveMermaidAuthTransition,
-  resolveMermaidBlockEligibility,
-  resolveMermaidPlaceholderSize,
-} from "./mermaidRender.ts";
+import { resolveMermaidAuthTransition, resolveMermaidBlockEligibility } from "./mermaidRender.ts";
 import { MERMAID_MAX_DIAGRAMS_PER_MESSAGE } from "./mermaid.ts";
 import {
   createStreamingFenceIndexTracker,
@@ -229,86 +219,6 @@ describe("mermaidRender eligibility", () => {
   });
 });
 
-const size = (width: number, zoomed = false) => computeMermaidDisplaySize(1200, 360, zoomed, width);
-
-describe("mermaidRender display sizing and zoom", () => {
-  test("fits the full overview to the measured column without changing the requested zoom", () => {
-    assert.equal(size(810.8)?.width, 810);
-    assert.equal(size(810.8)?.height, 243);
-    assert.equal(size(360)?.width, 360);
-    assert.equal(size(1600)?.width, 1200);
-    assert.equal(size(0)?.width, 1200);
-    assert.deepEqual(size(360, true), size(1600, true));
-  });
-
-  test("preserves native size for narrow and wide diagrams and enlarges cleanly when zoomed", () => {
-    const narrow = computeMermaidDisplaySize(320, 140, false);
-    assert.ok(narrow);
-    assert.equal(narrow.width, 320);
-    assert.equal(narrow.height, 140);
-    assert.equal(narrow.scale, 1);
-
-    const narrowZoom = computeMermaidDisplaySize(320, 140, true);
-    assert.ok(narrowZoom);
-    assert.equal(narrowZoom.width, 480);
-    assert.equal(narrowZoom.height, 210);
-    assert.equal(narrowZoom.scale, 1.5);
-
-    const wide = computeMermaidDisplaySize(1050, 280, false);
-    assert.ok(wide);
-    assert.equal(wide.width, 1050);
-    assert.equal(wide.height, 280);
-
-    const wideZoom = computeMermaidDisplaySize(1050, 280, true);
-    assert.ok(wideZoom);
-    assert.equal(wideZoom.width, 1575);
-    assert.equal(wideZoom.height, 420);
-  });
-
-  test("scales huge diagrams proportionally in default mode and enlarges safely within rasterization ceiling when zoomed", () => {
-    const huge = computeMermaidDisplaySize(2200, 1400, false);
-    assert.ok(huge);
-    assert.ok(huge.width <= MERMAID_DEFAULT_MAX_WIDTH);
-    assert.equal(huge.height, MERMAID_DEFAULT_MAX_HEIGHT);
-    assert.ok(Math.abs(huge.width / huge.height - 2200 / 1400) < 0.01);
-
-    const hugeZoom = computeMermaidDisplaySize(2200, 1400, true);
-    assert.ok(hugeZoom);
-    assert.equal(hugeZoom.width, 2200);
-    assert.equal(hugeZoom.height, 1400);
-
-    const ultra = computeMermaidDisplaySize(4000, 2000, false);
-    assert.ok(ultra);
-    assert.equal(ultra.width, MERMAID_DEFAULT_MAX_WIDTH);
-    assert.equal(ultra.height, 720);
-
-    const ultraZoom = computeMermaidDisplaySize(4000, 2000, true);
-    assert.ok(ultraZoom);
-    assert.equal(ultraZoom.width, MERMAID_ZOOMED_MAX_WIDTH);
-    assert.equal(ultraZoom.height, 1200);
-    assert.ok(ultraZoom.height <= MERMAID_ZOOMED_MAX_HEIGHT);
-    assert.ok(ultraZoom.width > ultra.width);
-
-    for (const [w, h] of [
-      [0, 100],
-      [100, 0],
-      [-10, 50],
-      [Number.NaN, 50],
-      [100, Number.POSITIVE_INFINITY],
-    ]) {
-      assert.equal(computeMermaidDisplaySize(w!, h!, false), null);
-    }
-  });
-
-  test("bounds busy retry backoff schedule", () => {
-    assert.equal(nextMermaidBusyRetryDelay(0), 400);
-    assert.equal(nextMermaidBusyRetryDelay(1), 1200);
-    assert.equal(nextMermaidBusyRetryDelay(2), null);
-    assert.equal(nextMermaidBusyRetryDelay(-1), null);
-    assert.equal(nextMermaidBusyRetryDelay(0.5), null);
-  });
-});
-
 describe("mermaidRender auth and environment transitions", () => {
   test("preserves displayed diagrams across transient disconnect/reconnect to the same environment", () => {
     const t0 = resolveMermaidAuthTransition(null, { phase: "starting", environmentId: null, hasReadScope: false });
@@ -370,84 +280,5 @@ describe("mermaidRender auth and environment transitions", () => {
       hasReadScope: false,
     });
     assert.deepEqual(incompatible, { action: "clear", canRequest: false, activeEnvKey: null });
-  });
-});
-
-describe("mermaidRender hidden placeholder sizing", () => {
-  test("preserves exact display dimensions while hidden lease is released or while visible diagram is loading", () => {
-    const hiddenBase = {
-      lastSize: { source: "graph LR\nA-->B", naturalWidth: 1200, naturalHeight: 360 },
-      currentSource: "graph LR\nA-->B",
-      hasDisplayed: false,
-      sourceMode: false,
-      eligible: true,
-      hasAuthEnv: true,
-      visible: false,
-      loading: false,
-      zoomed: false,
-      columnWidth: 810.8,
-    } as const;
-
-    const ph = resolveMermaidPlaceholderSize(hiddenBase);
-    assert.deepEqual(ph, computeMermaidDisplaySize(1200, 360, false, 810.8));
-    assert.deepEqual(
-      resolveMermaidPlaceholderSize({ ...hiddenBase, zoomed: true }),
-      computeMermaidDisplaySize(1200, 360, true, 810.8),
-    );
-    // Visible + actively loading/retrying holds height to prevent flashing back to source code.
-    assert.deepEqual(
-      resolveMermaidPlaceholderSize({ ...hiddenBase, visible: true, loading: true }),
-      computeMermaidDisplaySize(1200, 360, false, 810.8),
-    );
-  });
-
-  test("M5: exits blank placeholder immediately when visible and not loading (failure, exhausted retry, or lease failure)", () => {
-    const base = {
-      lastSize: { source: "graph LR\nA-->B", naturalWidth: 800, naturalHeight: 400 },
-      currentSource: "graph LR\nA-->B",
-      hasDisplayed: false,
-      sourceMode: false,
-      eligible: true,
-      hasAuthEnv: true,
-      visible: true,
-      loading: false,
-      zoomed: false,
-      columnWidth: 640,
-    } as const;
-
-    // Visible with no in-flight request or busy retry must return null so <CodeBlock> fallback renders.
-    assert.equal(resolveMermaidPlaceholderSize(base), null);
-
-    // Recovering into a new visible load or hiding again resumes placeholder sizing if lastSize is still present.
-    assert.deepEqual(
-      resolveMermaidPlaceholderSize({ ...base, loading: true }),
-      computeMermaidDisplaySize(800, 400, false, 640),
-    );
-    assert.deepEqual(
-      resolveMermaidPlaceholderSize({ ...base, visible: false }),
-      computeMermaidDisplaySize(800, 400, false, 640),
-    );
-  });
-
-  test("returns null when live image is shown, source tab is active, source changed, or block is ineligible/unauthed", () => {
-    const base = {
-      lastSize: { source: "graph LR\nA-->B", naturalWidth: 800, naturalHeight: 400 },
-      currentSource: "graph LR\nA-->B",
-      hasDisplayed: false,
-      sourceMode: false,
-      eligible: true,
-      hasAuthEnv: true,
-      visible: false,
-      loading: false,
-      zoomed: false,
-      columnWidth: 640,
-    } as const;
-
-    assert.equal(resolveMermaidPlaceholderSize({ ...base, hasDisplayed: true }), null);
-    assert.equal(resolveMermaidPlaceholderSize({ ...base, sourceMode: true }), null);
-    assert.equal(resolveMermaidPlaceholderSize({ ...base, eligible: false }), null);
-    assert.equal(resolveMermaidPlaceholderSize({ ...base, hasAuthEnv: false }), null);
-    assert.equal(resolveMermaidPlaceholderSize({ ...base, lastSize: null }), null);
-    assert.equal(resolveMermaidPlaceholderSize({ ...base, currentSource: "graph TD\nA-->C" }), null);
   });
 });

@@ -1,7 +1,7 @@
 // A conversation: top bar with the title and the side-panel tools (on the docked overview's own bar while
 // that is the right column), the message stream, the composer.
 import { uiText } from "../../platform/fonts.ts";
-import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, signal, Text, untracked, View, type ViewRef } from "nsh";
 import type { Thread } from "@suco/protocol/client";
 import { Button as BaseButton } from "nsh/base";
 import { Button, Icon, IconButton, SURFACE } from "../../components/index.ts";
@@ -27,15 +27,15 @@ import {
   restoreWorkbench,
 } from "../../layouts/panels.ts";
 import { interruptTurn } from "./actions.ts";
+import { createSendFlightScope, sendFlightScope, SendFlightOverlay } from "./SendFlightOverlay.tsx";
 import { Composer } from "./Composer.tsx";
 import { conversations, conversationEpoch, onConversationInvalidated } from "../../stores/conversations.ts";
-import { effectiveSlotIdleMs } from "../../stores/memoryGovernor.ts";
 import { HIDDEN_SESSION_RECHECK_MS, isSessionBusy, onSessionBusyChange } from "../../stores/sessionLifecycle.ts";
 import {
   hasHiddenBusyMainSlot,
+  mainListRetentionPolicy,
   mainLists,
   MAIN_LIST_SLOTS,
-  MAIN_SLOT_IDLE_MS,
   nextMainSlotExpiryAt,
   type MainLists,
 } from "../../stores/threadSwitch.ts";
@@ -187,6 +187,9 @@ function MainMessages(props: { thread: Thread }) {
           changed = true;
         }
       }
+      // Step 1.5 skips `hot` slots, so `trimmed` only fires for a mounted hidden slot during an emergency Step 3
+      // global byte-budget trim. Unmount it immediately to release the frozen pre-trim `rowSource` and native list
+      // memory, letting the next open cold-mount cleanly at the bottom of the trimmed tail.
       for (const id of trimmed) {
         if (hiddenIds.has(id) && !pendingPrunedHidden.has(id)) {
           pendingPrunedHidden.add(id);
@@ -201,7 +204,7 @@ function MainMessages(props: { thread: Thread }) {
     expiryTick();
     pruneTick();
     busyTick();
-    const idleMs = effectiveSlotIdleMs(MAIN_SLOT_IDLE_MS, memoryPressure());
+    const policy = mainListRetentionPolicy(memoryPressure());
     const visible = parentVisible();
     const current = props.thread;
     const epoch = conversationEpoch();
@@ -216,7 +219,13 @@ function MainMessages(props: { thread: Thread }) {
         !(prunedNow?.has(id) ?? false) &&
         orchestration().threads.get(id)?.createdAt === createdAt &&
         conversations().has(id),
-      { capacity: MAIN_LIST_SLOTS, idleMs, now: Date.now(), isBusy: isMainSlotBusy },
+      {
+        capacity: MAIN_LIST_SLOTS,
+        idleMs: policy.idleMs,
+        maxHidden: policy.maxHidden,
+        now: Date.now(),
+        isBusy: isMainSlotBusy,
+      },
     );
     latestLists = next;
     return next;
@@ -225,9 +234,12 @@ function MainMessages(props: { thread: Thread }) {
   effect(() => {
     busyTick();
     expiryTick();
-    const idleMs = effectiveSlotIdleMs(MAIN_SLOT_IDLE_MS, memoryPressure());
+    const policy = mainListRetentionPolicy(memoryPressure());
     const current = lists();
-    const deadline = nextMainSlotExpiryAt(current, { idleMs, isBusy: isMainSlotBusy });
+    const deadline = nextMainSlotExpiryAt(current, {
+      idleMs: policy.idleMs,
+      isBusy: isMainSlotBusy,
+    });
     if (deadline !== null) {
       const delay = Math.max(16, deadline - Date.now() + 16);
       const timer = setTimeout(() => expiryTick.set(untracked(expiryTick) + 1), delay);
@@ -307,17 +319,28 @@ function ArchivedSessionBar(props: { thread: Thread }) {
  */
 export function SessionBody(props: { thread: Thread; pane?: Pane }) {
   const pane = () => props.pane ?? "main";
+  let sessionBodyRef: ViewRef | undefined;
+  const scope = createSendFlightScope(() => sessionBodyRef);
   return (
-    <View class="flex-1">
-      <If
-        when={pane() === "main"}
-        else={<Each of={[props.thread.id]}>{(id) => <MessageList threadId={id()} pane="side" />}</Each>}
+    <sendFlightScope.Provider value={scope}>
+      <View
+        class="relative flex-1"
+        ref={(node) => {
+          sessionBodyRef = node;
+        }}
+        onLayout={({ bounds }) => scope.onContainerLayout(bounds.size)}
       >
-        <MainMessages thread={props.thread} />
-      </If>
-      <If when={props.thread.archivedAt === null} else={<ArchivedSessionBar thread={props.thread} />}>
-        <Composer thread={props.thread} pane={pane()} />
-      </If>
-    </View>
+        <If
+          when={pane() === "main"}
+          else={<Each of={[props.thread.id]}>{(id) => <MessageList threadId={id()} pane="side" />}</Each>}
+        >
+          <MainMessages thread={props.thread} />
+        </If>
+        <If when={props.thread.archivedAt === null} else={<ArchivedSessionBar thread={props.thread} />}>
+          <Composer thread={props.thread} pane={pane()} />
+        </If>
+        <SendFlightOverlay threadId={props.thread.id} />
+      </View>
+    </sendFlightScope.Provider>
   );
 }

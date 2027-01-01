@@ -4,7 +4,13 @@
 // Pure reads (`getCommandCatalog`) never mutate signals; `ensureWorkspaceCommands` deduplicates in-flight
 // requests, supports background stale-while-revalidate refresh, and discards late responses.
 import { signal, untracked } from "nsh";
-import type { NativeCommand, ProviderId, ProviderSnapshot, RpcParams } from "@suco/protocol/client";
+import type {
+  NativeCommand,
+  ProviderId,
+  ProviderSnapshot,
+  RpcParams,
+  WorkspaceTrustState,
+} from "@suco/protocol/client";
 
 import { connection, describeFailure } from "../services/host.ts";
 import { liveSessions, deviceCache, orchestration, providers } from "./host.ts";
@@ -17,7 +23,14 @@ import {
 
 export type CommandCatalogState =
   | { status: "loading"; commands: readonly NativeCommand[] | null; error: null }
-  | { status: "ready"; pendingSession?: boolean; commands: readonly NativeCommand[]; error: string | null }
+  | {
+      status: "ready";
+      pendingSession?: boolean;
+      commands: readonly NativeCommand[];
+      error: string | null;
+      unsupportedReason?: string | null;
+      workspaceTrust?: WorkspaceTrustState;
+    }
   | { status: "unauthorized"; commands: null; error: string }
   | { status: "unavailable"; commands: null; error: string }
   | { status: "error"; commands: null; error: string };
@@ -289,6 +302,40 @@ export function ensureWorkspaceCommands(
   );
   inFlight.set(key, { fresh, revision, requestId, promise });
   return promise;
+}
+
+/**
+ * Clears cached and in-flight command catalog entries for `target`, or for every cached target under `provider`
+ * when `target` is omitted. Late responses from invalidated in-flight requests are discarded.
+ */
+export function invalidateWorkspaceCommands(
+  provider: ProviderId,
+  target?: RpcParams<"providers.workspaceCommands"> | null,
+): void {
+  nextRequestId++;
+  const current = untracked(cache);
+  if (target) {
+    const key = targetKey(target);
+    inFlight.delete(key);
+    if (!current.has(key)) return;
+    const next = new Map(current);
+    next.delete(key);
+    cache.set(next);
+    return;
+  }
+  const prefix = `${provider}:`;
+  for (const key of inFlight.keys()) {
+    if (key.startsWith(prefix)) inFlight.delete(key);
+  }
+  let changed = false;
+  const next = new Map(current);
+  for (const key of current.keys()) {
+    if (key.startsWith(prefix)) {
+      next.delete(key);
+      changed = true;
+    }
+  }
+  if (changed) cache.set(next);
 }
 
 deviceCache.onClear(() => {

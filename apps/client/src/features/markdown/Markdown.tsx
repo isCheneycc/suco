@@ -391,6 +391,9 @@ export function Markdown(props: MarkdownProps) {
       streaming: props.streaming,
       resources: props.resources ?? message?.resources,
       assetTargets: props.assetTargets ?? message?.assetTargets,
+      inlineAssets: props.inlineAssets,
+      failedAssets: props.failedAssets ?? message?.failedAssets,
+      assetBindingTruncated: props.assetBindingTruncated ?? message?.assetBindingTruncated,
     };
     // A delegation can recompute its workspace binding without changing any
     // Markdown input. The shape above is fixed and resource arrays are immutable.

@@ -10,10 +10,12 @@ import type {
   ThreadGroup,
   Turn,
 } from "@suco/protocol";
+import { tr } from "./i18n.ts";
 import { failureKey } from "./liveStrip.ts";
 import { thread } from "./testFixtures.ts";
-import { EMPTY_STATE, type OrchestrationState } from "./orchestrationState.ts";
+import { applyEvent, EMPTY_STATE, type OrchestrationState } from "./orchestrationState.ts";
 import {
+  allOrderedProjectIds,
   applySidebarOrderEvent,
   archivedEntries,
   buildSidebar,
@@ -22,6 +24,7 @@ import {
   groupKey,
   isThreadWaiting,
   NO_PROJECT_GROUP,
+  reconcileHiddenProjects,
   reconcileSidebarOrder,
   type SidebarOptions,
   type SidebarRow,
@@ -692,24 +695,24 @@ describe("sidebar 7-state machine, bubbling & hierarchy metadata", () => {
     const rows = buildSidebar(s, none);
     const rA = threadRow(rows, "tApproval");
     assert.equal(rA.status.kind, "approval");
-    assert.equal(rA.status.badge, "待授权");
+    assert.equal(rA.status.badge, tr("sidebar.badgeApproval"));
 
     const rI = threadRow(rows, "tInput");
     assert.equal(rI.status.kind, "input");
-    assert.equal(rI.status.badge, "待输入");
+    assert.equal(rI.status.badge, tr("sidebar.badgeInput"));
 
     // Approval has higher priority than elicitation.
     const rB = threadRow(rows, "tBoth");
     assert.equal(rB.status.kind, "approval");
-    assert.equal(rB.status.badge, "待授权");
+    assert.equal(rB.status.badge, tr("sidebar.badgeApproval"));
 
-    // delegation_approval + pending_approval task dedupes cleanly to own 待授权.
+    // delegation_approval + pending_approval task dedupes cleanly to own approval badge.
     const rD = threadRow(rows, "tDelApprove");
     assert.equal(rD.status.kind, "approval");
-    assert.equal(rD.status.badge, "待授权");
+    assert.equal(rD.status.badge, tr("sidebar.badgeApproval"));
   });
 
-  test("hidden delegation approval/input bubbles as 委派待授权 / 委派待输入 only for the matching delegated turn", () => {
+  test("hidden delegation approval/input bubbles as delegation approval/input only for the matching delegated turn", () => {
     const p1 = thread("p1");
     const d1 = child("d1", p1);
     const t1 = taskOf(d1, "running", "task-d1");
@@ -728,11 +731,11 @@ describe("sidebar 7-state machine, bubbling & hierarchy metadata", () => {
 
     const r1 = threadRow(rows, "p1");
     assert.equal(r1.status.kind, "approval");
-    assert.equal(r1.status.badge, "委派待授权");
+    assert.equal(r1.status.badge, tr("sidebar.badgeDelegationApproval"));
 
     const r2 = threadRow(rows, "p2");
     assert.equal(r2.status.kind, "input");
-    assert.equal(r2.status.badge, "委派待输入");
+    assert.equal(r2.status.badge, tr("sidebar.badgeDelegationInput"));
   });
 
   test("hidden self-chat and stale requests never add a blocking badge or pending count to the parent", () => {
@@ -769,7 +772,7 @@ describe("sidebar 7-state machine, bubbling & hierarchy metadata", () => {
         "parent",
       );
     assert.equal(row(null).status.kind, "waiting");
-    assert.equal(row(active.id).status.badge, "委派待授权");
+    assert.equal(row(active.id).status.badge, tr("sidebar.badgeDelegationApproval"));
   });
 
   test("parallel delegation failure is not swallowed by parent wake-up running or completed turn, and respects seenFailures + seenSince", () => {
@@ -906,15 +909,15 @@ describe("sidebar 7-state machine, bubbling & hierarchy metadata", () => {
       [request("kid2", "tool_approval")],
     );
 
-    // Collapsed: parent bubbles kid2's blocker as 子会话待授权 on the parent.
+    // Collapsed: parent bubbles kid2's blocker as child-approval badge on the parent.
     const collapsedRows = buildSidebar(s, none);
     const pCollapsed = threadRow(collapsedRows, "parent");
     assert.equal(pCollapsed.childCount, 2);
     assert.equal(pCollapsed.status.kind, "approval");
-    assert.equal(pCollapsed.status.badge, "子会话待授权");
+    assert.equal(pCollapsed.status.badge, tr("sidebar.badgeChildApproval"));
     assert.equal(pCollapsed.childSummary.running, 1);
 
-    // Expanded: parent stops duplicating kid2's blocker; kid2 owns 待授权 directly; isLastChild marks only kid2.
+    // Expanded: parent stops duplicating kid2's blocker; kid2 owns approval badge directly; isLastChild marks only kid2.
     const expandedRows = buildSidebar(s, { ...none, expandedThreads: new Set(["parent"]) });
     const pExpanded = threadRow(expandedRows, "parent");
     assert.equal(pExpanded.status.kind, "idle");
@@ -931,7 +934,7 @@ describe("sidebar 7-state machine, bubbling & hierarchy metadata", () => {
     assert.equal(rKid2.isLastChild, true);
     assert.equal(rKid2.showModelLine, true);
     assert.equal(rKid2.status.kind, "approval");
-    assert.equal(rKid2.status.badge, "待授权");
+    assert.equal(rKid2.status.badge, tr("sidebar.badgeApproval"));
 
     // Pinned child & parent-archived child keep showModelLine: true even at level 0.
     const rPinned = threadRow(expandedRows, "pinnedChild");
@@ -955,13 +958,13 @@ describe("sidebar 7-state machine, bubbling & hierarchy metadata", () => {
     const sActive = state([p, a, b], [], running, [taskA, taskB], [request("b", "tool_approval")]);
     const rP = threadRow(buildSidebar(sActive, none), "p");
     assert.equal(rP.status.kind, "approval");
-    assert.equal(rP.status.badge, "委派待授权");
+    assert.equal(rP.status.badge, tr("sidebar.badgeDelegationApproval"));
 
-    // Elicitation on B in the same valid active chain -> P surfaces 委派待输入.
+    // Elicitation on B in the same valid active chain -> P surfaces delegation input badge.
     const sInput = state([p, a, b], [], running, [taskA, taskB], [request("b", "elicitation")]);
     const rPInput = threadRow(buildSidebar(sInput, none), "p");
     assert.equal(rPInput.status.kind, "input");
-    assert.equal(rPInput.status.badge, "委派待输入");
+    assert.equal(rPInput.status.badge, tr("sidebar.badgeDelegationInput"));
 
     // Mismatched outerGeneration -> stops at A; P stays waiting on task-a without inheriting stale B's blocker.
     const taskBStale = taskOf(b, "running", "task-b", { outerTaskId: "task-a", outerGeneration: 1 });
@@ -1251,13 +1254,16 @@ describe("sidebar 7-state machine, bubbling & hierarchy metadata", () => {
   });
 
   test("applies manual order for groups, projects, and per-container threads while keeping unlisted defaults", () => {
+    const p1Old = thread("p1-old", { projectId: "p1", createdAt: 10 });
+    const p1Child = child("p1-child", p1Old, { origin: "user", createdAt: 25 });
     const s = withGroups(
       state(
         [
           thread("pin1", { projectId: "p1", pinnedAt: 100, createdAt: 100 }),
           thread("g1-old", { projectId: "p1", groupId: "g1", createdAt: 10 }),
           thread("g1-new", { projectId: "p1", groupId: "g1", createdAt: 20 }),
-          thread("p1-old", { projectId: "p1", createdAt: 10 }),
+          p1Old,
+          p1Child,
           thread("p1-mid", { projectId: "p1", createdAt: 20 }),
           thread("p1-fresh", { projectId: "p1", createdAt: 30 }),
           thread("loose-old", { createdAt: 5 }),
@@ -1296,7 +1302,7 @@ describe("sidebar 7-state machine, bubbling & hierarchy metadata", () => {
       "# p2 (collapsed)",
       "# p1",
       "  p1-fresh",
-      "  p1-old",
+      "  p1-old >",
       "  p1-mid",
       "# p3-new",
       "  (empty)",
@@ -1310,11 +1316,15 @@ describe("sidebar 7-state machine, bubbling & hierarchy metadata", () => {
     assert.equal(p1Header?.kind === "projectHeader" ? p1Header.threadCount : -1, 3);
     assert.equal(g1Header?.kind === "groupHeader" ? g1Header.threadCount : -1, 2);
 
-    // containerThreadIds returns complete ordered top-level ids respecting mode
+    // allOrderedProjectIds matches default and manual project ordering (including empty/hidden projects)
+    assert.deepEqual(allOrderedProjectIds(s), ["p1", "p2", "p3-new"]);
+    assert.deepEqual(allOrderedProjectIds(s, order), ["p2", "p1", "p3-new"]);
+
+    // containerThreadIds returns complete ordered top-level ids respecting mode and excluding child threads
     assert.deepEqual(containerThreadIds(s, "p1", { mode: "grouped", order }), ["p1-fresh", "p1-old", "p1-mid"]);
     assert.deepEqual(containerThreadIds(s, groupKey("g1"), { mode: "grouped", order }), ["g1-old", "g1-new"]);
     assert.deepEqual(containerThreadIds(s, NO_PROJECT_GROUP, { mode: "grouped", order }), ["loose-old", "loose-new"]);
-    // In byProject mode, g1's p1 threads return under p1 (unlisted -> newest first at top above manual p1 order)
+    // In byProject mode, g1's p1 threads return under p1 (unlisted -> newest first at top above manual p1 order), still excluding child threads
     assert.deepEqual(containerThreadIds(s, "p1", { mode: "byProject", order }), [
       "p1-fresh",
       "g1-new",
@@ -1486,5 +1496,207 @@ describe("sidebar 7-state machine, bubbling & hierarchy metadata", () => {
     });
     // Re-running on clean order returns exact same reference
     assert.equal(reconcileSidebarOrder(reconciled, s), reconciled);
+  });
+
+  describe("hidden empty projects", () => {
+    test("buildSidebar hides empty projects (expanded or collapsed) and never hides non-empty projects", () => {
+      const s = withGroups(
+        state(
+          [
+            thread("t-a", { projectId: "a", createdAt: 10 }),
+            thread("t-grouped", { projectId: "c", groupId: "g1", createdAt: 20 }),
+          ],
+          [project("a", 1), project("b", 2), project("c", 3), project("d", 4)],
+        ),
+        [group("g1", 1)],
+      );
+      const hidden = new Set(["a", "b", "c", "d"]);
+
+      // Pure render invariant: non-empty "a" is NEVER hidden; empty "b" (expanded) & "d" (collapsed) are hidden;
+      // "c" has its only thread in g1 so it is empty under projects in grouped mode and hidden.
+      const groupedRows = buildSidebar(s, {
+        ...none,
+        mode: "grouped",
+        collapsedGroups: new Set(["d"]),
+        hiddenProjects: hidden,
+      });
+      assert.deepEqual(outline(groupedRows), ["## g1", "  t-grouped [C]", "# a", "  t-a"]);
+
+      // Pure render in byProject mode never hides "c" even if callers pass a stale hidden set.
+      const byProjectRows = buildSidebar(s, {
+        ...none,
+        mode: "byProject",
+        collapsedGroups: new Set(["d"]),
+        hiddenProjects: hidden,
+      });
+      assert.deepEqual(outline(byProjectRows), ["# a", "  t-a", "# c", "  t-grouped"]);
+      assert.equal(hidden.has("c"), true);
+    });
+
+    test("M1: switching grouped -> byProject -> grouped clears hidden state once a grouped project becomes visible", () => {
+      const pA = project("a", 1);
+      const pB = project("b", 2);
+      const pEmpty = project("empty", 3);
+      const g1 = group("g1", 1);
+      const s = withGroups(state([thread("t-b", { projectId: "b", groupId: "g1", createdAt: 10 })], [pA, pB, pEmpty]), [
+        g1,
+      ]);
+
+      // In grouped mode, b (thread lives in g1) and empty can both be hidden.
+      const hidden = new Set(["b", "empty"]);
+      assert.equal(reconcileHiddenProjects(hidden, s, "grouped"), hidden);
+      assert.deepEqual(outline(buildSidebar(s, { ...none, mode: "grouped", hiddenProjects: hidden })), [
+        "## g1",
+        "  t-b [B]",
+        "# a",
+        "  (empty)",
+      ]);
+
+      // Switching to byProject reconciles against the new mode -> b is surfaced and cleared from hiddenProjects; empty stays hidden.
+      const afterByProject = reconcileHiddenProjects(hidden, s, "byProject");
+      assert.deepEqual([...afterByProject], ["empty"]);
+      assert.deepEqual(outline(buildSidebar(s, { ...none, mode: "byProject", hiddenProjects: afterByProject })), [
+        "# a",
+        "  (empty)",
+        "# b",
+        "  t-b",
+      ]);
+
+      // Switching right back to grouped (with no intervening events on project a or anywhere else) keeps b visible.
+      const backToGrouped = reconcileHiddenProjects(afterByProject, s, "grouped");
+      assert.equal(backToGrouped, afterByProject);
+      assert.deepEqual(outline(buildSidebar(s, { ...none, mode: "grouped", hiddenProjects: backToGrouped })), [
+        "## g1",
+        "  t-b [B]",
+        "# a",
+        "  (empty)",
+        "# b",
+        "  (empty)",
+      ]);
+    });
+
+    test("M2: batch archiving parent and cross-project child together keeps hidden project hidden, while archiving parent alone unhides it", () => {
+      const pA = project("a", 1);
+      const pB = project("b", 2);
+      const parentA = thread("parent-a", { projectId: "a", createdAt: 1 });
+      const childB = child("child-b", parentA, { projectId: "b", origin: "user", createdAt: 2 });
+      const base = state([parentA, childB], [pA, pB]);
+      const hiddenB = new Set(["b"]);
+
+      // Baseline: childB hangs under parentA in project A, so B is empty and stays hidden.
+      assert.equal(reconcileHiddenProjects(hiddenB, base, "grouped"), hiddenB);
+
+      // Control 1 (archive parent only): single thread.archived orphans childB into B -> reconciling unhides B.
+      const afterParentOnly = applyEvent(
+        base,
+        makeOrderEvent("thread.archived", { threadId: "parent-a", archivedAt: 50, archivedWith: null }),
+      );
+      const hiddenAfterParentOnly = reconcileHiddenProjects(hiddenB, afterParentOnly, "grouped");
+      assert.equal(hiddenAfterParentOnly.has("b"), false);
+
+      // Control 2 (archive parent + cross-project child in one batch): after both events apply, reconciling keeps B hidden.
+      const afterBatch = applyEvent(
+        afterParentOnly,
+        makeOrderEvent("thread.archived", { threadId: "child-b", archivedAt: 50, archivedWith: "parent-a" }),
+      );
+      const hiddenAfterBatch = reconcileHiddenProjects(hiddenB, afterBatch, "grouped");
+      assert.equal(hiddenAfterBatch, hiddenB);
+      assert.equal(hiddenAfterBatch.has("b"), true);
+    });
+
+    test("reconcileHiddenProjects handles real protocol lifecycle events via applyEvent and ignores non-top-level or non-visible arrivals", () => {
+      const pA = project("a", 1);
+      const pB = project("b", 2);
+      const g1 = group("g1", 1);
+
+      // Empty hidden set short-circuits with exact same reference.
+      const emptySet: ReadonlySet<string> = new Set();
+      assert.equal(reconcileHiddenProjects(emptySet, state([], []), "grouped"), emptySet);
+
+      // project.deleted drops only the deleted project.
+      const hiddenAB = new Set(["a", "b"]);
+      const afterProjDel = applyEvent(state([], [pA, pB]), makeOrderEvent("project.deleted", { projectId: "a" }));
+      const prunedAB = reconcileHiddenProjects(hiddenAB, afterProjDel, "grouped");
+      assert.deepEqual([...prunedAB], ["b"]);
+      assert.equal(reconcileHiddenProjects(prunedAB, afterProjDel, "grouped"), prunedAB);
+
+      // Side chat, unpromoted delegation under live parent, cross-project user child under live parent,
+      // pinned thread, and grouped thread in B do NOT unhide B in grouped mode.
+      const parentA = thread("parent-a", { projectId: "a", createdAt: 1 });
+      const sideInB = thread("side-b", {
+        projectId: "b",
+        parentThreadId: "parent-a",
+        rootThreadId: "parent-a",
+        origin: "side",
+        createdAt: 2,
+      });
+      const delInB = child("del-b", parentA, { projectId: "b", createdAt: 3 });
+      const userChildInB = child("kid-b", parentA, { projectId: "b", origin: "user", createdAt: 4 });
+      const pinnedInB = thread("pin-b", { projectId: "b", pinnedAt: 10, createdAt: 5 });
+      const groupedInB = thread("grp-b", { projectId: "b", groupId: "g1", createdAt: 6 });
+
+      const hiddenB = new Set(["b"]);
+      let sStillEmptyB = withGroups(state([parentA], [pA, pB]), [g1]);
+      for (const ev of [
+        makeOrderEvent("thread.created", { thread: sideInB }),
+        makeOrderEvent("thread.created", { thread: delInB }),
+        makeOrderEvent("thread.created", { thread: userChildInB }),
+        makeOrderEvent("thread.created", { thread: pinnedInB }),
+        makeOrderEvent("thread.created", { thread: groupedInB }),
+      ]) {
+        sStillEmptyB = applyEvent(sStillEmptyB, ev);
+        assert.equal(reconcileHiddenProjects(hiddenB, sStillEmptyB, "grouped"), hiddenB);
+      }
+
+      // 1. thread.created (normal top-level thread in B) -> unhides B.
+      const normalB = thread("normal-b", { projectId: "b", createdAt: 10 });
+      const afterCreate = applyEvent(sStillEmptyB, makeOrderEvent("thread.created", { thread: normalB }));
+      assert.equal(reconcileHiddenProjects(hiddenB, afterCreate, "grouped").has("b"), false);
+
+      // 2. thread.forked (valid protocol payload) -> unhides B.
+      const forkedB = thread("forked-b", { projectId: "b", createdAt: 11 });
+      const afterFork = applyEvent(
+        sStillEmptyB,
+        makeOrderEvent("thread.forked", {
+          thread: forkedB,
+          sourceThreadId: "parent-a",
+          throughTurnOrdinal: 1,
+          conversations: [],
+        }),
+      );
+      assert.equal(reconcileHiddenProjects(hiddenB, afterFork, "grouped").has("b"), false);
+
+      // 3. thread.unarchived -> unhides B.
+      const archivedB = thread("arch-b", { projectId: "b", archivedAt: 5, createdAt: 4 });
+      const sWithArchived = state([archivedB], [pB]);
+      assert.equal(reconcileHiddenProjects(hiddenB, sWithArchived, "grouped"), hiddenB);
+      const afterUnarchive = applyEvent(
+        sWithArchived,
+        makeOrderEvent("thread.unarchived", { threadId: "arch-b", updatedAt: 20 }),
+      );
+      assert.equal(reconcileHiddenProjects(hiddenB, afterUnarchive, "grouped").has("b"), false);
+
+      // 4. thread.pinSet (unpin) -> unhides B.
+      const afterUnpin = applyEvent(
+        sStillEmptyB,
+        makeOrderEvent("thread.pinSet", { threadId: "pin-b", pinnedAt: null, updatedAt: 20 }),
+      );
+      assert.equal(reconcileHiddenProjects(hiddenB, afterUnpin, "grouped").has("b"), false);
+
+      // 5. thread.groupChanged (move out of group) -> unhides B.
+      const afterUngroup = applyEvent(
+        sStillEmptyB,
+        makeOrderEvent("thread.groupChanged", { threadId: "grp-b", groupId: null }),
+      );
+      assert.equal(reconcileHiddenProjects(hiddenB, afterUngroup, "grouped").has("b"), false);
+
+      // 6. group.deleted (returns grp-b to project B) -> unhides B.
+      const afterGroupDelete = applyEvent(sStillEmptyB, makeOrderEvent("group.deleted", { groupId: "g1" }));
+      assert.equal(reconcileHiddenProjects(hiddenB, afterGroupDelete, "grouped").has("b"), false);
+
+      // 7. thread.deleted on parent-a orphans cross-project children into B -> unhides B.
+      const afterParentDelete = applyEvent(sStillEmptyB, makeOrderEvent("thread.deleted", { threadId: "parent-a" }));
+      assert.equal(reconcileHiddenProjects(hiddenB, afterParentDelete, "grouped").has("b"), false);
+    });
   });
 });

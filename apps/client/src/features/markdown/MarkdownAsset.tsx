@@ -1,7 +1,8 @@
 import { contentVisible } from "../../platform/visibility.ts";
 import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
-import { Menu as DesktopMenu } from "nsh/desktop";
 import {
+  type FailedAssetBinding,
+  type InlineAssetBinding,
   parseAssetLocator,
   resourceContentPath,
   resourceName,
@@ -10,19 +11,17 @@ import {
   type ResourceRef,
 } from "@suco/protocol/client";
 import { connection } from "../../services/host.ts";
-import { hasCachedThumbnail } from "../../services/thumbnails.ts";
 import { deviceCache, onOrchestrationEvent } from "../../stores/host.ts";
-import { createClientAssets, recordedAsset } from "../../stores/assets.ts";
-import { touchMapLru } from "../../stores/boundedCache.ts";
+import { type AssetRequest, createClientAssets, findFailedAssetReason, resolveAssetSync } from "../../stores/assets.ts";
 import { t } from "../../platform/i18n.ts";
 import { codeFont, inlineMetrics, inlineMonoText, inlineTextClass, readingFont, uiText } from "../../platform/fonts.ts";
 import type { InlineBlockKind, InlineHost } from "../../stores/typography.ts";
 import { Icon, PressSurface, RADIUS, SURFACE, TooltipText } from "../../components/index.ts";
-import { actionsFor, canRetryResource, executeResourceAction, retryResource } from "../resources/executor.ts";
 import { OutputLabel, OutputActions } from "../resources/OutputLabel.tsx";
 import { outputVersion } from "../resources/outputs.ts";
+import { openResourceContextMenu } from "../resources/ResourceActionMenu.tsx";
 import { resolveAssetFileSource } from "../../stores/fileContextMenu.ts";
-import { invalidateFileMenu, openInlineFileContextMenu, openReadOnlyCopyMenu } from "../workbench/fileMenu.ts";
+import { openInlineFileContextMenu, openReadOnlyCopyMenu } from "../workbench/fileMenu.ts";
 import { openAttachment, openResolvedFile } from "../workbench/openFile.ts";
 import {
   formatFileTargetPath,
@@ -32,32 +31,24 @@ import {
   linkTarget,
   truncateInlineFileLabel,
 } from "../../stores/fileLinks.ts";
-import { fileCategory, fileFormatLabel, isPathLikeLabel, resourceMetaPath } from "../../stores/filePresentation.ts";
+import {
+  fileCategory,
+  formatResourceSubtitle,
+  isPathLikeLabel,
+  resourceMetaPath,
+} from "../../stores/filePresentation.ts";
 import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 import { InlineFileLabel, inlineFileClass } from "./InlineFileLabel.tsx";
-import { ImageThumb, openPreview, showsAsImage, sizeText, type PreviewImage } from "../session/Images.tsx";
-import { imageAssetKey, resolveThumbnailDescriptor } from "../session/imageThumbnail.ts";
+import { ImageThumb, openPreview, showsAsImage, type PreviewImage } from "../session/Images.tsx";
+import { imageAssetKey } from "../session/imageThumbnail.ts";
 
 const assets = createClientAssets((params) => connection.request("assets.resolve", params));
-// Bounded cache of immutable resolved image descriptors (never storing grant tickets) so remounting
-// a Markdown image with a warm cached thumbnail renders synchronously on frame 1 without skeleton flash.
-const MAX_IMMUTABLE_IMAGE_RESOLUTIONS = 128;
-const immutableImageResolutions = new Map<
-  string,
-  { readonly threadId: string; readonly item: Extract<ResolvedAssetItem, { kind: "resolved" }> }
->();
-function evictImmutableResolutionsForThread(threadId: string) {
-  for (const [key, entry] of immutableImageResolutions) {
-    if (entry.threadId === threadId) immutableImageResolutions.delete(key);
-  }
-}
 // Resolver results can carry endpoint-bound tickets, including across a same-port reconnect.
 type ContentEndpoint = ReturnType<typeof connection.contentEndpoint>;
 let resolverEndpoint: ContentEndpoint = null;
 function assetsFor(endpoint: NonNullable<ContentEndpoint>) {
   if (resolverEndpoint !== endpoint) {
     assets.clear();
-    immutableImageResolutions.clear();
     resolverEndpoint = endpoint;
   }
   return assets;
@@ -67,7 +58,6 @@ function assetsFor(endpoint: NonNullable<ContentEndpoint>) {
 let nextVersion = 0;
 const artifactAccess = signal({ baseline: 0, versions: new Map<string, number>() });
 function resetArtifactAccess() {
-  immutableImageResolutions.clear();
   artifactAccess.set({ baseline: ++nextVersion, versions: new Map() });
 }
 onOrchestrationEvent((event) => {
@@ -75,15 +65,18 @@ onOrchestrationEvent((event) => {
   if (event.type === "thread.rolledBack") id = event.payload.threadId;
   else if (event.type === "turn.requested") {
     const { message } = event.payload;
-    if (message.kind !== "user_message" || message.session?.kind !== "incoming" || !message.resources.length) return;
+    if (
+      message.kind !== "user_message" ||
+      message.session?.kind !== "incoming" ||
+      (!message.resources.length && !message.inlineAssets?.length)
+    )
+      return;
     id = message.threadId;
   } else return;
-  evictImmutableResolutionsForThread(id);
   artifactAccess.update(({ baseline, versions }) => ({ baseline, versions: new Map(versions).set(id, ++nextVersion) }));
 });
 registerManagedCache({
   name: "markdown.assets",
-  onThreadDeleted: evictImmutableResolutionsForThread,
   onReset: resetArtifactAccess,
   onClear: () => {
     assets.clear();
@@ -101,6 +94,9 @@ export interface MarkdownContext {
   streaming?: boolean;
   resources?: readonly ResourceRef[];
   assetTargets?: readonly string[];
+  inlineAssets?: readonly InlineAssetBinding[];
+  failedAssets?: readonly FailedAssetBinding[];
+  assetBindingTruncated?: boolean;
 }
 function UnavailableAsset(props: {
   reason: Extract<ResolvedAssetItem, { kind: "error" }>["reason"];
@@ -194,6 +190,61 @@ function UnavailableAsset(props: {
   );
 }
 
+function buildAssetRequest(context: MarkdownContext, raw: string, version: number | undefined): AssetRequest {
+  return {
+    threadId: context.threadId!,
+    turnId: context.turnId,
+    accessVersion: version,
+    resources: context.resources,
+    workspacePath: context.workspacePath,
+    assetWorkspaceId: context.assetWorkspaceId,
+    recordedOnly: context.recordedOnly,
+    assetTargets: context.assetTargets,
+    inlineAssets: context.inlineAssets,
+    failedAssets: context.failedAssets,
+    assetBindingTruncated: context.assetBindingTruncated,
+    raw,
+    streaming: context.streaming,
+  };
+}
+
+function assetCacheKey(context: MarkdownContext, raw: string, version: number | undefined): string {
+  return JSON.stringify([
+    context.threadId,
+    context.turnId,
+    context.assetWorkspaceId,
+    context.recordedOnly,
+    raw,
+    version,
+    findFailedAssetReason(context.failedAssets, raw),
+    context.assetBindingTruncated === true,
+  ]);
+}
+
+function isRetainableImage(
+  item: ResolvedAssetItem | null,
+  streaming: boolean | undefined,
+): item is Extract<ResolvedAssetItem, { kind: "resolved" }> {
+  return (
+    !streaming &&
+    item?.kind === "resolved" &&
+    item.mime.startsWith("image/") &&
+    !item.revision &&
+    Boolean(resourceVersion(item.ref))
+  );
+}
+
+function resolveSync(
+  context: MarkdownContext,
+  raw: string,
+  version: number | undefined,
+  endpoint: ContentEndpoint,
+): ResolvedAssetItem | null {
+  if (!context.threadId || !endpoint) return null;
+  const loc = parseAssetLocator(raw, { streaming: context.streaming });
+  return resolveAssetSync(buildAssetRequest(context, raw, version), loc);
+}
+
 export function MarkdownAsset(props: {
   context: MarkdownContext;
   raw: string;
@@ -221,47 +272,12 @@ export function MarkdownAsset(props: {
   });
   const accessVersion = computed(() => {
     const id = props.context.threadId;
-    if (!id || parseAssetLocator(props.raw).kind !== "suco_artifact") return undefined;
+    if (!id) return undefined;
+    const kind = parseAssetLocator(props.raw, { streaming: props.context.streaming }).kind;
+    if (kind !== "suco_artifact" && kind !== "suco_ref") return undefined;
     const { baseline, versions } = artifactAccess();
     return versions.get(id) ?? baseline;
   });
-  const resolveSync = (
-    context: MarkdownContext,
-    raw: string,
-    version: number | undefined,
-    key: string,
-    endpoint: ContentEndpoint,
-  ): Extract<ResolvedAssetItem, { kind: "resolved" }> | null => {
-    const { threadId, turnId, resources, assetTargets, streaming } = context;
-    if (!threadId || !endpoint) return null;
-    const loc = parseAssetLocator(raw, { streaming });
-    if (loc.kind === "incomplete_stream" || loc.kind === "external_url") return null;
-    const recorded = recordedAsset({
-      threadId,
-      turnId,
-      accessVersion: version,
-      resources,
-      workspacePath: context.workspacePath,
-      assetWorkspaceId: context.assetWorkspaceId,
-      recordedOnly: context.recordedOnly,
-      assetTargets,
-      raw,
-      streaming,
-    });
-    if (recorded) return { kind: "resolved", ref: recorded, mime: recorded.mime };
-    if (streaming || resolverEndpoint !== endpoint) return null;
-    const cached = immutableImageResolutions.get(key);
-    if (!cached) return null;
-    const descriptor = resolveThumbnailDescriptor({
-      attachment: cached.item.ref,
-      filePath: cached.item.filePath,
-      mime: cached.item.mime,
-      tier: "inline",
-    });
-    if (!descriptor || !hasCachedThumbnail(descriptor)) return null;
-    touchMapLru(immutableImageResolutions, key, cached, MAX_IMMUTABLE_IMAGE_RESOLUTIONS);
-    return cached.item;
-  };
   // A retained list may become visible again after its read ticket expires.
   // Keep only a successful immutable resolution for these exact inputs.
   let retained: { context: MarkdownContext; valid: () => boolean } | undefined;
@@ -273,20 +289,13 @@ export function MarkdownAsset(props: {
     const initContext = props.context;
     const initRaw = props.raw;
     const initVersion = untracked(accessVersion);
-    const initKey = JSON.stringify([
-      initContext.threadId,
-      initContext.turnId,
-      initContext.assetWorkspaceId,
-      initContext.recordedOnly,
-      initRaw,
-      initVersion,
-    ]);
-    const syncItem = resolveSync(initContext, initRaw, initVersion, initKey, initEndpoint);
+    const initKey = assetCacheKey(initContext, initRaw, initVersion);
+    const syncItem = resolveSync(initContext, initRaw, initVersion, initEndpoint);
     if (syncItem) {
       initialResult = syncItem;
       previousEndpoint = initEndpoint;
       previousKey = initKey;
-      if (!initContext.streaming && syncItem.mime.startsWith("image/") && resourceVersion(syncItem.ref)) {
+      if (isRetainableImage(syncItem, initContext.streaming)) {
         retained = { context: initContext, valid: deviceCache.capture() };
       }
     }
@@ -296,17 +305,10 @@ export function MarkdownAsset(props: {
     if (!visible()) return;
     const endpoint = connection.contentEndpoint();
     const context = props.context;
-    const { threadId, turnId, resources, assetTargets, streaming } = context;
+    const { threadId, streaming } = context;
     const raw = props.raw;
     const version = accessVersion();
-    const key = JSON.stringify([
-      threadId,
-      turnId,
-      props.context.assetWorkspaceId,
-      props.context.recordedOnly,
-      raw,
-      version,
-    ]);
+    const key = assetCacheKey(context, raw, version);
     if (key !== previousKey || previousEndpoint !== endpoint) {
       retained = undefined;
       previousEndpoint = endpoint;
@@ -325,9 +327,9 @@ export function MarkdownAsset(props: {
     }
     if (retained?.context === context && retained.valid()) return;
     retained = undefined;
-    const syncItem = resolveSync(context, raw, version, key, endpoint);
+    const syncItem = resolveSync(context, raw, version, endpoint);
     if (syncItem) {
-      if (!streaming && syncItem.mime.startsWith("image/") && resourceVersion(syncItem.ref)) {
+      if (isRetainableImage(syncItem, streaming)) {
         retained = { context, valid: deviceCache.capture() };
       }
       result.set(syncItem);
@@ -339,42 +341,11 @@ export function MarkdownAsset(props: {
     });
     const valid = deviceCache.capture();
     void assetsFor(endpoint)
-      .resolve({
-        threadId,
-        turnId,
-        accessVersion: version,
-        resources,
-        workspacePath: props.context.workspacePath,
-        assetWorkspaceId: props.context.assetWorkspaceId,
-        recordedOnly: props.context.recordedOnly,
-        assetTargets,
-        raw,
-        streaming,
-      })
+      .resolve(buildAssetRequest(context, raw, version))
       .then((value) => {
         if (!active || !valid()) return;
-        if (
-          !streaming &&
-          value?.kind === "resolved" &&
-          value.mime.startsWith("image/") &&
-          !value.revision &&
-          resourceVersion(value.ref)
-        ) {
+        if (isRetainableImage(value, streaming)) {
           retained = { context, valid };
-          touchMapLru(
-            immutableImageResolutions,
-            key,
-            {
-              threadId,
-              item: {
-                kind: "resolved",
-                ref: value.ref,
-                ...(value.filePath ? { filePath: value.filePath } : {}),
-                mime: value.mime,
-              },
-            },
-            MAX_IMMUTABLE_IMAGE_RESOLUTIONS,
-          );
         }
         result.set(value);
       });
@@ -435,21 +406,6 @@ export function MarkdownAsset(props: {
     if (!session?.sameMachine || !session.scopes.includes("read")) return null;
     const target = fallbackLocalTarget();
     return target && isHostFilePath(target.path) ? target : null;
-  };
-  const openResourceContextMenu = (ref: ResourceRef, pagePosition: { x: number; y: number }) => {
-    invalidateFileMenu();
-    const target = { ref, surface: "message_file" as const, live: live() };
-    void DesktopMenu.popup(
-      [
-        ...actionsFor(target).map((action) => ({
-          label: action.label,
-          disabled: !action.enabled,
-          onSelect: () => void executeResourceAction(target, action.id),
-        })),
-        ...(canRetryResource(target) ? [{ label: t("common.retry"), onSelect: () => void retryResource(target) }] : []),
-      ],
-      pagePosition,
-    );
   };
   return (
     <If
@@ -628,11 +584,7 @@ export function MarkdownAsset(props: {
         const title = () => props.label || name();
         const metaPath = () => resourceMetaPath(value().ref, value().filePath);
         const category = () => fileCategory(metaPath(), value().mime);
-        const subtitle = () => {
-          const fmt = fileFormatLabel(metaPath(), value().mime);
-          const sz = sizeText(value().ref.size);
-          return fmt ? `${fmt} · ${sz}` : sz;
-        };
+        const subtitle = () => formatResourceSubtitle(metaPath(), value().mime, value().ref.size);
         return (
           <If
             when={!props.chip && value().mime.startsWith("image/")}
@@ -646,7 +598,12 @@ export function MarkdownAsset(props: {
                       if (e.button === "left" && e.modifiers.shift)
                         openAttachment(previewThread(), value().ref, true, false, live()?.revision);
                     }}
-                    onContextMenu={(e) => openResourceContextMenu(value().ref, e.pagePosition)}
+                    onContextMenu={(e) =>
+                      openResourceContextMenu(
+                        { ref: value().ref, surface: "message_file", live: live() },
+                        e.pagePosition,
+                      )
+                    }
                     class="group h-8 max-w-full self-start flex-row items-center gap-1.5"
                   >
                     <PressSurface
@@ -686,7 +643,9 @@ export function MarkdownAsset(props: {
                     if (!e.modifiers.shift || !e.clickCount)
                       openAttachment(previewThread(), value().ref, e.modifiers.shift, false, live()?.revision);
                   }}
-                  onContextMenu={(e) => openResourceContextMenu(value().ref, e.pagePosition)}
+                  onContextMenu={(e) =>
+                    openResourceContextMenu({ ref: value().ref, surface: "message_file", live: live() }, e.pagePosition)
+                  }
                   class={inlineFileClass}
                 >
                   <InlineFileLabel

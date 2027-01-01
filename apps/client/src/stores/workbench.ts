@@ -16,20 +16,11 @@ import {
   type FileMode,
   type ResourceKey,
   type ResourceKind,
-  type SavedReadingPosition,
   type Tab,
   type TabRequest,
 } from "./surfaceSpecs.ts";
 
-export {
-  resourceIdentity,
-  type FileMode,
-  type ResourceKey,
-  type ResourceKind,
-  type SavedReadingPosition,
-  type Tab,
-  type TabRequest,
-};
+export { resourceIdentity, type FileMode, type ResourceKey, type ResourceKind, type Tab, type TabRequest };
 
 export interface Workbench {
   ownerThreadId: string;
@@ -45,8 +36,6 @@ export interface Workbench {
   // The quick opener can return to a running side chat of a child even after its tab closed.
   lastSide: Extract<TabRequest, { kind: "side" }> | null;
   delegations: DelegationView;
-  // Only the conversation currently bound to an instance may restore its reading position.
-  positions: ReadonlyMap<number, SavedReadingPosition>;
 }
 
 export function createWorkbench(ownerThreadId: string): Workbench {
@@ -61,7 +50,6 @@ export function createWorkbench(ownerThreadId: string): Workbench {
     treeOpen: false,
     trees: new Map(),
     lastSide: null,
-    positions: new Map(),
     delegations: { query: "", filter: "all", grouping: "wave", sort: "newest", toggled: new Set() },
   };
 }
@@ -102,101 +90,6 @@ export function saveFileMode(s: Workbench, id: number, mode: FileMode): Workbenc
 
 export function pinTab(s: Workbench, id: number): Workbench {
   return s.previewTabId === id ? { ...s, previewTabId: null } : s;
-}
-
-function withoutPosition(s: Workbench, id: number) {
-  if (!s.positions.has(id)) return s.positions;
-  const positions = new Map(s.positions);
-  positions.delete(id);
-  return positions;
-}
-
-export interface SavePositionMeta {
-  readonly far?: boolean;
-  readonly fresh?: boolean;
-  readonly endMark?: { readonly message: string | null; readonly row: string | null } | null;
-}
-
-export function savePosition(
-  s: Workbench,
-  id: number,
-  targetThreadId: string,
-  y: number | null,
-  anchor?: {
-    readonly key: string;
-    readonly offset: number;
-    readonly memberKey?: string;
-    readonly ordinal?: number;
-  } | null,
-  meta?: SavePositionMeta,
-): Workbench {
-  if (conversationId(s.tabs.find((t) => t.id === id)) !== targetThreadId) return s;
-  const validY = y !== null && Number.isFinite(y) ? y : null;
-  const validAnchor =
-    anchor && anchor.key !== ""
-      ? {
-          key: anchor.key,
-          offset: Number.isFinite(anchor.offset) ? anchor.offset : 0,
-          ...(anchor.memberKey !== undefined && anchor.memberKey !== "" ? { memberKey: anchor.memberKey } : {}),
-          ...(anchor.ordinal !== undefined && Number.isFinite(anchor.ordinal) && anchor.ordinal > 0
-            ? { ordinal: Math.floor(anchor.ordinal) }
-            : {}),
-        }
-      : null;
-  if (validY === null && validAnchor === null) {
-    const positions = withoutPosition(s, id);
-    return positions === s.positions ? s : { ...s, positions };
-  }
-  const entry: SavedReadingPosition = {
-    targetThreadId,
-    y: validY,
-    ...(validAnchor
-      ? {
-          anchorKey: validAnchor.key,
-          anchorOffset: validAnchor.offset,
-          ...(validAnchor.memberKey !== undefined ? { anchorMemberKey: validAnchor.memberKey } : {}),
-          ...(validAnchor.ordinal !== undefined ? { anchorOrdinal: validAnchor.ordinal } : {}),
-        }
-      : {}),
-    ...(meta?.far !== undefined ? { far: meta.far } : {}),
-    ...(meta?.fresh !== undefined ? { fresh: meta.fresh } : {}),
-    ...(meta?.endMark ? { endMessage: meta.endMark.message, endRow: meta.endMark.row } : {}),
-  };
-  return { ...s, positions: new Map(s.positions).set(id, entry) };
-}
-
-/**
- * Invalidates pixel `y` for saved positions whose history was evicted or trimmed while preserving row anchors.
- * Entries without a valid `anchorKey` are removed; returns the original workbench when unchanged.
- */
-export function invalidateWorkbenchOffsets(s: Workbench, threadIds: ReadonlySet<string>): Workbench {
-  if (threadIds.size === 0 || s.positions.size === 0) return s;
-  let positions: Map<number, SavedReadingPosition> | null = null;
-  for (const [id, pos] of s.positions) {
-    if (!threadIds.has(pos.targetThreadId)) continue;
-    if (pos.anchorKey !== undefined && pos.anchorKey !== "") {
-      if (pos.y !== null) {
-        positions ??= new Map(s.positions);
-        positions.set(id, { ...pos, y: null });
-      }
-    } else {
-      positions ??= new Map(s.positions);
-      positions.delete(id);
-    }
-  }
-  return positions === null ? s : { ...s, positions };
-}
-
-/** Removes all saved reading positions belonging to `threadId`; returns the original workbench when unchanged. */
-export function clearWorkbenchReadingPositions(s: Workbench, threadId: string): Workbench {
-  if (s.positions.size === 0) return s;
-  let positions: Map<number, SavedReadingPosition> | null = null;
-  for (const [id, pos] of s.positions) {
-    if (pos.targetThreadId !== threadId) continue;
-    positions ??= new Map(s.positions);
-    positions.delete(id);
-  }
-  return positions === null ? s : { ...s, positions };
 }
 
 export const sideOwner = (source: Thread) => (source.origin === "side" ? source.parentThreadId : source.id);
@@ -240,38 +133,13 @@ export function openTab(s: Workbench, request: TabRequest, preview = false): Wor
   if (request.kind === "child") {
     const inspecting = s.tabs.find((t) => t.kind === "delegations" && t.inspectedChildId === request.targetThreadId);
     if (inspecting) {
-      const position = s.positions.get(inspecting.id);
-      const detached = openTab(
+      return openTab(
         {
           ...s,
           tabs: s.tabs.map((t) => (t.id === inspecting.id ? { ...t, kind: "delegations", inspectedChildId: null } : t)),
-          positions: withoutPosition(s, inspecting.id),
         },
         request,
       );
-      return position
-        ? savePosition(
-            detached,
-            detached.activeTabId!,
-            position.targetThreadId,
-            position.y,
-            position.anchorKey !== undefined
-              ? {
-                  key: position.anchorKey,
-                  offset: position.anchorOffset ?? 0,
-                  ...(position.anchorMemberKey !== undefined ? { memberKey: position.anchorMemberKey } : {}),
-                  ...(position.anchorOrdinal !== undefined ? { ordinal: position.anchorOrdinal } : {}),
-                }
-              : null,
-            {
-              ...(position.far !== undefined ? { far: position.far } : {}),
-              ...(position.fresh !== undefined ? { fresh: position.fresh } : {}),
-              ...(position.endMessage !== undefined || position.endRow !== undefined
-                ? { endMark: { message: position.endMessage ?? null, row: position.endRow ?? null } }
-                : {}),
-            },
-          )
-        : detached;
     }
   }
   const existing = s.tabs.find((t) => surfaceMatchesRequest(t, request));
@@ -287,7 +155,6 @@ export function openTab(s: Workbench, request: TabRequest, preview = false): Wor
     // Keep the sequence across plain opens so the next link cannot reuse an already handled request.
     tab.lineRequestId = (existing?.lineRequestId ?? 0) + (tab.line ? 1 : 0);
   }
-  const reset = replace && (!reuse || conversationId(replace) !== conversationId(tab));
   return {
     ...s,
     mode: "workbench",
@@ -297,7 +164,6 @@ export function openTab(s: Workbench, request: TabRequest, preview = false): Wor
     nextId: reuse ? s.nextId : s.nextId + 1,
     tabs: replace ? s.tabs.map((t) => (t.id === replace.id ? tab : t)) : [...s.tabs, tab],
     previewTabId: transient && !existing ? id : !transient && s.previewTabId === id ? null : s.previewTabId,
-    positions: reset ? withoutPosition(s, replace.id) : s.positions,
   };
 }
 
@@ -317,7 +183,6 @@ export function closeTab(s: Workbench, id: number, overviewDefault = false): Wor
     maximized: s.maximized && tabs.length > 0,
     activeTabId: s.activeTabId === id ? (tabs[Math.min(index, tabs.length - 1)]?.id ?? null) : s.activeTabId,
     previewTabId: s.previewTabId === id ? null : s.previewTabId,
-    positions: withoutPosition(s, id),
   };
 }
 
@@ -346,7 +211,6 @@ export function pruneWorkbench(s: Workbench, exists: (id: string) => boolean, ov
         ? {
             ...next,
             tabs: next.tabs.map((t) => (t.id === tab.id ? { ...tab, inspectedChildId: null } : t)),
-            positions: withoutPosition(next, tab.id),
           }
         : closeTab(next, tab.id, overviewDefault);
   }

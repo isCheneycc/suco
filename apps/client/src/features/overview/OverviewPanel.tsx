@@ -82,6 +82,15 @@ import {
   type McpAuthGuide,
   type ProviderMcpStatusCapability,
 } from "../../stores/providerMeta.ts";
+import {
+  ensureWorkspaceTrust,
+  getWorkspaceTrust,
+  isLocalDesktopSession,
+  isTrustingWorkspace,
+  requestWorkspaceTrust,
+  workspaceTrustTargetFor,
+} from "../../stores/workspaceTrust.ts";
+import { shouldShowOverviewTrustRow } from "../../stores/workspaceTrustLogic.ts";
 import { t, tp } from "../../platform/i18n.ts";
 
 /** Keeps slash commands like `/mcp` together so CoreText does not split `/` onto the previous line. */
@@ -217,6 +226,27 @@ export function OverviewPanel(props: {
 
   const provider = () => thread().model.provider;
   const snapshot = () => providers()?.find((p) => p.provider === provider());
+  const trustTarget = computed(() =>
+    workspaceTrustTargetFor(provider(), {
+      threadId: thread().id,
+      projectId: thread().projectId,
+    }),
+  );
+  effect(() => {
+    const target = trustTarget();
+    if (target) void ensureWorkspaceTrust(target);
+  });
+  const trustEntry = computed(() => {
+    const target = trustTarget();
+    return target ? getWorkspaceTrust(target) : null;
+  });
+  const showTrustRow = computed(() =>
+    shouldShowOverviewTrustRow({
+      isLocalDesktop: isLocalDesktopSession(),
+      hasWorkspaceTarget: trustTarget() !== null,
+      entry: trustEntry(),
+    }),
+  );
   const liveSession = () => liveSessions().get(thread().id);
   const mcpCapability = computed(() =>
     providerMcpStatusCapability(provider(), providers(), liveSession(), orchestration().settings.disabledProviders),
@@ -366,6 +396,41 @@ export function OverviewPanel(props: {
           <OverviewConflictHint threadId={thread().id} onNavigate={props.onNavigate} />
         </If>
         <Line icon="folderWrite" label={t("overview.writableScope")} value={scope()} />
+        <If when={showTrustRow() ? trustTarget() : null}>
+          {(target) => {
+            const trusting = () => isTrustingWorkspace(target().provider, target().workspaceKey);
+            const path = () => trustEntry()?.targetPath ?? target().workspacePath;
+            return (
+              <View
+                class="min-h-7 flex-row items-center gap-2"
+                tooltip={path() ? <TooltipText text={path()} /> : undefined}
+              >
+                <Icon name="shield" size={uiIconSize(16)} class="shrink-0 text-warning" />
+                <Text class={`shrink-0 ${uiLabelText()} text-foreground`}>{t("overview.folderTrust")}</Text>
+                <Text class={`line-clamp-1 min-w-0 flex-1 text-right ${uiLabelText()} text-warning`}>
+                  {t("overview.folderUntrusted")}
+                </Text>
+                <BaseButton
+                  accessibilityLabel={t("overview.trustFolderA11y", {
+                    provider: providerDisplayName(target().provider, providers()),
+                  })}
+                  busy={trusting()}
+                  disabled={trusting()}
+                  onPress={() => {
+                    requestWorkspaceTrust(target(), untracked(trustEntry), {
+                      disabledProviders: untracked(orchestration).settings.disabledProviders,
+                    });
+                  }}
+                  class="shrink-0 rounded-md corner-squircle bg-warning/15 px-2 py-0.5 hover:bg-warning/25 disabled:opacity-50"
+                >
+                  <Text class={`${uiText("xs", 500)} text-warning`}>
+                    {trusting() ? t("workspaceTrust.trusting") : t("workspaceTrust.trustAction")}
+                  </Text>
+                </BaseButton>
+              </View>
+            );
+          }}
+        </If>
         <LocalServices threadId={thread().id} />
       </Section>
 

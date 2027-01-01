@@ -2,6 +2,7 @@
 // state machine, and bounded background work queue. Zero NSH imports so `node:test` verifies all
 // eviction, in-use protection, auth revocation, rollback invalidation, and concurrency invariants directly.
 import type { ResourceRef } from "@suco/protocol/client";
+import { SUPPORTED_IMAGE_MIMES } from "@suco/shared";
 import type { MemoryPressureLevel } from "./memoryGovernor.ts";
 
 export type ThumbnailTier = "compact" | "inline";
@@ -21,12 +22,7 @@ export const THUMBNAIL_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 export const THUMBNAIL_CACHE_MAX_ITEM_BYTES = 512 * 1024;
 
 /** Image MIME types eligible for thumbnail caching. */
-export const SUPPORTED_THUMBNAIL_MIMES: ReadonlySet<string> = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/gif",
-  "image/webp",
-]);
+export const SUPPORTED_THUMBNAIL_MIMES: ReadonlySet<string> = SUPPORTED_IMAGE_MIMES;
 
 export interface ThumbnailDescriptor {
   readonly envId: string;

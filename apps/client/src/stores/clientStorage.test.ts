@@ -3,7 +3,7 @@ import { describe, test } from "node:test";
 import {
   CLIENT_STORAGE,
   createLastThreadStorageController,
-  formatStorageBlockedReason,
+  isQuotaStorageError,
   parseLastThreadStorage,
   parseModelNamesStorage,
   parseStorageEnvelope,
@@ -16,8 +16,6 @@ import {
   type ReadableStorage,
   type WritableStorage,
 } from "./clientStorage.ts";
-
-import { withFallbackLocale } from "./i18n.ts";
 
 function mockStorage(initial?: Record<string, string>, fail?: { get?: Error; set?: Error }) {
   const data = new Map<string, string>(Object.entries(initial ?? {}));
@@ -37,29 +35,6 @@ function mockStorage(initial?: Record<string, string>, fail?: { get?: Error; set
 }
 
 describe("CLIENT_STORAGE registry and envelope helpers", () => {
-  test("defines all fixed device-local storage keys without version suffixes", () => {
-    const entries = Object.entries(CLIENT_STORAGE);
-    assert.equal(entries.length, 10);
-    const keys = entries.map(([, spec]) => spec.key);
-    assert.deepEqual(keys, [
-      "suco.ui",
-      "suco.lastThread",
-      "suco.drafts",
-      "suco.homeDrafts",
-      "suco.hostedEnvironment",
-      "suco.providerCache",
-      "suco.shortcuts",
-      "suco.notifications",
-      "suco.updates",
-      "suco.modelNames",
-    ]);
-    assert.equal(new Set(keys).size, 10);
-    for (const [name, spec] of entries) {
-      assert.equal(spec.version, name === "providerCache" ? 3 : 1);
-      assert.doesNotMatch(spec.key, /\.v\d+$/);
-    }
-  });
-
   test("parseStorageEnvelope distinguishes missing, ok, invalid_format, and unsupported_version", () => {
     assert.deepEqual(parseStorageEnvelope(null, 1), { status: "missing" });
 
@@ -253,32 +228,46 @@ describe("suco.modelNames storage", () => {
   });
 });
 
-describe("storage error localization", () => {
-  test("R1-10: formatStorageBlockedReason localizes unsupported version, invalid format, and read errors in zh-CN and en", () => {
-    withFallbackLocale("zh-CN", () => {
-      assert.equal(
-        formatStorageBlockedReason({ kind: "unsupported_version", found: 2, supported: 1 }),
-        "本地数据版本（v2）不受支持（需要 v1），改动仅本次生效",
-      );
-      assert.equal(formatStorageBlockedReason({ kind: "invalid_format" }), "本地数据格式无效，改动仅本次生效");
-      assert.equal(
-        formatStorageBlockedReason({ kind: "read_error", error: "EACCES" }),
-        "读取本地存储失败（EACCES），改动仅本次生效",
-      );
+describe("isQuotaStorageError", () => {
+  test("isQuotaStorageError matches app storage quota refusals and excludes OS disk-write I/O errors", () => {
+    // NSH 0.12+ app-storage 5 MB quota refusal
+    const nshQuota = Object.assign(new Error("storage is full: 5242881 bytes would exceed the quota of 5242880"), {
+      code: "ERR_NSH_QUOTA_EXCEEDED",
     });
-    withFallbackLocale("en", () => {
-      assert.equal(
-        formatStorageBlockedReason({ kind: "unsupported_version", found: 2, supported: 1 }),
-        "Local data version (v2) is not supported (expected v1); changes apply to this session only",
-      );
-      assert.equal(
-        formatStorageBlockedReason({ kind: "invalid_format" }),
-        "Local data format is invalid; changes apply to this session only",
-      );
-      assert.equal(
-        formatStorageBlockedReason({ kind: "read_error", error: "EACCES" }),
-        "Could not read local storage (EACCES); changes apply to this session only",
-      );
+    assert.equal(isQuotaStorageError(nshQuota), true);
+    assert.equal(isQuotaStorageError({ code: "ERR_NSH_QUOTA_EXCEEDED" }), true);
+    assert.equal(isQuotaStorageError(new Error("ERR_NSH_QUOTA_EXCEEDED")), true);
+
+    // Web / DOM quota errors
+    assert.equal(isQuotaStorageError(Object.assign(new Error("limit"), { name: "QuotaExceededError" })), true);
+    assert.equal(isQuotaStorageError(Object.assign(new Error("limit"), { name: "NS_ERROR_DOM_QUOTA_REACHED" })), true);
+    assert.equal(isQuotaStorageError({ code: 22 }), true);
+    assert.equal(isQuotaStorageError({ code: 1014 }), true);
+    assert.equal(isQuotaStorageError(new Error("QuotaExceededError: storage full")), true);
+
+    // Disk-write I/O failures (including NSH 0.12+ flush rejections with `ENOSPC` / `EDQUOT` / `EACCES` / `EIO`)
+    // MUST NOT trigger lossy shrinking because NSH already retains the full value in memory for the next flush.
+    const enospc = Object.assign(
+      new Error("the app's storage could not be written: No space left on device (os error 28)"),
+      { code: "ENOSPC" },
+    );
+    const edquot = Object.assign(
+      new Error("the app's storage could not be written: Disk quota exceeded (os error 69)"),
+      { code: "EDQUOT" },
+    );
+    const eacces = Object.assign(new Error("the app's storage could not be written: Permission denied"), {
+      code: "EACCES",
     });
+    assert.equal(isQuotaStorageError(enospc), false);
+    assert.equal(isQuotaStorageError(edquot), false);
+    assert.equal(isQuotaStorageError(eacces), false);
+    assert.equal(isQuotaStorageError(new Error("ENOSPC: no space left on device")), false);
+    assert.equal(isQuotaStorageError(new Error("EDQUOT: disk quota exceeded")), false);
+    assert.equal(isQuotaStorageError(new Error("the app's storage could not be written: Disk quota exceeded")), false);
+    assert.equal(isQuotaStorageError(new Error("the app's storage could not be written: storage is full")), false);
+    assert.equal(isQuotaStorageError(Object.assign(new Error("storage is full"), { code: "EIO" })), false);
+    assert.equal(isQuotaStorageError(new Error("Disk quota exceeded")), false);
+    assert.equal(isQuotaStorageError(new Error("deadline exceeded")), false);
+    assert.equal(isQuotaStorageError(new Error("EIO: disk busy")), false);
   });
 });

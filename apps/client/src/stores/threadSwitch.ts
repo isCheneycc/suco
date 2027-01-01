@@ -1,3 +1,4 @@
+import type { MemoryPressureLevel } from "./memoryGovernor.ts";
 import {
   hasHiddenBusySlot,
   nextSlotExpiryAt,
@@ -43,14 +44,36 @@ export interface MainSlot extends ThreadSlotIdentity {
   readonly hiddenSince: number | null;
 }
 
-/** Active main conversation + 1 warm background conversation; hidden slot expires after `MAIN_SLOT_IDLE_MS`. */
-export const MAIN_LIST_SLOTS = 2;
+/** Active main conversation + up to 5 warm background conversations (pressure-capped via `mainListRetentionPolicy`). */
+export const MAIN_LIST_SLOTS = 6;
 
 /** Decoupled from `MAIN_LIST_SLOTS`: active main editor + 1 warm background editor (preserves per-thread undo/IME). */
 export const MAIN_EDITOR_SLOTS = 2;
 
-/** Idle timeout (ms) before an inactive main list or editor slot is unmounted. */
+/** Default idle timeout (ms) before an inactive editor/fallback main slot is unmounted (60s). */
 export const MAIN_SLOT_IDLE_MS = 60_000;
+
+export interface MainListRetentionPolicy {
+  readonly maxHidden: number;
+  readonly idleMs: number;
+}
+
+/**
+ * Pressure-adaptive retention policy for main message list slots (total mounted = 1 active + hidden: 6 -> 4 -> 2).
+ * Enforced via `slotPool` `bucketMaxHidden` while keeping physical `capacity` fixed at `MAIN_LIST_SLOTS` so surviving
+ * slots retain their native indices without remounting. Under `critical`, retains the 1 most-recent hidden slot for 30s
+ * so rapid A/B switching stays warm without cold remounts, then reclaims once idle.
+ */
+export function mainListRetentionPolicy(level: MemoryPressureLevel): MainListRetentionPolicy {
+  switch (level) {
+    case "normal":
+      return { maxHidden: 5, idleMs: 300_000 };
+    case "high":
+      return { maxHidden: 3, idleMs: 75_000 };
+    case "critical":
+      return { maxHidden: 1, idleMs: 30_000 };
+  }
+}
 
 export interface MainLists {
   readonly capacity: number;
@@ -63,10 +86,10 @@ export interface MainLists {
 export interface MainSlotOptions {
   readonly capacity?: number;
   readonly idleMs?: number;
+  /** Optional cap on retained hidden slots; uses `slotPool` `bucketMaxHidden` so surviving slots keep native indices. */
+  readonly maxHidden?: number;
   readonly now?: number;
   readonly isBusy?: (id: string, createdAt: number) => boolean;
-  /** Optional soft retention override (e.g. non-busy immediate unmount) that still respects `isBusy`. */
-  readonly retainSlot?: (id: string, createdAt: number) => boolean;
   /** Keep busy slots alive via temporary overflow rather than evicting an in-flight slot at full capacity. */
   readonly allowBusyOverflow?: boolean;
 }
@@ -92,18 +115,28 @@ function toPoolState(lists: MainLists | undefined): SlotPoolState<ThreadSlotIden
   };
 }
 
+function makeRetention(
+  idleMs: number,
+  maxHidden?: number,
+): (entry: SlotEntry<ThreadSlotIdentity>) => SlotRetentionDecision {
+  const decision: SlotRetentionDecision =
+    maxHidden !== undefined
+      ? { retain: true, idleMs, bucket: "main-hidden", bucketMaxHidden: maxHidden }
+      : { retain: true, idleMs };
+  return () => decision;
+}
+
 function makePolicy(
   capacity: number,
   idleMs: number,
   resident: (id: string, createdAt: number) => boolean,
-  options: Pick<MainSlotOptions, "isBusy" | "retainSlot" | "allowBusyOverflow"> = {},
+  options: Pick<MainSlotOptions, "isBusy" | "allowBusyOverflow" | "maxHidden"> = {},
 ): SlotPoolPolicy<ThreadSlotIdentity> {
-  const { isBusy, retainSlot, allowBusyOverflow } = options;
+  const { isBusy, allowBusyOverflow, maxHidden } = options;
   return {
     capacity,
     isResident: (entry) => resident(entry.value.id, entry.value.createdAt),
-    retention: (entry): SlotRetentionDecision =>
-      retainSlot && !retainSlot(entry.value.id, entry.value.createdAt) ? { retain: false } : { retain: true, idleMs },
+    retention: makeRetention(idleMs, maxHidden),
     ...(isBusy ? { isBusy: (entry) => isBusy(entry.value.id, entry.value.createdAt) } : {}),
     ...(allowBusyOverflow ? { allowBusyOverflow: true } : {}),
     sameValue: (a, b) => a.id === b.id && a.createdAt === b.createdAt,
@@ -147,8 +180,9 @@ function fromPoolState(previous: MainLists | undefined, next: SlotPoolState<Thre
 }
 
 /**
- * Keeps mounted main-pane lists or editors in stable native indices across switches (default 2 LRU slots)
- * with idle expiration and optional busy-guard protection. Passing `thread = null` marks all slots hidden.
+ * Keeps mounted main-pane lists or editors in stable native indices across switches (default 6 LRU slots)
+ * with idle expiration, optional pressure-based hidden cap, and optional busy-guard protection.
+ * Passing `thread = null` marks all slots hidden.
  */
 export function mainLists(
   previous: MainLists | undefined,
@@ -174,14 +208,13 @@ export function mainLists(
 /** Earliest timestamp (ms) when a hidden, non-busy slot in `lists` expires, or `null` if none. */
 export function nextMainSlotExpiryAt(
   lists: MainLists | null | undefined,
-  options: Pick<MainSlotOptions, "idleMs" | "isBusy" | "retainSlot"> = {},
+  options: Pick<MainSlotOptions, "idleMs" | "isBusy"> = {},
 ): number | null {
   if (!lists) return null;
   const idleMs = options.idleMs ?? MAIN_SLOT_IDLE_MS;
-  const { isBusy, retainSlot } = options;
+  const { isBusy } = options;
   return nextSlotExpiryAt(toPoolState(lists), {
-    retention: (entry: SlotEntry<ThreadSlotIdentity>): SlotRetentionDecision =>
-      retainSlot && !retainSlot(entry.value.id, entry.value.createdAt) ? { retain: false } : { retain: true, idleMs },
+    retention: makeRetention(idleMs),
     ...(isBusy
       ? { isBusy: (entry: SlotEntry<ThreadSlotIdentity>) => isBusy(entry.value.id, entry.value.createdAt) }
       : {}),

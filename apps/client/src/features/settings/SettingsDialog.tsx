@@ -736,6 +736,8 @@ function CustomThemeEditor(props: {
         placeholder={CUSTOM_THEME_EXAMPLE}
         value={draft()}
         multiline
+        autoCorrect={false}
+        spellCheck={false}
         onChange={({ value }) => {
           const current = untracked(props.state);
           const next = editCustomThemeDraft(current, value, untracked(customTheme).text);

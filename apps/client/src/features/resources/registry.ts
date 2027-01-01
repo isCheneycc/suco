@@ -5,6 +5,7 @@ export { workspaceAbsolutePath };
 import type {
   ContentTarget,
   LocalResourceFailure,
+  ResolvedAssetItem,
   ResourceActionIcon,
   ResourceActionId,
   ResourceActionIntent,
@@ -12,7 +13,18 @@ import type {
   Scope,
 } from "@suco/protocol/client";
 
+type AssetFailureReason = Extract<ResolvedAssetItem, { kind: "error" }>["reason"];
+
 export const reasons = {
+  get outside_scope() {
+    return tr("resources.reasons.outside_scope");
+  },
+  get invalid_reference() {
+    return tr("resources.reasons.invalid_reference");
+  },
+  get binding_truncated() {
+    return tr("resources.reasons.binding_truncated");
+  },
   get remote_environment() {
     return tr("resources.reasons.remote_environment");
   },
@@ -31,7 +43,7 @@ export const reasons = {
   get workspace_unavailable() {
     return tr("resources.reasons.workspace_unavailable");
   },
-} satisfies Record<LocalResourceFailure, string>;
+} satisfies Record<LocalResourceFailure | AssetFailureReason, string>;
 
 // Only structured change rows have workspace provenance. Never infer it from Markdown.
 export function workspaceTarget(workspace: Pick<Workspace, "id" | "environmentId" | "path">, path: string) {

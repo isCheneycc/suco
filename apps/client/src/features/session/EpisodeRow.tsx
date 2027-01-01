@@ -36,6 +36,7 @@ import {
   type TurnChecklist,
 } from "@suco/protocol/client";
 import { Chevron, ContinuousShimmer, Icon, isAppForeground, RADIUS, ThinkingOrb } from "../../components/index.ts";
+import { taskDeliverablesTruncation } from "../../stores/delegations.ts";
 import {
   EPISODE_CHECKLIST_REVEAL_KEY,
   EPISODE_DELEGATION_PREVIEW_LIMIT,
@@ -83,6 +84,7 @@ import { createThreadUiActionPort } from "./uiActionPort.ts";
 import { RequestCard } from "./RequestCard.tsx";
 import { ChecklistSnapshotCard } from "./dock/ChecklistSnapshotCard.tsx";
 import { useHistoryDetails } from "./historyDetails.ts";
+import { historyWheel } from "./historyPaging.ts";
 import { HistoryWorkList, trackRevealEl } from "./HistoryWorkList.tsx";
 import { needsDeferredOutput, ToolOutputBody, toToolOutputTarget, useDeferredOutputs } from "./ToolOutput.tsx";
 import { t, tp } from "../../platform/i18n.ts";
@@ -610,6 +612,13 @@ export function DelegationsRow(props: {
   const hiddenCount = () => Math.max(0, ordered().length - EPISODE_DELEGATION_PREVIEW_LIMIT);
   const images = () => props.images ?? [];
   const approvals = () => props.approvals ?? [];
+  const truncatedDeliverables = computed(() =>
+    props.delegations.flatMap((entry) => {
+      if (entry.superseded === true) return [];
+      const truncation = taskDeliverablesTruncation(entry.task);
+      return truncation ? [{ entry, truncation }] : [];
+    }),
+  );
 
   return (
     <View class="gap-1.5">
@@ -653,6 +662,26 @@ export function DelegationsRow(props: {
       </If>
       <If when={images().length > 0}>
         <MessageImages threadId={props.threadId} tool images={images()} align="start" />
+      </If>
+      <If when={truncatedDeliverables().length > 0}>
+        <View class="gap-0.5 pl-6">
+          <Each of={truncatedDeliverables()} key={(item) => item.entry.key}>
+            {(item) => (
+              <Text class={`${uiText("xs")} tabular-nums text-faint`}>
+                {props.delegations.length > 1 && item().entry.task.number > 0
+                  ? t("delegations.deliverablesTruncatedNamed", {
+                      number: item().entry.task.number,
+                      shown: item().truncation.shown,
+                      total: item().truncation.total,
+                    })
+                  : t("delegations.deliverablesTruncated", {
+                      shown: item().truncation.shown,
+                      total: item().truncation.total,
+                    })}
+              </Text>
+            )}
+          </Each>
+        </View>
       </If>
     </View>
   );
@@ -757,6 +786,7 @@ function EpisodeBodyScroll(props: {
   searchQuery?: string | null;
   renderSwitch: (turn: Turn, from: ModelSelection | null, otherConversation: boolean) => JSX.Element;
 }) {
+  const observeWheel = historyWheel();
   let follow: EpisodeFollowState = { pinned: untracked(() => props.live), lastOffsetY: 0 };
   let checklistEl: ViewRef | undefined;
   const stepEls = new Map<string, ViewRef>();
@@ -830,8 +860,7 @@ function EpisodeBodyScroll(props: {
        Omit `fadingEdgeLength`: on macOS nested `<Scroll>` inside `<List>` cells, NSH 0.10.0's gradient mask lags behind
        `clipView` scroll offsets and masks half the viewport to blank during vertical scrolling. */
     <Scroll
-      // NSH routes wheel observations to the nearest listener. Leave native scrolling here.
-      onWheel={() => {}}
+      onWheel={observeWheel}
       style={{ maxHeight: episodeBodyMaxHeight(windowSize().height) }}
       scrollEventThrottle={50}
       onScroll={onScroll}
@@ -979,7 +1008,12 @@ function EpisodeStepView(props: {
               <Markdown
                 text={s().item.text}
                 threadId={s().item.threadId}
+                turnId={s().item.turnId}
                 owner={s().item.id}
+                resources={s().item.resources}
+                assetTargets={s().item.assetTargets}
+                failedAssets={s().item.failedAssets}
+                assetBindingTruncated={s().item.assetBindingTruncated}
                 recordedOnly={s().item.partialSnapshot === true}
                 uiActionPort={actionPort()}
                 searchQuery={props.searchQuery}

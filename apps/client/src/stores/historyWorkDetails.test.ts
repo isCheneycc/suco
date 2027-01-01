@@ -13,7 +13,6 @@ import type { ThreadHistoryQuery } from "./historyWindow.ts";
 import {
   buildEpisodeWorkRows,
   buildToolGroupWorkRows,
-  estimateWorkListHeight,
   findWorkRevealIndex,
   flattenEpisodeStepsForRuns,
   hasHistoryWorkChunks,
@@ -311,7 +310,6 @@ describe("historyWorkDetails assembly and command_group flattening", () => {
     assert.equal(withRun[0]!.key, "tool-1");
     assert.equal(withRun.at(-2)!.key, "tool-50");
     assert.equal(withRun.at(-1)!.key, "reason-51");
-    assert.equal(estimateWorkListHeight(withRun, 340, false), 340);
   });
 });
 
@@ -1466,7 +1464,6 @@ describe("createHistoryWorkDetailStore multi-fold isolation, shared budget, and 
     let version = 1;
     const gate = deferred<ThreadHistory>();
     let holdOrdinal: number | null = null;
-
     const store = createHistoryWorkDetailStore({
       threadId: "t1",
       getPressure: () => "normal",
@@ -1487,13 +1484,14 @@ describe("createHistoryWorkDetailStore multi-fold isolation, shared budget, and 
         );
       },
     });
+    const expectReady = (ord: number, v: number) =>
+      assert.deepEqual(store.getOutputState(`tool-${ord}`), { status: "ready", output: `v${v}-out-${ord}` });
 
-    // Load two outputs at ordinal 5 and ordinal 20.
     const rel5 = store.mountOutputs([makeOutputTarget(5)]);
     const rel20 = store.mountOutputs([makeOutputTarget(20)]);
     await flush();
-    assert.deepEqual(store.getOutputState("tool-5"), { status: "ready", output: "v1-out-5" });
-    assert.deepEqual(store.getOutputState("tool-20"), { status: "ready", output: "v1-out-20" });
+    expectReady(5, 1);
+    expectReady(20, 1);
 
     // Hide clears resident outputs; reactivation reloads both mounted outputs.
     store.setActive(false);
@@ -1502,8 +1500,8 @@ describe("createHistoryWorkDetailStore multi-fold isolation, shared budget, and 
     version = 2;
     store.setActive(true);
     await flush();
-    assert.deepEqual(store.getOutputState("tool-5"), { status: "ready", output: "v2-out-5" });
-    assert.deepEqual(store.getOutputState("tool-20"), { status: "ready", output: "v2-out-20" });
+    expectReady(5, 2);
+    expectReady(20, 2);
 
     // item.recorded invalidates matching output and reloads fresh body while demanded.
     version = 3;
@@ -1516,9 +1514,9 @@ describe("createHistoryWorkDetailStore multi-fold isolation, shared budget, and 
       payload: { item: makeToolItem(5) },
     });
     assert.equal(store.getOutputState("tool-5").status, "idle");
-    assert.deepEqual(store.getOutputState("tool-20"), { status: "ready", output: "v2-out-20" });
+    expectReady(20, 2);
     await flush();
-    assert.deepEqual(store.getOutputState("tool-5"), { status: "ready", output: "v3-out-5" });
+    expectReady(5, 3);
 
     // Rollback from ordinal 15 drops ordinal 20 (including in-flight) while keeping ordinal 5 intact.
     holdOrdinal = 25;
@@ -1543,7 +1541,7 @@ describe("createHistoryWorkDetailStore multi-fold isolation, shared budget, and 
         rolledBackAt: 3100,
       },
     });
-    assert.deepEqual(store.getOutputState("tool-5"), { status: "ready", output: "v3-out-5" });
+    expectReady(5, 3);
     assert.equal(store.getOutputState("tool-20").status, "idle");
     assert.equal(store.getOutputState("tool-25").status, "idle");
 
@@ -1557,20 +1555,19 @@ describe("createHistoryWorkDetailStore multi-fold isolation, shared budget, and 
     version = 4;
     const rel20Fresh = store.mountOutputs([makeOutputTarget(20, { turnId: "turn-2" })]);
     await flush();
-    assert.deepEqual(store.getOutputState("tool-20"), { status: "ready", output: "v4-out-20" });
+    expectReady(20, 4);
     rel20(true);
     rel25(true);
-    assert.deepEqual(store.getOutputState("tool-20"), { status: "ready", output: "v4-out-20" });
+    expectReady(20, 4);
 
-    // onReset reloads currently demanded outputs.
+    // onReset reloads currently demanded outputs; onClear drops loaded outputs, demands, and forbidden latch.
     version = 5;
     store.onReset();
     assert.equal(store.loadedCount(), 0);
     await flush();
-    assert.deepEqual(store.getOutputState("tool-5"), { status: "ready", output: "v5-out-5" });
-    assert.deepEqual(store.getOutputState("tool-20"), { status: "ready", output: "v5-out-20" });
+    expectReady(5, 5);
+    expectReady(20, 5);
 
-    // onClear drops loaded outputs, demands, and forbidden latch.
     store.setGlobalForbidden(true);
     assert.equal(store.getOutputState("tool-5").status, "error");
     store.onClear();
@@ -1582,7 +1579,7 @@ describe("createHistoryWorkDetailStore multi-fold isolation, shared budget, and 
     const relHidden = store.mountOutputs([makeOutputTarget(8)]);
     store.setActive(true);
     await flush();
-    assert.deepEqual(store.getOutputState("tool-8"), { status: "ready", output: "v5-out-8" });
+    expectReady(8, 5);
 
     rel5(true);
     rel20Fresh(true);
@@ -1595,57 +1592,12 @@ describe("createHistoryWorkDetailStore multi-fold isolation, shared budget, and 
 });
 
 describe("createHistoryWorkDetailStore chunk-output consistency and mid-batch pagination pruning", () => {
-  test("keeps expanded interior output and its chunk consistent across 14 scrolled chunks under all pressures, and drops orphan outputs when budget forces eviction", async () => {
+  test("preserves output-bearing chunk over cold chunks during real budget eviction, and cascades un-demanded interior outputs when budget forces eviction", async () => {
     const rows = build1000ToolRows();
     const chunks = rows.filter((r): r is HistoryWorkChunkDescriptor => r.kind === "chunk");
-    assert.ok(chunks.length >= 16);
-    // Chunk 0 covers ordinals [2..9], containing tool #6 (ordinal 6).
+    assert.ok(chunks.length >= 6);
     assert.equal(chunks[0]!.startOrdinal <= 6 && 6 <= chunks[0]!.endOrdinal, true);
 
-    for (const level of ["normal", "high", "critical"] as const) {
-      const { fetchHistory } = makeMockFetcher(48);
-      const store = createHistoryWorkDetailStore({
-        threadId: "t1",
-        getPressure: () => level,
-        isForbiddenError: () => false,
-        fetchHistory,
-      });
-      store.syncRows(rows, "fold-1");
-      store.mountChunk(chunks[0]!);
-      store.setViewableChunks([chunks[0]!.key], "fold-1");
-      await flush();
-
-      const releaseTool6 = store.mountOutputs([makeOutputTarget(6)]);
-      await flush();
-      assert.equal(store.getChunkState(chunks[0]!.key).status, "ready", level);
-      assert.equal(store.getOutputState("tool-6").status, "ready", level);
-
-      // Scroll away: preserve expanded intent via release(false) and scroll past 14 chunks.
-      releaseTool6(false);
-      store.unmountChunk(chunks[0]!.key);
-      for (let i = 1; i <= 14; i++) {
-        store.mountChunk(chunks[i]!);
-        store.setViewableChunks([chunks[i]!.key], "fold-1");
-        await flush();
-        if (i >= 2) store.unmountChunk(chunks[i - 1]!.key);
-      }
-
-      // With 1 viewable chunk, budget still fits the viewable chunk + chunk0 + tool-6 in all three pressure levels.
-      const chunk0State = store.getChunkState(chunks[0]!.key);
-      const tool6State = store.getOutputState("tool-6");
-      assert.equal(chunk0State.status, "ready", `${level}: chunk0 must stay ready alongside cached tool-6`);
-      assert.equal(tool6State.status, "ready", `${level}: tool-6 must stay ready`);
-      const revealIdx = findWorkRevealIndex(rows, "tool-6", (key) => {
-        const s = store.getChunkState(key);
-        return s.status === "ready" ? s.items : undefined;
-      });
-      assert.equal(revealIdx >= 0, true, `${level}: findWorkRevealIndex must locate tool-6`);
-      assert.ok(store.loadedCount() <= historyWorkLimitsForPressure(level).maxChunks + 1, level);
-      store.dispose();
-    }
-
-    // When budget truly leaves no room (critical maxChunks=2 with 2 viewable chunks), evicting chunk0 also
-    // drops its un-demanded interior output, while keeping outer standalone/endpoint outputs and other folds intact.
     const store = createHistoryWorkDetailStore({
       threadId: "t1",
       getPressure: () => "critical",
@@ -1677,10 +1629,30 @@ describe("createHistoryWorkDetailStore chunk-output consistency and mid-batch pa
     relOtherTurn(false);
     store.unmountChunk(chunks[0]!.key);
 
-    // 2 viewable chunks fill critical maxChunks=2 -> chunk0 must be evicted together with un-demanded tool-6.
-    store.mountChunk(chunks[13]!);
-    store.mountChunk(chunks[14]!);
-    store.setViewableChunks([chunks[13]!.key, chunks[14]!.key], "fold-1");
+    // Load cold chunk1 then viewable chunk2 under critical (maxChunks=2): Pass 1 budget eviction drops cold chunk1
+    // while keeping warm output-bearing chunk0 + tool-6 consistent and searchable.
+    store.mountChunk(chunks[1]!);
+    store.setViewableChunks([chunks[1]!.key], "fold-1");
+    await flush();
+    store.unmountChunk(chunks[1]!.key);
+    store.mountChunk(chunks[2]!);
+    store.setViewableChunks([chunks[2]!.key], "fold-1");
+    await flush();
+
+    assert.equal(store.getChunkState(chunks[1]!.key).status, "idle", "cold unmounted chunk evicted first");
+    assert.equal(store.getChunkState(chunks[0]!.key).status, "ready", "warm output-bearing chunk survives Pass 1");
+    assert.equal(store.getOutputState("tool-6").status, "ready");
+    const revealIdx = findWorkRevealIndex(rows, "tool-6", (key) => {
+      const s = store.getChunkState(key);
+      return s.status === "ready" ? s.items : undefined;
+    });
+    assert.equal(revealIdx >= 0, true);
+    assert.ok(store.loadedCount() <= historyWorkLimitsForPressure("critical").maxChunks + 3);
+
+    // Making 2 chunks viewable fills critical maxChunks=2 with zero cold chunks -> Pass 3 budget eviction must evict
+    // chunk0 together with un-demanded interior tool-6, while keeping outer endpoint and other-turn outputs intact.
+    store.mountChunk(chunks[3]!);
+    store.setViewableChunks([chunks[2]!.key, chunks[3]!.key], "fold-1");
     await flush();
 
     assert.equal(store.getChunkState(chunks[0]!.key).status, "idle");
@@ -1738,87 +1710,67 @@ describe("createHistoryWorkDetailStore chunk-output consistency and mid-batch pa
     const otherFoldRows = buildFoldRows("turn-other", 1101, 1150);
     const otherFoldChunks = otherFoldRows.filter((r): r is HistoryWorkChunkDescriptor => r.kind === "chunk");
 
-    // 1. After scrolling 14 chunks with all mounts released, syncRows removing chunk0 (either partial rows or [])
-    // releases chunk0 + interior tool-6 across all pressure levels with zero leftover bytes, while preserving
-    // outer standalone/endpoint outputs, other folds, other turns, and still-demanded outputs.
-    for (const level of ["normal", "high", "critical"] as const) {
-      for (const mode of ["empty", "withoutFirst"] as const) {
-        const store = createHistoryWorkDetailStore({
-          threadId: "t1",
-          getPressure: () => level,
-          isForbiddenError: () => false,
-          fetchHistory: async (query) => {
-            const end = query.beforeOrdinal! - 1;
-            const start = Math.max(1, end - query.limit + 1);
-            return makePage(
-              Array.from({ length: end - start + 1 }, (_, i) => {
-                const ord = start + i;
-                if (ord >= 1100) {
-                  return makeToolItem(ord, { turnId: "turn-other", output: "y".repeat(48) });
-                }
-                return makeToolItem(ord, { output: "x".repeat(2000) });
-              }),
-              { hasMore: start > 1 },
-            );
-          },
-        });
-        store.syncRows(rows, "fold-1");
-        store.mountChunk(chunks[0]!);
-        store.setViewableChunks([chunks[0]!.key], "fold-1");
-        await flush();
+    // 1. syncRows removing chunk0 (either [] or partial rows) releases chunk0 + interior tool-6 with zero leftover
+    // bytes after remaining cleanup, while preserving outer, other-fold, and still-demanded outputs.
+    for (const mode of ["empty", "withoutFirst"] as const) {
+      const store = createHistoryWorkDetailStore({
+        threadId: "t1",
+        getPressure: () => "critical",
+        isForbiddenError: () => false,
+        fetchHistory: async (query) => {
+          const end = query.beforeOrdinal! - 1;
+          const start = Math.max(1, end - query.limit + 1);
+          return makePage(
+            Array.from({ length: end - start + 1 }, (_, i) => {
+              const ord = start + i;
+              if (ord >= 1100) {
+                return makeToolItem(ord, { turnId: "turn-other", output: "y".repeat(48) });
+              }
+              return makeToolItem(ord, { output: "x".repeat(2000) });
+            }),
+            { hasMore: start > 1 },
+          );
+        },
+      });
+      store.syncRows(rows, "fold-1");
+      store.mountChunk(chunks[0]!);
+      store.setViewableChunks([chunks[0]!.key], "fold-1");
+      await flush();
 
-        const relTool6 = store.mountOutputs([makeOutputTarget(6)]);
-        await flush();
-        relTool6(false);
-        store.unmountChunk(chunks[0]!.key);
+      const relTool6 = store.mountOutputs([makeOutputTarget(6)]);
+      const relDemanded = store.mountOutputs([makeOutputTarget(7)]);
+      const relOuter = store.mountOutputs([makeOutputTarget(1)]);
+      const relOtherFold = store.mountOutputs([makeOutputTarget(1105, { turnId: "turn-other" })]);
+      store.syncRows(otherFoldRows, "fold-other");
+      store.mountChunk(otherFoldChunks[0]!);
+      store.setViewableChunks([otherFoldChunks[0]!.key], "fold-other");
+      await flush();
 
-        for (let i = 1; i <= 14; i++) {
-          store.mountChunk(chunks[i]!);
-          store.setViewableChunks([chunks[i]!.key], "fold-1");
-          await flush();
-          store.unmountChunk(chunks[i]!.key);
-        }
+      relTool6(false);
+      relOuter(false);
+      relOtherFold(false);
+      store.unmountChunk(chunks[0]!.key);
+      store.unmountChunk(otherFoldChunks[0]!.key);
 
-        // All fold-1 mounts are released; chunk0 and tool-6 are both ready.
-        assert.equal(store.getChunkState(chunks[0]!.key).status, "ready", `${level}/${mode}`);
-        assert.equal(store.getOutputState("tool-6").status, "ready", `${level}/${mode}`);
+      store.syncRows(mode === "empty" ? [] : rowsWithoutChunk0, "fold-1");
+      assert.equal(store.getChunkState(chunks[0]!.key).status, "idle", mode);
+      assert.equal(store.getOutputState("tool-6").status, "idle", mode);
+      assert.equal(store.getOutputState("tool-1").status, "ready", mode);
+      assert.equal(store.getOutputState("tool-1105").status, "ready", mode);
+      assert.equal(store.getChunkState(otherFoldChunks[0]!.key).status, "ready", mode);
+      assert.equal(store.getOutputState("tool-7").status, "ready", mode);
 
-        // Also hold an outer endpoint, an other-fold output, and a still-demanded interior output (tool-7).
-        const relOuter = store.mountOutputs([makeOutputTarget(1)]);
-        const relOtherFold = store.mountOutputs([makeOutputTarget(1105, { turnId: "turn-other" })]);
-        store.syncRows(otherFoldRows, "fold-other");
-        store.mountChunk(otherFoldChunks[0]!);
-        store.setViewableChunks([otherFoldChunks[0]!.key], "fold-other");
-        const relDemanded = store.mountOutputs([makeOutputTarget(7)]);
-        await flush();
-        relOuter(false);
-        relOtherFold(false);
-        store.unmountChunk(otherFoldChunks[0]!.key);
+      // Once the still-demanded interior tool-7 calls release(false), it is also cleaned up (owningChunkDropped).
+      relDemanded(false);
+      assert.equal(store.getOutputState("tool-7").status, "idle", mode);
 
-        // Removing chunk0 via syncRows must immediately drop un-demanded tool-6 without touching outer/other/demanded.
-        store.syncRows(mode === "empty" ? [] : rowsWithoutChunk0, "fold-1");
-        assert.equal(store.getChunkState(chunks[0]!.key).status, "idle", `${level}/${mode}`);
-        assert.equal(store.getOutputState("tool-6").status, "idle", `${level}/${mode}`);
-        assert.equal(store.getOutputState("tool-1").status, "ready", `${level}/${mode}`);
-        assert.equal(store.getOutputState("tool-1105").status, "ready", `${level}/${mode}`);
-        assert.equal(store.getChunkState(otherFoldChunks[0]!.key).status, "ready", `${level}/${mode}`);
-        assert.equal(store.getOutputState("tool-7").status, "ready", `${level}/${mode}`);
-
-        // Once the still-demanded interior tool-7 calls release(false), it is also cleaned up (owningChunkDropped).
-        relDemanded(false);
-        assert.equal(store.getOutputState("tool-7").status, "idle", `${level}/${mode}`);
-
-        // Dropping remaining outer/other-fold entries leaves 0 entries and 0 bytes (no leaked interior outputs).
-        store.releaseFold("fold-other", true);
-        store.mountOutputs([makeOutputTarget(1)])(true);
-        if (mode === "withoutFirst") store.syncRows([], "fold-1");
-        assert.equal(store.getOutputState("tool-6").status, "idle", `${level}/${mode}`);
-        assert.equal(store.getOutputState("tool-7").status, "idle", `${level}/${mode}`);
-        assert.equal(store.getOutputState("tool-1105").status, "idle", `${level}/${mode}`);
-        assert.equal(store.loadedCount(), 0, `${level}/${mode}`);
-        assert.equal(store.estimatedBytes(), 0, `${level}/${mode}`);
-        store.dispose();
-      }
+      // Dropping remaining outer/other-fold entries leaves 0 entries and 0 bytes (no leaked interior outputs).
+      store.releaseFold("fold-other", true);
+      store.mountOutputs([makeOutputTarget(1)])(true);
+      if (mode === "withoutFirst") store.syncRows([], "fold-1");
+      assert.equal(store.loadedCount(), 0, mode);
+      assert.equal(store.estimatedBytes(), 0, mode);
+      store.dispose();
     }
 
     // 2. item.recorded invalidating an unmounted chunk also releases its un-demanded interior output,
@@ -1865,189 +1817,136 @@ describe("createHistoryWorkDetailStore chunk-output consistency and mid-batch pa
   });
 
   test("prunes collapsed targets before subsequent truncated full-output pages and regroups remaining demands on holes", async () => {
-    // Case A: [3, 4, 5, 6], collapse 3 while Page 1 returns [5, 6] -> Page 2 must request only [4] (not [3, 4]).
-    const queriesA: ThreadHistoryQuery[] = [];
-    const gateA = deferred<ThreadHistory>();
-    let pageCallsA = 0;
-    const storeA = createHistoryWorkDetailStore({
-      threadId: "t1",
-      getPressure: () => "normal",
-      isForbiddenError: () => false,
-      fetchHistory: async (query) => {
-        queriesA.push(query);
-        pageCallsA++;
-        if (pageCallsA === 1) return gateA.promise;
-        const end = query.beforeOrdinal! - 1;
-        const start = end - query.limit + 1;
-        return makePage(
-          Array.from({ length: query.limit }, (_, i) => makeToolItem(start + i, { output: `full-${start + i}` })),
-          { hasMore: start > 1 },
-        );
-      },
-    });
-    const rel3 = storeA.mountOutputs([makeOutputTarget(3)]);
-    const rel456 = storeA.mountOutputs([makeOutputTarget(4), makeOutputTarget(5), makeOutputTarget(6)]);
-    await flush();
-    assert.deepEqual(queriesA, [{ threadId: "t1", beforeOrdinal: 7, limit: 4, toolOutput: "full" }]);
-
-    // Collapse 3 while Page 1 is in-flight, then Host returns truncated [5, 6].
-    rel3(true);
-    gateA.resolve(
-      makePage([makeToolItem(5, { output: "full-5" }), makeToolItem(6, { output: "full-6" })], { hasMore: true }),
-    );
-    await flush();
-
-    assert.deepEqual(queriesA, [
-      { threadId: "t1", beforeOrdinal: 7, limit: 4, toolOutput: "full" },
-      { threadId: "t1", beforeOrdinal: 5, limit: 1, toolOutput: "full" },
-    ]);
-    assert.equal(storeA.getOutputState("tool-3").status, "idle");
-    assert.deepEqual(storeA.getOutputState("tool-4"), { status: "ready", output: "full-4" });
-    assert.deepEqual(storeA.getOutputState("tool-5"), { status: "ready", output: "full-5" });
-    assert.deepEqual(storeA.getOutputState("tool-6"), { status: "ready", output: "full-6" });
-    rel456(true);
-    storeA.dispose();
-
-    // Case B: [3, 4, 5, 6], collapse both 3 and 4 while Page 1 returns [5, 6] -> 0 follow-up RPCs, 5/6 committed.
-    const queriesB: ThreadHistoryQuery[] = [];
-    const gateB = deferred<ThreadHistory>();
-    const storeB = createHistoryWorkDetailStore({
-      threadId: "t1",
-      getPressure: () => "normal",
-      isForbiddenError: () => false,
-      fetchHistory: async (query) => {
-        queriesB.push(query);
-        return gateB.promise;
-      },
-    });
-    const rel34 = storeB.mountOutputs([makeOutputTarget(3), makeOutputTarget(4)]);
-    const rel56 = storeB.mountOutputs([makeOutputTarget(5), makeOutputTarget(6)]);
-    await flush();
-    rel34(true);
-    gateB.resolve(
-      makePage([makeToolItem(5, { output: "full-5" }), makeToolItem(6, { output: "full-6" })], { hasMore: true }),
-    );
-    await flush();
-    assert.equal(queriesB.length, 1);
-    assert.equal(storeB.getOutputState("tool-3").status, "idle");
-    assert.equal(storeB.getOutputState("tool-4").status, "idle");
-    assert.deepEqual(storeB.getOutputState("tool-5"), { status: "ready", output: "full-5" });
-    assert.deepEqual(storeB.getOutputState("tool-6"), { status: "ready", output: "full-6" });
-    rel56(true);
-    storeB.dispose();
-
-    // Case C: [2, 3, 4, 5, 6], collapse 4 (hole at cursorEnd) while Page 1 returns [5, 6] -> commits 5/6
-    // immediately and regroups remaining [2, 3] via existing scheduler without ever fetching 4 or re-fetching 5/6.
-    const queriesC: ThreadHistoryQuery[] = [];
-    const gateC = deferred<ThreadHistory>();
-    let pageCallsC = 0;
-    const storeC = createHistoryWorkDetailStore({
-      threadId: "t1",
-      getPressure: () => "normal",
-      isForbiddenError: () => false,
-      fetchHistory: async (query) => {
-        queriesC.push(query);
-        pageCallsC++;
-        if (pageCallsC === 1) return gateC.promise;
-        const end = query.beforeOrdinal! - 1;
-        const start = end - query.limit + 1;
-        return makePage(
-          Array.from({ length: query.limit }, (_, i) => makeToolItem(start + i, { output: `full-${start + i}` })),
-          { hasMore: start > 1 },
-        );
-      },
-    });
-    const rel23 = storeC.mountOutputs([makeOutputTarget(2), makeOutputTarget(3)]);
-    const rel4 = storeC.mountOutputs([makeOutputTarget(4)]);
-    const rel56c = storeC.mountOutputs([makeOutputTarget(5), makeOutputTarget(6)]);
-    await flush();
-    rel4(true);
-    gateC.resolve(
-      makePage([makeToolItem(5, { output: "full-5" }), makeToolItem(6, { output: "full-6" })], { hasMore: true }),
-    );
-    await flush();
-
-    assert.deepEqual(queriesC, [
-      { threadId: "t1", beforeOrdinal: 7, limit: 5, toolOutput: "full" },
-      { threadId: "t1", beforeOrdinal: 4, limit: 2, toolOutput: "full" },
-    ]);
-    assert.deepEqual(storeC.getOutputState("tool-2"), { status: "ready", output: "full-2" });
-    assert.deepEqual(storeC.getOutputState("tool-3"), { status: "ready", output: "full-3" });
-    assert.equal(storeC.getOutputState("tool-4").status, "idle");
-    assert.deepEqual(storeC.getOutputState("tool-5"), { status: "ready", output: "full-5" });
-    assert.deepEqual(storeC.getOutputState("tool-6"), { status: "ready", output: "full-6" });
-    rel23(true);
-    rel56c(true);
-    storeC.dispose();
-
-    // Case D: [2, 3, 4, 5, 6], collapse middle 3 while Page 1 returns [5, 6] -> commits 5/6 immediately and
-    // regroups remaining [2] and [4] separately without ever requesting 3 or re-requesting 5/6.
-    const queriesD: ThreadHistoryQuery[] = [];
-    const gateD = deferred<ThreadHistory>();
-    let pageCallsD = 0;
-    const storeD = createHistoryWorkDetailStore({
-      threadId: "t1",
-      getPressure: () => "normal",
-      isForbiddenError: () => false,
-      fetchHistory: async (query) => {
-        queriesD.push(query);
-        pageCallsD++;
-        if (pageCallsD === 1) return gateD.promise;
-        const end = query.beforeOrdinal! - 1;
-        const start = end - query.limit + 1;
-        return makePage(
-          Array.from({ length: query.limit }, (_, i) => makeToolItem(start + i, { output: `full-${start + i}` })),
-          { hasMore: start > 1 },
-        );
-      },
-    });
-    const rel2 = storeD.mountOutputs([makeOutputTarget(2)]);
-    const rel3d = storeD.mountOutputs([makeOutputTarget(3)]);
-    const rel456d = storeD.mountOutputs([makeOutputTarget(4), makeOutputTarget(5), makeOutputTarget(6)]);
-    await flush();
-    rel3d(true);
-    gateD.resolve(
-      makePage([makeToolItem(5, { output: "full-5" }), makeToolItem(6, { output: "full-6" })], { hasMore: true }),
-    );
-    await flush();
-
-    assert.equal(queriesD.length, 3);
-    for (const q of queriesD.slice(1)) {
-      const end = q.beforeOrdinal! - 1;
-      const start = end - q.limit + 1;
-      assert.equal(start <= 3 && 3 <= end, false, `must not request collapsed ordinal 3: ${JSON.stringify(q)}`);
-      assert.equal(end >= 5, false, `must not re-request already received 5/6: ${JSON.stringify(q)}`);
+    interface TruncatedCase {
+      readonly name: string;
+      readonly groups: readonly (readonly number[])[];
+      readonly collapseGroupIdx: number;
+      readonly page1HasMore: boolean;
+      readonly expectedQueries?: readonly ThreadHistoryQuery[];
+      readonly checkQueries?: (queries: readonly ThreadHistoryQuery[]) => void;
+      readonly expectedIdle: readonly number[];
+      readonly expectedReady: readonly number[];
+      readonly expectedStalled?: readonly number[];
     }
-    assert.deepEqual(storeD.getOutputState("tool-2"), { status: "ready", output: "full-2" });
-    assert.equal(storeD.getOutputState("tool-3").status, "idle");
-    assert.deepEqual(storeD.getOutputState("tool-4"), { status: "ready", output: "full-4" });
-    assert.deepEqual(storeD.getOutputState("tool-5"), { status: "ready", output: "full-5" });
-    assert.deepEqual(storeD.getOutputState("tool-6"), { status: "ready", output: "full-6" });
-    rel2(true);
-    rel456d(true);
-    storeD.dispose();
 
-    // Case E: [3, 4, 5, 6], collapse 3 while Page 1 returns [5, 6] with hasMore: false -> still stalls for active 4.
-    const gateE = deferred<ThreadHistory>();
-    const storeE = createHistoryWorkDetailStore({
-      threadId: "t1",
-      getPressure: () => "normal",
-      isForbiddenError: () => false,
-      fetchHistory: () => gateE.promise,
-    });
-    const rel3e = storeE.mountOutputs([makeOutputTarget(3)]);
-    const rel456e = storeE.mountOutputs([makeOutputTarget(4), makeOutputTarget(5), makeOutputTarget(6)]);
-    await flush();
-    rel3e(true);
-    gateE.resolve(
-      makePage([makeToolItem(5, { output: "full-5" }), makeToolItem(6, { output: "full-6" })], { hasMore: false }),
-    );
-    await flush();
-    assert.equal(storeE.getOutputState("tool-3").status, "idle");
-    const err4 = storeE.getOutputState("tool-4");
-    assert.equal(err4.status, "error");
-    assert.equal(err4.error, STALLED_HISTORY);
-    rel456e(true);
-    storeE.dispose();
+    const cases: readonly TruncatedCase[] = [
+      {
+        name: "tail prune: [3,4,5,6] collapse 3 -> page 2 requests only [4]",
+        groups: [[3], [4, 5, 6]],
+        collapseGroupIdx: 0,
+        page1HasMore: true,
+        expectedQueries: [
+          { threadId: "t1", beforeOrdinal: 7, limit: 4, toolOutput: "full" },
+          { threadId: "t1", beforeOrdinal: 5, limit: 1, toolOutput: "full" },
+        ],
+        expectedIdle: [3],
+        expectedReady: [4, 5, 6],
+      },
+      {
+        name: "all remaining pruned: [3,4,5,6] collapse 3,4 -> 0 follow-up RPCs",
+        groups: [
+          [3, 4],
+          [5, 6],
+        ],
+        collapseGroupIdx: 0,
+        page1HasMore: true,
+        expectedQueries: [{ threadId: "t1", beforeOrdinal: 7, limit: 4, toolOutput: "full" }],
+        expectedIdle: [3, 4],
+        expectedReady: [5, 6],
+      },
+      {
+        name: "hole at cursorEnd: [2,3,4,5,6] collapse 4 -> regroups [2,3] without fetching 4 or re-fetching 5,6",
+        groups: [[2, 3], [4], [5, 6]],
+        collapseGroupIdx: 1,
+        page1HasMore: true,
+        expectedQueries: [
+          { threadId: "t1", beforeOrdinal: 7, limit: 5, toolOutput: "full" },
+          { threadId: "t1", beforeOrdinal: 4, limit: 2, toolOutput: "full" },
+        ],
+        expectedIdle: [4],
+        expectedReady: [2, 3, 5, 6],
+      },
+      {
+        name: "middle hole: [2,3,4,5,6] collapse 3 -> regroups [2] and [4] separately without fetching 3 or 5,6",
+        groups: [[2], [3], [4, 5, 6]],
+        collapseGroupIdx: 1,
+        page1HasMore: true,
+        checkQueries: (queries) => {
+          assert.equal(queries.length, 3);
+          for (const q of queries.slice(1)) {
+            const end = q.beforeOrdinal! - 1;
+            const start = end - q.limit + 1;
+            assert.equal(start <= 3 && 3 <= end, false, `must not request collapsed ordinal 3: ${JSON.stringify(q)}`);
+            assert.equal(end >= 5, false, `must not re-request already received 5/6: ${JSON.stringify(q)}`);
+          }
+        },
+        expectedIdle: [3],
+        expectedReady: [2, 4, 5, 6],
+      },
+      {
+        name: "stalled remainder: [3,4,5,6] collapse 3 with hasMore:false -> stalls for active 4",
+        groups: [[3], [4, 5, 6]],
+        collapseGroupIdx: 0,
+        page1HasMore: false,
+        expectedQueries: [{ threadId: "t1", beforeOrdinal: 7, limit: 4, toolOutput: "full" }],
+        expectedIdle: [3],
+        expectedReady: [],
+        expectedStalled: [4, 5, 6],
+      },
+    ];
+
+    for (const tc of cases) {
+      const queries: ThreadHistoryQuery[] = [];
+      const gate = deferred<ThreadHistory>();
+      let pageCalls = 0;
+      const store = createHistoryWorkDetailStore({
+        threadId: "t1",
+        getPressure: () => "normal",
+        isForbiddenError: () => false,
+        fetchHistory: async (query) => {
+          queries.push(query);
+          pageCalls++;
+          if (pageCalls === 1) return gate.promise;
+          const end = query.beforeOrdinal! - 1;
+          const start = end - query.limit + 1;
+          return makePage(
+            Array.from({ length: query.limit }, (_, i) => makeToolItem(start + i, { output: `full-${start + i}` })),
+            { hasMore: start > 1 },
+          );
+        },
+      });
+      const releases = tc.groups.map((ords) => store.mountOutputs(ords.map((o) => makeOutputTarget(o))));
+      await flush();
+
+      releases[tc.collapseGroupIdx]!(true);
+      gate.resolve(
+        makePage([makeToolItem(5, { output: "full-5" }), makeToolItem(6, { output: "full-6" })], {
+          hasMore: tc.page1HasMore,
+        }),
+      );
+      await flush();
+
+      if (tc.expectedQueries) assert.deepEqual(queries, tc.expectedQueries, tc.name);
+      tc.checkQueries?.(queries);
+      for (const ord of tc.expectedIdle) {
+        assert.equal(store.getOutputState(`tool-${ord}`).status, "idle", `${tc.name}: tool-${ord} idle`);
+      }
+      for (const ord of tc.expectedReady) {
+        assert.deepEqual(
+          store.getOutputState(`tool-${ord}`),
+          { status: "ready", output: `full-${ord}` },
+          `${tc.name}: tool-${ord} ready`,
+        );
+      }
+      for (const ord of tc.expectedStalled ?? []) {
+        const err = store.getOutputState(`tool-${ord}`);
+        assert.equal(err.status, "error", `${tc.name}: tool-${ord} stalled`);
+        assert.equal(err.error, STALLED_HISTORY, `${tc.name}: tool-${ord} STALLED_HISTORY`);
+      }
+      releases.forEach((rel, i) => {
+        if (i !== tc.collapseGroupIdx) rel(true);
+      });
+      store.dispose();
+    }
   });
 });

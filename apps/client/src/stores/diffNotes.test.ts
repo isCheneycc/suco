@@ -13,7 +13,6 @@ import {
   type NoteEditor,
   type NoteState,
   type NoteDrafts,
-  noteLocation,
   notesMarkdown,
   notesOf,
 } from "./diffNotes.ts";
@@ -124,13 +123,6 @@ describe("diff notes (PRD §7.2 N)", () => {
     );
   });
 
-  test("where a note is: one line, a range, a removed line, the whole file", () => {
-    assert.equal(noteLocation(note("a")), "第 3 行");
-    assert.equal(noteLocation(note("b", { end: 5 })), "第 3–5 行");
-    assert.equal(noteLocation(note("c", { side: "old" })), "第 3 行（改动前）");
-    assert.equal(noteLocation(note("d", { start: null, end: null, side: null })), "整个文件");
-  });
-
   test("as one message: by file in first-noted order, the code fenced past its own backticks", () => {
     const md = notesMarkdown([
       note("n1", { body: "check expiry first" }),
@@ -149,7 +141,7 @@ describe("diff notes (PRD §7.2 N)", () => {
     assert.match(notesMarkdown([note("p", { path: "a`b.ts" })]), /^对当前改动的批注：\n\n``a`b\.ts`` 第 3 行/);
   });
 
-  test("notesMarkdown stays locale-independent for model input while noteLocation localizes for UI", () => {
+  test("notesMarkdown stays locale-independent for model input", () => {
     const sample = [
       note("n1", { body: "check expiry first" }),
       note("n2", { path: "README.md", start: null, end: null, side: null, code: null, body: "keep the intro" }),
@@ -158,12 +150,5 @@ describe("diff notes (PRD §7.2 N)", () => {
     const zhMd = withFallbackLocale("zh-CN", () => notesMarkdown(sample));
     const enMd = withFallbackLocale("en", () => notesMarkdown(sample));
     assert.equal(enMd, zhMd);
-
-    withFallbackLocale("en", () => {
-      assert.equal(noteLocation(note("a")), "Line 3");
-      assert.equal(noteLocation(note("b", { end: 5 })), "Lines 3–5");
-      assert.equal(noteLocation(note("c", { side: "old" })), "Line 3 (before)");
-      assert.equal(noteLocation(note("d", { start: null, end: null, side: null })), "Whole file");
-    });
   });
 });

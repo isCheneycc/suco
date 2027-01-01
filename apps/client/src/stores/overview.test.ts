@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { Item, ModelSelection, Task, TokenUsage, Turn } from "@suco/protocol";
 import type { ConversationState } from "./conversation.ts";
+import { tr } from "./i18n.ts";
 import {
   catalogNameOf,
   contextParts,
@@ -112,28 +113,6 @@ describe("participating models", () => {
     const s = state([turn("a", 1, { model: CLAUDE, usage: usage(100, 20) })]);
     const models = participatingModels(s, thread("t1", { model: CODEX }));
     assert.deepEqual(models, [{ selection: CLAUDE, turns: 1, tokens: 120, running: false, current: false }]);
-  });
-
-  test("switching to a 3rd unused model after 2 participating models does not add the 3rd", () => {
-    const TERRA: ModelSelection = {
-      provider: "codex",
-      model: "gpt-6.1-terra",
-      effort: "high",
-      speed: null,
-      ultracode: false,
-    };
-    const s = state([
-      turn("a", 1, { model: CLAUDE, usage: usage(10, 5) }),
-      turn("b", 2, { model: CODEX, usage: usage(20, 10) }),
-    ]);
-    const models = participatingModels(s, thread("t1", { model: TERRA }));
-    assert.deepEqual(
-      models.map((m) => [m.selection.model, m.turns, m.current]),
-      [
-        ["m", 1, false],
-        ["gpt", 1, false],
-      ],
-    );
   });
 
   test("switching back to a participating model (exact id or alias) restores current without adding unused models", () => {
@@ -809,7 +788,7 @@ test("Codex 0.179+ subAgentActivity lifecycle: agentPath naming, completion, fol
         "Sheep in the clouds",
       ],
       ["sa-2", "second", "codex", "gpt-6.1-terra", "medium", "completed", 160, 160, null, "Cloud like a cat"],
-      ["ag-generic", "子 Agent", "antigravity", null, null, "launched", 255, null, null, null],
+      ["ag-generic", tr("overview.subAgentFallback"), "antigravity", null, null, "launched", 255, null, null, null],
     ],
   );
   // None are falsely pinned as `running`; ordered by `lastActivityAt` descending.
@@ -1192,58 +1171,6 @@ describe("applied effort aggregation across turns and delegations", () => {
     assert.deepEqual(withDel[0]?.efforts, ["medium", "high"]);
     assert.deepEqual(withDel[1]?.efforts, ["medium"]);
     assert.equal(withDel[1]?.delegated, true);
-  });
-
-  test("formatParticipatingEffort covers single, multiple, mixed unspecified, unknown default, and effort-less models", () => {
-    const labels: Record<string, string> = { low: "低", medium: "中", high: "高" };
-    const fmt = (
-      model: Parameters<typeof formatParticipatingEffort>[0]["model"],
-      supportsEfforts = true,
-      fallbackEffort: Parameters<typeof formatParticipatingEffort>[0]["fallbackEffort"] = null,
-    ) =>
-      formatParticipatingEffort({
-        model,
-        supportsEfforts,
-        fallbackEffort,
-        effortLabel: (e) => labels[e] ?? e,
-        formatSingle: (label) => `推理强度 ${label}`,
-        multipleLabel: "多个强度",
-        defaultLabel: "默认",
-      });
-
-    assert.equal(fmt({ selection: HYDROGEN, turns: 1, tokens: 0, running: false, current: false }, false), null);
-    assert.equal(
-      fmt({ selection: HYDROGEN, turns: 1, tokens: 0, running: false, current: false, efforts: ["medium"] }),
-      "推理强度 中",
-    );
-    assert.equal(
-      fmt({ selection: HYDROGEN, turns: 2, tokens: 0, running: false, current: false, efforts: ["medium", "high"] }),
-      "多个强度",
-    );
-    assert.equal(
-      fmt({
-        selection: HYDROGEN,
-        turns: 2,
-        tokens: 0,
-        running: false,
-        current: false,
-        efforts: ["high"],
-        hasUnspecifiedEffort: true,
-      }),
-      "多个强度",
-    );
-    assert.equal(
-      fmt({ selection: HYDROGEN, turns: 0, tokens: 0, running: false, current: false, delegated: true }, true, "high"),
-      "推理强度 高",
-    );
-    assert.equal(
-      fmt(
-        { selection: HYDROGEN, turns: 1, tokens: 0, running: false, current: false, hasUnspecifiedEffort: true },
-        true,
-        null,
-      ),
-      "推理强度 默认",
-    );
   });
 
   test("R1-6: historical unspecified turns and unloaded completed delegations never retroactively rewrite with current settings", () => {

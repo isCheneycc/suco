@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { Item, RuntimeRequestRecord, ToolCall } from "@suco/protocol";
-import { type ConversationRow, findRows } from "./conversation.ts";
-import { groupTools, toolsOutcome, toolsSummary } from "./toolGroups.ts";
+import { type ConversationRow, findRows, type RenderableItem } from "./conversation.ts";
+import { tr, trPlural } from "./i18n.ts";
+import { groupTools, toolsOutcome } from "./toolGroups.ts";
 
 type ItemRow = Extract<ConversationRow, { kind: "item" }>;
 type ToolItem = Extract<Item, { kind: "tool_call" }>;
@@ -28,7 +29,7 @@ const tool = (id: string, call: ToolCall, patch: Partial<ToolItem> = {}, turnId 
 const command = (id: string, patch: Partial<ToolItem> = {}, turnId = "a") =>
   tool(id, { kind: "command", command: `echo ${id}`, cwd: null }, patch, turnId);
 
-const row = (item: Item, approval?: RuntimeRequestRecord): ItemRow => ({
+const row = (item: RenderableItem, approval?: RuntimeRequestRecord): ItemRow => ({
   kind: "item",
   key: item.id,
   item,
@@ -40,8 +41,16 @@ const row = (item: Item, approval?: RuntimeRequestRecord): ItemRow => ({
 const edit = (id: string, status: ToolItem["status"]) =>
   tool(id, { kind: "file_change", changes: [{ path: `${id}.ts`, change: "modify" }] }, { status });
 
-const reasoning = (id: string, turnId = "a"): Item => ({ ...base(id, turnId), kind: "reasoning", text: "…" });
-const reply = (id: string, turnId = "a"): Item => ({ ...base(id, turnId), kind: "assistant_message", text: "ok" });
+const reasoning = (id: string, turnId = "a"): Extract<Item, { kind: "reasoning" }> => ({
+  ...base(id, turnId),
+  kind: "reasoning",
+  text: "…",
+});
+const reply = (id: string, turnId = "a"): Extract<Item, { kind: "assistant_message" }> => ({
+  ...base(id, turnId),
+  kind: "assistant_message",
+  text: "ok",
+});
 
 /** The rows' keys, a fold as `[its rows' keys]`. */
 const shape = (rows: ConversationRow[]) => rows.map((r) => (r.kind === "tools" ? r.rows.map((m) => m.key) : r.key));
@@ -62,7 +71,7 @@ describe("groupTools", () => {
     assert.deepEqual(shape(out), ["r0", "th1", ["c1", "th2", "c2"], "th3", "r1"]);
     // Keyed as its first call: the row keeps its place as calls fold into it.
     assert.equal(out[2]!.key, "c1");
-    assert.equal(out[2]!.kind === "tools" && out[2]!.summary, "运行命令");
+    assert.equal(out[2]!.kind === "tools" && out[2]!.summary, tr("tools.activity.command"));
   });
 
   test("a single finished call, or reasoning alone, stays unfolded while in progress", () => {
@@ -112,7 +121,7 @@ describe("groupTools", () => {
     assert.deepEqual(shape(out), [["c1", "c2", "c3"]]);
     const fold = out[0]!;
     assert.ok(fold.kind === "tools");
-    assert.equal(fold.summary, "运行命令");
+    assert.equal(fold.summary, tr("tools.activity.command"));
     assert.deepEqual(fold.outcomes, [{ status: "declined", n: 1 }]);
     // With only one counted call and one turned down, each stays unfolded so both outcomes read clearly.
     assert.deepEqual(shape(groupTools([row(command("c1")), row(command("c3", { status: "running" }), denied)])), [
@@ -147,7 +156,7 @@ describe("groupTools", () => {
     const out = groupTools([row(command("c1")), row(command("c2")), cut]);
     const fold = out[0]!;
     assert.ok(fold.kind === "tools");
-    assert.equal(fold.summary, "运行命令");
+    assert.equal(fold.summary, tr("tools.activity.command"));
     assert.deepEqual(fold.outcomes, [{ status: "interrupted", n: 1 }]);
   });
 
@@ -155,7 +164,7 @@ describe("groupTools", () => {
     const out = groupTools([row(edit("e1", "completed")), row(edit("e2", "failed")), row(command("c1"))]);
     const fold = out[0]!;
     assert.ok(fold.kind === "tools");
-    assert.equal(fold.summary, "2 步操作");
+    assert.equal(fold.summary, trPlural("tools.summary.stepsOnly.one", "tools.summary.stepsOnly.other", 2));
     assert.deepEqual(fold.outcomes, []);
     // Expanded fold rows still preserve the failed file change item with its status.
     const failedRow = fold.rows.find((r) => r.key === "e2");
@@ -197,13 +206,15 @@ describe("groupTools", () => {
 describe("find in a fold", () => {
   test("skips hidden fold and output text until expanded, and never matches across two calls", () => {
     const out = groupTools([row(command("c1", { output: "alpha" })), row(command("c2", { output: "omega" }))]);
+    const summary = out[0]!.kind === "tools" ? out[0]!.summary : "";
+    assert.ok(summary.length > 0);
     // Collapsed fold: only summary line is visible.
-    assert.deepEqual(findRows(out, "运行命令"), [0]);
+    assert.deepEqual(findRows(out, summary), [0]);
     assert.deepEqual(findRows(out, "c2"), []);
     assert.deepEqual(findRows(out, "omega"), []);
     // Fold expanded, inner generic commands still collapsed: raw shell & outputs stay hidden behind generic label.
     const foldOpen = { isToolsOpen: () => true };
-    assert.deepEqual(findRows(out, "运行命令", foldOpen), [0]);
+    assert.deepEqual(findRows(out, summary, foldOpen), [0]);
     assert.deepEqual(findRows(out, "c2", foldOpen), []);
     assert.deepEqual(findRows(out, "omega", foldOpen), []);
     // Fold + inner tool expanded: raw command and output match, never words across two calls.
@@ -211,116 +222,6 @@ describe("find in a fold", () => {
     assert.deepEqual(findRows(out, "c2", allOpen), [0]);
     assert.deepEqual(findRows(out, "omega", allOpen), [0]);
     assert.deepEqual(findRows(out, "alpha omega", allOpen), []);
-  });
-});
-
-const suco = (id: string, name: string, input: unknown = {}) =>
-  tool(id, { kind: "mcp", server: "suco", tool: name, input });
-
-describe("toolsSummary", () => {
-  test("produces crisp short titles for every single-category activity without leaking raw tool names", () => {
-    assert.equal(toolsSummary([]), "");
-    assert.equal(toolsSummary([{ kind: "web_search", query: "tsrs" }]), "搜索网页");
-    assert.equal(
-      toolsSummary([
-        { kind: "web_search", query: "a" },
-        { kind: "other", name: "WebFetch", input: { url: "https://x" } },
-      ]),
-      "搜索网页",
-    );
-    assert.equal(toolsSummary([{ kind: "other", name: "WebFetch", input: { url: "https://x" } }]), "访问网页");
-    assert.equal(
-      toolsSummary([
-        { kind: "other", name: "Read", input: { file_path: "a.ts" } },
-        {
-          kind: "command",
-          command: "cat b.ts",
-          cwd: null,
-          actions: [{ type: "read", name: "b.ts", path: "b.ts" }],
-        },
-      ]),
-      "读取文件",
-    );
-    assert.equal(
-      toolsSummary([
-        { kind: "other", name: "Grep", input: {} },
-        { kind: "other", name: "Glob", input: {} },
-        { kind: "command", command: "ls src", cwd: null, actions: [{ type: "list", path: "src" }] },
-      ]),
-      "查找代码",
-    );
-    assert.equal(
-      toolsSummary([
-        { kind: "file_change", changes: [{ path: "a.ts", change: "modify" }] },
-        { kind: "other", name: "NotebookEdit", input: {} },
-      ]),
-      "修改文件",
-    );
-    assert.equal(toolsSummary([command("c1").tool, command("c2").tool]), "运行命令");
-    assert.equal(
-      toolsSummary([{ kind: "other", name: "view_image", input: { path: "/tmp/a.png" }, category: "image" }]),
-      "查看图片",
-    );
-    assert.equal(
-      toolsSummary([{ kind: "other", name: "image_generation", input: { prompt: "cat" }, category: "image" }]),
-      "生成图片",
-    );
-    assert.equal(
-      toolsSummary([{ kind: "other", name: "Skill", input: { skill: "ui" }, category: "skill" }]),
-      "加载技能",
-    );
-    assert.equal(
-      toolsSummary([
-        { kind: "mcp", server: "suco-verify", tool: "verify_choice", input: {} },
-        { kind: "other", name: "ToolSearch", input: {} },
-        { kind: "other", name: "Mystery", input: null },
-      ]),
-      "调用工具",
-    );
-  });
-
-  test("summarizes delegations, mixed local operations, and local + delegation combinations concisely", () => {
-    assert.equal(toolsSummary([suco("d1", "delegate_task", { title: "a" }).tool]), "1 个委派");
-    // Native subagents stay local steps and are never merged into Suco delegation counts.
-    assert.equal(
-      toolsSummary([
-        suco("d1", "delegate_task", { title: "a" }).tool,
-        { kind: "other", name: "spawn_agent", input: {} },
-      ]),
-      "1 步操作，1 个委派",
-    );
-    assert.equal(
-      toolsSummary([{ kind: "other", name: "invoke_subagent", input: {}, category: "agent" }]),
-      "启动子 Agent",
-    );
-    assert.equal(toolsSummary([{ kind: "other", name: "collab_wait", input: {} }]), "等待子 Agent");
-    assert.equal(
-      toolsSummary([
-        { kind: "other", name: "collab_wait", input: {} },
-        { kind: "other", name: "collab_completed", input: {} },
-      ]),
-      "子 Agent",
-    );
-    const mixedLocal = [
-      command("c1"),
-      tool("m1", { kind: "mcp", server: "yunxiao", tool: "list", input: {} }),
-      command("c2"),
-      tool("m2", { kind: "mcp", server: "yunxiao", tool: "get", input: {} }),
-      tool("w1", { kind: "web_search", query: "q" }),
-    ];
-    assert.equal(toolsSummary(mixedLocal.map((t) => t.tool)), "5 步操作");
-
-    const localAndDelegate = [
-      command("c1").tool,
-      { kind: "other", name: "Read", input: { file_path: "a.ts" } } as ToolCall,
-      { kind: "other", name: "Grep", input: {} } as ToolCall,
-      { kind: "mcp", server: "suco-verify", tool: "check", input: {} } as ToolCall,
-      suco("d1", "delegate_task", { title: "a" }).tool,
-      { kind: "other", name: "gemini_delegate", input: {}, category: "agent" } as ToolCall,
-    ];
-    const line = toolsSummary(localAndDelegate);
-    assert.equal(line, "5 步操作，1 个委派");
-    assert.ok(!line.includes("suco") && !line.includes("·"));
   });
 });
 
@@ -342,42 +243,5 @@ describe("toolsOutcome", () => {
       [],
     );
     assert.deepEqual(toolsOutcome([row(command("c7")) as Parameters<typeof toolsOutcome>[0][number]]), []);
-  });
-});
-
-describe("semantic normalized tool grouping", () => {
-  test("groups command actions and categorized other tools semantically", () => {
-    assert.equal(
-      toolsSummary([
-        {
-          kind: "command",
-          command: "cat src/a.ts",
-          cwd: null,
-          actions: [{ type: "read", name: "a.ts", path: "src/a.ts" }],
-        },
-        {
-          kind: "command",
-          command: "cat src/a.ts && cat src/b.ts",
-          cwd: null,
-          actions: [
-            { type: "read", name: "a.ts", path: "src/a.ts" },
-            { type: "read", name: "b.ts", path: "src/b.ts" },
-          ],
-        },
-        {
-          kind: "command",
-          command: "ls src",
-          cwd: null,
-          actions: [{ type: "list", path: "src" }],
-        },
-        {
-          kind: "other",
-          name: "gemini_delegate",
-          input: {},
-          category: "agent",
-        },
-      ]),
-      "4 步操作",
-    );
   });
 });

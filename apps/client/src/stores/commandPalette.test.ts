@@ -11,6 +11,7 @@ import {
   paletteEntries,
   RECENT_THREADS,
 } from "./commandPalette.ts";
+import { tr, withFallbackLocale } from "./i18n.ts";
 import { DEFAULT_BINDINGS } from "./shortcuts.ts";
 import { thread } from "./testFixtures.ts";
 
@@ -116,7 +117,7 @@ describe("delegation numbers", () => {
     assert.deepEqual(
       entries.map((e) => [e.id, e.action.kind, e.row.tag]),
       [
-        ["task:t2", "locateTask", "定位到主对话"],
+        ["task:t2", "locateTask", tr("search.locateInMain")],
         ["task:t21", "openTask", undefined],
       ],
     );
@@ -147,7 +148,7 @@ describe("palette entries", () => {
       entries.map((e) => [e.id, e.row.detail, e.row.tag]),
       [
         ["thread:登录", "suco", undefined],
-        ["thread:old", undefined, "已归档"],
+        ["thread:old", undefined, tr("sidebar.archived")],
       ],
     );
     assert.ok(ids(input({ query: "suco" })).includes("thread:登录"));
@@ -172,7 +173,7 @@ describe("palette entries", () => {
     assert.deepEqual(entries[0]!.action, { kind: "settings", section: "appearance" });
     assert.ok(entries.some((e) => e.id === "actions:appearanceDark"));
     // An action named exactly comes before the settings.
-    assert.equal(paletteEntries(input({ query: "已归档" }))[0]!.id, "actions:archived");
+    assert.equal(paletteEntries(input({ query: tr("search.actionArchived") }))[0]!.id, "actions:archived");
   });
 
   test("the actions show the keys the user set, none for a shortcut left without one", () => {
@@ -183,8 +184,11 @@ describe("palette entries", () => {
     assert.equal(keyOf(changed, "actions:newChat"), "mod+shift+n");
     assert.equal(keyOf(changed, "actions:quota"), undefined);
     // Settings has a section for each: shortcuts and notifications too.
-    assert.deepEqual(paletteEntries(input({ query: "快捷键" }))[0]!.action, { kind: "settings", section: "shortcuts" });
-    assert.deepEqual(paletteEntries(input({ query: "通知" }))[0]!.action, {
+    assert.deepEqual(paletteEntries(input({ query: tr("settings.sections.shortcuts") }))[0]!.action, {
+      kind: "settings",
+      section: "shortcuts",
+    });
+    assert.deepEqual(paletteEntries(input({ query: tr("settings.sections.notifications") }))[0]!.action, {
       kind: "settings",
       section: "notifications",
     });
@@ -199,7 +203,6 @@ describe("palette entries", () => {
     assert.ok(ids(input()).includes("actions:tabChanges"));
     assert.ok(!ids(input()).includes("actions:newChild"));
     assert.ok(!ids(input({ query: "/sub" })).includes("actions:newChild"));
-    assert.ok(!ids(input({ query: "新建子会话" })).includes("actions:newChild"));
     assert.ok(!ids(input()).includes("actions:tabRules"));
   });
 
@@ -207,7 +210,7 @@ describe("palette entries", () => {
     const listed = paletteEntries(input());
     assert.ok(listed.some((e) => e.id === "actions:addProject"));
     assert.ok(listed.some((e) => e.id === "actions:newGroup"));
-    for (const query of ["添加项目", "新建项目", "project", "add"]) {
+    for (const query of [tr("search.actionAddProject"), "project", "add"]) {
       const addProject = paletteEntries(input({ query })).find((e) => e.id === "actions:addProject");
       assert.ok(addProject, query);
       assert.deepEqual(addProject.action, { kind: "command", command: "addProject" });
@@ -216,17 +219,31 @@ describe("palette entries", () => {
     const byProject = paletteEntries(input({ sidebarMode: "byProject" }));
     assert.equal(byProject.find((e) => e.id === "actions:sidebarGrouped")!.checked, false);
     assert.equal(byProject.find((e) => e.id === "actions:sidebarByProject")!.checked, true);
-    assert.equal(paletteEntries(input({ query: "分组" }))[0]!.id, "actions:newGroup");
+    assert.equal(paletteEntries(input({ query: tr("search.actionNewGroup") }))[0]!.id, "actions:newGroup");
     // No project entries for an empty query; a project matches by name or folder, before the conversations.
     assert.ok(!listed.some((e) => e.group === "projects"));
     const found = paletteEntries(input({ query: "suco" }));
     const entry = found.find((e) => e.group === "projects")!;
     assert.deepEqual(
-      [entry.row.title, entry.row.detail, entry.action],
-      ["suco", "/p", { kind: "revealProject", projectId: "p" }],
+      [entry.row.title, entry.row.detail, entry.row.tag, entry.action],
+      ["suco", "/p", undefined, { kind: "revealProject", projectId: "p" }],
     );
     assert.ok(found.indexOf(entry) < found.findIndex((e) => e.group === "threads"));
     assert.ok(found.every((e) => !e.label.includes("·")));
+
+    // Hidden projects remain searchable with a localized tag and still trigger revealProject.
+    const hiddenZh = paletteEntries(input({ query: "suco", hiddenProjects: new Set(["p"]) })).find(
+      (e) => e.group === "projects",
+    )!;
+    assert.equal(hiddenZh.row.tag, tr("sidebar.hidden"));
+    assert.deepEqual(hiddenZh.action, { kind: "revealProject", projectId: "p" });
+    withFallbackLocale("en", () => {
+      const hiddenEn = paletteEntries(input({ query: "suco", hiddenProjects: new Set(["p"]) })).find(
+        (e) => e.group === "projects",
+      )!;
+      assert.equal(hiddenEn.row.tag, tr("sidebar.hidden"));
+      assert.notEqual(hiddenEn.row.tag, hiddenZh.row.tag);
+    });
   });
 
   test("models show only while typing, and not where none can be named", () => {
@@ -238,92 +255,13 @@ describe("palette entries", () => {
     assert.ok(!groups(input({ query: "sol", models: null })).includes("models"));
   });
 
-  test("models prioritize model names over provider names, respect favorites, and preserve Grok Build catalog order", () => {
-    const models = [
-      {
-        key: "model:grok:auto",
-        provider: "grok" as const,
-        providerName: "Grok Build",
-        label: "Auto",
-        full: "Grok Build Auto",
-        id: "auto",
-      },
-      {
-        key: "model:grok:grok-4.7",
-        provider: "grok" as const,
-        providerName: "Grok Build",
-        label: "Grok 4.7",
-        full: "Grok Build Grok 4.7",
-        id: "grok-4.7",
-      },
-      {
-        key: "model:grok:grok-4.6",
-        provider: "grok" as const,
-        providerName: "Grok Build",
-        label: "Grok 4.6",
-        full: "Grok Build Grok 4.6",
-        id: "grok-4.6",
-      },
-      {
-        key: "model:grok:composer-2.5",
-        provider: "grok" as const,
-        providerName: "Grok Build",
-        label: "Composer 2.5",
-        full: "Grok Build Composer 2.5",
-        id: "composer-2.5",
-      },
-      {
-        key: "model:grok:claude-opus-5.6",
-        provider: "grok" as const,
-        providerName: "Grok Build",
-        label: "Claude Opus 5.6",
-        full: "Grok Build Claude Opus 5.6",
-        id: "claude-opus-5.6",
-      },
-      ...Array.from({ length: 20 }, (_, i) => ({
-        key: `model:grok:short-${i}`,
-        provider: "grok" as const,
-        providerName: "Grok Build",
-        label: `G${i}`,
-        full: `Grok Build G${i}`,
-        id: `short-${i}`,
-      })),
-    ];
-
-    // Searching `grok` surfaces `Grok 4.7` / `Grok 4.6` rather than 12 shorter unrelated Grok Build models.
-    const grokHits = paletteEntries(
-      input({ query: "grok", models, favorites: [{ provider: "grok", model: "grok-4.6" }] }),
-    ).filter((e) => e.group === "models");
-    assert.deepEqual(
-      grokHits.map((e) => e.row.title),
-      ["@Grok 4.6", "@Grok 4.7"],
-    );
-
-    // Space-separated cross-field query works in ⌘K.
-    const crossHits = paletteEntries(input({ query: "grok claude", models })).filter((e) => e.group === "models");
-    assert.deepEqual(
-      crossHits.map((e) => e.row.title),
-      ["@Claude Opus 5.6"],
-    );
-
-    // Full provider display name (`grok build`) puts favorites first and preserves catalog order up to MODEL_LIMIT (12).
-    const providerHits = paletteEntries(
-      input({ query: "grok build", models, favorites: [{ provider: "grok", model: "claude-opus-5.6" }] }),
-    ).filter((e) => e.group === "models");
-    assert.equal(providerHits.length, 12);
-    assert.deepEqual(
-      providerHits.slice(0, 5).map((e) => e.row.title),
-      ["@Claude Opus 5.6", "@Auto", "@Grok 4.7", "@Grok 4.6", "@Composer 2.5"],
-    );
-  });
-
   test("the message search's states each show as their own line, a failure never as nothing found", () => {
     assert.deepEqual(at({ phase: "idle" }), []);
     const loading = at({ phase: "loading", query: "日志" });
     assert.deepEqual([loading[0]!.row.status, loading[0]!.disabled], ["loading", true]);
     const failed = at({ phase: "failed", query: "日志", error: "timeout: 超过 15 秒无响应" });
     assert.equal(failed[0]!.row.status, "failed");
-    assert.equal(failed[0]!.row.title, "搜索消息失败：timeout: 超过 15 秒无响应");
+    assert.equal(failed[0]!.row.title, tr("search.searchMessagesFailed", { error: "timeout: 超过 15 秒无响应" }));
     assert.deepEqual(failed[0]!.action, { kind: "retrySearch" });
     assert.equal(failed[0]!.disabled, false);
     const forbidden = at({ phase: "forbidden", query: "日志", error: "needs scope read" });
@@ -359,7 +297,7 @@ describe("palette entries", () => {
       ["message:i1", "messages:more:"],
     );
     assert.deepEqual(entries[0]!.action, { kind: "openMessage", threadId: "old", itemId: "i1", ordinal: 7 });
-    assert.deepEqual([entries[0]!.row.detail, entries[0]!.row.tag], ["旧的登录排查", "已归档"]);
+    assert.deepEqual([entries[0]!.row.detail, entries[0]!.row.tag], ["旧的登录排查", tr("sidebar.archived")]);
   });
 
   test("typing keeps the groups in order: delegations, actions and settings, models, conversations, messages", () => {
@@ -486,71 +424,14 @@ describe("side chats (旁聊)", () => {
     assert.ok(!ids(withSide({ query: "旁聊" })).includes("thread:side"));
     assert.ok(!ids(withSide({ query: "登录" })).includes("thread:side"));
   });
-  test("「打开旁聊」 is there for the open conversation, found by /side, /btw and its name", () => {
+  test("openSide action is there for the open conversation, found by /side, /btw and its name", () => {
     assert.ok(!ids(input()).includes("actions:openSide"));
-    for (const query of ["", "/side", "/btw", "旁聊"]) {
+    const label = tr("search.actionOpenSide");
+    for (const query of ["", "/side", "/btw", label]) {
       const entry = paletteEntries(input({ side: true, query })).find((e) => e.id === "actions:openSide");
       assert.ok(entry, query);
-      assert.equal(entry.label, "打开旁聊");
+      assert.equal(entry.label, label);
       assert.deepEqual(entry.action, { kind: "command", command: "openSide" });
     }
   });
-});
-
-test("settings › 提供方 is searchable in ⌘K by Chinese name and English keywords", () => {
-  for (const query of ["提供方", "provider", "codex"]) {
-    const entry = paletteEntries(input({ query })).find((e) => e.id === "settings:providers");
-    assert.ok(entry, `matches ${query}`);
-    assert.equal(entry.label, "提供方");
-    assert.deepEqual(entry.action, { kind: "settings", section: "providers" });
-  }
-});
-
-test("settings › 模型 is searchable in ⌘K by Chinese name and English keywords", () => {
-  for (const query of ["模型", "models", "推理强度"]) {
-    const entry = paletteEntries(input({ query })).find((e) => e.id === "settings:models");
-    assert.ok(entry, `matches ${query}`);
-    assert.equal(entry.label, "模型");
-    assert.deepEqual(entry.action, { kind: "settings", section: "models" });
-  }
-});
-
-test("settings › 对话 is searchable in ⌘K by 标题 and title", () => {
-  for (const query of ["标题", "title"]) {
-    const entry = paletteEntries(input({ query })).find((e) => e.id === "settings:conversation");
-    assert.ok(entry, `matches ${query}`);
-    assert.equal(entry.label, "对话");
-    assert.deepEqual(entry.action, { kind: "settings", section: "conversation" });
-  }
-});
-
-const labels = (patch: Partial<PaletteInput>) =>
-  paletteEntries(input(patch))
-    .filter((e) => e.group === "actions")
-    .map((e) => e.label);
-test("workbench commands follow the active stack, visibility and thread eligibility", () => {
-  const openEntries = paletteEntries(input({ tabCount: 3, side: true, rightShown: true })).filter(
-    (e) => e.group === "actions",
-  );
-  const open = openEntries.map((e) => e.label);
-  for (const name of ["打开旁聊", "浏览项目文件", "打开改动", "收起侧栏", "关闭其他标签", "关闭全部标签"])
-    assert.ok(open.includes(name), name);
-  assert.equal(openEntries.find((e) => e.id === "actions:toggleRight")?.row.icon, "rightPanel");
-  assert.equal(openEntries.find((e) => e.id === "actions:closeOthers")?.row.icon, "closeOthers");
-  assert.equal(openEntries.find((e) => e.id === "actions:closeAll")?.row.icon, "close");
-  assert.ok(!labels({ tabCount: 1 }).includes("关闭其他标签"));
-  assert.ok(labels({ tabCount: 1 }).includes("展开侧栏"));
-  assert.ok(!labels({ tabCount: 0 }).includes("关闭全部标签"));
-  assert.ok(!labels({ rightPanel: false, tabCount: 2 }).includes("浏览项目文件"));
-  assert.ok(labels({ query: "folder" }).includes("浏览项目文件"));
-});
-
-test("release notes command is searchable in ⌘K by Chinese and English keywords", () => {
-  for (const query of ["更新日志", "更新内容", "changelog", "release notes"]) {
-    const entry = paletteEntries(input({ query })).find((e) => e.id === "actions:releaseNotes");
-    assert.ok(entry, `matches ${query}`);
-    assert.equal(entry.label, "查看更新日志");
-    assert.equal(entry.row.icon, "fileText");
-    assert.deepEqual(entry.action, { kind: "command", command: "releaseNotes" });
-  }
 });

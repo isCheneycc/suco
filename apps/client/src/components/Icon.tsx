@@ -62,6 +62,8 @@ import externalLink12 from "../../assets/icons/ui/12/external-link.svg";
 import externalLink16 from "../../assets/icons/ui/16/external-link.svg";
 import eye12 from "../../assets/icons/ui/12/eye.svg";
 import eye16 from "../../assets/icons/ui/16/eye.svg";
+import eyeOff12 from "../../assets/icons/ui/12/eye-off.svg";
+import eyeOff16 from "../../assets/icons/ui/16/eye-off.svg";
 import file12 from "../../assets/icons/ui/12/file.svg";
 import file16 from "../../assets/icons/ui/16/file.svg";
 import fileCode12 from "../../assets/icons/ui/12/file-code.svg";
@@ -219,6 +221,7 @@ const ICONS_12 = {
   edit: edit12,
   externalLink: externalLink12,
   eye: eye12,
+  eyeOff: eyeOff12,
   file: file12,
   fileCode: fileCode12,
   fileConfig: fileConfig12,
@@ -314,6 +317,7 @@ const ICONS_16 = {
   edit: edit16,
   externalLink: externalLink16,
   eye: eye16,
+  eyeOff: eyeOff16,
   file: file16,
   fileCode: fileCode16,
   fileConfig: fileConfig16,

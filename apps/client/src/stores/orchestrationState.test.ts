@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
   DEFAULT_SETTINGS,
+  type FailedAssetBinding,
+  type InlineAssetBinding,
   type Item,
   type OrchestrationEvent,
   type QueueEntry,
@@ -806,5 +808,90 @@ describe("applyEventWithChange", () => {
       },
     });
     assert.equal(unchanged.queues.get("t1"), queueAfter);
+  });
+
+  test("M5: queue.edited synchronizes, preserves on omission, and clears inlineAssets / failedAssets / assetBindingTruncated", () => {
+    const inlineBinding: InlineAssetBinding = {
+      target: "suco://ref/1-3",
+      ref: {
+        kind: "artifact_revision",
+        environmentId: "00000000-0000-4000-8000-000000000001",
+        artifactId: "10000000-0000-4000-8000-000000000001",
+        revisionId: "20000000-0000-4000-8000-000000000001",
+        manifestId: "30000000-0000-4000-8000-000000000001",
+        entryPath: "demo.html",
+        title: "Demo",
+        artifactKind: "html",
+        mime: "text/html",
+        size: 64,
+      },
+      interactive: true,
+    };
+    const failedOutside: FailedAssetBinding = { target: "suco://ref/2-7", reason: "outside_scope" };
+    const failedMissing: FailedAssetBinding = { target: "suco://ref/3-1", reason: "resource_missing" };
+
+    let s = apply(
+      EMPTY_STATE,
+      { type: "queue.added", payload: { entry: entry("q1", "a", 1) } },
+      {
+        type: "queue.edited",
+        payload: {
+          threadId: "a",
+          entryId: "q1",
+          text: "check [demo](suco://ref/1-3) and [bad](suco://ref/2-7)",
+          inlineAssets: [inlineBinding],
+          failedAssets: [failedOutside],
+          assetBindingTruncated: true,
+        },
+      },
+    );
+    const edited = s.queues.get("a")![0]!;
+    assert.deepEqual(edited.inlineAssets, [inlineBinding]);
+    assert.deepEqual(edited.failedAssets, [failedOutside]);
+    assert.equal(edited.assetBindingTruncated, true);
+
+    // Legacy queue.edited omitting binding fields keeps existing values intact.
+    s = apply(s, {
+      type: "queue.edited",
+      payload: { threadId: "a", entryId: "q1", text: "text only edit" },
+    });
+    const preserved = s.queues.get("a")![0]!;
+    assert.deepEqual(preserved.inlineAssets, [inlineBinding]);
+    assert.deepEqual(preserved.failedAssets, [failedOutside]);
+    assert.equal(preserved.assetBindingTruncated, true);
+
+    // Subsequent edit replaces failedAssets with new failures and clears truncation flag.
+    s = apply(s, {
+      type: "queue.edited",
+      payload: {
+        threadId: "a",
+        entryId: "q1",
+        text: "replaced [missing](suco://ref/3-1)",
+        failedAssets: [failedMissing],
+        assetBindingTruncated: false,
+      },
+    });
+    const replaced = s.queues.get("a")![0]!;
+    assert.deepEqual(replaced.inlineAssets, [inlineBinding]);
+    assert.deepEqual(replaced.failedAssets, [failedMissing]);
+    assert.equal(replaced.assetBindingTruncated, undefined);
+    assert.equal(Object.hasOwn(replaced, "assetBindingTruncated"), false);
+
+    // Explicit empty arrays remove inlineAssets and failedAssets cleanly.
+    s = apply(s, {
+      type: "queue.edited",
+      payload: {
+        threadId: "a",
+        entryId: "q1",
+        text: "plain text",
+        inlineAssets: [],
+        failedAssets: [],
+      },
+    });
+    const cleared = s.queues.get("a")![0]!;
+    assert.equal(cleared.inlineAssets, undefined);
+    assert.equal(Object.hasOwn(cleared, "inlineAssets"), false);
+    assert.equal(cleared.failedAssets, undefined);
+    assert.equal(Object.hasOwn(cleared, "failedAssets"), false);
   });
 });

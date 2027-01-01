@@ -38,6 +38,7 @@ interface BindingStorage {
 export class EnvironmentBinding {
   readonly #storage?: BindingStorage;
   #persisted = false;
+  #pendingPersist = false;
   #storageState: "unchecked" | "missing" | "loaded" | "error" = "unchecked";
   readonly #mode: ConnectionTarget["mode"];
   #environmentId: string | undefined;
@@ -81,10 +82,12 @@ export class EnvironmentBinding {
           this.#storageState = "error";
           throw new Error("invalid hosted environment binding environmentId");
         }
-        this.#storageState = "loaded";
-        this.#persisted = true;
         if (this.#environmentId !== undefined && parsedId.data !== this.#environmentId) return "environment_mismatch";
         this.#environmentId = parsedId.data;
+        this.#storageState = "loaded";
+        // In NSH 0.12+, `Storage.setItem` keeps the written value in memory even when flushing to disk rejects.
+        // Never treat reading back our own unconfirmed write as persisted until a subsequent `setItem` settles.
+        this.#persisted = !this.#pendingPersist;
       }
     }
     if (this.#environmentId !== undefined && ready.environmentId !== this.#environmentId) return "environment_mismatch";
@@ -117,18 +120,21 @@ export class EnvironmentBinding {
     const selected = negotiateProtocol(SUPPORTED_PROTOCOLS, ready);
     if (typeof selected !== "number") return selected;
     if (welcome.protocolVersion !== selected || !welcome.capabilities.streams.orchestration) return "protocol";
-    if (this.#storage && !this.#persisted && this.#storageState !== "missing") {
+    const canPersist = this.#storageState === "missing" || (this.#pendingPersist && this.#storageState === "loaded");
+    if (this.#storage && !this.#persisted && !canPersist) {
       throw new Error(`cannot persist hosted environment binding from state "${this.#storageState}"`);
     }
     // Pin in memory before yielding so another launch during a slow write cannot claim another environment.
     this.#environmentId = welcome.environmentId;
     if (this.#storage && !this.#persisted) {
+      this.#pendingPersist = true;
       await this.#storage.setItem(
         HOSTED_ENVIRONMENT_KEY,
         serializeVersionedPayload(CLIENT_STORAGE.hostedEnvironment.version, {
           environmentId: welcome.environmentId,
         }),
       );
+      this.#pendingPersist = false;
       this.#persisted = true;
       this.#storageState = "loaded";
     }

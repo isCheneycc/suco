@@ -154,6 +154,8 @@ export interface SidebarOptions {
   seenSince?: number;
   /** Optional device-local manual order for groups, projects, and per-container top-level threads. */
   order?: SidebarOrder;
+  /** Empty projects temporarily hidden from the sidebar (projects with visible threads are never hidden). */
+  hiddenProjects?: ReadonlySet<string>;
 }
 
 const newestFirst = (a: Thread, b: Thread) => b.createdAt - a.createdAt || (a.id < b.id ? -1 : 1);
@@ -921,10 +923,11 @@ export function buildSidebar(state: OrchestrationState, options: SidebarOptions)
     pushPage(key, threads, true);
   }
 
-  const projects = sortByManualOrder([...state.projects.values()], order?.projects, oldestSectionFirst, "tail");
+  const projects = orderedProjects(state, order);
   for (const project of projects) {
-    const collapsed = options.collapsedGroups.has(project.id);
     const raw = byContainer.get(project.id) ?? [];
+    if (raw.length === 0 && options.hiddenProjects?.has(project.id)) continue;
+    const collapsed = options.collapsedGroups.has(project.id);
     rows.push({ kind: "projectHeader", key: `header:${project.id}`, project, collapsed, threadCount: raw.length });
     if (collapsed) continue;
     const threads = sortThreads(project.id, raw);
@@ -940,6 +943,15 @@ export function buildSidebar(state: OrchestrationState, options: SidebarOptions)
     if (!collapsed) pushPage(NO_PROJECT_GROUP, sortThreads(NO_PROJECT_GROUP, loose));
   }
   return rows;
+}
+
+function orderedProjects(state: OrchestrationState, order?: SidebarOrder): Project[] {
+  return sortByManualOrder([...state.projects.values()], order?.projects, oldestSectionFirst, "tail");
+}
+
+/** Returns all project ids in their resolved sidebar order (including currently hidden projects). */
+export function allOrderedProjectIds(state: OrchestrationState, order?: SidebarOrder): string[] {
+  return orderedProjects(state, order).map((p) => p.id);
 }
 
 /** Resolves a thread's project-level container key (`projectId` if known, else `NO_PROJECT_GROUP`). */
@@ -1107,6 +1119,41 @@ export function reconcileSidebarOrder(order: SidebarOrder, state: OrchestrationS
     threads,
   };
   return isSidebarOrderEmpty(next) ? EMPTY_SIDEBAR_ORDER : next;
+}
+
+/** Project ids that currently have at least one unpinned top-level visible thread in `mode`. */
+function nonEmptyProjectIds(state: OrchestrationState, mode: SidebarMode): Set<string> {
+  const anchorOf = anchors(state);
+  const groups = mode === "byProject" ? new Map<string, ThreadGroup>() : state.groups;
+  const occupied = new Set<string>();
+  for (const thread of state.threads.values()) {
+    if (!listed(state, thread) || thread.pinnedAt !== null || anchorOf(thread) !== null) continue;
+    const key = threadContainerKey(state, thread, groups);
+    if (key === thread.projectId && state.projects.has(key)) occupied.add(key);
+  }
+  return occupied;
+}
+
+/**
+ * Reconciles `hiddenProjects` against a caught-up `OrchestrationState` and active `SidebarMode`:
+ * drops deleted projects and projects that now have at least one visible unpinned top-level session in `mode`.
+ * Side chats, unpromoted delegations under live parents, and child threads anchored under another parent never
+ * unhide their project. Returns the original Set reference when nothing changed.
+ */
+export function reconcileHiddenProjects(
+  hidden: ReadonlySet<string>,
+  state: OrchestrationState,
+  mode: SidebarMode,
+): ReadonlySet<string> {
+  if (hidden.size === 0) return hidden;
+  const nonEmpty = nonEmptyProjectIds(state, mode);
+  let next: Set<string> | undefined;
+  for (const id of hidden) {
+    if (!state.projects.has(id) || nonEmpty.has(id)) {
+      (next ??= new Set(hidden)).delete(id);
+    }
+  }
+  return next ?? hidden;
 }
 
 /**

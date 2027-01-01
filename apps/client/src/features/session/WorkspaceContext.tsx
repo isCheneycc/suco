@@ -294,6 +294,7 @@ function Naming(props: { control: Control; intent: WorktreeIntent }) {
             <Input
               accessibilityLabel={t("branchPicker.name")}
               class={`h-9 min-w-0 flex-1 font-mono ${uiText("sm")} text-foreground`}
+              spellCheck={false}
               value={c.name()}
               onChange={({ value }) => c.name.set(value)}
               onSubmit={save}

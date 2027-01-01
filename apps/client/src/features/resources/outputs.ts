@@ -62,7 +62,11 @@ onOrchestrationEvent((event) => {
     case "item.recorded": {
       const { item } = event.payload;
       // A replacement can remove the last reference. The event only carries the new content.
-      if (item.kind === "assistant_message" || (item.kind === "tool_call" && item.resources?.length))
+      if (
+        item.kind === "assistant_message" ||
+        item.kind === "artifact_delivery" ||
+        (item.kind === "tool_call" && item.resources?.length)
+      )
         void refreshOutputs(item.threadId);
       break;
     }

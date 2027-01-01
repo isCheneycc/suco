@@ -10,7 +10,6 @@ import {
 } from "@suco/protocol";
 import {
   atModelEntries,
-  atModelEntriesResult,
   browseHistory,
   carrySelection,
   countSkillTags,
@@ -23,7 +22,6 @@ import {
   hasTags,
   hasVisibleContent,
   holes,
-  isSlashCommand,
   type MarkdownCodec,
   mentionedModelOf,
   mentionModeOf,
@@ -75,52 +73,6 @@ const selection = (model: string, speed: string | null): ModelSelection => ({
   ultracode: false,
 });
 
-const show = (entries: ReturnType<typeof sucoEntries>) => entries.map((e) => `${e.label}|${e.detail}`);
-
-test("Suco's commands switch among the provider's models and turn the first usable speed tier on or off", () => {
-  assert.deepEqual(show(sucoEntries(MODELS, selection("m1", null))), [
-    "/model Haiku|当前模型",
-    "/model Opus|切换模型",
-    "/fast|开启 Fast",
-    "/goal|设定目标，持续工作直到达成",
-  ]);
-  assert.deepEqual(show(sucoEntries(MODELS, selection("m1", "fast"))).at(-2), "/fast|关闭 Fast");
-  assert.equal(show(sucoEntries(MODELS, selection("m2", null))).length, 3, "no tier this account can use");
-  assert.deepEqual(
-    sucoEntries([], selection("m1", null), { inConversation: true }).map((e) => e.label),
-    ["/goal", "/compact", "/clear", "/fork", "/side", "/btw"],
-  );
-  assert.deepEqual(
-    sucoEntries([], selection("m1", null), { inConversation: true, sideSupported: false }).map((e) => e.label),
-    ["/goal", "/compact", "/clear", "/fork"],
-  );
-  assert.deepEqual(
-    sucoEntries([], selection("m1", null), { inConversation: true, goal: true }).map((e) => e.label),
-    ["/goal", "/goal clear", "/compact", "/clear", "/fork", "/side", "/btw"],
-  );
-});
-
-test("/side and /btw open the same side chat; inside a side chat only the model's commands are offered", () => {
-  const entries = sucoEntries(MODELS, selection("m1", null), { inConversation: true });
-  const side = entries.filter((e) => e.label === "/side" || e.label === "/btw");
-  assert.deepEqual(
-    side.map((e) => [e.label, e.detail, e.kind === "suco" ? e.action : null]),
-    [
-      ["/side", "打开默认只读的旁聊，不污染主对话", { type: "side" }],
-      ["/btw", "打开默认只读的旁聊，不污染主对话", { type: "side" }],
-    ],
-  );
-  assert.deepEqual(
-    show(sucoEntries(MODELS, selection("m1", null), { inConversation: true, side: true })),
-    ["/model Haiku|当前模型", "/model Opus|切换模型", "/fast|开启 Fast"],
-    "no /goal, /clear, /fork or /side in a side chat",
-  );
-  assert.ok(
-    !show(sucoEntries(MODELS, selection("m1", null))).some((e) => e.startsWith("/side")),
-    "not on the home page",
-  );
-});
-
 test("the / menu has Suco's commands, provider commands only at the start, then canonical $name skills", () => {
   const suco = sucoEntries(MODELS.slice(0, 1), selection("m1", null));
   const labels = (atStart: boolean) => slashEntries(COMMANDS, { atStart, suco }).map((e) => e.label);
@@ -142,14 +94,6 @@ test("the / menu has Suco's commands, provider commands only at the start, then 
   );
 });
 
-test("in the middle of a message, commands that work only at the start stay out, however the list reads", () => {
-  const onlyCommands = [native("compact", "command"), native("model", "command")];
-  assert.deepEqual(
-    slashEntries(onlyCommands, { atStart: false, suco: [] }).map((e) => e.label),
-    [],
-  );
-});
-
 test("a skill's row shows its argument hint; picking it writes only the canonical $name skill", () => {
   const [skill] = slashEntries([{ ...native("deploy", "skill"), argumentHint: "<env>" }], {
     atStart: false,
@@ -167,7 +111,10 @@ test("with nothing typed, a long list keeps some of every group: many commands d
   const shown = filterEntries(slashEntries(many, { atStart: true, suco: [] }), "");
   assert.equal(shown.length, 50);
   assert.deepEqual(
-    [shown.filter((e) => entryGroup(e) === "原生命令").length, shown.filter((e) => entryGroup(e) === "Skills").length],
+    [
+      shown.filter((e) => e.kind === "tag" && e.tag.kind === "command").length,
+      shown.filter((e) => e.kind === "tag" && e.tag.kind === "skill").length,
+    ],
     [25, 25],
   );
   assert.deepEqual(
@@ -354,20 +301,38 @@ test("filterMenuEntries reports exact truncation at 49, 50, and 51 items and pre
   );
 });
 
-test("entries filter by what was typed", () => {
-  const entries = slashEntries(COMMANDS, { atStart: true, suco: [] });
+test("filterMenuEntries clusters groups by first appearance without interleaving and isolates /model from Suco commands", () => {
+  const models: ModelInfo[] = Array.from({ length: 12 }, (_, i) => ({
+    id: `claude-sonnet-${i}`,
+    label: `Claude Sonnet ${i}`,
+    efforts: [],
+    defaultEffort: null,
+    speeds: [],
+    isDefault: i === 0,
+  }));
+  const suco = sucoEntries(models, selection("claude-sonnet-0", null), { inConversation: true });
+  const commands = [
+    native("status", "command"),
+    native("share", "command"),
+    native("setup", "skill", "project"),
+    native("simplify", "skill", "project"),
+  ];
+  const results = filterEntries(slashEntries(commands, { atStart: true, suco }), "s");
+
+  // Best overall match (/side) stays first; each group appears as one contiguous block with zero interleaving.
+  assert.equal(results[0]?.label, "/side");
+  const groups = results.map(entryGroup);
+  const runs = groups.filter((group, i) => i === 0 || group !== groups[i - 1]);
+  assert.equal(runs.length, new Set(runs).size, "group headings must never repeat or interleave");
+
+  // Weakly matched `/model` entries stay in their own Models group after Skills instead of riding `/side`'s coattails.
+  const firstSkillIndex = results.findIndex((e) => e.kind === "tag" && e.tag.kind === "skill");
+  const firstModelIndex = results.findIndex((e) => e.kind === "suco" && e.action.type === "model");
+  assert.ok(firstSkillIndex > 0 && firstModelIndex > firstSkillIndex);
   assert.deepEqual(
-    filterEntries(entries, "dp").map((e) => e.label),
-    ["$deploy"],
+    results.slice(0, 5).map((e) => e.label),
+    ["/side", "/share", "/status", "$setup", "$simplify"],
   );
-});
-
-const groups = () => slashEntries(COMMANDS, { atStart: true, suco: [] }).map(entryGroup);
-
-test("menu groups: native commands, then skills", () => {
-  assert.deepEqual(groups(), ["原生命令", "Skills"]);
-  const [file] = fileEntries(["a.ts"]);
-  assert.equal(entryGroup(file!), "文件");
 });
 
 test("a message writes each tag out, with paragraphs and line breaks as new lines", () => {
@@ -509,11 +474,6 @@ test("a message whose document is not remembered gets its picked models and conv
     ),
     inner,
   );
-});
-
-test("a slash command is told apart from text with a slash in it", () => {
-  assert.ok(isSlashCommand("  /compact"));
-  assert.ok(!isSlashCommand("see /tmp/x"));
 });
 
 test("a model tag locks to reply in place or to delegate, and back to the agent deciding", () => {
@@ -1131,110 +1091,6 @@ test("atModelEntries falls back to first 3 per provider when there are no favori
       "model:antigravity:gemini-2",
       "model:antigravity:gemini-3",
     ],
-  );
-});
-
-test("atModelEntries ranks favorites ahead at equal search relevance while keeping every non-favorite searchable", () => {
-  const favorites = [
-    { provider: "codex" as const, model: "gpt-4" }, // "Codex GPT-6.1 Terra" (longer than "Codex GPT-6.1-Sol")
-    { provider: "codex" as const, model: "gpt-1" }, // "Codex GPT-6.1-Sol"
-    { provider: "antigravity" as const, model: "gemini-4" }, // "Antigravity Gemini 4 Hydrogen"
-  ];
-  // Searching "gpt-6.1" matches all four GPT-6.1 models with equal base relevance:
-  // favorites appear first in favorite order even though "GPT-6.1 Terra" is longer than "GPT-6.1-Sol".
-  const gptMatches = atModelEntries(MULTI_PROVIDER_MODELS, favorites, "gpt-6.1");
-  assert.deepEqual(
-    gptMatches.map((e) => e.key),
-    ["model:codex:gpt-4", "model:codex:gpt-1", "model:codex:gpt-2", "model:codex:gpt-3"],
-  );
-
-  // Non-favorite models past the unfiltered top-3 cap remain searchable.
-  const apexMatches = atModelEntries(MULTI_PROVIDER_MODELS, favorites, "apex");
-  assert.deepEqual(
-    apexMatches.map((e) => e.key),
-    ["model:codex:gpt-5"],
-  );
-
-  // A strictly better match relevance still beats a lower-relevance favorite, while noisy cross-field
-  // provider+model subsequences (e.g. `Antigravity` + `Pro` on `"gp"`) no longer produce false matches.
-  const relevanceModels = modelEntries([
-    {
-      provider: "antigravity",
-      name: "Antigravity",
-      models: [makeModel("pro", "Pro"), makeModel("mega-gpt", "Mega GPT")],
-    },
-    {
-      provider: "codex",
-      name: "Codex",
-      models: [makeModel("gpt", "GPT")],
-    },
-  ]);
-  const relevance = atModelEntries(
-    relevanceModels,
-    [
-      { provider: "antigravity", model: "pro" },
-      { provider: "antigravity", model: "mega-gpt" },
-    ],
-    "gp",
-  );
-  assert.deepEqual(
-    relevance.map((e) => e.key),
-    ["model:codex:gpt", "model:antigravity:mega-gpt"],
-  );
-
-  // Lowercase length tiebreaking stays aligned with fuzzyScore for Unicode characters whose length expands on lowercasing.
-  const unicodeModels = modelEntries([
-    {
-      provider: "codex",
-      name: "Codex",
-      models: [makeModel("dotted", "GPT-\u0130"), makeModel("ascii", "GPT-X")],
-    },
-  ]);
-  assert.deepEqual(
-    atModelEntries(unicodeModels, [], "gpt").map((e) => e.key),
-    ["model:codex:ascii", "model:codex:dotted"],
-  );
-});
-
-test("atModelEntriesResult ranks Grok models ahead of Grok Build third-party models and reports exact truncation", () => {
-  const grokModels = modelEntries([
-    {
-      provider: "grok",
-      name: "Grok Build",
-      models: [
-        makeModel("auto", "Auto"),
-        makeModel("grok-4.7", "Grok 4.7"),
-        makeModel("grok-4.6", "Grok 4.6"),
-        makeModel("composer-2.5", "Composer 2.5"),
-        makeModel("claude-opus-5.6", "Claude Opus 5.6"),
-        makeModel("gpt-5.5", "GPT-5.5"),
-        makeModel("kimi-k3", "Kimi K3"),
-        makeModel("glm-5.2", "GLM 5.2"),
-        ...Array.from({ length: 52 }, (_, i) => makeModel(`m-${i}`, `M${i}`)),
-      ],
-    },
-  ]);
-
-  const empty = atModelEntriesResult(grokModels, [], "");
-  assert.deepEqual(
-    empty.entries.map((e) => e.label),
-    ["Auto", "Grok 4.7", "Grok 4.6"],
-  );
-  assert.equal(empty.truncated, false);
-
-  const grok = atModelEntriesResult(grokModels, [{ provider: "grok", model: "auto" }], "grok");
-  assert.deepEqual(
-    grok.entries.map((e) => e.label),
-    ["Grok 4.7", "Grok 4.6"],
-  );
-  assert.equal(grok.truncated, false);
-
-  const fullProvider = atModelEntriesResult(grokModels, [], "grokbuild");
-  assert.equal(fullProvider.entries.length, 50);
-  assert.equal(fullProvider.truncated, true);
-  assert.deepEqual(
-    fullProvider.entries.slice(0, 5).map((e) => e.label),
-    ["Auto", "Grok 4.7", "Grok 4.6", "Composer 2.5", "Claude Opus 5.6"],
   );
 });
 

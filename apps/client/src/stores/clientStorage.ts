@@ -61,18 +61,26 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
 }
 
 /**
- * Identifies genuine storage-quota / disk-full errors eligible for lossy size-shrinking fallback.
- * Never matches generic transient errors such as `Error("deadline exceeded")` or `EIO`.
+ * Identifies genuine app-storage quota errors (such as NSH's 5 MB `ERR_NSH_QUOTA_EXCEEDED`, where `setItem`
+ * refuses the value without modifying in-memory storage) eligible for lossy size-shrinking fallback.
+ *
+ * Disk-write I/O errors (`ENOSPC`, `EDQUOT`, `EACCES`, `EIO`, etc.) MUST NOT match: in NSH 0.12+, `Storage.setItem`
+ * keeps the full value in memory when flushing to disk fails and retries writing it on the next storage change;
+ * shrinking on disk I/O errors would overwrite that pending full value with truncated or evicted drafts.
  */
 export function isQuotaStorageError(error: unknown): boolean {
   if (!error) return false;
   if (typeof error === "object") {
     const obj = error as { name?: unknown; code?: unknown };
+    if (obj.code === "ERR_NSH_QUOTA_EXCEEDED" || obj.code === 22 || obj.code === 1014) return true;
+    // Any other non-empty string code (e.g. `ENOSPC`, `EDQUOT`, `EACCES`, `EIO`) is an OS/runtime I/O error,
+    // never an app-storage quota refusal — even if its OS message mentions "Disk quota exceeded".
+    if (typeof obj.code === "string" && obj.code !== "") return false;
     if (obj.name === "QuotaExceededError" || obj.name === "NS_ERROR_DOM_QUOTA_REACHED") return true;
-    if (obj.code === "ENOSPC" || obj.code === "EDQUOT" || obj.code === 22 || obj.code === 1014) return true;
   }
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  return /quota\s*exceeded|quotaexceedederror|storage\s*(is\s*)?full|no\s+space\s+left|enospc|edquot/i.test(message);
+  if (/\b(?:enospc|edquot)\b|no\s+space\s+left|disk\s+quota|could\s+not\s+be\s+written/i.test(message)) return false;
+  return /err_nsh_quota_exceeded|quota\s*exceeded|quotaexceedederror|storage\s*(is\s*)?full/i.test(message);
 }
 
 /**

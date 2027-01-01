@@ -35,6 +35,7 @@ import {
   promptCollapsedSummaryForItem,
   questionBodyMaxHeight,
   type QuestionDraft,
+  questionStepPreviewTitle,
   selectSingleOption,
   selectSingleOther,
   setFreeText,
@@ -272,7 +273,9 @@ export function MessageQuestionDock(props: MessageQuestionDockProps) {
       <If when={props.source?.()}>{(task) => <PromptSourceBanner task={task()} busy={false} />}</If>
 
       {/* Header: single question title OR multi-question stepper preserving original 1-based numbers */}
-      <View class="min-h-9 flex-row items-center gap-1.5 border-b border-border/70 pl-3 pr-2 py-1.5">
+      <View
+        class={`min-h-[38px] flex-row items-center gap-1.5 border-b border-border/70 ${visibleIndices().length > 1 ? "pl-2.5" : "pl-3"} pr-2 py-1.5`}
+      >
         <If
           when={visibleIndices().length > 1}
           else={
@@ -293,23 +296,12 @@ export function MessageQuestionDock(props: MessageQuestionDockProps) {
             steps={visibleIndices().map((qIdx) => ({
               key: String(qIdx),
               number: qIdx + 1,
-              title: props.item().questions[qIdx]?.title ?? stepTitle(qIdx),
+              title: questionStepPreviewTitle([props.item().questions[qIdx]?.title], qIdx + 1),
               answered: isMessageQuestionDraftEdited(props.item().questions[qIdx], getDraft(qIdx)),
             }))}
             activeKey={String(activeQuestionIndex())}
-            totalCount={originalTotal()}
             disabled={false}
-            canPrev={activePosition() > 0}
-            canNext={activePosition() < visibleIndices().length - 1}
             onSelect={(key) => setActiveQuestionIndex(Number(key))}
-            onPrev={() => {
-              const prevIdx = visibleIndices()[activePosition() - 1];
-              if (prevIdx !== undefined) setActiveQuestionIndex(prevIdx);
-            }}
-            onNext={() => {
-              const nextIdx = visibleIndices()[activePosition() + 1];
-              if (nextIdx !== undefined) setActiveQuestionIndex(nextIdx);
-            }}
           />
         </If>
         <PromptHeaderControls queueNav={props.queueNav} busy={false} onCollapse={props.onToggleCollapse} />

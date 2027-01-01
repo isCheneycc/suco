@@ -205,7 +205,7 @@ test("P2-02: resolveSideTarget identifies main session, delegated child (#N + ti
   const onMain = resolveSideTarget({ threads, tasks }, "side-a", "main-a");
   assert.equal(onMain.isMain, true);
   assert.equal(onMain.ownerId, "main-a");
-  assert.equal(onMain.label, "主任务");
+  assert.equal(onMain.label, mainA.title);
   assert.equal(onMain.canSend, true);
   assert.equal(onMain.unavailableReason, null);
 

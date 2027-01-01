@@ -1,15 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { ProviderSnapshot } from "@suco/protocol";
-import {
-  areAllCatalogModelsHidden,
-  countVisibleModels,
-  isModelHidden,
-  parseHiddenModels,
-  setModelHidden,
-  shouldShowUnlistedCurrentModel,
-  visibleModelsForProvider,
-} from "./hiddenModels.ts";
+import { areAllCatalogModelsHidden, parseHiddenModels, shouldShowUnlistedCurrentModel } from "./hiddenModels.ts";
 
 const READY_STATUS: ProviderSnapshot["status"] = {
   state: "ready",
@@ -37,42 +29,6 @@ describe("hiddenModels store helpers", () => {
         { provider: "antigravity", model: "gemini-3-flash" },
       ],
     );
-  });
-
-  test("setModelHidden toggles by (provider, model) and preserves reference on no-op", () => {
-    const empty: ReturnType<typeof parseHiddenModels> = [];
-    assert.equal(setModelHidden(empty, "codex", "m1", false), empty);
-
-    const hiddenOne = setModelHidden(empty, "codex", "m1", true);
-    assert.deepEqual(hiddenOne, [{ provider: "codex", model: "m1" }]);
-    assert.equal(isModelHidden(hiddenOne, "codex", "m1"), true);
-    assert.equal(isModelHidden(hiddenOne, "claude", "m1"), false);
-    assert.equal(setModelHidden(hiddenOne, "codex", "m1", true), hiddenOne);
-
-    const hiddenTwo = setModelHidden(hiddenOne, "claude", "m1", true);
-    assert.deepEqual(hiddenTwo, [
-      { provider: "codex", model: "m1" },
-      { provider: "claude", model: "m1" },
-    ]);
-
-    const restored = setModelHidden(hiddenTwo, "codex", "m1", false);
-    assert.deepEqual(restored, [{ provider: "claude", model: "m1" }]);
-  });
-
-  test("visibleModelsForProvider and countVisibleModels filter only matching provider entries", () => {
-    const models = [{ id: "m1" }, { id: "m2" }, { id: "m3" }];
-    const hidden = [
-      { provider: "codex", model: "m2" },
-      { provider: "claude", model: "m1" },
-    ];
-    assert.deepEqual(
-      visibleModelsForProvider(models, "codex", hidden).map((m) => m.id),
-      ["m1", "m3"],
-    );
-    assert.equal(countVisibleModels(models, "codex", hidden), 2);
-    assert.equal(countVisibleModels(models, "claude", hidden), 2);
-    assert.equal(countVisibleModels(models, "antigravity", hidden), 3);
-    assert.equal(countVisibleModels(null, "codex", hidden), 0);
   });
 
   test("areAllCatalogModelsHidden distinguishes empty catalogs from all-hidden catalogs", () => {

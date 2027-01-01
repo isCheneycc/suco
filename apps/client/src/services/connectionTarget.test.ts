@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HostReady, SUPPORTED_PROTOCOLS, Welcome } from "@suco/protocol";
+import { HostReady, PROTOCOL_VERSION, SUPPORTED_PROTOCOLS, Welcome } from "@suco/protocol";
 import { EnvironmentBinding, HOSTED_ENVIRONMENT_KEY } from "./connectionTarget.ts";
 
 const ready = HostReady.parse({
@@ -18,7 +18,7 @@ const other = "51a87d63-8a5b-4353-8532-5e6aebfdf6e3";
 const welcome = Welcome.parse({
   ...ready,
   type: "welcome",
-  protocolVersion: 56,
+  protocolVersion: PROTOCOL_VERSION,
   hostPid: ready.pid,
   capabilities: {
     mode: "hosted",
@@ -55,7 +55,7 @@ test("wrong mode, PID, instance, environment or selected version cannot establis
   assert.equal(await binding.checkLaunch(ready, 999), "launch");
   assert.equal(await binding.accept(ready, { ...welcome, hostInstanceId: other }), "launch");
   assert.equal(await binding.accept(ready, { ...welcome, environmentId: other }), "environment_mismatch");
-  assert.equal(await binding.accept(ready, { ...welcome, protocolVersion: 21 }), "protocol");
+  assert.equal(await binding.accept(ready, { ...welcome, protocolVersion: PROTOCOL_VERSION - 1 }), "protocol");
   assert.equal(binding.environmentId, undefined);
 });
 
@@ -197,14 +197,101 @@ test("S-01: suco.hostedEnvironment persists schemaVersion:1 envelope and fails c
   assert.equal(uncheckedWrites, 0);
 });
 
-test("a v55 Host is rejected as host_too_old and a v57 Host as client_too_old", async () => {
+test("an older Host is rejected as host_too_old and a newer Host as client_too_old", async () => {
   const binding = new EnvironmentBinding({ mode: "hosted" });
+  const older = PROTOCOL_VERSION - 1;
+  const newer = PROTOCOL_VERSION + 1;
   assert.equal(
-    await binding.checkLaunch({ ...ready, minProtocolVersion: 55, maxProtocolVersion: 55 }, ready.pid),
+    await binding.checkLaunch({ ...ready, minProtocolVersion: older, maxProtocolVersion: older }, ready.pid),
     "host_too_old",
   );
   assert.equal(
-    await binding.checkLaunch({ ...ready, minProtocolVersion: 57, maxProtocolVersion: 57 }, ready.pid),
+    await binding.checkLaunch({ ...ready, minProtocolVersion: newer, maxProtocolVersion: newer }, ready.pid),
     "client_too_old",
   );
+});
+
+test("NSH 0.12 Storage semantics: reconnect cannot bypass an unconfirmed binding after a disk flush failure", async () => {
+  // Models NSH 0.12 FileStorage: `setItem` stores the value in memory BEFORE rejecting on disk flush failure.
+  const memory = new Map<string, string>();
+  const disk = new Map<string, string>();
+  let flushError: Error | null = Object.assign(
+    new Error("the app's storage could not be written: No space left on device (os error 28)"),
+    { code: "ENOSPC" },
+  );
+  let setCalls = 0;
+  const storage = {
+    getItem: async (key: string) => memory.get(key) ?? null,
+    setItem: async (key: string, value: string) => {
+      setCalls++;
+      memory.set(key, value);
+      if (flushError) throw flushError;
+      disk.set(key, value);
+    },
+  };
+
+  const binding = new EnvironmentBinding({ mode: "hosted" }, storage);
+
+  // 1. Initial launch: storage empty -> accept writes to NSH memory then fails disk flush.
+  assert.equal(await binding.checkLaunch(ready, ready.pid), null);
+  await assert.rejects(binding.accept(ready, welcome), /No space left on device/);
+  assert.equal(setCalls, 1);
+  assert.equal(disk.has(HOSTED_ENVIRONMENT_KEY), false);
+
+  // 2. Host restarts with the SAME environment while disk is still failing:
+  //    checkLaunch reads back the in-memory value, but accept MUST NOT treat it as persisted.
+  const restart1 = { ...ready, hostInstanceId: other, pid: 456 };
+  const welcome1 = { ...welcome, hostInstanceId: other, hostPid: 456 };
+  assert.equal(await binding.checkLaunch(restart1, restart1.pid), null);
+  await assert.rejects(binding.accept(restart1, welcome1), /No space left on device/);
+  assert.equal(setCalls, 2);
+  assert.equal(disk.has(HOSTED_ENVIRONMENT_KEY), false);
+
+  // 3. A different environment is still rejected even while persistence is pending.
+  assert.equal(await binding.checkLaunch({ ...ready, environmentId: other }, ready.pid), "environment_mismatch");
+
+  // 4. Once disk flush recovers, the next reconnect persists the binding and confirms it.
+  flushError = null;
+  const restart2 = { ...ready, hostInstanceId: "62b87d63-8a5b-4353-8532-5e6aebfdf6e4", pid: 789 };
+  const welcome2 = { ...welcome, hostInstanceId: restart2.hostInstanceId, hostPid: 789 };
+  assert.equal(await binding.checkLaunch(restart2, restart2.pid), null);
+  assert.equal(await binding.accept(restart2, welcome2), null);
+  assert.equal(setCalls, 3);
+  assert.deepEqual(JSON.parse(disk.get(HOSTED_ENVIRONMENT_KEY)!), {
+    schemaVersion: 1,
+    environmentId: ready.environmentId,
+  });
+
+  // 5. Subsequent reconnects after confirmed persistence do not rewrite storage.
+  const restart3 = { ...ready, hostInstanceId: "73c87d63-8a5b-4353-8532-5e6aebfdf6e5", pid: 999 };
+  const welcome3 = { ...welcome, hostInstanceId: restart3.hostInstanceId, hostPid: 999 };
+  assert.equal(await binding.checkLaunch(restart3, restart3.pid), null);
+  assert.equal(await binding.accept(restart3, welcome3), null);
+  assert.equal(setCalls, 3);
+
+  // 6. If storage enters an error/corrupt state while a persist is pending, accept() still fails closed.
+  const corruptMemory = new Map<string, string>();
+  let corruptFail = true;
+  let corruptSets = 0;
+  const corruptBinding = new EnvironmentBinding(
+    { mode: "hosted" },
+    {
+      getItem: async (key) => corruptMemory.get(key) ?? null,
+      setItem: async (key, value) => {
+        corruptSets++;
+        corruptMemory.set(key, value);
+        if (corruptFail) throw new Error("ENOSPC");
+      },
+    },
+  );
+  assert.equal(await corruptBinding.checkLaunch(ready, ready.pid), null);
+  await assert.rejects(corruptBinding.accept(ready, welcome), /ENOSPC/);
+  corruptMemory.set(HOSTED_ENVIRONMENT_KEY, "{broken");
+  await assert.rejects(corruptBinding.checkLaunch(ready, ready.pid), /invalid hosted environment binding/);
+  corruptFail = false;
+  await assert.rejects(
+    corruptBinding.accept(ready, welcome),
+    /cannot persist hosted environment binding from state "error"/,
+  );
+  assert.equal(corruptSets, 1);
 });

@@ -11,8 +11,6 @@ import {
   visibleThreadIds,
 } from "./sidebarActivity.ts";
 import { thread } from "./testFixtures.ts";
-import { collapse, createWorkbench, openTab, toggleMaximized, type Workbench } from "./workbench.ts";
-import { workbenchLayout } from "./workbenchLayout.ts";
 
 const makeTurn = (id: string, threadId: string, patch: Partial<Turn> = {}): Turn =>
   ({
@@ -255,35 +253,6 @@ describe("sidebarActivity", () => {
 
     ({ state: s, activity: act } = step(s, act, turnRequested(3, makeTurn("t-2", "t1")), true));
     assert.equal(act.unreadCompleted.has("t1"), false);
-  });
-
-  test("restoring into a narrow drawer keeps main unread until collapse", () => {
-    const main = { kind: "thread" as const, threadId: "main" };
-    const visible = (s: Workbench) =>
-      visibleThreadIds({
-        windowOpen: true,
-        mainView: main,
-        visibleConversation: null,
-        mainCovered: workbenchLayout(s, 900, 260, true).coversMain,
-      });
-    const full = toggleMaximized(openTab(createWorkbench("main"), { kind: "changes", sourceThreadId: "main" }));
-    const initial = baseState([thread("main")]);
-    const started = step(
-      initial,
-      syncSidebarActivityBaseline(EMPTY_SIDEBAR_ACTIVITY, initial, true),
-      turnRequested(1, makeTurn("t", "main")),
-      true,
-      visible(full),
-    );
-    const done = step(started.state, started.activity, turnCompleted(2, "main", "t"), true, visible(full));
-    assert.ok(done.activity.unreadCompleted.has("main"));
-    const drawer = toggleMaximized(full);
-    const unread = markThreadsViewed(done.activity, visible(drawer), done.state.sequence);
-    assert.ok(unread.unreadCompleted.has("main"));
-    assert.equal(
-      markThreadsViewed(unread, visible(collapse(drawer)), done.state.sequence).unreadCompleted.has("main"),
-      false,
-    );
   });
 
   test("R1-4: visibleThreadIds excludes main thread when side panel is maximized and excludes all threads when window is closed", () => {

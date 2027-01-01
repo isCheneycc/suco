@@ -525,6 +525,33 @@ export function nonBlockingCountdownSeconds(
   return remaining > 0 && remaining <= 60 ? remaining : null;
 }
 
+/** Returns trimmed `header` when present and distinct from the resolved question text; otherwise `null`. */
+export function distinctQuestionHeader(
+  question: Pick<UserInputQuestion, "header" | "question" | "questionFallback">,
+): string | null {
+  const header = question.header?.trim();
+  if (!header) return null;
+  return header === userInputQuestionText(question).trim() ? null : header;
+}
+
+/** Picks the first non-empty preview text that is not just the localized `Question N` placeholder. */
+export function questionStepPreviewTitle(
+  candidates: readonly (string | null | undefined)[],
+  number: number,
+): string | null {
+  const placeholder = tr("dock.questionNumber", { number }).trim();
+  for (const candidate of candidates) {
+    const text = candidate?.trim();
+    if (text && text !== placeholder) return text;
+  }
+  return null;
+}
+
+/** Uses compact numeric step labels (`1`, `2`, ...) in the side pane or when there are more than 5 steps. */
+export function useCompactQuestionStepNumbers(pane: PromptPane, stepCount: number): boolean {
+  return pane === "side" || stepCount > 5;
+}
+
 /** Formatted display summary for one question in a settled `SettledQuestionCard`. */
 export function formatSettledQuestionAnswer(
   question: UserInputQuestion,

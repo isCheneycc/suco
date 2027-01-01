@@ -238,6 +238,8 @@ export interface PaletteInput {
   shortcuts?: Bindings;
   /** How the sidebar lists conversations now; `grouped` when not given. */
   sidebarMode?: SidebarMode;
+  /** Empty projects currently hidden from the sidebar (still listed with a tag; choosing one restores it). */
+  hiddenProjects?: ReadonlySet<string>;
 }
 
 /** Conversations an empty query lists: the latest active ones. */
@@ -378,6 +380,7 @@ function threadEntries(input: PaletteInput, query: string): PaletteEntry[] {
 function projectEntries(input: PaletteInput, query: string): PaletteEntry[] {
   if (query === "") return [];
   const sep = commaSep();
+  const hiddenLabel = tr("sidebar.hidden");
   return [...input.projects.values()]
     .map((p) => {
       const path = input.workspaces.get(p.defaultWorkspaceId)?.path ?? "";
@@ -386,13 +389,16 @@ function projectEntries(input: PaletteInput, query: string): PaletteEntry[] {
     .filter((s) => s.score !== null)
     .toSorted((a, b) => b.score! - a.score! || a.p.createdAt - b.p.createdAt)
     .slice(0, PROJECT_LIMIT)
-    .map(({ p, path }) => ({
-      id: `project:${p.id}`,
-      group: "projects" as const,
-      label: `${p.name}${sep}${path}`,
-      row: { icon: "folder", title: p.name, detail: path },
-      action: { kind: "revealProject" as const, projectId: p.id },
-    }));
+    .map(({ p, path }) => {
+      const hidden = input.hiddenProjects?.has(p.id) ?? false;
+      return {
+        id: `project:${p.id}`,
+        group: "projects" as const,
+        label: [p.name, path, hidden ? hiddenLabel : ""].filter(Boolean).join(sep),
+        row: { icon: "folder", title: p.name, detail: path, ...(hidden ? { tag: hiddenLabel } : {}) },
+        action: { kind: "revealProject" as const, projectId: p.id },
+      };
+    });
 }
 
 function messageEntries(input: PaletteInput, query: string): PaletteEntry[] {

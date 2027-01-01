@@ -3,9 +3,9 @@ import { describe, test } from "node:test";
 import type { Item, LiveItem, Task, ThreadHistory, Turn } from "@suco/protocol";
 import { fromHistory, orderedEntries } from "./conversation.ts";
 import { locateStep } from "./delegations.ts";
-import { findRowAfterWindowChange, resolveAnchorRowIndex } from "./historyAnchor.ts";
+import { findRowAfterWindowChange } from "./historyAnchor.ts";
 import { compactHistoryWork, containingWorkRun, isHistoryWorkTool } from "./historyWorkRuns.ts";
-import { withFallbackLocale } from "./i18n.ts";
+import { tr, trPlural, withFallbackLocale } from "./i18n.ts";
 import { buildEpisodeWorkRows, buildToolGroupWorkRows, findWorkRevealIndex } from "./historyWorkRows.ts";
 import {
   type FindVisibility,
@@ -19,18 +19,10 @@ import {
   buildRows,
   createMessageRowCache,
   createRowSourceMemo,
-  EMPTY_ROW_SNAPSHOT,
   endMark,
   newMessageSince,
   type RowInputs,
 } from "./messageRows.ts";
-import {
-  canNativeListPreserveRow,
-  createHistoryBoundary,
-  mergedHistoryIndex,
-  visibleHistoryFloor,
-} from "./historyPaging.ts";
-import { pagingTrimLimitsForPressure, trimWindowForPaging } from "./historyWindow.ts";
 
 const MODEL = { provider: "claude", model: "m", effort: null, speed: null, ultracode: false } as const;
 
@@ -189,16 +181,23 @@ describe("compact work rows", () => {
     const items = workTools(2, 40);
     const deferred = items[4]!;
     assert.ok(deferred.kind === "tool_call");
-    items[4] = { ...deferred, output: null, outputDeferred: true };
+    const deferredItem: Extract<typeof deferred, { kind: "tool_call" }> = {
+      ...deferred,
+      output: null,
+      outputDeferred: true,
+    };
+    items[4] = deferredItem;
     items[5] = { ...base("thought", "a", 7), kind: "reasoning", text: "Brief\n\nreasoning detail" };
     const state = compactHistoryWork(workHistory(items));
-    const rows = [...state.items.values()].map((item) => ({
-      kind: "item" as const,
-      key: item.id,
-      item,
-      turn: state.turns.get("a")!,
-      liveOutput: null,
-    }));
+    const rows = [...state.items.values()]
+      .filter((item) => item.kind !== "artifact_delivery")
+      .map((item) => ({
+        kind: "item" as const,
+        key: item.id,
+        item,
+        turn: state.turns.get("a")!,
+        liveOutput: null,
+      }));
     const fold = {
       kind: "tools" as const,
       key: "tools",
@@ -220,13 +219,13 @@ describe("compact work rows", () => {
     assert.deepEqual(findRows([fold], "only-loaded", visibility), [0]);
     assert.deepEqual(findRows([fold], "only-loaded", { ...visibility, isToolsOpen: () => false }), []);
     assert.deepEqual(findRows([fold], "only-loaded", { ...visibility, getWorkChunkItems: () => undefined }), []);
-    const standalone = { ...rows[0]!, key: deferred.id, item: items[4]! };
+    const standalone = { ...rows[0]!, key: deferred.id, item: deferredItem };
     assert.deepEqual(findRows([standalone], "only-loaded", visibility), [0]);
     assert.deepEqual(findRows([standalone], "only-loaded", { ...visibility, isToolOpen: () => false }), []);
     assert.deepEqual(findRows([{ ...standalone, liveOutput: "live" }], "only-loaded", visibility), []);
   });
 
-  test("keeps real endpoints, anchors and exact seek semantics across a two-sided merge", () => {
+  test("keeps real endpoints, anchors and direct show semantics across a compacted work run", () => {
     const full = workHistory([user("u", "a", 1), ...workTools(2, 1000), reply("r", "a", 1002)]);
     const raw = projectWork(workHistory(workTools(400, 10)));
     const previous = raw.find((row) => row.kind === "episode" || row.kind === "tools");
@@ -243,12 +242,14 @@ describe("compact work rows", () => {
     assert.equal(fold.historyWorkRuns?.[0]?.firstId, "cmd2");
     assert.equal(fold.historyWorkRuns?.[0]?.lastId, "cmd1001");
     assert.equal(findRowAfterWindowChange(previous, rows), index);
-    assert.equal(resolveAnchorRowIndex(rows, { key: "cmd400", ordinal: 400, offset: 12 }), index);
     const load = { status: "ready" as const, state, olderError: null, loadingOlder: false };
     assert.equal(locateStep(load, 2).kind, "show");
-    assert.equal(locateStep(load, 501).kind, "seek");
+    assert.equal(locateStep(load, 501).kind, "show");
     assert.equal(locateStep(load, 1001).kind, "show");
-    assert.equal(locateStep({ ...load, loadingNewer: true }, 501).kind, "wait");
+    assert.equal(
+      locateStep({ ...load, state: { ...state, hasMore: true, oldestOrdinal: 2 }, loadingOlder: true }, 1).kind,
+      "wait",
+    );
   });
 
   test("keeps small folds unchanged and splits at messages, missing ordinals or live work", () => {
@@ -354,7 +355,7 @@ describe("message rows memo", () => {
     assert.deepEqual(first, buildRows(inputs, [reason]));
     const ep1 = first.find((r) => r.kind === "episode");
     assert.ok(ep1?.kind === "episode" && ep1.live && ep1.spinning);
-    assert.equal(ep1.summary, "正在处理");
+    assert.equal(ep1.summary, tr("conversation.working"));
     assert.equal(ep1.liveActivity?.preview[0]?.label, "第一步检查 runtime");
 
     reason.text += "\n第二步检查 episodes";
@@ -362,7 +363,7 @@ describe("message rows memo", () => {
     assert.equal(built, 1, "reasoning delta only: patched in place");
     assert.deepEqual(second, buildRows(inputs, [reason]));
     const ep2 = second.find((r) => r.kind === "episode");
-    assert.ok(ep2?.kind === "episode" && ep2.summary === "正在处理");
+    assert.ok(ep2?.kind === "episode" && ep2.summary === tr("conversation.working"));
     assert.equal(ep2.liveActivity?.preview[0]?.label, "第二步检查 episodes");
     assert.notEqual(ep2, ep1);
     assert.equal(second[0], first[0]);
@@ -384,7 +385,7 @@ describe("message rows memo", () => {
     assert.deepEqual(f1, buildRows(inputs, [emptyReason]));
     const epFilled = f1.find((r) => r.kind === "episode");
     assert.ok(epFilled?.kind === "episode");
-    assert.equal(epFilled.summary, "正在处理");
+    assert.equal(epFilled.summary, tr("conversation.working"));
     assert.equal(epFilled.liveActivity?.preview[0]?.label, "开始定位根因");
   });
 
@@ -534,7 +535,12 @@ describe("message rows memo locale awareness", () => {
     assert.equal(built, 1);
     const zhEpisode = zhRows.find((r) => r.kind === "episode");
     assert.ok(zhEpisode && zhEpisode.kind === "episode");
-    assert.equal(zhEpisode.summary, "用时 15 秒");
+    assert.equal(
+      zhEpisode.summary,
+      withFallbackLocale("zh-CN", () =>
+        trPlural("conversation.workedSeconds.one", "conversation.workedSeconds.other", 15),
+      ),
+    );
 
     // Same locale streaming update still hits the patch fast path (no full rebuild).
     streaming.text += "lo";
@@ -554,7 +560,13 @@ describe("message rows memo locale awareness", () => {
     );
     const enEpisode = enRows.find((r) => r.kind === "episode");
     assert.ok(enEpisode && enEpisode.kind === "episode");
-    assert.equal(enEpisode.summary, "Worked for 15s");
+    assert.equal(
+      enEpisode.summary,
+      withFallbackLocale("en", () =>
+        trPlural("conversation.workedSeconds.one", "conversation.workedSeconds.other", 15),
+      ),
+    );
+    assert.notEqual(enEpisode.summary, zhEpisode.summary);
 
     // Subsequent English streaming update reuses the English cache without rebuilding.
     streaming.text += "!";
@@ -587,114 +599,7 @@ test("reopening reuses ordered history and rows until the state changes, evictio
   assert.notEqual(cache.get(changed), beforeDelete);
 });
 
-function makeWindowState(startTurn: number, endTurn: number, hasMore: boolean, hasNewer = false) {
-  const turns: Turn[] = [];
-  const items: Item[] = [];
-  for (let i = startTurn; i <= endTurn; i++) {
-    const tid = `t-${i}`;
-    turns.push(turn(tid, i, "completed"));
-    items.push(user(`u-${i}`, tid, i * 2 - 1), reply(`r-${i}`, tid, i * 2, `reply ${i}`));
-  }
-  const state = fromHistory({
-    sequence: 1,
-    threadId: "t1",
-    turns,
-    items,
-    requests: [],
-    hasMore,
-  });
-  return hasNewer ? { ...state, hasNewer: true } : state;
-}
-
 describe("MessageRowSnapshot + overlapping pagination keys", () => {
-  test("streaming patch refreshes only changed row refs, preserves snapshot identity on no-op, and keeps EMPTY_ROW_SNAPSHOT/RowSlice compatibility", () => {
-    assert.equal(EMPTY_ROW_SNAPSHOT.length, 0);
-    assert.deepEqual(EMPTY_ROW_SNAPSHOT.rows, []);
-
-    const state = fromHistory(history());
-    const inputs = inputsOf(state);
-    const deps = [state, inputs.entries];
-    const source = createRowSourceMemo();
-    const text = live("r2", "b", "一");
-    const output = live("c3", "b", "line 1", "tool_output");
-
-    const s0 = source(deps, state, () => inputs, [text, output]);
-    assert.equal(s0.length, s0.rows.length);
-    assert.equal(s0.at(0), s0.rows[0]);
-
-    // Streaming reply grows: fresh snapshot & reply ref while unrelated rows keep object identity.
-    const replyIdx = s0.rows.findIndex((r) => r.key === "r2");
-    text.text += "二";
-    const s1 = source(deps, state, () => inputs, [text, output]);
-    assert.notEqual(s1, s0);
-    assert.equal(s1.length, s0.length);
-    assert.notEqual(s1.at(replyIdx), s0.at(replyIdx));
-    assert.equal(s1.at(0), s0.at(0));
-
-    // Tool-output-only stream with unchanged text preserves snapshot identity.
-    const toolOnly = fromHistory({
-      ...history(),
-      items: history().items.filter((item) => item.id !== "r2"),
-    });
-    const toolInputs = inputsOf(toolOnly);
-    const toolDeps = [toolOnly, toolInputs.entries];
-    const toolSource = createRowSourceMemo();
-    const t0 = toolSource(toolDeps, toolOnly, () => toolInputs, [output]);
-    const t1 = toolSource(toolDeps, toolOnly, () => toolInputs, [output]);
-    assert.equal(t1, t0);
-  });
-
-  test("real two-sided sliding-window pagination preserves overlapping row keys across rebuilds, cache eviction, and locale switches", () => {
-    const cache = createMessageRowCache(4);
-
-    // Simulate 500-turn history: window holds turns 351..500 (300 items), prepend turns 301..350 (400 items > 384),
-    // and trim far newer entries down to 200 items (turns 301..400).
-    const beforeState = makeWindowState(351, 500, true, false);
-    const s0 = cache.get(beforeState).source([beforeState], beforeState, () => inputsOf(beforeState), []);
-
-    const expanded = makeWindowState(301, 500, true, false);
-    const slidOlder = trimWindowForPaging(
-      expanded,
-      "older",
-      { firstOrdinal: 703, lastOrdinal: 720 },
-      pagingTrimLimitsForPressure("normal"),
-    );
-    assert.equal(slidOlder.hasNewer, true);
-    cache.trim(0);
-    const s1 = cache.get(slidOlder).source([slidOlder], slidOlder, () => inputsOf(slidOlder), []);
-
-    const anchorKey = "u-352";
-    const beforeIdx = s0.rows.findIndex((r) => r.key === anchorKey);
-    const afterIdx = s1.rows.findIndex((r) => r.key === anchorKey);
-    assert.equal(beforeIdx, 2);
-    assert.equal(afterIdx, 102);
-    assert.equal(canNativeListPreserveRow(s0.rows, s1.rows, anchorKey, beforeIdx), true);
-
-    // Reverse direction (loadNewer + head trim): window slides forward while keeping overlapping keys.
-    const expandedNewer = makeWindowState(301, 500, true, false);
-    const slidNewer = trimWindowForPaging(
-      expandedNewer,
-      "newer",
-      { firstOrdinal: 781, lastOrdinal: 798 },
-      pagingTrimLimitsForPressure("normal"),
-    );
-    const s2 = cache.get(slidNewer).source([slidNewer], slidNewer, () => inputsOf(slidNewer), []);
-    const downKey = "u-391";
-    const s1DownIdx = s1.rows.findIndex((r) => r.key === downKey);
-    const s2DownIdx = s2.rows.findIndex((r) => r.key === downKey);
-    assert.ok(s1DownIdx >= 0 && s2DownIdx >= 0 && s2DownIdx < s1DownIdx);
-    assert.equal(canNativeListPreserveRow(s1.rows, s2.rows, downKey, s1DownIdx), true);
-
-    // Locale switch rebuilds rows cleanly while keeping stable keys.
-    const enSnap = withFallbackLocale("en", () =>
-      cache.get(slidNewer).source([slidNewer], slidNewer, () => inputsOf(slidNewer), []),
-    );
-    assert.deepEqual(
-      enSnap.rows.map((r) => r.key),
-      s2.rows.map((r) => r.key),
-    );
-  });
-
   test("prepending older history while a live reply and live episode stream keeps overlapping keys and refreshes tail refs", () => {
     const cache = createMessageRowCache(4);
     const olderTurns: Turn[] = [];
@@ -742,7 +647,6 @@ describe("MessageRowSnapshot + overlapping pagination keys", () => {
     const e2 = cache.get(afterState);
     const s2 = e2.source([afterState], afterState, () => inputsOf(afterState), [liveReply, liveReasoning]);
 
-    assert.equal(canNativeListPreserveRow(s1.rows, s2.rows, s1.at(0).key, 0), true);
     assert.equal(s2.at(100).key, s1.at(0).key);
     // Live reply and live episode rows get fresh object references so shifted cells refresh in place.
     const oldReplyIdx = s1.rows.findIndex((r) => r.key === "lr-100");
@@ -902,7 +806,7 @@ describe("delegation waves and post-delegation live episodes", () => {
     );
     assert.ok(
       first[3]?.kind === "episode" &&
-        first[3].summary === "正在处理" &&
+        first[3].summary === tr("conversation.working") &&
         first[3].liveActivity?.preview[0]?.label === "核对第一条审查意见",
     );
 
@@ -915,7 +819,7 @@ describe("delegation waves and post-delegation live episodes", () => {
     assert.notEqual(second[3], first[3], "post-delegation live episode refreshes with updated reasoning");
     assert.ok(
       second[3]?.kind === "episode" &&
-        second[3].summary === "正在处理" &&
+        second[3].summary === tr("conversation.working") &&
         second[3].liveActivity?.preview[0]?.label === "核对第二条审查意见",
     );
   });
@@ -1075,10 +979,13 @@ describe("computer activity in conversation history", () => {
     );
     const activity = rows[1];
     assert.ok(activity?.kind === "activity" && !activity.live);
-    assert.equal(activity.count, "3 张");
+    assert.equal(
+      activity.count,
+      withFallbackLocale("zh-CN", () => trPlural("tools.computer.images.one", "tools.computer.images.other", 3)),
+    );
     assert.deepEqual(
       activity.recent.map((s) => s.label),
-      ["second", "操作电脑", "last"],
+      ["second", withFallbackLocale("zh-CN", () => tr("tools.computer.action")), "last"],
     );
     assert.deepEqual(
       activity.images.map((i) => i.key),
@@ -1202,223 +1109,21 @@ describe("computer activity in conversation history", () => {
   });
 });
 
-test("history protects the visible exchange across a partial fold changing identity", () => {
-  const turns = [turn("a", 1, "completed")];
-  const tail = [command("c2", "a", 3, "completed"), command("c3", "a", 4, "completed"), reply("answer", "a", 5)];
-  const partial = buildRows(inputsOf(fromHistory({ ...history(), hasMore: true, turns, items: tail })), []);
-  const whole = rowsOf([user("u", "a", 1), command("c1", "a", 2, "completed"), ...tail], turns);
-  const target = whole.findIndex((row) => rowContainsKey(row, "c2"));
-  assert.ok(target > 0);
-  assert.equal(mergedHistoryIndex(partial[0]!, whole), target);
-  assert.equal(mergedHistoryIndex(whole[target]!, whole), null);
-  assert.equal(visibleHistoryFloor(whole, "answer"), 1);
-  assert.equal(visibleHistoryFloor(whole, "missing"), null);
-  assert.equal(visibleHistoryFloor(partial, "answer"), null);
-});
-
-test("a reader taking over a shared page keeps the last measured fold through repeated upward input", async () => {
-  const turns = [turn("a", 1, "completed")];
-  const tail = [command("c2", "a", 3, "completed"), command("c3", "a", 4, "completed"), reply("answer", "a", 5)];
-  const first = buildRows(inputsOf(fromHistory({ ...history(), hasMore: true, turns, items: tail })), [])[0]!;
-  const whole = rowsOf([user("u", "a", 1), command("c1", "a", 2, "completed"), ...tail], turns);
-  const target = whole.findIndex((row) => rowContainsKey(row, "c2"));
-  const edge = createHistoryBoundary();
-  const window = { top: 0, viewport: 600, content: 1200 };
-  let calls = 0;
-  const observe = (top: number, visible: string) =>
-    edge.observe([first], { ...window, top }, { index: 0, key: visible }, async () => {
-      calls++;
-      return { index: 0, offset: top - 56 };
-    });
-  observe(600, "answer");
-  observe(64, first.key);
-  observe(0, first.key);
-  observe(0, first.key);
-  assert.equal(calls, 2);
-  assert.deepEqual(await edge.merged(whole), { index: target, offset: -56 });
-  observe(0, first.key);
-  observe(300, "answer");
-  assert.equal(await edge.merged(whole), null);
-  observe(0, first.key);
-  const late = edge.merged(whole);
-  edge.clear();
-  assert.equal(await late, null);
-});
-
-test("a visible partial fold after a fresh-context separator can change identity during prepend", async () => {
-  const turns = [{ ...turn("a", 1, "completed"), freshContext: true }];
-  const tail = [command("c2", "a", 3, "completed"), command("c3", "a", 4, "completed"), reply("answer", "a", 5)];
-  const partial = buildRows(inputsOf(fromHistory({ ...history(), hasMore: true, turns, items: tail })), []);
-  const whole = rowsOf([user("u", "a", 1), command("c1", "a", 2, "completed"), ...tail], turns);
-  const index = partial.findIndex((row) => rowContainsKey(row, "c2"));
-  assert.equal(index, 1);
-  const visible = { index, key: partial[index]!.key };
-  const edge = createHistoryBoundary();
-  const window = { top: 90, viewport: 600, content: 900 };
-  edge.observe(partial, window, visible, async () => ({ index, offset: 6 }));
-  const anchor = await edge.merged(whole);
-  assert.ok(anchor && anchor.index > index && rowContainsKey(whole[anchor.index]!, "c2"));
-  assert.equal(anchor.offset, 6);
-  edge.observe(partial, window, visible, async () => ({ index: 0, offset: 6 }));
-  assert.equal(await edge.merged(whole), null);
-});
-
-describe("detached history window isolation and pane-scoped row cache", () => {
-  test("detached window (`hasNewer: true`) excludes live stream, future tasks, unrelated pending requests, divider:next, thinking, and queue", () => {
-    const baseState = fromHistory({
-      sequence: 10,
-      threadId: "t1",
-      turns: [turn("a", 1, "completed"), turn("b", 2, "running")],
-      items: [user("u1", "a", 10), reply("r1", "a", 11)],
-      requests: [],
-      hasMore: true,
-    });
-    const detachedState = { ...baseState, hasNewer: true };
-    const inWindowTask: Task = {
-      id: "task-in",
-      requesterThreadId: "t1",
-      childThreadId: "c-in",
-      title: "In window",
-      task: "work",
-      context: null,
-      projectId: null,
-      target: MODEL,
-      contextMode: "task_only",
-      permissionMode: "auto",
-      writeScope: null,
-      scopeCheck: null,
-      source: "agent",
-      generation: 1,
-      status: "completed",
-      summary: "done",
-      error: null,
-      outerTaskId: null,
-      outerGeneration: null,
-      startedAt: 1,
-      workMs: 10,
-      resultTurnId: null,
-      ordinal: 11,
-      number: 1,
-      waveId: "w1",
-      waveTitle: "wave 1",
-      waveStartedAt: 1,
-      createdAt: 11,
-      updatedAt: 11,
-      completedAt: 12,
-    };
-    const futureTask: Task = {
-      ...inWindowTask,
-      id: "task-future",
-      childThreadId: "c-future",
-      title: "Future task",
-      status: "running",
-      ordinal: 500,
-      number: 2,
-      waveId: "w2",
-    };
-    const liveStream = live("live-tail", "b", "streaming at tail");
-    const inputs: RowInputs = {
-      state: detachedState,
-      entries: orderedEntries(detachedState),
-      tasks: [inWindowTask, futureTask],
-      pending: [
-        {
-          id: "req-future",
-          runtimeInstanceId: null,
-          pendingVersion: 1,
-          threadId: "t1",
-          turnId: "b",
-          ordinal: 505,
-          request: {
-            kind: "tool_approval",
-            tool: { kind: "command", command: "rm", cwd: null },
-            reason: null,
-            allowForSession: false,
-          },
-          status: "pending",
-          answer: null,
-          deliveryStatus: "delivered",
-          createdAt: 505,
-          closedAt: null,
-        },
-      ],
-      clearPending: true,
-      queue: [
-        {
-          id: "q1",
-          threadId: "t1",
-          position: 1,
-          text: "queued follow-up",
-          resources: [],
-          references: [],
-          steering: false,
-          preparing: false,
-          pausedAt: null,
-          pauseReason: null,
-          origin: "user",
-          taskId: null,
-          generation: null,
-          guest: null,
-          createdAt: 600,
-        },
-      ],
-    };
-
-    const rows = buildRows(inputs, [liveStream]);
-    assert.ok(!rows.some((r) => r.kind === "task"));
-    assert.ok(rows.some((r) => r.kind === "delegations" && rowContainsKey(r, "task:task-in")));
-    assert.ok(!rows.some((r) => rowContainsKey(r, "task:task-future")));
-    assert.ok(!rows.some((r) => r.kind === "live"));
-    assert.ok(!rows.some((r) => r.kind === "thinking"));
-    assert.ok(!rows.some((r) => r.kind === "waiting"));
-    assert.ok(!rows.some((r) => r.kind === "queued" || r.kind === "queueHeld"));
-    assert.ok(!rows.some((r) => r.key === "divider:next"));
-
-    // A task remains the last message even when the window ends on a tool, before the final reply.
-    const partial = fromHistory({
-      sequence: 10,
-      threadId: "t1",
-      turns: [turn("a", 1, "completed")],
-      items: [
-        user("u1", "a", 9),
-        { ...base("cm1", "a", 10), kind: "assistant_message", text: "先派发。", phase: "commentary" },
-        command("c1", "a", 12, "completed"),
-      ],
-      requests: [],
-      hasMore: true,
-      hasNewer: true,
-    });
-    const truncatedRows = buildRows({ ...inputs, state: partial, entries: orderedEntries(partial) }, []);
-    assert.ok(truncatedRows.some((r) => r.kind === "delegations" && rowContainsKey(r, "task:task-in")));
-    assert.equal(endMark(truncatedRows).message, "task:task-in");
-
-    // Memoized source ignores live deltas on detached windows without rebuilding or patching.
-    const memo = createRowSourceMemo();
-    let builds = 0;
-    const snap1 = memo([detachedState], detachedState, () => (builds++, inputs), [liveStream]);
-    liveStream.text += " more";
-    const snap2 = memo([detachedState], detachedState, () => (builds++, inputs), [liveStream]);
-    assert.equal(builds, 1);
-    assert.strictEqual(snap2, snap1);
-  });
-
+describe("pane-scoped message row cache", () => {
   test("createMessageRowCache isolates per-pane entries and forget(threadId) clears all panes for that thread", () => {
     const cache = createMessageRowCache(4);
     const tail = fromHistory(history());
-    const older = {
-      ...fromHistory({ ...history(), turns: [turn("a", 1, "completed")], items: [user("u1", "a", 1)] }),
-      hasNewer: true,
-    };
+    const extended = fromHistory({ ...history(), turns: [turn("a", 1, "completed")], items: [user("u1", "a", 1)] });
     const mainEntry = cache.get(tail, "main:t1");
-    const sideEntry = cache.get(older, "side:t1");
+    const sideEntry = cache.get(extended, "side:t1");
     assert.equal(cache.size(), 2);
     assert.notStrictEqual(mainEntry.source, sideEntry.source);
     assert.strictEqual(cache.get(tail, "main:t1").source, mainEntry.source);
-    assert.strictEqual(cache.get(older, "side:t1").source, sideEntry.source);
+    assert.strictEqual(cache.get(extended, "side:t1").source, sideEntry.source);
     cache.releasePane("side:t1");
     assert.equal(cache.size(), 1);
     assert.strictEqual(cache.get(tail, "main:t1").source, mainEntry.source);
-    assert.notStrictEqual(cache.get(older, "side:t1").source, sideEntry.source);
+    assert.notStrictEqual(cache.get(extended, "side:t1").source, sideEntry.source);
     assert.equal(cache.forget("t1"), true);
     assert.equal(cache.size(), 0);
   });

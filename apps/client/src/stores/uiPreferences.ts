@@ -25,10 +25,16 @@ import { WORKBENCH } from "./workbenchLayout.ts";
 export const UI_STORAGE_KEY = CLIENT_STORAGE.ui.key;
 export type Appearance = "system" | "light" | "dark";
 export type ConversationWidth = "default" | "medium" | "wide" | "full";
+export const CONVERSATION_WIDTH_MAX_PX: Record<ConversationWidth, number> = {
+  default: 760,
+  medium: 880,
+  wide: 1080,
+  full: Infinity,
+};
 export const CONVERSATION_WIDTH_CLASSES: Record<ConversationWidth, string> = {
-  default: "max-w-[760px]",
-  medium: "max-w-[880px]",
-  wide: "max-w-[1080px]",
+  default: `max-w-[${CONVERSATION_WIDTH_MAX_PX.default}px]`,
+  medium: `max-w-[${CONVERSATION_WIDTH_MAX_PX.medium}px]`,
+  wide: `max-w-[${CONVERSATION_WIDTH_MAX_PX.wide}px]`,
   full: "max-w-full",
 };
 
@@ -92,6 +98,7 @@ export interface UiRuntime {
   sessionLayouts: SessionLayouts;
   collapsedGroups: readonly string[];
   expandedThreads: readonly string[];
+  hiddenProjects: readonly string[];
   sidebarOrder: SidebarOrder;
   favoriteModels: readonly FavoriteModel[];
   hiddenModels: readonly HiddenModel[];
@@ -281,6 +288,18 @@ export function changeLayout(
 const strings = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 
+function uniqueNonEmptyStrings(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || item === "" || seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
+}
+
 function parseMentionEfforts(value: unknown) {
   const choices: Record<string, Effort> = {};
   for (const [key, raw] of Object.entries(record(value))) {
@@ -298,6 +317,7 @@ export function parseUiState(value: unknown, defaults = UI_DEFAULTS) {
     sessionLayouts: parseSessionLayouts(saved.sessionLayouts),
     collapsedGroups: strings(saved.collapsedGroups),
     expandedThreads: strings(saved.expandedThreads),
+    hiddenProjects: uniqueNonEmptyStrings(saved.hiddenProjects),
     sidebarOrder: parseSidebarOrder(saved.sidebarOrder),
     favoriteModels: parseFavorites(saved.favoriteModels),
     hiddenModels: parseHiddenModels(saved.hiddenModels),
@@ -364,6 +384,7 @@ export function serializeUiState(overrides: UiOverrides, runtime: UiRuntime): st
     layout,
     collapsedGroups,
     expandedThreads,
+    hiddenProjects,
     sidebarOrder,
     favoriteModels,
     hiddenModels,
@@ -376,6 +397,7 @@ export function serializeUiState(overrides: UiOverrides, runtime: UiRuntime): st
     sessionLayouts: runtime.sessionLayouts.size ? Object.fromEntries(runtime.sessionLayouts) : undefined,
     collapsedGroups: collapsedGroups.length ? collapsedGroups : undefined,
     expandedThreads: expandedThreads.length ? expandedThreads : undefined,
+    hiddenProjects: hiddenProjects.length ? hiddenProjects : undefined,
     sidebarOrder: serializeSidebarOrder(sidebarOrder),
     favoriteModels: favoriteModels.length ? favoriteModels : undefined,
     hiddenModels: hiddenModels.length ? hiddenModels : undefined,

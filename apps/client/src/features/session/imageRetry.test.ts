@@ -7,8 +7,6 @@ import {
   createImageGrantCache,
   GRANT_REUSE_MARGIN_MS,
   isRetryableImageGrantError,
-  nextImageAutoRetryDelay,
-  sameImageRequestIdentity,
   type ImageRequest,
 } from "./imageRetry.ts";
 
@@ -111,14 +109,6 @@ test("createImageGrantCache reuses valid grants, forgets failed urls, evicts old
   );
 });
 
-test("nextImageAutoRetryDelay schedules bounded silent backoff and stops when exhausted or non-retryable", () => {
-  assert.equal(nextImageAutoRetryDelay(0, true), 300);
-  assert.equal(nextImageAutoRetryDelay(1, true), 900);
-  assert.equal(nextImageAutoRetryDelay(2, true), null);
-  assert.equal(nextImageAutoRetryDelay(-1, true), null);
-  assert.equal(nextImageAutoRetryDelay(0, false), null);
-});
-
 test("isRetryableImageGrantError rejects permanent protocol/domain errors and allows transient errors", () => {
   assert.equal(isRetryableImageGrantError({ code: "command_rejected", reason: "resource_invalid" }), false);
   assert.equal(isRetryableImageGrantError({ code: "forbidden" }), false);
@@ -127,15 +117,6 @@ test("isRetryableImageGrantError rejects permanent protocol/domain errors and al
   assert.equal(isRetryableImageGrantError({ code: "timeout" }), true);
   assert.equal(isRetryableImageGrantError({ code: "connection_lost" }), true);
   assert.equal(isRetryableImageGrantError({ code: "internal" }), true);
-});
-
-test("sameImageRequestIdentity distinguishes live.revision and filePath changes", () => {
-  assert.equal(sameImageRequestIdentity(request, { ...request }), true);
-  assert.equal(
-    sameImageRequestIdentity(request, { ...request, live: { workspaceId: "space", revision: "v2" } }),
-    false,
-  );
-  assert.equal(sameImageRequestIdentity(request, { ...request, filePath: "other.png" }), false);
 });
 
 test("a zero grant budget disables reuse", () => {
@@ -177,44 +158,6 @@ test("grant hits refresh recency and pruning keeps the original expiry", () => {
   );
   assert.equal(cache.prune(80_000), 1);
   assert.equal(cache.size(), 0);
-});
-
-test("repeated prune across 0-60s every 5s preserves valid grants so remounts only miss at t=0s and t=55s", () => {
-  const cache = createImageGrantCache();
-  const imgReq: ImageRequest = { ...request, asset: "env/img", attempt: 0 };
-  const expiredReq: ImageRequest = { ...request, asset: "env/expiring", attempt: 1 };
-  cache.set({
-    ...expiredReq,
-    valid: () => true,
-    expiresAt: 60_000,
-    url: "http://127.0.0.1:4300/expiring",
-  });
-
-  const missTimes: number[] = [];
-  let seq = 0;
-
-  for (let t = 0; t <= 60_000; t += 5_000) {
-    cache.prune(t);
-    const hit = cache.get(imgReq, () => null, t);
-    if (!hit) {
-      missTimes.push(t);
-      cache.set({
-        ...imgReq,
-        valid: () => true,
-        expiresAt: t + 60_000,
-        url: `http://127.0.0.1:4300/img-${++seq}`,
-      });
-    }
-  }
-
-  assert.deepEqual(missTimes, [0, 55_000]);
-  // At t=60_000 the older grant is expired and pruned; the refreshed t=55_000 grant remains reusable at t=65_000.
-  assert.equal(
-    cache.get(expiredReq, () => null, 60_000),
-    null,
-  );
-  assert.equal(cache.prune(65_000), 0);
-  assert.equal(cache.get(imgReq, () => null, 65_000)?.url, "http://127.0.0.1:4300/img-2");
 });
 
 test("only the loaded, still mounted snapshot survives ticket expiry, never a new read", () => {

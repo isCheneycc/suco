@@ -134,6 +134,32 @@ export function reorderIds(
   return sameList(currentIds, next) ? currentIds : next;
 }
 
+/**
+ * Merges a reordered visible subsequence (`nextVisibleIds`) back into `fullIds` at the original slots occupied by
+ * visible elements, leaving every hidden element at its original index. Returns `fullIds` unchanged on no-op.
+ */
+export function mergeVisibleOrder(fullIds: readonly string[], nextVisibleIds: readonly string[]): readonly string[] {
+  if (nextVisibleIds.length === 0) return fullIds;
+  const fullSet = new Set(fullIds);
+  const orderedVisible: string[] = [];
+  const visibleSet = new Set<string>();
+  for (const id of nextVisibleIds) {
+    if (!fullSet.has(id) || visibleSet.has(id)) continue;
+    visibleSet.add(id);
+    orderedVisible.push(id);
+  }
+  if (orderedVisible.length === 0) return fullIds;
+  let cursor = 0;
+  const next = fullIds.map((id) => {
+    if (!visibleSet.has(id)) return id;
+    const replacement = orderedVisible[cursor];
+    if (replacement === undefined) return id;
+    cursor += 1;
+    return replacement;
+  });
+  return sameList(fullIds, next) ? fullIds : next;
+}
+
 export interface VisibleReorderResult {
   readonly ids: readonly string[];
   /** Minimum local page limit needed to keep all visible items on screen when reordering involved an extra `keepVisible` item. */

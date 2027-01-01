@@ -1,8 +1,11 @@
 import {
+  isImmutableAssetLocator,
   ResourcePath,
   workspaceAssetUri,
   type AssetLocator,
+  type FailedAssetBinding,
   formatAssetUri,
+  type InlineAssetBinding,
   parseAssetLocator,
   type ResolvedAssetItem,
   type ResourceRef,
@@ -22,6 +25,9 @@ export interface AssetRequest {
 
   resources?: readonly ResourceRef[];
   assetTargets?: readonly string[];
+  inlineAssets?: readonly InlineAssetBinding[];
+  failedAssets?: readonly FailedAssetBinding[];
+  assetBindingTruncated?: boolean;
 }
 export interface ClientAssetPort {
   resolve(input: AssetRequest): Promise<ResolvedAssetItem | null>;
@@ -44,9 +50,18 @@ function localPath(locator: AssetLocator, workspacePath?: string | null) {
   }
   if (path && ResourcePath.safeParse(path).success) return path;
 }
-export function recordedAsset({ raw, resources, assetTargets, assetWorkspaceId, workspacePath }: AssetRequest) {
+export function recordedAsset({
+  raw,
+  resources,
+  assetTargets,
+  inlineAssets,
+  assetWorkspaceId,
+  workspacePath,
+}: AssetRequest) {
+  const inline = inlineAssets?.find((binding) => binding.target === raw)?.ref;
+  if (inline) return inline;
   const index = assetTargets?.indexOf(raw) ?? -1;
-  const exact = resources?.[index] ?? resources?.find((ref) => formatAssetUri(ref) === raw);
+  const exact = (index >= 0 ? resources?.[index] : undefined) ?? resources?.find((ref) => formatAssetUri(ref) === raw);
   if (exact || assetTargets) return exact;
   const path = localPath(parseAssetLocator(raw), workspacePath);
   if (path)
@@ -57,6 +72,47 @@ export function recordedAsset({ raw, resources, assetTargets, assetWorkspaceId, 
         ref.repoPath === path &&
         (!assetWorkspaceId || ref.workspaceId === assetWorkspaceId),
     );
+}
+
+export function findFailedAssetReason(
+  failedAssets: readonly FailedAssetBinding[] | undefined,
+  raw: string,
+): FailedAssetBinding["reason"] | null {
+  return failedAssets?.find((entry) => entry.target === raw)?.reason ?? null;
+}
+
+/**
+ * Synchronous prefix of asset resolution shared by `createClientAssets().resolve()` and `MarkdownAsset`:
+ * handles incomplete streaming targets, external URLs, recorded snapshot bindings, persisted binding errors,
+ * invalid locators, and closed binding rejection for unbound immutable locators on persisted messages (R2-M4).
+ * Returns `null` when dynamic lookup (or streaming wait) is required.
+ */
+export function resolveAssetSync(
+  input: AssetRequest,
+  locator: AssetLocator = parseAssetLocator(input.raw, { streaming: input.streaming }),
+): ResolvedAssetItem | null {
+  const { raw, streaming } = input;
+  // NSH supplies a complete link/image node, including titled and reference
+  // links whose destination is not followed immediately by a closing parenthesis.
+  if (locator.kind === "incomplete_stream") return null;
+  if (locator.kind === "external_url") return locator;
+  const ref = recordedAsset(input);
+  if (ref) return { kind: "resolved", ref, mime: ref.mime };
+  if (!streaming && (locator.kind === "suco_ref" || raw.startsWith("suco://"))) {
+    const failedReason = findFailedAssetReason(input.failedAssets, raw);
+    if (failedReason) return { kind: "error", reason: failedReason };
+  }
+  if (locator.kind === "invalid") {
+    return { kind: "error", reason: raw.startsWith("suco://") ? "invalid_reference" : "outside_scope" };
+  }
+  // Persisted messages enforce closed binding for ALL immutable resource locators (`suco_ref`, `suco_artifact`,
+  // `suco_input`, and `suco_workspace` with `digest`): never issue dynamic RPC lookups when unbound after
+  // persistence, preventing post-hoc authorization resurrection even past binding truncation (R2-M4).
+  // Live workspace paths without `digest` retain dynamic resolution.
+  if (!streaming && isImmutableAssetLocator(locator)) {
+    return { kind: "error", reason: input.assetBindingTruncated ? "binding_truncated" : "invalid_reference" };
+  }
+  return null;
 }
 type Batch = {
   threadId: string;
@@ -210,13 +266,16 @@ export function createClientAssets(
     async resolve(input) {
       const { raw, streaming, threadId, turnId } = input;
       const loc = parseAssetLocator(raw, { streaming });
-      // NSH supplies a complete link/image node, including titled and reference
-      // links whose destination is not followed immediately by a closing parenthesis.
       if (loc.kind === "incomplete_stream") return null;
-      if (loc.kind === "external_url") return loc;
-      const ref = recordedAsset(input);
-      if (ref) return { kind: "resolved", ref, mime: ref.mime };
-      if (input.recordedOnly) return { kind: "error", reason: "resource_missing" };
+      const sync = resolveAssetSync(input, loc);
+      if (sync) return sync;
+      if (input.recordedOnly) {
+        if (raw.startsWith("suco://")) {
+          return { kind: "error", reason: input.assetBindingTruncated ? "binding_truncated" : "invalid_reference" };
+        }
+        return { kind: "error", reason: "resource_missing" };
+      }
+      if (loc.kind === "anchor") return { kind: "error", reason: "outside_scope" };
       const path = localPath(loc, input.workspacePath);
       const forwardTilde =
         loc.kind === "host_path_candidate" &&
@@ -232,7 +291,6 @@ export function createClientAssets(
           : path && loc.kind === "host_path_candidate"
             ? path.split("/").map(encodeURIComponent).join("/")
             : raw;
-      if (loc.kind === "invalid" || loc.kind === "anchor") return { kind: "error", reason: "outside_scope" };
       const id = JSON.stringify([threadId, turnId, input.accessVersion]);
       const key = JSON.stringify([id, target]);
       const cached = cache.get(key);

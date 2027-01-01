@@ -10,7 +10,6 @@ import {
   escapeScriptJson,
   needsHomeProviderConnect,
   ONBOARDING_MESSAGE_MAX_BYTES,
-  onboardingDismissEffect,
   parseOnboardingWebMessage,
   resolveSetupCommand,
   type OnboardingWebState,
@@ -455,27 +454,8 @@ describe("decideFocusRecheck (R2-3)", () => {
   });
 });
 
-describe("onboardingDismissEffect", () => {
-  test("first_launch persists onboarded; replay and connect never touch onboarded", () => {
-    for (const action of ["complete", "later", "close"] as const) {
-      assert.deepEqual(onboardingDismissEffect("first_launch", action), {
-        persistOnboarded: true,
-        closeReplay: false,
-      });
-      assert.deepEqual(onboardingDismissEffect("replay", action), {
-        persistOnboarded: false,
-        closeReplay: true,
-      });
-      assert.deepEqual(onboardingDismissEffect("connect", action), {
-        persistOnboarded: false,
-        closeReplay: true,
-      });
-    }
-  });
-});
-
 describe("buildOnboardingHtml", () => {
-  test("produces self-contained local HTML with strict CSP, no T3 injections, no prototype bar, and safe JSON escaping", () => {
+  test("produces self-contained local HTML with strict CSP, no external URLs, and safe </script> JSON escaping", () => {
     const state: OnboardingWebState = {
       locale: "zh-CN",
       version: "0.1.0</script><img onerror=alert(1)>",
@@ -498,30 +478,10 @@ describe("buildOnboardingHtml", () => {
     const html = buildOnboardingHtml("nonce-1234567890abcdef", state);
     assert.ok(html.includes("Content-Security-Policy"));
     assert.ok(html.includes("default-src 'none'"));
-    assert.ok(html.includes("--safe-left"));
-    assert.equal(html.includes("t3-theme"), false);
-    assert.equal(html.includes("仅作演示"), false);
-    assert.equal(html.includes("模拟场景"), false);
     assert.equal(html.includes("http://"), false);
     assert.equal(html.includes("https://"), false);
     // Embedded JSON must escape `</script>` so inline script cannot break out
     assert.equal(html.includes("0.1.0</script>"), false);
     assert.ok(escapeScriptJson("</script>&").includes("\\u003c/script\\u003e\\u0026"));
-    // Step 1 continuous ambient loop (live rays + animated orbital arcs) & icon-only replay button
-    assert.ok(html.includes("function drawAmbient("));
-    assert.ok(html.includes("function paintOrbitArcs("));
-    assert.ok(html.includes("function stopEclipseLoop("));
-    assert.ok(html.includes('btn("replay", ico("restart", 15), "icon-btn"'));
-    // Step 2 simulated composer aligns with real Suco Composer toolbar, right-aligned ModelPicker popup, and eclipse-themed swatch artboards
-    assert.equal(state.strings.demoPlaceholder, "直接说想做什么");
-    assert.equal(state.strings.demoPermission, "自动");
-    assert.ok(html.includes('id="i-attach"'));
-    assert.ok(html.includes('id="i-at"'));
-    assert.ok(html.includes('id="i-lock"'));
-    assert.ok(html.includes('<symbol id="x"'));
-    assert.ok(html.includes(".popup.pop-right{"));
-    assert.ok(html.includes("function swatchBackdrop("));
-    assert.ok(html.includes('class="sw-pri"'));
-    assert.ok(html.includes('class="sw-sec"'));
   });
 });

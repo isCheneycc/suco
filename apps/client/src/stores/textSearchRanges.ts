@@ -124,7 +124,7 @@ function blockUnits(block: DocBlock): number {
  * Non-drawable regions (`codeBlock`, inline `code`/`keyboard`, `math`, `image`, `break`, `footnoteReference`,
  * `rule`, `custom`, and `footnotes`) advance the cursor deterministically without any text heuristics or `indexOf`.
  */
-export function computeDrawableTextSpans(plainText: string, doc: MarkdownDocument): SearchTextRange[] {
+function computeDrawableTextSpans(plainText: string, doc: MarkdownDocument): SearchTextRange[] {
   if (plainText === "" || doc.blocks.length === 0) return [];
   const maxLen = plainText.length;
   const spans: SearchTextRange[] = [];
@@ -254,7 +254,7 @@ function findMatchesInLowered(
   plainText: string,
   needle: string,
   limit: number,
-  drawable: readonly SearchTextRange[] | null,
+  drawable: readonly SearchTextRange[],
 ): SearchTextRange[] {
   const lowered = plainText.toLowerCase();
   const step = needle.length;
@@ -268,7 +268,7 @@ function findMatchesInLowered(
       const idx = lowered.indexOf(needle, cursor);
       if (idx === -1) break;
       const range: SearchTextRange = { start: idx, end: idx + step };
-      if (drawable === null || isRangeDrawable(range, drawable, hint)) {
+      if (isRangeDrawable(range, drawable, hint)) {
         ranges.push(range);
       }
       cursor = idx + step;
@@ -317,7 +317,7 @@ function findMatchesInLowered(
     const origEnd = advanceToLower(matchEndLower, true);
     if (origEnd > origStart) {
       const range: SearchTextRange = { start: origStart, end: origEnd };
-      if (drawable === null || isRangeDrawable(range, drawable, hint)) {
+      if (isRangeDrawable(range, drawable, hint)) {
         ranges.push(range);
       }
     }
@@ -325,21 +325,6 @@ function findMatchesInLowered(
   }
 
   return ranges;
-}
-
-/**
- * Finds non-overlapping case-insensitive occurrences of `query` inside `plainText` (as returned by
- * `TextView.plainText(doc)`), returning UTF-16 code-unit half-open intervals `[start, end)` capped at `maxMatches`.
- */
-export function findTextSearchRanges(
-  plainText: string,
-  query: string,
-  maxMatches = MAX_TEXT_VIEW_SEARCH_MATCHES,
-): SearchTextRange[] {
-  const trimmed = query.trim();
-  const limit = Math.max(0, Math.floor(maxMatches));
-  if (trimmed === "" || plainText === "" || limit === 0) return [];
-  return findMatchesInLowered(plainText, trimmed.toLowerCase(), limit, null);
 }
 
 /**

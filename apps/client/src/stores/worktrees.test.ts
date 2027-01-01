@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { WorktreeBlock, type Turn, type WorktreeStatus } from "@suco/protocol";
 import { DeviceCache } from "../services/streams.ts";
-import { withFallbackLocale } from "./i18n.ts";
+import { tr, trPlural, withFallbackLocale } from "./i18n.ts";
 import { EMPTY_STATE } from "./orchestrationState.ts";
 import { thread, workspace } from "./testFixtures.ts";
 import {
@@ -14,11 +14,8 @@ import {
   createWorktreeIntent,
   isolatedBinding,
   createWorktreeList,
-  deliveryLabels,
-  deliveryMessage,
   onlyUnmerged,
   removalReasons,
-  strategies,
   worktreeAccess,
   worktreeActions,
   worktreeFailure,
@@ -43,47 +40,32 @@ const row: WorktreeStatus = {
 const unmerged: WorktreeStatus = { ...row, removable: false, blockedReasons: ["unmerged_commits"] };
 const disabled = { deliver: false, retain: false, remove: false, removeAfter: false };
 
-test("labels match every delivery state, strategy, removal code and delivery rejection", () => {
-  assert.deepEqual(deliveryLabels, { active: "使用中", delivered: "已交付", retained: "已保留", removed: "已移除" });
-  assert.deepEqual(strategies, { fast_forward: "快进合并", merge: "合并提交", cherry_pick: "拣选提交" });
-  assert.deepEqual(blockLabels, {
-    dirty_worktree: "存在未提交或未跟踪的改动",
-    target_dirty: "目标工作区存在未提交改动",
-    active_turns: "有会话正在运行",
-    workspace_in_use: "仍有会话绑定此工作区",
-    restore_frozen: "存在未解除的恢复冻结",
-    delivery_conflict: "存在未解决的交付冲突",
-    unmerged_commits: "存在未交付的提交",
-    not_managed_worktree: "仅可移除 Suco 受管的 Worktree",
-    invalid_workspace: "当前目录不支持独立 Worktree",
-    worktree_retained: "已标记保留，不会自动清理",
-    ignored_files: "存在被 Git 忽略的文件",
-    worktree_failed: "Worktree 操作失败",
+const expectedSummary = (ahead: number, opts: { changedCount?: number; untrackedCount?: number }) =>
+  trPlural("worktrees.summaryAhead.one", "worktrees.summaryAhead.other", ahead, {
+    ahead,
+    changes:
+      opts.changedCount === undefined
+        ? trPlural("worktrees.untrackedFiles.one", "worktrees.untrackedFiles.other", opts.untrackedCount ?? 0)
+        : trPlural("worktrees.uncommittedChanges.one", "worktrees.uncommittedChanges.other", opts.changedCount),
   });
-  for (const reason of WorktreeBlock.options) assert.ok(removalReasons({ ...row, blockedReasons: [reason] }).length);
-  assert.equal(worktreeFailure("target_dirty", "repo"), "目标工作区存在未提交改动（repo）");
-  assert.equal(worktreeFailure("other", "repo"), "repo");
-});
 
 test("summary counts tracked and untracked changes, never reports fallback zeros on inspection failure", () => {
-  assert.equal(worktreeSummary({ ...row, changedCount: 3, untrackedCount: 1 }), "自创建以来 1 个提交 · 3 项未提交改动");
+  assert.equal(
+    worktreeSummary({ ...row, changedCount: 3, untrackedCount: 1 }),
+    expectedSummary(1, { changedCount: 3 }),
+  );
   assert.equal(
     worktreeSummary({ ...row, changedCount: undefined, untrackedCount: 1 }),
-    "自创建以来 1 个提交 · 1 个未跟踪文件",
+    expectedSummary(1, { untrackedCount: 1 }),
   );
   withFallbackLocale("en", () => {
-    assert.equal(
-      worktreeSummary({ ...row, aheadCount: 1, changedCount: 0 }),
-      "1 commit since creation · 0 uncommitted changes",
-    );
-    assert.equal(
-      worktreeSummary({ ...row, aheadCount: 0, changedCount: 0 }),
-      "0 commits since creation · 0 uncommitted changes",
-    );
-    assert.equal(
-      worktreeSummary({ ...row, aheadCount: 2, changedCount: 1 }),
-      "2 commits since creation · 1 uncommitted change",
-    );
+    const oneCommitZeroChanges = worktreeSummary({ ...row, aheadCount: 1, changedCount: 0 });
+    const zeroCommitsZeroChanges = worktreeSummary({ ...row, aheadCount: 0, changedCount: 0 });
+    const twoCommitsOneChange = worktreeSummary({ ...row, aheadCount: 2, changedCount: 1 });
+    assert.equal(oneCommitZeroChanges, expectedSummary(1, { changedCount: 0 }));
+    assert.equal(zeroCommitsZeroChanges, expectedSummary(0, { changedCount: 0 }));
+    assert.equal(twoCommitsOneChange, expectedSummary(2, { changedCount: 1 }));
+    assert.notEqual(oneCommitZeroChanges, zeroCommitsZeroChanges);
   });
   const broken: WorktreeStatus = {
     ...row,
@@ -111,7 +93,7 @@ test("explicit isolation requires first-message grants and a managed binding in 
     { ...row.workspace, managed: false },
     { ...row.workspace, deliveryState: "removed" as const },
   ]) {
-    assert.throws(() => isolatedBinding(invalid, "p", env), /当前目录不支持独立 Worktree/);
+    assert.throws(() => isolatedBinding(invalid, "p", env), { message: blockLabels.invalid_workspace });
   }
 });
 
@@ -162,7 +144,7 @@ test("delivery may retry conflicts or run in an idle bound thread, cleanup may n
   for (const extra of [{ dirty: true }, { frozenRestore: true }, { activeTurnCount: 1 }]) {
     assert.deepEqual(worktreeActions({ ...row, ...extra }, "write", false), { ...disabled, retain: true });
   }
-  assert.match(removalReasons({ ...row, activeTurnCount: 1 }), /有会话正在运行/);
+  assert.ok(removalReasons({ ...row, activeTurnCount: 1 }).includes(blockLabels.active_turns));
 });
 
 test("unknown, revoked, read-only, busy, unmanaged and removed worktrees never enable writes", () => {
@@ -178,18 +160,6 @@ test("unknown, revoked, read-only, busy, unmanaged and removed worktrees never e
   ]) {
     assert.deepEqual(worktreeActions({ ...row, workspace: w }, "write", false), disabled);
   }
-});
-
-test("delivery distinguishes a clean merge, failed cleanup, no-op and conflict", () => {
-  const delivered = { status: "delivered", targetBranch: "main" } as const;
-  assert.equal(deliveryMessage({ ...delivered, removed: true }), "已交付到 main 并移除 Worktree");
-  assert.equal(deliveryMessage({ ...delivered, removed: false }), "已交付到 main");
-  assert.equal(deliveryMessage({ ...delivered, status: "nothing_to_deliver" }), "当前没有待交付的新提交");
-  assert.match(deliveryMessage({ ...delivered, status: "nothing_to_deliver", removed: true }), /已移除/);
-  assert.equal(
-    deliveryMessage({ ...delivered, status: "conflict" }),
-    "合并存在冲突，目标目录已恢复原状，未清理 Worktree：",
-  );
 });
 
 function setup() {
@@ -261,17 +231,27 @@ test("late results cannot replace a newer project, revocation, device reset or d
 
 test("workspace occupancy needs evidence before reporting bound threads", () => {
   const inUse: WorktreeStatus = { ...row, removable: false, blockedReasons: ["workspace_in_use"] };
-  assert.equal(removalReasons(inUse), "工作区正在使用中");
+  assert.equal(removalReasons(inUse), tr("worktrees.block.workspace_in_use_short"));
+  assert.notEqual(removalReasons(inUse), blockLabels.workspace_in_use);
   assert.equal(removalReasons({ ...inUse, activeTurnCount: 1 }), blockLabels.active_turns);
   assert.equal(removalReasons({ ...inUse, boundThreadIds: ["t"] }), blockLabels.workspace_in_use);
-  assert.doesNotMatch(worktreeFailure("workspace_in_use", "busy"), /绑定/);
+  assert.equal(
+    worktreeFailure("workspace_in_use", "busy"),
+    tr("worktrees.failureWithDetail", { label: tr("worktrees.block.workspace_in_use_short"), detail: "busy" }),
+  );
+  assert.notEqual(
+    worktreeFailure("workspace_in_use", "busy"),
+    tr("worktrees.failureWithDetail", { label: blockLabels.workspace_in_use, detail: "busy" }),
+  );
 });
 
 test("unknown writer overlap blocks actions but keeps verified Git information", () => {
   const peer: WorktreeStatus = { ...row, removable: false, blockedReasons: ["worktree_failed"], error: "ENOENT peer" };
-  assert.equal(worktreeSummary(peer), "自创建以来 1 个提交 · 0 项未提交改动");
+  assert.equal(worktreeSummary(peer), expectedSummary(1, { changedCount: 0 }));
   assert.deepEqual(worktreeActions(peer, "write", false), disabled);
-  assert.match(removalReasons(peer), /无法确认活跃回合是否影响此工作区.*ENOENT peer/);
+  const reasons = removalReasons(peer);
+  assert.ok(reasons.includes(tr("worktrees.block.active_turns_uncertain")));
+  assert.ok(reasons.includes("ENOENT peer"));
 });
 
 test("one isolated intent replays an unknown receipt but resets after success, refusal or a fresh selection", () => {

@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createClientAssets } from "./assets.ts";
-import { formatAssetUri, parseAssetLocator, type ResourceRef } from "@suco/protocol";
+import { createClientAssets, findFailedAssetReason, resolveAssetSync } from "./assets.ts";
+import {
+  formatAssetUri,
+  formatShortRefHandle,
+  parseAssetLocator,
+  type FailedAssetBinding,
+  type InlineAssetBinding,
+  type ResourceRef,
+} from "@suco/protocol";
 const ref: ResourceRef = {
   kind: "workspace_file",
   name: "a b.png",
@@ -122,7 +129,7 @@ test("tilde worktree paths resolve to workspace-relative targets or forward to H
   assert.deepEqual(calls, ["docs/sample.pdf", "~/.suco/worktrees/env/wt1/docs/guide.pdf"]);
 });
 
-test("silently retries transient resource_io_error with bounded backoff without retrying permanent errors", async () => {
+test("silently retries transient resource_io_error with bounded backoff without retrying permanent errors", async (ctx) => {
   let attempts = 0;
   const port = createClientAssets(
     async ({ targets }) => {
@@ -176,20 +183,34 @@ test("silently retries transient resource_io_error with bounded backoff without 
   });
   assert.equal(failCalls, 3);
 
-  let cancelCalls = 0;
-  const cancelPort = createClientAssets(
-    async ({ targets }) => {
-      cancelCalls++;
-      return targets.map(() => ({ kind: "error", reason: "resource_io_error" }));
-    },
-    0,
-    [500],
-  );
-  const pending = cancelPort.resolve({ threadId: "t", raw: "cancelled.png" });
-  await new Promise((r) => setTimeout(r, 20));
-  cancelPort.clear();
-  assert.equal(await pending, null);
-  assert.equal(cancelCalls, 1);
+  ctx.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let cancelCalls = 0;
+    let notifyCancelAttempt!: () => void;
+    const cancelAttempted = new Promise<void>((resolve) => {
+      notifyCancelAttempt = resolve;
+    });
+    const cancelPort = createClientAssets(
+      async ({ targets }) => {
+        cancelCalls++;
+        notifyCancelAttempt();
+        return targets.map(() => ({ kind: "error", reason: "resource_io_error" }));
+      },
+      0,
+      [500],
+    );
+    const pending = cancelPort.resolve({ threadId: "t", raw: "cancelled.png" });
+    ctx.mock.timers.tick(0);
+    await cancelAttempted;
+    await Promise.resolve();
+    await Promise.resolve();
+    cancelPort.clear();
+    assert.equal(await pending, null);
+    ctx.mock.timers.tick(500);
+    assert.equal(cancelCalls, 1);
+  } finally {
+    ctx.mock.timers.reset();
+  }
 
   // Permanent protocol rejections (command_rejected / invalid_params / forbidden) never retry
   for (const [error, expectedReason] of [
@@ -216,6 +237,10 @@ test("silently retries transient resource_io_error with bounded backoff without 
   // Stale in-flight retry returning an older revision must NOT overwrite a newer cached resolution
   let callNum = 0;
   let releaseSlowRetry!: (res: import("@suco/protocol").ResolvedAssetItem[]) => void;
+  let notifySlowRetryEntered!: () => void;
+  const slowRetryEntered = new Promise<void>((resolve) => {
+    notifySlowRetryEntered = resolve;
+  });
   const racePort = createClientAssets(
     async ({ targets }) => {
       callNum++;
@@ -223,6 +248,7 @@ test("silently retries transient resource_io_error with bounded backoff without 
       if (callNum === 2) {
         return new Promise((resolve) => {
           releaseSlowRetry = resolve;
+          notifySlowRetryEntered();
         });
       }
       return targets.map(() => ({
@@ -234,10 +260,10 @@ test("silently retries transient resource_io_error with bounded backoff without 
       }));
     },
     0,
-    [1],
+    [0],
   );
   const slowPromise = racePort.resolve({ threadId: "t", raw: "live.png" });
-  await new Promise((r) => setTimeout(r, 15));
+  await slowRetryEntered;
   const fastResult = await racePort.resolve({ threadId: "t", raw: "live.png" });
   assert.equal(fastResult?.kind === "resolved" ? fastResult.revision : null, "new-rev");
   releaseSlowRetry([
@@ -290,7 +316,7 @@ test("rollback separates cached and in-flight artifact lookups without dropping 
     }
     return [authorized ? hit : miss];
   }, 0);
-  const before = { threadId: "a", raw, accessVersion: 1 };
+  const before = { threadId: "a", raw, accessVersion: 1, streaming: true };
   const other = { ...before, threadId: "b" };
   assert.deepEqual(await port.resolve(before), hit);
   assert.deepEqual(await port.resolve(other), hit);
@@ -304,4 +330,237 @@ test("rollback separates cached and in-flight artifact lookups without dropping 
   await late;
   assert.deepEqual(await port.resolve({ ...after, turnId: "turn" }), miss);
   assert.deepEqual(calls, ["a", "b", "a", "a", "a"]);
+});
+
+test("short handles enforce closed binding on persisted messages and allow live RPC while streaming", async () => {
+  const artifact: ResourceRef = {
+    kind: "artifact_revision",
+    artifactId: "fd0ff296-6842-430f-99cb-d76a10d079b8",
+    revisionId: "365e02c5-2684-434a-ba31-5b8bd7d69ddd",
+    environmentId: "env",
+    manifestId: "5c9c2350-fdf5-45c5-9d76-5c068fac6288",
+    entryPath: "preview.html",
+    title: "Preview",
+    artifactKind: "html",
+    size: 42,
+    mime: "text/html",
+  };
+  const validShort = formatShortRefHandle(48);
+  const memberShort = formatShortRefHandle(48, "styles.css");
+  const badCheckShort = "suco://ref/48-9";
+  assert.equal(parseAssetLocator(badCheckShort).kind, "invalid");
+
+  const rpcCalls: string[][] = [];
+  const port = createClientAssets(async ({ targets }) => {
+    rpcCalls.push(targets);
+    return targets.map(() => ({ kind: "resolved", ref: artifact, mime: artifact.mime }));
+  }, 0);
+
+  // Streaming incomplete prefix returns null without RPC.
+  assert.equal(await port.resolve({ threadId: "t", raw: "suco://ref/48", streaming: true }), null);
+  assert.equal(rpcCalls.length, 0);
+
+  // Streaming complete valid short handle is allowed to resolve via RPC.
+  assert.deepEqual(await port.resolve({ threadId: "t", raw: validShort, streaming: true }), {
+    kind: "resolved",
+    ref: artifact,
+    mime: artifact.mime,
+  });
+  assert.deepEqual(rpcCalls, [[validShort]]);
+
+  // Persisted unbound valid short handle NEVER triggers RPC: reports invalid_reference or binding_truncated.
+  assert.deepEqual(await port.resolve({ threadId: "t", raw: validShort }), {
+    kind: "error",
+    reason: "invalid_reference",
+  });
+  assert.deepEqual(await port.resolve({ threadId: "t", raw: validShort, assetBindingTruncated: true }), {
+    kind: "error",
+    reason: "binding_truncated",
+  });
+  // Persisted malformed suco:// URI reports invalid_reference (never outside_scope or binding_truncated).
+  assert.deepEqual(await port.resolve({ threadId: "t", raw: "suco://ref/48", assetBindingTruncated: true }), {
+    kind: "error",
+    reason: "invalid_reference",
+  });
+  assert.deepEqual(await port.resolve({ threadId: "t", raw: badCheckShort }), {
+    kind: "error",
+    reason: "invalid_reference",
+  });
+  // recordedOnly unbound suco:// URI distinguishes invalid_reference / binding_truncated vs workspace resource_missing.
+  assert.deepEqual(await port.resolve({ threadId: "t", raw: formatAssetUri(artifact), recordedOnly: true }), {
+    kind: "error",
+    reason: "invalid_reference",
+  });
+  assert.deepEqual(
+    await port.resolve({
+      threadId: "t",
+      raw: formatAssetUri(artifact),
+      recordedOnly: true,
+      assetBindingTruncated: true,
+    }),
+    { kind: "error", reason: "binding_truncated" },
+  );
+  assert.equal(rpcCalls.length, 1);
+
+  // Persisted short handle hitting inlineAssets or assetTargets resolves synchronously without RPC.
+  const memberRef: ResourceRef = { ...artifact, memberPath: "styles.css", mime: "text/css" };
+  const inlineAssets: InlineAssetBinding[] = [
+    { target: validShort, ref: artifact },
+    { target: memberShort, ref: memberRef },
+  ];
+  assert.deepEqual(await port.resolve({ threadId: "t", raw: validShort, inlineAssets }), {
+    kind: "resolved",
+    ref: artifact,
+    mime: artifact.mime,
+  });
+  assert.deepEqual(await port.resolve({ threadId: "t", raw: memberShort, inlineAssets }), {
+    kind: "resolved",
+    ref: memberRef,
+    mime: "text/css",
+  });
+  assert.deepEqual(
+    await port.resolve({ threadId: "t", raw: validShort, assetTargets: [validShort], resources: [artifact] }),
+    { kind: "resolved", ref: artifact, mime: artifact.mime },
+  );
+  assert.equal(rpcCalls.length, 1);
+
+  // S2: Persisted failedAssets reasons take precedence over assetBindingTruncated and never trigger RPC.
+  const outsideShort = formatShortRefHandle(49);
+  const missingShort = formatShortRefHandle(50);
+  const ioShort = formatShortRefHandle(51);
+  const longUri = formatAssetUri(artifact);
+  const failedAssets: FailedAssetBinding[] = [
+    { target: outsideShort, reason: "outside_scope" },
+    { target: missingShort, reason: "resource_missing" },
+    { target: ioShort, reason: "resource_io_error" },
+    { target: longUri, reason: "outside_scope" },
+  ];
+  assert.deepEqual(
+    await port.resolve({ threadId: "t", raw: outsideShort, failedAssets, assetBindingTruncated: true }),
+    { kind: "error", reason: "outside_scope" },
+  );
+  assert.deepEqual(
+    await port.resolve({ threadId: "t", raw: missingShort, failedAssets, assetBindingTruncated: true }),
+    { kind: "error", reason: "resource_missing" },
+  );
+  assert.deepEqual(await port.resolve({ threadId: "t", raw: ioShort, failedAssets, assetBindingTruncated: true }), {
+    kind: "error",
+    reason: "resource_io_error",
+  });
+  assert.deepEqual(await port.resolve({ threadId: "t", raw: longUri, failedAssets, assetBindingTruncated: true }), {
+    kind: "error",
+    reason: "outside_scope",
+  });
+  assert.deepEqual(
+    await port.resolve({
+      threadId: "t",
+      raw: longUri,
+      recordedOnly: true,
+      failedAssets,
+      assetBindingTruncated: true,
+    }),
+    { kind: "error", reason: "outside_scope" },
+  );
+  // Unlisted valid short handle still falls back to binding_truncated / invalid_reference without RPC.
+  assert.deepEqual(await port.resolve({ threadId: "t", raw: validShort, failedAssets, assetBindingTruncated: true }), {
+    kind: "error",
+    reason: "binding_truncated",
+  });
+  // R2-M4: Unbound immutable long URIs (suco_artifact, suco_input, suco_workspace with digest) on normal persisted
+  // messages also enforce closed binding (0 RPC calls) even when assetBindingTruncated omitted them from failedAssets.
+  const otherArtifactUri = "suco://artifact/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222";
+  const otherInputUri = "suco://input/33333333-3333-4333-8333-333333333333";
+  const snapshotUri = formatAssetUri(ref);
+  for (const uri of [otherArtifactUri, otherInputUri, snapshotUri]) {
+    assert.deepEqual(await port.resolve({ threadId: "t", raw: uri, assetBindingTruncated: true }), {
+      kind: "error",
+      reason: "binding_truncated",
+    });
+    assert.deepEqual(await port.resolve({ threadId: "t", raw: uri }), {
+      kind: "error",
+      reason: "invalid_reference",
+    });
+  }
+  assert.equal(rpcCalls.length, 1);
+
+  // Live non-digest workspace URI retains dynamic RPC resolution on persisted messages.
+  assert.deepEqual(await port.resolve({ threadId: "t", raw: "suco://workspace/w/live.txt" }), {
+    kind: "resolved",
+    ref: artifact,
+    mime: artifact.mime,
+  });
+  assert.deepEqual(rpcCalls, [[validShort], ["suco://workspace/w/live.txt"]]);
+
+  // Streaming ignores persisted failedAssets and still resolves via live RPC.
+  assert.deepEqual(await port.resolve({ threadId: "t", raw: outsideShort, failedAssets, streaming: true }), {
+    kind: "resolved",
+    ref: artifact,
+    mime: artifact.mime,
+  });
+  assert.deepEqual(rpcCalls, [[validShort], ["suco://workspace/w/live.txt"], [outsideShort]]);
+});
+
+test("resolveAssetSync enforces closed binding synchronously without falling through to dynamic resolution", () => {
+  const artifact: ResourceRef = {
+    kind: "artifact_revision",
+    artifactId: "fd0ff296-6842-430f-99cb-d76a10d079b8",
+    revisionId: "365e02c5-2684-434a-ba31-5b8bd7d69ddd",
+    environmentId: "env",
+    manifestId: "5c9c2350-fdf5-45c5-9d76-5c068fac6288",
+    entryPath: "preview.html",
+    title: "Preview",
+    artifactKind: "html",
+    size: 42,
+    mime: "text/html",
+  };
+  const validShort = formatShortRefHandle(48);
+  const failedAssets: FailedAssetBinding[] = [{ target: validShort, reason: "outside_scope" }];
+
+  assert.equal(findFailedAssetReason(failedAssets, validShort), "outside_scope");
+  assert.equal(findFailedAssetReason(failedAssets, "suco://ref/99-0"), null);
+
+  assert.equal(resolveAssetSync({ threadId: "t", raw: "suco://ref/48", streaming: true }), null);
+  assert.deepEqual(resolveAssetSync({ threadId: "t", raw: "https://example.com/a.png" }), {
+    kind: "external_url",
+    url: "https://example.com/a.png",
+  });
+  assert.deepEqual(
+    resolveAssetSync({ threadId: "t", raw: validShort, inlineAssets: [{ target: validShort, ref: artifact }] }),
+    { kind: "resolved", ref: artifact, mime: artifact.mime },
+  );
+  // Persisted failedAssets takes precedence over assetBindingTruncated.
+  assert.deepEqual(resolveAssetSync({ threadId: "t", raw: validShort, failedAssets, assetBindingTruncated: true }), {
+    kind: "error",
+    reason: "outside_scope",
+  });
+  // Invalid suco:// vs non-suco:// locators settle synchronously with distinct reasons.
+  assert.deepEqual(resolveAssetSync({ threadId: "t", raw: "suco://ref/48", assetBindingTruncated: true }), {
+    kind: "error",
+    reason: "invalid_reference",
+  });
+  assert.deepEqual(resolveAssetSync({ threadId: "t", raw: "javascript:alert(1)" }), {
+    kind: "error",
+    reason: "outside_scope",
+  });
+  // Unbound persisted immutable locators settle synchronously to binding_truncated / invalid_reference.
+  for (const uri of [
+    validShort,
+    formatAssetUri(artifact),
+    "suco://input/33333333-3333-4333-8333-333333333333",
+    formatAssetUri(ref),
+  ]) {
+    assert.deepEqual(resolveAssetSync({ threadId: "t", raw: uri }), {
+      kind: "error",
+      reason: "invalid_reference",
+    });
+    assert.deepEqual(resolveAssetSync({ threadId: "t", raw: uri, assetBindingTruncated: true }), {
+      kind: "error",
+      reason: "binding_truncated",
+    });
+    // While streaming, valid immutable locators defer to async live RPC.
+    assert.equal(resolveAssetSync({ threadId: "t", raw: uri, streaming: true }), null);
+  }
+  // Non-immutable live workspace locators defer to dynamic resolution.
+  assert.equal(resolveAssetSync({ threadId: "t", raw: "suco://workspace/w/live.png" }), null);
+  assert.equal(resolveAssetSync({ threadId: "t", raw: "docs/diagram.png" }), null);
 });

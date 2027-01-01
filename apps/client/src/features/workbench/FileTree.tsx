@@ -174,6 +174,7 @@ export function FileTree(props: { thread: Thread; path: string; placement: TreeP
         <Input
           accessibilityLabel={t("workbench.filterFiles")}
           placeholder={t("workbench.filterFilesPlaceholder")}
+          spellCheck={false}
           value={view().filter}
           onChange={({ value }) =>
             update((v) => {

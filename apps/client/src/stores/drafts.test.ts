@@ -615,4 +615,64 @@ describe("draft persistence controller", () => {
     await p2.load();
     assert.deepEqual(reloadedSnapshots, [[threadDraftKey("t-3")]]);
   });
+
+  test("NSH 0.12 Storage semantics: ENOSPC/EDQUOT disk flush failure keeps full payload in memory without lossy shrinking", async () => {
+    // Models NSH 0.12 FileStorage: on disk flush error (`ENOSPC` / `EDQUOT`), `setItem` stores the full value in
+    // memory BEFORE rejecting; a later successful write to ANY key flushes all in-memory entries to disk.
+    const memory = new Map<string, string>();
+    const disk = new Map<string, string>();
+    let flushError: Error | null = null;
+    let setCalls = 0;
+
+    const storage: DraftStorage = {
+      async getItem(key) {
+        return memory.get(key) ?? null;
+      },
+      async setItem(key, value) {
+        setCalls++;
+        memory.set(key, value);
+        if (flushError) throw flushError;
+        for (const [k, v] of memory) disk.set(k, v);
+      },
+      async removeItem(key) {
+        memory.delete(key);
+        if (flushError) throw flushError;
+        disk.delete(key);
+      },
+    };
+
+    const errors: Array<{ what: string; error: unknown }> = [];
+    const p = createDraftPersistence({
+      storage,
+      debounceMs: 0,
+      onError: (what, error) => errors.push({ what, error }),
+    });
+    await p.load();
+
+    const textA = "甲".repeat(1500);
+    const textB = "乙".repeat(1500);
+    await p.set(threadDraftKey("a"), { source: false, json: paragraph(textA) }, textA, { immediate: true });
+
+    // Simulate ENOSPC / EDQUOT disk flush errors where a smaller write would have succeeded or overwritten memory.
+    for (const [code, msg] of [
+      ["ENOSPC", "the app's storage could not be written: No space left on device (os error 28)"],
+      ["EDQUOT", "the app's storage could not be written: Disk quota exceeded (os error 69)"],
+    ] as const) {
+      setCalls = 0;
+      flushError = Object.assign(new Error(msg), { code });
+      await p.set(threadDraftKey("b"), { source: false, json: paragraph(textB) }, textB, { immediate: true });
+      assert.equal(setCalls, 1, `${code} must NOT issue lossy shrink fallback writes`);
+      assert.equal(p.isDirty(), true, `${code} must keep dirty=true for retry`);
+    }
+    assert.equal(errors.length, 2);
+
+    // Suppose another unrelated Storage key succeeds once disk space returns, flushing NSH's in-memory entries:
+    // the flushed `suco.drafts` entry MUST still hold both complete, untruncated drafts!
+    flushError = null;
+    await storage.setItem("suco.unrelated", "ok");
+    const persisted = parseDraftsStorage(disk.get("suco.drafts") ?? null);
+    assert.equal(persisted.status, "ok");
+    assert.equal(persisted.entries.get(threadDraftKey("a"))?.text, textA);
+    assert.equal(persisted.entries.get(threadDraftKey("b"))?.text, textB);
+  });
 });

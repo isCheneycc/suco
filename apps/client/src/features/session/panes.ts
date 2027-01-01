@@ -8,7 +8,7 @@ import { closeTopModal, modalOpen } from "../../platform/modals.ts";
 import { type FocusDomain, type Pane, type PaneKey, resolvePane, routePaneKey } from "../../stores/paneRouting.ts";
 import { mainReadingPositions, sideFollowEndTracker } from "../../stores/readingPosition.ts";
 import { createSendIntentTracker } from "../../stores/turnAnchor.ts";
-import { panel, resetWorkbenchReadingPosition, shownTab, visibleConversation } from "../../stores/workbenchState.ts";
+import { panel, shownTab, visibleConversation } from "../../stores/workbenchState.ts";
 
 export type { Pane } from "../../stores/paneRouting.ts";
 
@@ -126,7 +126,6 @@ export function scrollPaneToEnd(pane: Pane, threadId: string, options?: ScrollTo
   if (pane === "main") {
     mainReadingPositions.requestFollowEnd(threadId);
   } else {
-    resetWorkbenchReadingPosition(threadId);
     sideFollowEndTracker.requestFollowEnd(threadId);
   }
   list?.toEnd(threadId, options);

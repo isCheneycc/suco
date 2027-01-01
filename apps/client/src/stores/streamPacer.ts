@@ -43,20 +43,6 @@ export interface StreamPacerStep {
 const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
 const isLowSurrogate = (code: number) => code >= 0xdc00 && code <= 0xdfff;
 
-/** Returns true if `text` contains any unpaired UTF-16 surrogate code unit (invalid UTF-8 for native bridge). */
-export function hasLoneSurrogate(text: string): boolean {
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (isHighSurrogate(code)) {
-      if (i + 1 >= text.length || !isLowSurrogate(text.charCodeAt(i + 1))) return true;
-      i++;
-    } else if (isLowSurrogate(code)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function codePointAtIndex(text: string, index: number): { cp: number; size: number } {
   const first = text.charCodeAt(index);
   if (isHighSurrogate(first) && index + 1 < text.length) {
@@ -289,21 +275,6 @@ export function advanceFenceScan(state: FenceScanState, text: string, uptoIdx: n
   }
   state.cursor = lineStart;
   return state;
-}
-
-/**
- * Checks whether `text.slice(0, uptoIdx)` currently sits inside an unclosed fenced code block
- * (lines beginning with 0–3 spaces followed by 3+ backticks or tildes).
- */
-export function isInsideOpenCodeFence(text: string, uptoIdx: number): boolean {
-  const state = advanceFenceScan(createFenceScanState(), text, uptoIdx);
-  if (state.openChar !== null) return true;
-  const limit = Math.min(uptoIdx, text.length);
-  if (state.cursor < limit) {
-    const fence = parseFenceLine(text, state.cursor, limit);
-    if (fence && (fence.char !== "`" || !fence.info.includes("`"))) return true;
-  }
-  return false;
 }
 
 /**

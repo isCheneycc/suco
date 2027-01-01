@@ -108,6 +108,10 @@ export function WorkbenchPanel(props: { thread: Thread; leading?: JSX.Element; b
           changed = true;
         }
       }
+      // Step 1.5 skips `hot` slots, so `trimmed` only fires for a mounted hidden slot during an emergency Step 3
+      // global byte-budget trim. Non-busy hidden workbench slots unmount immediately to release the frozen pre-trim
+      // `rowSource` and native list memory; busy slots stay protected via `retainSlot` until idle so active sends/IME
+      // in the paired editor are never disrupted.
       for (const id of trimmed) {
         if (hiddenConvs.has(id) && !pendingPrunedThreads.has(id)) {
           pendingPrunedThreads.add(id);

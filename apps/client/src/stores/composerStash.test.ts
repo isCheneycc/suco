@@ -1,17 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { ComposerStash, ResourceRef } from "@suco/protocol";
-import {
-  buildStashSource,
-  canPopStashAttachments,
-  executePopComposerStash,
-  orderedStashes,
-  shouldWarnCrossWorkspaceFiles,
-  stashAttachmentCounts,
-  stashPreviewText,
-  stashSourceLabel,
-} from "./composerStash.ts";
-import { withFallbackLocale } from "./i18n.ts";
+import { executePopComposerStash, shouldWarnCrossWorkspaceFiles } from "./composerStash.ts";
 
 const ENV_ID = "00000000-0000-4000-8000-000000000001";
 const imageRef = (id: string, name: string): ResourceRef => ({
@@ -45,102 +35,6 @@ const makeStash = (id: string, createdAt: number, patch: Partial<ComposerStash> 
 });
 
 describe("composerStash", () => {
-  test("orderedStashes sorts newest first with deterministic id tie-breaking", () => {
-    const map = new Map<string, ComposerStash>([
-      ["a", makeStash("a", 100)],
-      ["c", makeStash("c", 200)],
-      ["b", makeStash("b", 200)],
-    ]);
-    assert.deepEqual(
-      orderedStashes(map).map((s) => s.id),
-      ["c", "b", "a"],
-    );
-  });
-
-  test("stashPreviewText strips internal model/thread markers, collapses lines, and handles pure-attachment fallbacks", () => {
-    assert.equal(
-      stashPreviewText(
-        makeStash("s1", 1, {
-          text: "请 @Claude Sonnet{suco-model:claude/sonnet} 看看\n第二行 @「旧会话」[suco-thread:t9]",
-        }),
-      ),
-      "请 @Claude Sonnet 看看 第二行 @「旧会话」",
-    );
-
-    const img1 = imageRef("00000000-0000-4000-8000-000000000011", "screen.png");
-    const img2 = imageRef("00000000-0000-4000-8000-000000000012", "crop.png");
-    const txt1 = fileRef("00000000-0000-4000-8000-000000000013", "log.txt");
-
-    assert.equal(stashPreviewText(makeStash("s2", 1, { resources: [img1] })), "screen.png");
-
-    withFallbackLocale("en", () => {
-      assert.equal(stashPreviewText(makeStash("s3", 1, { resources: [img1, img2] })), "2 images");
-      assert.equal(stashPreviewText(makeStash("s4", 1, { resources: [img1, txt1] })), "2 attachments");
-    });
-    withFallbackLocale("zh-CN", () => {
-      assert.equal(stashPreviewText(makeStash("s3", 1, { resources: [img1, img2] })), "2 张图片");
-      assert.equal(stashPreviewText(makeStash("s4", 1, { resources: [img1, txt1] })), "2 个附件");
-    });
-  });
-
-  test("stashSourceLabel resolves live titles and falls back cleanly for deleted threads, side chats, and Home", () => {
-    const threads = new Map([
-      ["t1", { id: "t1", title: "新标题", parentThreadId: null }],
-      ["side1", { id: "side1", title: "", parentThreadId: "t1" }],
-    ]);
-    const projects = new Map([["p1", { id: "p1", name: "Suco" }]]);
-
-    withFallbackLocale("zh-CN", () => {
-      assert.equal(
-        stashSourceLabel({ kind: "thread", threadId: "t1", projectId: "p1", title: "旧标题" }, threads, projects),
-        "新标题",
-      );
-      assert.equal(
-        stashSourceLabel(
-          { kind: "thread", threadId: "deleted", projectId: null, title: "已删会话" },
-          threads,
-          projects,
-        ),
-        "已删会话",
-      );
-      assert.equal(
-        stashSourceLabel({ kind: "side", threadId: "side1", projectId: "p1", title: "" }, threads, projects),
-        "旁聊 · 新标题",
-      );
-      assert.equal(
-        stashSourceLabel({ kind: "home", threadId: null, projectId: "p1", title: "" }, threads, projects),
-        "首页 · Suco",
-      );
-      assert.equal(
-        stashSourceLabel({ kind: "home", threadId: null, projectId: null, title: "" }, threads, projects),
-        "首页",
-      );
-    });
-  });
-
-  test("stashAttachmentCounts, canPopStashAttachments, and buildStashSource compute metadata accurately", () => {
-    const img = imageRef("00000000-0000-4000-8000-000000000011", "a.png");
-    const doc = fileRef("00000000-0000-4000-8000-000000000012", "b.txt");
-    assert.deepEqual(stashAttachmentCounts([img, doc]), { total: 2, images: 1, files: 1 });
-    assert.equal(canPopStashAttachments(8, 2), true);
-    assert.equal(canPopStashAttachments(8, 3), false);
-
-    assert.deepEqual(
-      buildStashSource({
-        thread: { id: "s1", origin: "side", title: "", projectId: "p1", parentThreadId: "t1" },
-        ownerThread: { title: "Main Session" },
-        workspaceKey: "thread:s1:w1:p1",
-      }),
-      {
-        kind: "side",
-        threadId: "s1",
-        projectId: "p1",
-        title: "Main Session",
-        workspaceKey: "thread:s1:w1:p1",
-      },
-    );
-  });
-
   test("executePopComposerStash applies before deleting, preserves content on delete failure, and blocks overflow/failures without deleting", async () => {
     const img1 = imageRef("00000000-0000-4000-8000-000000000011", "a.png");
     const img2 = imageRef("00000000-0000-4000-8000-000000000012", "b.png");

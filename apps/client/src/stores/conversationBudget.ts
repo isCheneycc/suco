@@ -126,6 +126,10 @@ export function estimateItemBytes(item: Item): number {
     case "user_message":
       bytes += stringBytes(item.text);
       if (item.resources.length > 0) bytes += unknownPayloadBytes(item.resources);
+      if (item.inlineAssets && item.inlineAssets.length > 0) bytes += unknownPayloadBytes(item.inlineAssets);
+      if (item.failedAssets && item.failedAssets.length > 0) {
+        for (const failed of item.failedAssets) bytes += 48 + stringBytes(failed.target) + stringBytes(failed.reason);
+      }
       if (item.references.length > 0) bytes += unknownPayloadBytes(item.references);
       if (item.skills && item.skills.length > 0) bytes += item.skills.length * 64;
       break;
@@ -134,6 +138,12 @@ export function estimateItemBytes(item: Item): number {
       if (item.resources && item.resources.length > 0) bytes += unknownPayloadBytes(item.resources);
       if (item.assetTargets && item.assetTargets.length > 0) {
         for (const target of item.assetTargets) bytes += stringBytes(target);
+      }
+      if (item.presentedAssets && item.presentedAssets.length > 0) {
+        bytes += item.presentedAssets.length * 8;
+      }
+      if (item.failedAssets && item.failedAssets.length > 0) {
+        for (const failed of item.failedAssets) bytes += 48 + stringBytes(failed.target) + stringBytes(failed.reason);
       }
       if (item.blocks && item.blocks.length > 0) {
         for (const block of item.blocks) {
@@ -156,6 +166,9 @@ export function estimateItemBytes(item: Item): number {
       break;
     case "context_compaction":
       break;
+    case "artifact_delivery":
+      bytes += unknownPayloadBytes(item.resources);
+      break;
   }
   itemByteMemo.set(item, bytes);
   return bytes;
@@ -176,6 +189,9 @@ export function estimateTurnBytes(turn: Turn): number {
   if (turn.checklist) {
     bytes += stringBytes(turn.checklist.explanation);
     for (const step of turn.checklist.steps) bytes += stringBytes(step.title) + 32;
+  }
+  if (turn.deliveries && turn.deliveries.items.length > 0) {
+    bytes += unknownPayloadBytes(turn.deliveries);
   }
   turnByteMemo.set(turn, bytes);
   return bytes;
@@ -390,9 +406,9 @@ export interface BudgetPruneOptions<T extends ReadyConversationLike> {
   tailMaxBytes?: number;
   /** Allows trimming persisted items of oversized background/hot running turns down to the tail budget. */
   allowTrimRunningTurn?: boolean;
-  /** Proactively trims any single `background`/`hot` conversation exceeding this entry count to `tailMaxEntries`. */
+  /** Proactively trims any single `background` conversation exceeding this entry count to `tailMaxEntries`. */
   perEntryTailTriggerEntries?: number;
-  /** Proactively trims any single `background`/`hot` conversation exceeding this byte estimate to `tailMaxBytes`. */
+  /** Proactively trims any single `background` conversation exceeding this byte estimate to `tailMaxBytes`. */
   perEntryTailTriggerBytes?: number;
 }
 
@@ -442,8 +458,10 @@ export function pruneConversationsWithBudget<T extends ReadyConversationLike>(
   const bytesById = new Map<string, number>();
   let totalBytes = 0;
 
-  // Step 1.5: proactively cap individual oversized `background` / `hot` conversations (e.g. long running turns)
+  // Step 1.5: proactively cap individual oversized `background` conversations (e.g. long running turns)
   // before global budget is breached so a single background session cannot grow unboundedly.
+  // Mounted `hot` slots are intentionally spared here while total bytes stay within `maxTotalBytes` so warm tabs
+  // are never silently trimmed back to 100 entries; Step 3 still trims `hot` slots as a fallback if total budget is exceeded.
   const hasPerEntryTrigger = perEntryTriggerEntries !== undefined || perEntryTriggerBytes !== undefined;
   for (const [id, value] of currentMap()) {
     if (value.status !== "ready" || !value.state) continue;
@@ -451,7 +469,7 @@ export function pruneConversationsWithBudget<T extends ReadyConversationLike>(
     let b = estimateConversationBytes(state);
     if (hasPerEntryTrigger) {
       const tier = tierOf(id, value);
-      if (tier === "background" || tier === "hot") {
+      if (tier === "background") {
         const entryCount = state.items.size + state.requests.size;
         const overEntries = perEntryTriggerEntries !== undefined && entryCount > perEntryTriggerEntries;
         const overBytes = perEntryTriggerBytes !== undefined && b > perEntryTriggerBytes;

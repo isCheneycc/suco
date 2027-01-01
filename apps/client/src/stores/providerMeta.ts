@@ -17,7 +17,6 @@ import { isNewerVersion } from "@suco/shared";
 import { currentLocale, tr, trPlural } from "./i18n.ts";
 
 export type ProviderCapabilities = ProviderSnapshot["capabilities"];
-export type ProviderAccent = ProviderCapabilities["accent"];
 
 const DEFAULT_CAPABILITIES: ProviderCapabilities = {
   steer: false,
@@ -65,14 +64,6 @@ export function providerCapabilities(
   snapshots?: readonly ProviderSnapshot[] | null,
 ): ProviderCapabilities {
   return findProvider(snapshots, provider)?.capabilities ?? DEFAULT_CAPABILITIES;
-}
-
-/** Brand text accent for model mentions and delegation headers (`primary` or `foreground`). */
-export function providerAccent(
-  provider: ProviderId | null | undefined,
-  snapshots?: readonly ProviderSnapshot[] | null,
-): ProviderAccent {
-  return providerCapabilities(provider, snapshots).accent;
 }
 
 /** Whether the provider clears goals directly via RPC rather than sending `/goal clear` as a message. */
@@ -561,10 +552,6 @@ export function isProviderUpToDate(
   );
 }
 
-export type InlineUpdateAction =
-  | { kind: "update"; label: string; tooltip: string }
-  | { kind: "options"; label: string; tooltip: string };
-
 const UPDATE_ERROR_KEYS: Readonly<Record<ProviderUpdateErrorCode, { key: string; required: readonly string[] }>> = {
   unsupported_platform: { key: "provider.updateError.unsupported_platform", required: ["name", "target"] },
   invalid_version_format: { key: "provider.updateError.invalid_version_format", required: ["url"] },
@@ -591,26 +578,6 @@ export function formatProviderUpdateError(
   }
   const trimmed = (info.recheckError ?? info.error)?.trim();
   return trimmed || null;
-}
-
-/** Descriptor for the compact inline CLI update icon shown beside a provider's version in Settings › 提供方. */
-export function providerInlineUpdateAction(
-  info: ProviderUpdateInfo | null | undefined,
-  providerName: string,
-): InlineUpdateAction | null {
-  if (!info || info.error || !info.hasUpdate || !info.latestVersion) return null;
-  if (info.canUpdate) {
-    return {
-      kind: "update",
-      label: tr("provider.updateLabel", { name: providerName, version: info.latestVersion }),
-      tooltip: tr("provider.updateTooltip", { version: info.latestVersion }),
-    };
-  }
-  return {
-    kind: "options",
-    label: tr("provider.viewUpdateNoteLabel", { name: providerName }),
-    tooltip: tr("runtime.options", { version: info.latestVersion }),
-  };
 }
 
 export interface UpdatableProvider {

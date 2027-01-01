@@ -2,6 +2,7 @@ import {
   Animated,
   AnimatedValue,
   cleanup,
+  computed,
   effect,
   type LayoutAnimationAnimation,
   lifecycle,
@@ -93,6 +94,38 @@ export function popupOriginFor(placement: PopupSide, align?: PopupAlign, open?: 
   };
 }
 
+/** Whether the app window is open and active in the foreground. */
+export const isAppForeground = () => windowOpen() && lifecycle() === "active";
+
+/**
+ * Reference-counted shared native animation loop: starts on the first visible, active, motion-allowed
+ * consumer and stops as soon as the last consumer leaves. Returns a hook that registers a consumer
+ * (optionally gated by `active`) and yields a reactive `playing` flag.
+ */
+export function createSharedLoop(start: () => { stop(): void }): (active?: () => boolean) => () => boolean {
+  let users = 0;
+  let running: { stop(): void } | null = null;
+  return (active) => {
+    const visible = contentVisible();
+    // Converge playback conditions into a boolean `computed` so high-frequency caller updates
+    // never re-run the loop effect or reset phase while playback stays active.
+    const playing = computed(() => (active ? active() : true) && visible() && isAppForeground() && !reduceMotion());
+    effect(() => {
+      if (!playing()) return;
+      users++;
+      if (running === null) running = start();
+      cleanup(() => {
+        users--;
+        if (users === 0 && running !== null) {
+          running.stop();
+          running = null;
+        }
+      });
+    });
+    return playing;
+  };
+}
+
 const SKELETON_PULSE_HALF_MS = 900;
 const SKELETON_MIN_OPACITY = 0.45;
 const SKELETON_MAX_OPACITY = 0.85;
@@ -103,7 +136,7 @@ export function useSkeletonPulse(): AnimatedValue {
   const opacity = new AnimatedValue(SKELETON_STATIC_OPACITY);
   const visible = contentVisible();
   effect(() => {
-    if (!visible() || !windowOpen() || lifecycle() !== "active" || reduceMotion()) {
+    if (!visible() || !isAppForeground() || reduceMotion()) {
       opacity.set(SKELETON_STATIC_OPACITY);
       return;
     }

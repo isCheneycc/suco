@@ -83,7 +83,7 @@ const connectionError = () => {
   return describeConnectionError(s.error, s.errorDetail);
 };
 
-export function Sidebar(props: { onCollapse: () => void; collapseLabel: string }) {
+export function Sidebar(props: { active?: boolean; onCollapse: () => void; collapseLabel: string }) {
   return (
     <View class="flex-1 bg-sidebar">
       {/* The window's top bar: the sidebar's toggle after the traffic lights (at its left edge in full screen, where
@@ -133,7 +133,7 @@ export function Sidebar(props: { onCollapse: () => void; collapseLabel: string }
         <HomeDraftList />
         <ListHeader />
         <If when={!empty()} else={<Hint text={t("sidebar.emptySessions")} class="px-4 py-3" />}>
-          <ThreadList />
+          <ThreadList active={props.active} />
         </If>
         <If when={archivedCount() > 0}>
           <View class="border-t border-border px-2" style={{ paddingVertical: 8 - rowDensity("sidebar").inset }}>

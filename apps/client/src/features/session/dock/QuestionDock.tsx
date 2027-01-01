@@ -1,29 +1,32 @@
 // Interactive agent question card (`user_input`) rendered in ComposerDock Layer 4, plus compact settled card for
 // the conversation timeline (`SettledQuestionCard`). Supports single/multiple choice, "其他", free text, and
 // masked secret input (secret drafts stay strictly component-local and are wiped on unmount / reset / submit).
-import { codeFont, uiText } from "../../../platform/fonts.ts";
+import { codeFont, uiEmphasis, uiText } from "../../../platform/fonts.ts";
 import {
   cleanup,
   computed,
   effect,
   type InputRef,
   keymap,
+  reduceMotion,
   Scroll,
   signal,
   Text,
   untracked,
   View,
+  type ViewRef,
   windowSize,
 } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import type { RuntimeRequestRecord, Task, UserInputQuestion } from "@suco/protocol/client";
-import { Icon, IconButton, RADIUS, SURFACE, TooltipText } from "../../../components/index.ts";
+import { Icon, RADIUS, SURFACE, TooltipText } from "../../../components/index.ts";
 import { modalOpen } from "../../../platform/modals.ts";
 import { onOrchestrationReset, orchestrationSync } from "../../../stores/host.ts";
 import {
   beginPauseRequest,
   buildUserInputSubmitAnswer,
   canSubmitUserInput,
+  distinctQuestionHeader,
   EMPTY_QUESTION_DRAFT,
   finishPauseRequest,
   formatSettledQuestionAnswer,
@@ -33,6 +36,7 @@ import {
   nonBlockingCountdownSeconds,
   questionBodyMaxHeight,
   questionDraftOf,
+  questionStepPreviewTitle,
   selectSingleOption,
   selectSingleOther,
   setFreeText,
@@ -40,6 +44,7 @@ import {
   shouldRequestAutoResolvePause,
   toggleMultipleOption,
   toggleMultipleOther,
+  useCompactQuestionStepNumbers,
   type QuestionDraft,
   type UserInputDockDraft,
   type UserInputRequest,
@@ -94,86 +99,90 @@ export interface QuestionStepDescriptor {
   readonly key: string;
   /** 1-based original question number shown on tabs and counters. */
   readonly number: number;
-  readonly title: string;
+  readonly title: string | null;
   readonly answered: boolean;
 }
 
-/** Shared multi-question header stepper (horizontal tab strip in main pane; compact counter + arrows in side pane). */
+/** Shared compact segmented multi-question header stepper for both main and side panes. */
 export function QuestionStepperHeader(props: {
   pane: Pane;
   steps: readonly QuestionStepDescriptor[];
   activeKey: string;
-  /** Total original question count for side-pane `number/total` display (defaults to `steps.length`). */
-  totalCount?: number;
   disabled: boolean;
-  canPrev: boolean;
-  canNext: boolean;
   onSelect: (key: string) => void;
-  onPrev: () => void;
-  onNext: () => void;
 }) {
-  const activeStep = () => props.steps.find((s) => s.key === props.activeKey) ?? props.steps[0];
-  const counterTotal = () => props.totalCount ?? props.steps.length;
+  const compact = () => useCompactQuestionStepNumbers(props.pane, props.steps.length);
+  const stepNodes = new Map<string, ViewRef>();
+  const activeMountTick = signal(0);
+
+  effect(() => {
+    const key = props.activeKey;
+    compact();
+    activeMountTick();
+    stepNodes.get(key)?.reveal({ horizontal: "nearest", animated: !untracked(reduceMotion) });
+  });
 
   return (
-    <If
-      when={props.pane === "side"}
-      else={
-        <Scroll horizontal class="min-w-0 flex-1" contentClass="flex-row items-center gap-1">
-          <Each of={props.steps} key={(step) => step.key}>
-            {(step) => {
-              const active = () => step().key === props.activeKey;
-              const stepLabel = () => `${step().number}. ${step().title}`;
-              return (
-                <BaseButton
-                  accessibilityLabel={
-                    step().answered ? t("dock.stepAnsweredSuffix", { step: stepLabel() }) : stepLabel()
+    <Scroll horizontal class="min-w-0 flex-1" contentClass="flex-row items-center">
+      <View class={SURFACE.segmentCompactTrack} role="radiogroup" accessibilityLabel={t("dock.questionDefaultSingle")}>
+        <Each of={props.steps} key={(step) => step.key}>
+          {(step) => {
+            const key = untracked(step).key;
+            cleanup(() => {
+              stepNodes.delete(key);
+            });
+            const active = () => step().key === props.activeKey;
+            const stepNumberLabel = () => t("dock.questionNumber", { number: step().number });
+            const label = () => (compact() ? String(step().number) : stepNumberLabel());
+            const previewText = () => {
+              const title = step().title;
+              if (!title) return null;
+              const base = `${step().number}. ${title}`;
+              return step().answered ? t("dock.stepAnsweredSuffix", { step: base }) : base;
+            };
+            const accessibilityLabel = () => {
+              const tip = previewText();
+              if (tip) return tip;
+              const base = stepNumberLabel();
+              return step().answered ? t("dock.stepAnsweredSuffix", { step: base }) : base;
+            };
+            return (
+              <View
+                class="shrink-0"
+                ref={(node) => {
+                  stepNodes.set(key, node);
+                  if (key === untracked(() => props.activeKey)) {
+                    activeMountTick.set(untracked(activeMountTick) + 1);
                   }
+                }}
+              >
+                <BaseButton
+                  role="radio"
+                  accessibilityState={{ checked: active() }}
+                  accessibilityLabel={accessibilityLabel()}
+                  tooltip={
+                    step().title ? <TooltipText text={previewText() ?? ""} placement="top" maxLines={3} /> : undefined
+                  }
+                  selected={active()}
                   disabled={props.disabled}
                   onPress={() => props.onSelect(step().key)}
-                  class={`min-h-7 flex-row items-center gap-1 border-b-2 px-2 ${
-                    active() ? "border-primary" : "border-transparent hover:bg-accent"
-                  }`}
+                  class={`group h-[22px] ${compact() ? "min-w-[24px] px-1.5" : "px-2"} flex-row items-center justify-center gap-1 ${SURFACE.segmentCompactItem} selected:bg-control-active selected:shadow-sm disabled:opacity-50`}
                 >
                   <Text
-                    class={`${uiText(12, active() ? 500 : 400)} tabular-nums ${
-                      active() ? "text-primary" : "text-muted-foreground"
-                    }`}
+                    class={`${uiText(11.5)} tabular-nums text-muted-foreground group-hover:text-foreground group-selected:${uiEmphasis()} group-selected:text-foreground`}
                   >
-                    {stepLabel()}
+                    {label()}
                   </Text>
+                  <If when={step().answered}>
+                    <Icon name="check" size={12} class="shrink-0 text-success" />
+                  </If>
                 </BaseButton>
-              );
-            }}
-          </Each>
-        </Scroll>
-      }
-    >
-      <View class="min-w-0 flex-1 flex-row items-center gap-1">
-        <Text class={`shrink-0 ${uiText("xs", 500)} tabular-nums text-muted-foreground`}>
-          {`${activeStep()?.number ?? 1}/${counterTotal()}`}
-        </Text>
-        <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText("xs", 500)} text-foreground`}>
-          {activeStep()?.title ?? ""}
-        </Text>
-        <IconButton
-          icon="chevronLeft"
-          label={t("dock.previousQuestion")}
-          size="2xs"
-          iconSize={12}
-          disabled={props.disabled || !props.canPrev}
-          onPress={props.onPrev}
-        />
-        <IconButton
-          icon="chevronRight"
-          label={t("dock.nextQuestion")}
-          size="2xs"
-          iconSize={12}
-          disabled={props.disabled || !props.canNext}
-          onPress={props.onNext}
-        />
+              </View>
+            );
+          }}
+        </Each>
       </View>
-    </If>
+    </Scroll>
   );
 }
 
@@ -219,7 +228,7 @@ export function QuestionFields(props: {
                   onPress={() => props.onSelectOption(opt().id)}
                   role={q().mode === "multiple" ? "checkbox" : "radio"}
                   accessibilityState={{ checked: selected() }}
-                  class="w-full min-h-8 flex-row items-start gap-2 py-[7px] hover:bg-accent/70 disabled:opacity-60"
+                  class={`-mx-2 min-h-8 flex-row items-start gap-2 ${RADIUS.lg} px-2 py-[7px] hover:bg-accent/70 dark:hover:bg-foreground/6 disabled:opacity-60`}
                 >
                   <OptionMark
                     index={idx()}
@@ -256,7 +265,7 @@ export function QuestionFields(props: {
                 accessibilityState={{ checked: qDraft().otherSelected }}
                 disabled={props.disabled}
                 onPress={props.onSelectOther}
-                class="w-full min-h-8 flex-row items-center gap-2 py-[7px] hover:bg-accent/70 disabled:opacity-60"
+                class={`-mx-2 min-h-8 flex-row items-center gap-2 ${RADIUS.lg} px-2 py-[7px] hover:bg-accent/70 dark:hover:bg-foreground/6 disabled:opacity-60`}
               >
                 <OptionMark
                   index={q().options.length}
@@ -304,6 +313,7 @@ export function QuestionFields(props: {
                         masked={!props.revealed}
                         autoComplete="off"
                         autoCorrect={false}
+                        spellCheck={false}
                         autoCapitalize="none"
                         submitBehavior="submit"
                         value={qDraft().otherText}
@@ -366,6 +376,7 @@ export function QuestionFields(props: {
                 masked={!props.revealed}
                 autoComplete="off"
                 autoCorrect={false}
+                spellCheck={false}
                 autoCapitalize="none"
                 submitBehavior="submit"
                 value={qDraft().text}
@@ -757,7 +768,9 @@ export function QuestionDock(props: QuestionDockProps) {
     >
       <If when={props.source?.()}>{(task) => <PromptSourceBanner task={task()} busy={busy()} />}</If>
       {/* Header: single-question title OR multi-question stepper + 跳过 + queue/collapse controls */}
-      <View class="min-h-9 flex-row items-center gap-1.5 border-b border-border/70 pl-3 pr-2 py-1.5">
+      <View
+        class={`min-h-[38px] flex-row items-center gap-1.5 border-b border-border/70 ${total() > 1 ? "pl-2.5" : "pl-3"} pr-2 py-1.5`}
+      >
         <If
           when={total() > 1}
           else={
@@ -779,19 +792,15 @@ export function QuestionDock(props: QuestionDockProps) {
             steps={questions().map((item, idx) => ({
               key: item.id,
               number: idx + 1,
-              title: titleFor(item, idx),
+              title: questionStepPreviewTitle([item.header, userInputQuestionText(item)], idx + 1),
               answered: isQuestionAnswered(item, getDraft(item.id)),
             }))}
             activeKey={currentQuestion().id}
             disabled={busy()}
-            canPrev={stepIndex() > 0}
-            canNext={stepIndex() < total() - 1}
             onSelect={(id) => {
               const idx = questions().findIndex((item) => item.id === id);
               if (idx >= 0) setStepIndex(idx);
             }}
-            onPrev={() => setStepIndex(stepIndex() - 1)}
-            onNext={() => setStepIndex(stepIndex() + 1)}
           />
         </If>
 
@@ -821,16 +830,23 @@ export function QuestionDock(props: QuestionDockProps) {
           <Text class={`${uiText("xs", 400, 17)} text-muted-foreground`}>{props.request.promptMessage}</Text>
         </If>
 
-        <View class="flex-row items-center gap-1.5">
-          <Text class={`min-w-0 flex-1 ${uiText(13.5, 500, 19)} text-foreground`}>
-            {userInputQuestionText(currentQuestion())}
-          </Text>
-          <If when={total() > 1 && currentQuestion().mode === "multiple"}>
-            <Text class={`shrink-0 ${uiText(11.5)} text-muted-foreground`}>{t("dock.multipleAllowed")}</Text>
+        <View class="gap-0.5">
+          <If when={total() > 1 ? distinctQuestionHeader(currentQuestion()) : null}>
+            {(header) => (
+              <Text class={`min-w-0 line-clamp-1 ${uiText(11.5, 500, 16)} text-muted-foreground`}>{header()}</Text>
+            )}
           </If>
-          <If when={total() > 1 && !currentQuestion().required}>
-            <Text class={`shrink-0 ${uiText(11.5)} text-muted-foreground`}>{t("dock.optional")}</Text>
-          </If>
+          <View class="flex-row items-center gap-1.5">
+            <Text class={`min-w-0 flex-1 ${uiText(13.5, 500, 19)} text-foreground`}>
+              {userInputQuestionText(currentQuestion())}
+            </Text>
+            <If when={total() > 1 && currentQuestion().mode === "multiple"}>
+              <Text class={`shrink-0 ${uiText(11.5)} text-muted-foreground`}>{t("dock.multipleAllowed")}</Text>
+            </If>
+            <If when={total() > 1 && !currentQuestion().required}>
+              <Text class={`shrink-0 ${uiText(11.5)} text-muted-foreground`}>{t("dock.optional")}</Text>
+            </If>
+          </View>
         </View>
 
         {/* Key the native inputs by question as well as request. A delayed change from a removed
@@ -958,67 +974,66 @@ export function SettledQuestionCard(props: { record: RuntimeRequestRecord }) {
   return (
     <If when={req()}>
       {(r) => (
-        <View class={`gap-1.5 ${SURFACE.card} border border-border/80 bg-card/90 px-3.5 py-2.5`}>
-          <If
-            when={submitted()}
-            else={
-              <View class="gap-1">
-                <View class="flex-row items-center justify-between gap-2">
-                  <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText(13, 500)} text-foreground`}>
-                    {r().questions.length === 1
-                      ? userInputQuestionText(r().questions[0]!)
-                      : t("dock.settledMultipleQuestions", {
-                          first: r().questions[0]!.header || userInputQuestionText(r().questions[0]!),
-                          count: r().questions.length,
-                        })}
-                  </Text>
-                  <SettledStatus record={props.record} />
-                </View>
-              </View>
-            }
-          >
-            <View class="gap-1.5">
-              <If when={showDelivery()}>
-                <View class="flex-row items-center justify-end">
-                  <SettledStatus record={props.record} />
-                </View>
-              </If>
+        <If
+          when={submitted()}
+          else={
+            <View class="flex-row items-center gap-2 py-0.5">
+              <Icon name="chat" size={12} class="shrink-0 text-faint" />
+              <SettledStatus record={props.record} />
+              <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText("xs")} text-faint`}>
+                {r().questions.length === 1
+                  ? userInputQuestionText(r().questions[0]!)
+                  : t("dock.settledMultipleQuestions", {
+                      first: r().questions[0]!.header?.trim() || userInputQuestionText(r().questions[0]!),
+                      count: r().questions.length,
+                    })}
+              </Text>
+            </View>
+          }
+        >
+          <View class="w-full min-w-0 items-end">
+            <View class={`max-w-[78%] min-w-0 ${RADIUS["2xl"]} rounded-br-sm bg-secondary px-3.5 py-2.5`}>
               <Each of={r().questions} key={(q) => q.id}>
-                {(q) => {
+                {(q, idx) => {
                   const summary = () => {
                     const map = answers();
                     const entry = Object.hasOwn(map, q().id) ? map[q().id] : undefined;
                     return formatSettledQuestionAnswer(q(), entry);
                   };
+                  const questionPrompt = () => {
+                    const header = distinctQuestionHeader(q());
+                    const question = userInputQuestionText(q());
+                    return header ? t("dock.questionHeaderPrefix", { header, question }) : question;
+                  };
                   return (
-                    <View class="gap-0.5">
-                      <Text class={`${uiText("xs")} text-muted-foreground`}>
-                        {q().header
-                          ? t("dock.questionHeaderPrefix", {
-                              header: q().header!,
-                              question: userInputQuestionText(q()),
-                            })
-                          : userInputQuestionText(q())}
-                      </Text>
-                      <View class="flex-row items-center gap-1">
+                    <View class={idx() > 0 ? "mt-2 border-t border-border/50 pt-2 gap-0.5" : "gap-0.5"}>
+                      <Text class={`${uiText("xs", 400, 16)} text-muted-foreground`}>{questionPrompt()}</Text>
+                      <View class="flex-row items-center gap-1.5">
                         <If when={summary().secret}>
                           <Icon name="lock" size={12} class="shrink-0 text-faint" />
                         </If>
-                        <Text
-                          class={`min-w-0 flex-1 ${uiText(13)} ${
-                            summary().empty || summary().secret ? "text-faint" : "text-foreground"
-                          }`}
-                        >
-                          {summary().text}
-                        </Text>
+                        <View selectable class="min-w-0 shrink">
+                          <Text
+                            class={`${uiText(13.5, summary().empty || summary().secret ? 400 : 500, 19)} ${
+                              summary().empty || summary().secret ? "text-faint" : "text-foreground"
+                            }`}
+                          >
+                            {summary().text}
+                          </Text>
+                        </View>
                       </View>
                     </View>
                   );
                 }}
               </Each>
+              <If when={showDelivery()}>
+                <View class="mt-2 flex-row justify-end border-t border-border/50 pt-1.5">
+                  <SettledStatus record={props.record} />
+                </View>
+              </If>
             </View>
-          </If>
-        </View>
+          </View>
+        </If>
       )}
     </If>
   );

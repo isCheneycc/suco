@@ -17,7 +17,6 @@ import {
   orchestration,
 } from "../../stores/host.ts";
 import { registerManagedCache } from "../../stores/memoryGovernor.ts";
-import { showToast } from "../../stores/toast.ts";
 
 export interface ReadFailure {
   status: "failed";
@@ -110,7 +109,7 @@ const watches = createWorkspaceWatches(
     return status.phase === "ready" ? status : null;
   },
   (params) => connection.request("git.watchChanges", params),
-  (error) => showToast(describeFailure(error), { tone: "error" }),
+  (error) => console.warn("[changes] git watch failed:", describeFailure(error)),
 );
 const subscriptions = new Map<string, { count: number; stop: () => void }>();
 

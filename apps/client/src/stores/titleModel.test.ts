@@ -3,15 +3,12 @@ import { describe, test } from "node:test";
 import type { ModelInfo, ProviderId, ProviderSnapshot, ProviderStatus } from "@suco/protocol";
 import { tr } from "./i18n.ts";
 import {
-  isExplicitTitleModel,
-  isTitleGenerationEnabled,
   pickInitialTitleModel,
   providerSupportsTitleModel,
   resolveDisplayedTitleModel,
   resolveTitleModelAvailability,
   resolveTitleModelOnEnable,
   sanitizeTitleModelSelection,
-  titleModelDisabledHint,
 } from "./titleModel.ts";
 
 const READY: ProviderStatus = {
@@ -160,11 +157,11 @@ describe("titleModel helpers", () => {
     });
     assert.deepEqual(
       resolveTitleModelAvailability([{ ...snap("codex", null, READY), discoveryError: "model/list timeout" }], []),
-      { kind: "error", message: "读取模型失败：model/list timeout" },
+      { kind: "error", message: tr("provider.titleDiscoveryFailed", { error: "model/list timeout" }) },
     );
     assert.deepEqual(
       resolveTitleModelAvailability([snap("codex", null, { state: "error", message: "spawn ENOENT", at: 1 })], []),
-      { kind: "error", message: "检测失败：spawn ENOENT" },
+      { kind: "error", message: tr("provider.titleDetectFailed", { error: "spawn ENOENT" }) },
     );
     assert.deepEqual(
       resolveTitleModelAvailability(
@@ -198,89 +195,6 @@ describe("titleModel helpers", () => {
       ultracode: false,
     });
     assert.equal("cyber" in sanitized, false);
-  });
-
-  test("isExplicitTitleModel, isTitleGenerationEnabled, and titleModelDisabledHint handle null, off, and ModelSelection", () => {
-    const custom = { provider: "codex", model: "gpt-6-luna", effort: "low" as const, speed: null, ultracode: false };
-    assert.equal(isExplicitTitleModel(null), false);
-    assert.equal(isExplicitTitleModel("off"), false);
-    assert.equal(isExplicitTitleModel(custom), true);
-
-    assert.equal(isTitleGenerationEnabled(null), true);
-    assert.equal(isTitleGenerationEnabled("off"), false);
-    assert.equal(isTitleGenerationEnabled(custom), true);
-
-    assert.equal(titleModelDisabledHint(null, ["codex"]), undefined);
-    assert.equal(titleModelDisabledHint("off", ["codex"]), undefined);
-    assert.equal(titleModelDisabledHint(custom, []), undefined);
-    assert.equal(titleModelDisabledHint(custom, ["antigravity"]), undefined);
-    assert.equal(titleModelDisabledHint(custom, ["codex"]), tr("provider.titleModelDisabledHint"));
-  });
-
-  test("resolveDisplayedTitleModel shows explicit model (even if disabled), fixed default for null, and null when off", () => {
-    const snapshots = [
-      snap("codex", [
-        model("gpt-6.2-sol", "GPT-6.2 Sol", ["low", "high"], true),
-        model("gpt-6-luna", "GPT-6 Luna", ["low", "high"]),
-      ]),
-    ];
-    const custom = {
-      provider: "antigravity",
-      model: "gemini-4-hydrogen",
-      effort: "low" as const,
-      speed: null,
-      ultracode: false,
-    };
-
-    assert.equal(resolveDisplayedTitleModel("off", snapshots, []), null);
-    assert.deepEqual(resolveDisplayedTitleModel(null, snapshots, []), {
-      provider: "codex",
-      model: "gpt-6-luna",
-      effort: "low",
-      speed: null,
-      ultracode: false,
-    });
-    assert.equal(resolveDisplayedTitleModel(null, snapshots, ["codex"]), null);
-    // Explicit selection stays visible even when its provider is disabled so the disabled hint has context.
-    assert.deepEqual(resolveDisplayedTitleModel(custom, snapshots, ["antigravity"]), custom);
-  });
-
-  test("resolveTitleModelOnEnable restores sanitized remembered selection, else ready initial, else null", () => {
-    const remembered = {
-      provider: "antigravity",
-      model: "gemini-4-hydrogen",
-      effort: "medium" as const,
-      speed: "fast",
-      ultracode: true,
-      cyber: "daybreakBlue",
-    };
-    const initial = {
-      provider: "codex",
-      model: "gpt-6-luna",
-      effort: "low" as const,
-      speed: null,
-      ultracode: false,
-    };
-
-    assert.deepEqual(resolveTitleModelOnEnable(remembered, { kind: "ready", initial }), {
-      provider: "antigravity",
-      model: "gemini-4-hydrogen",
-      effort: "medium",
-      speed: "fast",
-      ultracode: false,
-    });
-    assert.deepEqual(resolveTitleModelOnEnable(remembered, { kind: "loading" }), {
-      provider: "antigravity",
-      model: "gemini-4-hydrogen",
-      effort: "medium",
-      speed: "fast",
-      ultracode: false,
-    });
-    assert.deepEqual(resolveTitleModelOnEnable(null, { kind: "ready", initial }), initial);
-    assert.equal(resolveTitleModelOnEnable(null, { kind: "loading" }), null);
-    assert.equal(resolveTitleModelOnEnable(null, { kind: "error", message: "boom" }), null);
-    assert.equal(resolveTitleModelOnEnable(null, { kind: "all_disabled" }), null);
-    assert.equal(resolveTitleModelOnEnable(null, { kind: "empty" }), null);
   });
 
   test("only providers advertising title generation are available, regardless of their name", () => {

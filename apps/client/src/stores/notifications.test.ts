@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ProviderSnapshot, RuntimeRequest, TaskStatus } from "@suco/protocol";
+import { tr, trPlural } from "./i18n.ts";
 import {
   type ActivityInput,
   type ActivityMemory,
@@ -97,7 +98,12 @@ test("the baseline tells nothing; a run seen running that ends by itself is told
   assert.deepEqual(base!.notes, [], "what was there at the start is not news");
   assert.deepEqual(running!.notes, []);
   assert.deepEqual(done!.notes, [
-    { id: noteId("done", { kind: "thread", threadId: "t1" }), kind: "done", title: "运行结束", body: "修登录页" },
+    {
+      id: noteId("done", { kind: "thread", threadId: "t1" }),
+      kind: "done",
+      title: tr("notifications.runCompleted"),
+      body: "修登录页",
+    },
   ]);
   assert.deepEqual(again!.notes, [], "told once");
   // A run that was running at the start is told when it ends; an untitled conversation reads as a new one.
@@ -105,10 +111,11 @@ test("the baseline tells nothing; a run seen running that ends by itself is told
     { in: input({ turns: [{ id: "u0", threadId: "t2" }] }) },
     { in: input(), ended: ended("u0", "failed", "429 rate limited") },
   );
-  assert.deepEqual(
-    end!.notes.map((n) => [n.title, n.body]),
-    [["运行失败", "新对话：429 rate limited"]],
-  );
+  assert.equal(end!.notes.length, 1);
+  assert.equal(end!.notes[0]!.kind, "done");
+  assert.equal(end!.notes[0]!.title, tr("notifications.runFailed"));
+  assert.ok(end!.notes[0]!.body.includes(tr("session.untitled")));
+  assert.ok(end!.notes[0]!.body.includes("429 rate limited"));
 });
 
 test("runs the user stopped, delegated tasks' runs and runs ended out of sight are not told", () => {
@@ -163,7 +170,12 @@ test("each request is told once while it waits, and taken back when it no longer
     { in: input({ requests: [{ id: "r0", threadId: "t1" }] }) },
   );
   const r1 = noteId("decision", { kind: "thread", threadId: "t2" }, "r1");
-  assert.deepEqual(first!.notes, [{ id: r1, kind: "decision", title: "需要你决定", body: "新对话：等你回答" }]);
+  assert.equal(first!.notes.length, 1);
+  assert.equal(first!.notes[0]!.id, r1);
+  assert.equal(first!.notes[0]!.kind, "decision");
+  assert.equal(first!.notes[0]!.title, tr("notifications.decisionNeeded"));
+  assert.ok(first!.notes[0]!.body.includes(tr("session.untitled")));
+  assert.ok(first!.notes[0]!.body.includes(tr("requests.notify.question")));
   assert.deepEqual(replay!.notes, []);
   assert.deepEqual(replay!.withdrawn, []);
   assert.deepEqual(gone!.notes, []);
@@ -205,7 +217,15 @@ test("a delegation is told when a generation seen running completes or fails, on
   );
   const told = looks.map((l) => l.notes.map((n) => `${n.title}|${n.body}|${n.id}`));
   const t1 = noteId("done", { kind: "thread", threadId: "t1" });
-  assert.deepEqual(told, [[], [`委派完成|#3 写测试|${t1}`], [], [], [`委派失败|#3 写测试|${t1}`], [], []]);
+  assert.deepEqual(told, [
+    [],
+    [`${tr("notifications.delegationCompleted")}|#3 写测试|${t1}`],
+    [],
+    [],
+    [`${tr("notifications.delegationFailed")}|#3 写测试|${t1}`],
+    [],
+    [],
+  ]);
 });
 
 test("a notification's id says what pressing it opens", () => {
@@ -234,16 +254,27 @@ const snapshot = (provider: "claude" | "codex", percents: number[]): Pick<Provid
   },
 });
 
+const quotaNote = (provider: "claude" | "codex", name: string, percent: number) => ({
+  id: noteId("quota", { kind: "quota" }, `${provider}/w0/`),
+  kind: "quota" as const,
+  title: tr("notifications.quotaAlert"),
+  body: tr("notifications.quotaUsedBody", {
+    provider: name,
+    window: trPlural("quota.windowHours.one", "quota.windowHours.other", 5),
+    percent,
+  }),
+});
+
 test("a quota window is told once per level it passes, again only after falling well under it", () => {
   let memory: QuotaMemory = new Map();
   const look = (snapshots: Pick<ProviderSnapshot, "provider" | "quota">[] | null) => {
     const change = watchQuota(memory, snapshots);
     memory = change.memory;
-    return change.notes.map((n) => n.body);
+    return change.notes;
   };
   assert.deepEqual(look([snapshot("claude", [90])]), [], "the baseline, already past 80 %");
   assert.deepEqual(look([snapshot("claude", [91])]), []);
-  assert.deepEqual(look([snapshot("claude", [96])]), ["Claude 5 小时窗口已用 96%"]);
+  assert.deepEqual(look([snapshot("claude", [96])]), [quotaNote("claude", "Claude", 96)]);
   assert.deepEqual(look([snapshot("claude", [94])]), [], "under 95 % but not well under");
   assert.deepEqual(look([snapshot("claude", [97])]), [], "no repeats around the line");
   assert.deepEqual(look(null), [], "not known yet: nothing");
@@ -255,9 +286,9 @@ test("a quota window is told once per level it passes, again only after falling 
   assert.deepEqual(look([snapshot("claude", [97])]), [], "what was told is still known");
   // The window resets, then fills again.
   assert.deepEqual(look([snapshot("claude", [5])]), []);
-  assert.deepEqual(look([snapshot("claude", [81]), snapshot("codex", [10])]), ["Claude 5 小时窗口已用 81%"]);
+  assert.deepEqual(look([snapshot("claude", [81]), snapshot("codex", [10])]), [quotaNote("claude", "Claude", 81)]);
   assert.deepEqual(look([snapshot("claude", [79]), snapshot("codex", [10])]), []);
-  assert.deepEqual(look([snapshot("claude", [82]), snapshot("codex", [99])]), ["Codex 5 小时窗口已用 99%"]);
+  assert.deepEqual(look([snapshot("claude", [82]), snapshot("codex", [99])]), [quotaNote("codex", "Codex", 99)]);
 });
 
 test("notification settings read back with their defaults, and say when one shows", () => {
@@ -347,7 +378,8 @@ test("a side chat's run is not told; its request opens the conversation it was o
   assert.deepEqual(done!.notes, []);
   const [, asked] = run({ in: withSide({}) }, { in: withSide({ requests: [{ id: "r1", threadId: "s1" }] }) });
   assert.equal(asked!.notes.length, 1);
-  assert.equal(asked!.notes[0]!.body, "修登录页：待审批");
+  assert.ok(asked!.notes[0]!.body.includes("修登录页"));
+  assert.ok(asked!.notes[0]!.body.includes(tr("requests.notify.approval")));
   assert.deepEqual(noteTarget(asked!.notes[0]!.id), { kind: "thread", threadId: "t1", requestId: "r1" });
 });
 

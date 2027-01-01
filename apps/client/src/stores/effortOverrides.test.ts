@@ -1,16 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { ModelInfo } from "@suco/protocol";
-import { withFallbackLocale } from "./i18n.ts";
 import {
   clearProviderOverridesPatch,
   describeModelInheritedDefault,
-  formatModelSettingsSummary,
   modelOverridesForProvider,
   orphanOverrideProviders,
   providerOverrideKeys,
-  providerSupportedEfforts,
-  savedEffortSummary,
   unlistedModelOverrides,
 } from "./effortOverrides.ts";
 
@@ -55,34 +51,6 @@ const CLAUDE_OPUS: ModelInfo = {
 };
 
 describe("effortOverrides settings helpers", () => {
-  test("saved effort summaries distinguish defaults, model overrides and absent settings", () => {
-    const saved = { codex: "high", "legacy/old": "low" } as const;
-    withFallbackLocale("en", () => {
-      assert.equal(savedEffortSummary(saved, "claude"), null);
-      assert.equal(savedEffortSummary(saved, "codex"), "Saved default: High");
-      assert.equal(savedEffortSummary(saved, "legacy"), "1 model override");
-      const combined = { ...saved, "codex/old": "low" } as const;
-      assert.equal(savedEffortSummary(combined, "codex"), "Saved default: High, plus 1 model override");
-      assert.equal(
-        savedEffortSummary({ ...combined, "codex/new": "high" }, "codex"),
-        "Saved default: High, plus 2 model overrides",
-      );
-    });
-    withFallbackLocale("zh-CN", () => {
-      assert.equal(
-        savedEffortSummary({ ...saved, "codex/old": "low" }, "codex"),
-        "已保存默认强度：高，及 1 个模型覆盖",
-      );
-    });
-  });
-
-  test("providerSupportedEfforts returns canonical sorted union plus optional extra tier", () => {
-    assert.deepEqual(providerSupportedEfforts([ORCHESTRATOR, HYDROGEN, NEON]), ["low", "medium", "high", "xhigh"]);
-    assert.deepEqual(providerSupportedEfforts([HYDROGEN], "ultra"), ["low", "medium", "high", "ultra"]);
-    assert.deepEqual(providerSupportedEfforts(null, "high"), ["high"]);
-    assert.deepEqual(providerSupportedEfforts([]), []);
-  });
-
   test("providerOverrideKeys, modelOverridesForProvider, and clearProviderOverridesPatch isolate one provider", () => {
     const overrides = {
       antigravity: "high" as const,
@@ -180,19 +148,5 @@ describe("effortOverrides settings helpers", () => {
       "antigravity/gemini-4-neon": "low" as const,
     };
     assert.deepEqual(orphanOverrideProviders(overrides, ["codex", "claude"]), ["legacy", "antigravity"]);
-  });
-
-  test("formatModelSettingsSummary formats custom effort count and visible model ratio in zh-CN and en", () => {
-    withFallbackLocale("zh-CN", () => {
-      assert.equal(formatModelSettingsSummary(0, 9, 9), "显示 9 / 9 个模型");
-      assert.equal(formatModelSettingsSummary(2, 7, 9), "2 个自定义强度 · 显示 7 / 9 个模型");
-      assert.equal(formatModelSettingsSummary(0, 0, 3), "显示 0 / 3 个模型");
-    });
-    withFallbackLocale("en", () => {
-      assert.equal(formatModelSettingsSummary(0, 1, 1), "Showing 1 / 1 model");
-      assert.equal(formatModelSettingsSummary(0, 4, 4), "Showing 4 / 4 models");
-      assert.equal(formatModelSettingsSummary(1, 3, 4), "1 custom effort · Showing 3 / 4 models");
-      assert.equal(formatModelSettingsSummary(2, 2, 4), "2 custom efforts · Showing 2 / 4 models");
-    });
   });
 });

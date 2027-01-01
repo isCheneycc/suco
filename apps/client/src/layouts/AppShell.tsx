@@ -14,6 +14,7 @@ import { ImagePreview } from "../features/session/Images.tsx";
 import { SettingsDialog } from "../features/settings/SettingsDialog.tsx";
 import { GroupDialog } from "../features/threads/GroupDialog.tsx";
 import { ForkDialog, RollbackDialog } from "../features/session/RewindDialogs.tsx";
+import { WorkspaceTrustDialog } from "../features/session/WorkspaceTrustDialog.tsx";
 import { CommandPalette } from "../features/palette/CommandPalette.tsx";
 import { togglePalette } from "../features/palette/actions.ts";
 import { ArchivedView } from "../features/threads/ArchivedView.tsx";
@@ -369,7 +370,11 @@ export function AppShell() {
           visible={!narrow() && layout().sidebarOpen}
           onResize={({ size }) => updateLayout({ sidebarWidth: size })}
         >
-          <Sidebar onCollapse={toggleSidebar} collapseLabel={t("sidebar.collapse")} />
+          <Sidebar
+            active={!narrow() && layout().sidebarOpen}
+            onCollapse={toggleSidebar}
+            collapseLabel={t("sidebar.collapse")}
+          />
         </ResizablePanel>
         {/* The conversation and, docked, the right panel beside it (their own group, under their top bar). */}
         <ResizablePanel minSize={MAIN_MIN + (rightDocked() && !sideFills() ? panel().bounds.min : 0)}>
@@ -383,7 +388,7 @@ export function AppShell() {
         label={t("sidebar.title")}
         onClose={() => drawers.set({ ...drawers(), sidebar: false })}
       >
-        <Sidebar onCollapse={toggleSidebar} collapseLabel={t("sidebar.close")} />
+        <Sidebar active={narrow() && drawers().sidebar} onCollapse={toggleSidebar} collapseLabel={t("sidebar.close")} />
       </Drawer>
       <Drawer
         open={panel().drawer && currentThread() !== undefined}
@@ -407,6 +412,7 @@ export function AppShell() {
       >
         <OnboardingDialog />
         <AddProjectDialog />
+        <WorkspaceTrustDialog />
         <SettingsDialog />
         <GroupDialog />
         <RollbackDialog />

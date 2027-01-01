@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { posix } from "node:path";
 import { test } from "node:test";
-import { fallbackFileCopyTargets, relativePosixPath, resolveEditorPath, workspaceAbsolutePath } from "./filePaths.ts";
+import { relativePosixPath, resolveEditorPath, workspaceAbsolutePath } from "./filePaths.ts";
 
 test("workspaceAbsolutePath and resolveEditorPath handle absolute, relative, and ~/ paths", () => {
   assert.equal(
@@ -21,33 +21,6 @@ test("workspaceAbsolutePath and resolveEditorPath handle absolute, relative, and
   assert.equal(resolveEditorPath("~/Desktop/note.md", "/home/bob/repo"), "/home/bob/Desktop/note.md");
   assert.equal(resolveEditorPath("~/Desktop/note.md", null), null);
   assert.equal(resolveEditorPath("~other/file.ts", "/Users/alice/proj"), null);
-});
-
-test("R1-5: fallbackFileCopyTargets joins props.folder for relative paths and avoids fabricating paths when folder is null", () => {
-  assert.deepEqual(fallbackFileCopyTargets("src/a.ts", "/Users/alice/proj", 12), {
-    absolutePath: "/Users/alice/proj/src/a.ts:12",
-    relativePath: "src/a.ts:12",
-  });
-  assert.deepEqual(fallbackFileCopyTargets("./src/a.ts", "/Users/alice/proj/"), {
-    absolutePath: "/Users/alice/proj/src/a.ts",
-    relativePath: "./src/a.ts",
-  });
-  assert.deepEqual(fallbackFileCopyTargets("src/a.ts", null, 8), {
-    absolutePath: null,
-    relativePath: "src/a.ts:8",
-  });
-  assert.deepEqual(fallbackFileCopyTargets("/abs/outside.ts", "/Users/alice/proj", 5), {
-    absolutePath: "/abs/outside.ts:5",
-    relativePath: null,
-  });
-  assert.deepEqual(fallbackFileCopyTargets("~/Desktop/note.md", "/Users/alice/proj"), {
-    absolutePath: "/Users/alice/Desktop/note.md",
-    relativePath: null,
-  });
-  assert.deepEqual(fallbackFileCopyTargets("~/Desktop/note.md", null, 3), {
-    absolutePath: "~/Desktop/note.md:3",
-    relativePath: null,
-  });
 });
 
 test("relativePosixPath computes inside, sibling, home-external, and macOS /private relative paths accurately", () => {

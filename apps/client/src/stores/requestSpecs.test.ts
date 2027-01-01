@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { RuntimeRequestRecord, Task, Thread, Turn } from "@suco/protocol";
-import { resolveComposerDock } from "./composerDock.ts";
 import { thinkingTurn } from "./conversation.ts";
 import { delegationEntryOf } from "./delegations.ts";
 import { watchActivity } from "./notifications.ts";
 import { EMPTY_STATE, type OrchestrationState } from "./orchestrationState.ts";
 import { thread as makeFixtureThread } from "./testFixtures.ts";
-import { withFallbackLocale } from "./i18n.ts";
+import { tr, withFallbackLocale } from "./i18n.ts";
 import {
   isApprovalRequest,
   isInputRequest,
@@ -16,8 +15,6 @@ import {
   REQUEST_SPECS,
   requestActiveSettledPlacement,
   requestClosedLabel,
-  requestComposerHint,
-  requestDockPriority,
   requestPendingSurface,
   requestSearchableText,
   userInputQuestionText,
@@ -154,8 +151,8 @@ function makeState(
   };
 }
 
-describe("requestSpecs descriptors & 5 isBlocking consumers", () => {
-  test("REQUEST_SPECS classifies surfaces, blocking, labels, hints, and excludes secret answers from search text", () => {
+describe("requestSpecs descriptors & isBlocking consumers", () => {
+  test("REQUEST_SPECS classifies surfaces, blocking, delivery override precedence, and excludes secret answers from search text", () => {
     assert.deepEqual(Object.keys(REQUEST_SPECS).toSorted(), [
       "delegation_approval",
       "elicitation",
@@ -175,8 +172,6 @@ describe("requestSpecs descriptors & 5 isBlocking consumers", () => {
     assert.equal(isApprovalRequest(blockingUI), false);
     assert.equal(requestPendingSurface(blockingUI), "dock");
     assert.equal(requestActiveSettledPlacement(blockingUI), "visible_outside");
-    assert.equal(requestComposerHint(blockingUI, "main"), "先在上方回答或跳过提问；在此输入会排到下一回合");
-    assert.equal(requestComposerHint(blockingUI, "side"), "先处理上方提问；此处输入将排队");
 
     // All approval & elicitation kinds route pending UI to ComposerDock Layer 4 with approval > input priority.
     const toolReq: RuntimeRequestRecord = {
@@ -258,69 +253,29 @@ describe("requestSpecs descriptors & 5 isBlocking consumers", () => {
       assert.equal(requestPendingSurface(r), "dock");
       assert.equal(isRequestBlocking(r), true);
     }
-    assert.deepEqual(
-      [toolReq, delegationReq, planReq, blockingUI, elicitationReq].map(requestDockPriority),
-      [130, 120, 110, 100, 90],
-    );
-    for (const r of [toolReq, delegationReq, planReq]) {
-      assert.equal(requestComposerHint(r, "main"), "先在上方处理审批；在此输入会排到下一回合");
-      assert.equal(requestComposerHint(r, "side"), "先确认上方审批；此处输入将排队");
-    }
-    assert.equal(requestComposerHint(elicitationReq, "main"), "先在上方填写或拒绝表单；在此输入会排到下一回合");
-    assert.equal(requestComposerHint(elicitationReq, "side"), "先填写上方表单；此处输入将排队");
 
-    // Closed labels for user_input terminal states.
-    assert.equal(
-      requestClosedLabel(
-        makeUserInputRecord("r-sub", "t1", {
-          status: "answered",
-          answer: { kind: "user_input", action: "submit", answers: { q1: { optionIds: ["ts"], text: null } } },
-        }),
-      ),
-      "已提交",
-    );
-    assert.equal(
-      requestClosedLabel(
-        makeUserInputRecord("r-dec", "t1", {
-          status: "answered",
-          answer: { kind: "user_input", action: "decline", answers: {} },
-        }),
-      ),
-      "已跳过",
-    );
-    assert.equal(requestClosedLabel(makeUserInputRecord("r-can", "t1", { status: "cancelled" })), "已撤回");
-    assert.equal(requestClosedLabel(makeUserInputRecord("r-exp", "t1", { status: "expired" })), "已失效");
-    // R1-3: delivery status labels distinguish failed / uncertain / pending from delivered.
-    assert.equal(
-      requestClosedLabel({
-        ...makeUserInputRecord("r-fail", "t1", {
-          status: "answered",
-          answer: { kind: "user_input", action: "submit", answers: { q1: { optionIds: ["ts"], text: null } } },
-        }),
-        deliveryStatus: "failed",
-      }),
-      "发送失败",
-    );
-    assert.equal(
-      requestClosedLabel({
-        ...makeUserInputRecord("r-unc", "t1", {
-          status: "answered",
-          answer: { kind: "user_input", action: "submit", answers: { q1: { optionIds: ["ts"], text: null } } },
-        }),
-        deliveryStatus: "uncertain",
-      }),
-      "投递未确认",
-    );
-    assert.equal(
-      requestClosedLabel({
-        ...makeUserInputRecord("r-pend", "t1", {
-          status: "answered",
-          answer: { kind: "user_input", action: "submit", answers: { q1: { optionIds: ["ts"], text: null } } },
-        }),
-        deliveryStatus: "pending",
-      }),
-      "发送中…",
-    );
+    // deliveryOverrideLabel precedence: failed/uncertain/pending delivery must not display as submitted.
+    const submittedUI = makeUserInputRecord("r-sub", "t1", {
+      status: "answered",
+      answer: { kind: "user_input", action: "submit", answers: { q1: { optionIds: ["ts"], text: null } } },
+    });
+    const acceptedEli: RuntimeRequestRecord = {
+      ...elicitationReq,
+      status: "answered",
+      answer: { kind: "elicitation", action: "accept", content: {} },
+    };
+    for (const answered of [submittedUI, acceptedEli]) {
+      const confirmed = requestClosedLabel(answered);
+      const overrides = (["failed", "uncertain", "pending"] as const).map((deliveryStatus) =>
+        requestClosedLabel({ ...answered, deliveryStatus }),
+      );
+      assert.ok(confirmed.length > 0);
+      assert.equal(new Set(overrides).size, 3);
+      for (const label of overrides) {
+        assert.ok(label.length > 0);
+        assert.notEqual(label, confirmed);
+      }
+    }
 
     // Searchable text includes public choice labels & free text, and strictly excludes secret answers.
     const publicAnswered = makeUserInputRecord("r-pub", "t1", {
@@ -337,32 +292,6 @@ describe("requestSpecs descriptors & 5 isBlocking consumers", () => {
     });
     assert.equal(requestSearchableText(secretAnswered).includes("SECRET-LEAK"), false);
     assert.equal(requestSearchableText(secretAnswered).includes("TypeScript"), false);
-  });
-
-  test("consumer 1 (composerDock): blocking prompt sets hasBlockingOverlay; non-blocking prompt does not", () => {
-    const thread = makeThread("t1");
-    const activeTurn = makeTurn("turn-1", "t1");
-    const blockingDock = resolveComposerDock({
-      thread,
-      activeTurn,
-      liveSession: undefined,
-      now: 1000,
-      hasPrompt: true,
-      hasBlockingPrompt: true,
-    });
-    assert.equal(blockingDock.prompt, true);
-    assert.equal(blockingDock.hasBlockingOverlay, true);
-
-    const nonBlockingDock = resolveComposerDock({
-      thread,
-      activeTurn,
-      liveSession: undefined,
-      now: 1000,
-      hasPrompt: true,
-      hasBlockingPrompt: false,
-    });
-    assert.equal(nonBlockingDock.prompt, true);
-    assert.equal(nonBlockingDock.hasBlockingOverlay, false);
   });
 
   test("consumer 2 (sidebarModel main + ancestor): blocking user_input shows 待输入/子会话待输入; non-blocking stays running/idle", () => {
@@ -387,9 +316,9 @@ describe("requestSpecs descriptors & 5 isBlocking consumers", () => {
     const parentRowB = rowsBlocking.find((r) => r.kind === "thread" && r.thread.id === "p1");
     assert.ok(parentRowB && parentRowB.kind === "thread");
     assert.equal(parentRowB.status.kind, "input");
-    assert.equal(parentRowB.status.badge, "委派待输入");
+    assert.equal(parentRowB.status.badge, tr("sidebar.badgeDelegationInput"));
 
-    // Direct child thread (origin: "user", not delegation) surfaces "子会话待输入".
+    // Direct child thread (origin: "user", not delegation) surfaces child input badge.
     const userChild = makeThread("c2", { origin: "user", parentThreadId: "p1", depth: 1 });
     const stateUserChild = makeState(
       [parent, userChild],
@@ -399,7 +328,7 @@ describe("requestSpecs descriptors & 5 isBlocking consumers", () => {
     const parentRowUC = buildSidebar(stateUserChild, opts).find((r) => r.kind === "thread" && r.thread.id === "p1");
     assert.ok(parentRowUC && parentRowUC.kind === "thread");
     assert.equal(parentRowUC.status.kind, "input");
-    assert.equal(parentRowUC.status.badge, "子会话待输入");
+    assert.equal(parentRowUC.status.badge, tr("sidebar.badgeChildInput"));
 
     // Non-blocking user_input on child -> NOT treated as input blocking!
     const stateNonBlocking = makeState(
@@ -413,7 +342,7 @@ describe("requestSpecs descriptors & 5 isBlocking consumers", () => {
     assert.ok(parentRowNB && parentRowNB.kind === "thread");
     assert.notEqual(parentRowNB.status.kind, "input");
 
-    // Direct blocking user_input on main thread -> "待输入".
+    // Direct blocking user_input on main thread -> own input badge.
     const stateMain = makeState(
       [parent],
       [makeUserInputRecord("r-main", "p1", { blocking: true })],
@@ -423,7 +352,7 @@ describe("requestSpecs descriptors & 5 isBlocking consumers", () => {
     const mainRow = rowsMain.find((r) => r.kind === "thread" && r.thread.id === "p1");
     assert.ok(mainRow && mainRow.kind === "thread");
     assert.equal(mainRow.status.kind, "input");
-    assert.equal(mainRow.status.badge, "待输入");
+    assert.equal(mainRow.status.badge, tr("sidebar.badgeInput"));
   });
 
   test("consumer 3 (notifications): blocking user_input emits 需要你决定 / 等你回答; non-blocking emits nothing", () => {
@@ -471,8 +400,9 @@ describe("requestSpecs descriptors & 5 isBlocking consumers", () => {
     );
     assert.equal(stepB.notes.length, 1);
     assert.equal(stepB.notes[0]?.kind, "decision");
-    assert.equal(stepB.notes[0]?.title, "需要你决定");
-    assert.equal(stepB.notes[0]?.body, "构建系统：等你回答");
+    assert.equal(stepB.notes[0]?.title, tr("notifications.decisionNeeded"));
+    assert.ok(stepB.notes[0]?.body.includes("构建系统"));
+    assert.ok(stepB.notes[0]?.body.includes(tr("requests.notify.question")));
   });
 
   test("consumer 4 (delegations): blocking user_input marks waiting=true; non-blocking keeps false", () => {
@@ -536,23 +466,31 @@ describe("requestSpecs descriptors & 5 isBlocking consumers", () => {
       required: true,
     };
 
-    withFallbackLocale("en", () => {
-      assert.equal(userInputQuestionText(numFallback), "Question 2");
-      assert.equal(userInputQuestionText(replyFallback), "Please enter your reply");
+    const enPair = withFallbackLocale("en", () => {
+      const expectedNum = tr("dock.questionNumber", { number: 2 });
+      const expectedReply = tr("dock.questionReplyPrompt");
+      assert.equal(userInputQuestionText(numFallback), expectedNum);
+      assert.equal(userInputQuestionText(replyFallback), expectedReply);
       assert.equal(userInputQuestionText(explicitChinese), "问题 2");
       const rec: RuntimeRequestRecord = {
         ...makeUserInputRecord("r-fb", "t1"),
         request: { kind: "user_input", blocking: true, questions: [numFallback, replyFallback, explicitChinese] },
       };
       const search = requestSearchableText(rec);
-      assert.ok(search.includes("Question 2"));
-      assert.ok(search.includes("Please enter your reply"));
+      assert.ok(search.includes(expectedNum));
+      assert.ok(search.includes(expectedReply));
       assert.ok(search.includes("问题 2"));
+      return [expectedNum, expectedReply] as const;
     });
 
-    withFallbackLocale("zh-CN", () => {
-      assert.equal(userInputQuestionText(numFallback), "问题 2");
-      assert.equal(userInputQuestionText(replyFallback), "请输入回复");
+    const zhPair = withFallbackLocale("zh-CN", () => {
+      const expectedNum = tr("dock.questionNumber", { number: 2 });
+      const expectedReply = tr("dock.questionReplyPrompt");
+      assert.equal(userInputQuestionText(numFallback), expectedNum);
+      assert.equal(userInputQuestionText(replyFallback), expectedReply);
+      return [expectedNum, expectedReply] as const;
     });
+    assert.notEqual(enPair[0], zhPair[0]);
+    assert.notEqual(enPair[1], zhPair[1]);
   });
 });

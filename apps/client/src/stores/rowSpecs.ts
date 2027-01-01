@@ -277,42 +277,6 @@ export function projectStreamingMarkdown(text: string): MarkdownFenceSnapshot {
   };
 }
 
-export function isTrailingUnclosedFence(
-  source: string | MarkdownFenceSnapshot | undefined,
-  language: string,
-  code: string,
-  occurrenceIndex?: number,
-): boolean {
-  if (!source) return false;
-  const fences = streamingFences(source);
-  const last = fences.at(-1);
-  const targetLang = language.toLowerCase();
-  if (!last || last.closed || last.language?.toLowerCase() !== targetLang) return false;
-  if (occurrenceIndex !== undefined) return last.occurrenceIndex === occurrenceIndex;
-
-  // Without an index, an earlier identical block makes this match ambiguous.
-  return (
-    matchesStreamingFenceBody(last, code) &&
-    !fences.some(
-      (seg) => seg.closed && seg.language?.toLowerCase() === targetLang && matchesStreamingFenceBody(seg, code),
-    )
-  );
-}
-
-export function matchesFenceOccurrence(
-  source: string | MarkdownFenceSnapshot | undefined,
-  language: string,
-  code: string,
-  occurrenceIndex: number,
-): boolean {
-  if (!source || !Number.isInteger(occurrenceIndex) || occurrenceIndex < 0) return false;
-  const targetLang = language.toLowerCase();
-  const fence = streamingFences(source).find(
-    (seg) => seg.occurrenceIndex === occurrenceIndex && seg.language?.toLowerCase() === targetLang,
-  );
-  return !!fence && matchesStreamingFenceBody(fence, code);
-}
-
 export type MarkdownFenceState = "open" | "closed" | "implicit" | "stale";
 
 /** A displaced claim may briefly outlive its TextView block on takeover. */

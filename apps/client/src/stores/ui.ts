@@ -16,8 +16,14 @@ import { pickHomeGreeting } from "./homeGreeting.ts";
 import { tr } from "./i18n.ts";
 import type { AppLocale, LanguagePreference } from "./locale.ts";
 import type { ModelPickerTab } from "./modelPickerTab.ts";
+import type { OrchestrationState } from "./orchestrationState.ts";
 import { type ProviderEfforts, setProviderEffort } from "./providerEfforts.ts";
-import { applySidebarOrderEvent, reconcileSidebarOrder, type SidebarMode } from "./sidebarModel.ts";
+import {
+  applySidebarOrderEvent,
+  reconcileHiddenProjects,
+  reconcileSidebarOrder,
+  type SidebarMode,
+} from "./sidebarModel.ts";
 import {
   EMPTY_SIDEBAR_ORDER,
   type SidebarOrder,
@@ -81,6 +87,9 @@ export const layout = computed(() => resolveLayout(layoutChanges()));
 const sessionLayouts = signal<SessionLayouts>(new Map());
 export const layoutForSession = (owner: string | null) => resolveSessionLayout(layout(), sessionLayouts(), owner);
 export const folds = signal<ListFolds>({ collapsedGroups: new Set(), expandedThreads: new Set() });
+export const hiddenProjects = signal<ReadonlySet<string>>(new Set());
+/** A row to scroll to once it is listed (`header:<group key>`): a project revealed from ⌘K or re-adding. */
+export const revealRow = signal<string | null>(null);
 export const sidebarOrder = signal<SidebarOrder>(EMPTY_SIDEBAR_ORDER);
 const overrides = signal<UiOverrides>({});
 const preferences = computed(() => resolveUiPreferences(overrides()));
@@ -276,6 +285,7 @@ export async function loadUiState(onPreferencesLoaded?: () => void): Promise<voi
     collapsedGroups: new Set(runtime.collapsedGroups),
     expandedThreads: new Set(runtime.expandedThreads),
   });
+  hiddenProjects.set(new Set(runtime.hiddenProjects));
   sidebarOrder.set(runtime.sidebarOrder);
   startUiStateReconciler();
   favoriteModels.set(runtime.favoriteModels);
@@ -418,6 +428,7 @@ function saveNow(): Promise<void> {
     sessionLayouts: sessionLayouts(),
     collapsedGroups: [...f.collapsedGroups],
     expandedThreads: [...f.expandedThreads],
+    hiddenProjects: [...hiddenProjects()],
     sidebarOrder: sidebarOrder(),
     favoriteModels: favoriteModels(),
     hiddenModels: hiddenModels(),
@@ -538,6 +549,28 @@ export function expandGroup(key: string) {
   if (!folds().collapsedGroups.has(key)) return;
   folds.set({ ...folds(), collapsedGroups: toggled(folds().collapsedGroups, key) });
   save();
+}
+
+/** Hides an empty project from the sidebar (device-local); returns true when state changed. */
+export function hideProject(projectId: string): boolean {
+  const current = untracked(hiddenProjects);
+  if (current.has(projectId)) return false;
+  const next = new Set(current);
+  next.add(projectId);
+  hiddenProjects.set(next);
+  save();
+  return true;
+}
+
+/** Restores a hidden project to the sidebar (device-local); returns true when state changed. */
+export function unhideProject(projectId: string): boolean {
+  const current = untracked(hiddenProjects);
+  if (!current.has(projectId)) return false;
+  const next = new Set(current);
+  next.delete(projectId);
+  hiddenProjects.set(next);
+  save();
+  return true;
 }
 
 export function toggleThreadChildren(threadId: string) {
@@ -672,11 +705,48 @@ function startUiStateReconciler() {
     untracked(() => {
       const state = orchestration();
       setSessionLayouts(reconcileSessionLayouts(sessionLayouts(), (id) => state.threads.has(id)));
-      const current = sidebarOrder();
-      const next = reconcileSidebarOrder(current, state);
-      if (next === current) return;
-      sidebarOrder.set(next);
-      save();
+      const currentOrder = sidebarOrder();
+      const nextOrder = reconcileSidebarOrder(currentOrder, state);
+      if (nextOrder !== currentOrder) {
+        sidebarOrder.set(nextOrder);
+        save();
+      }
+    });
+  });
+
+  // Reconcile hidden empty projects only against settled post-batch state and active sidebarMode
+  // (never during replay or intermediate events within a multi-event command batch).
+  let lastHiddenGen = -1;
+  let lastHiddenProjects: OrchestrationState["projects"] | null = null;
+  let lastHiddenGroups: OrchestrationState["groups"] | null = null;
+  let lastHiddenThreads: OrchestrationState["threads"] | null = null;
+  let lastHiddenMode: SidebarMode | null = null;
+  effect(() => {
+    const sync = orchestrationSync();
+    if (!sync.loaded || !sync.caughtUp) return;
+    const state = orchestration();
+    const mode = sidebarMode();
+    if (
+      sync.generation === lastHiddenGen &&
+      state.projects === lastHiddenProjects &&
+      state.groups === lastHiddenGroups &&
+      state.threads === lastHiddenThreads &&
+      mode === lastHiddenMode
+    ) {
+      return;
+    }
+    lastHiddenGen = sync.generation;
+    lastHiddenProjects = state.projects;
+    lastHiddenGroups = state.groups;
+    lastHiddenThreads = state.threads;
+    lastHiddenMode = mode;
+    untracked(() => {
+      const currentHidden = hiddenProjects();
+      const nextHidden = reconcileHiddenProjects(currentHidden, state, mode);
+      if (nextHidden !== currentHidden) {
+        hiddenProjects.set(nextHidden);
+        save();
+      }
     });
   });
 }
@@ -694,11 +764,13 @@ onOrchestrationEvent((event) => {
       setSessionLayouts(next);
     }
   }
-  const current = untracked(sidebarOrder);
-  const next = applySidebarOrderEvent(current, event, untracked(orchestration));
-  if (next === current) return;
-  sidebarOrder.set(next);
-  save();
+  const state = untracked(orchestration);
+  const currentOrder = untracked(sidebarOrder);
+  const nextOrder = applySidebarOrderEvent(currentOrder, event, state);
+  if (nextOrder !== currentOrder) {
+    sidebarOrder.set(nextOrder);
+    save();
+  }
 });
 
 deviceCache.onClear(() => {

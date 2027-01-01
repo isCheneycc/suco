@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
+  type ArtifactRef,
   type Item,
   type LiveItem,
   type OrchestrationEvent,
@@ -10,6 +11,7 @@ import {
   type Task,
   type ThreadHistory,
   type Turn,
+  type TurnDeliveries,
 } from "@suco/protocol";
 import {
   applyConversationEvent,
@@ -1844,5 +1846,260 @@ describe("rollback in the loaded record (PRD §7.2 D)", () => {
     );
     assert.equal(detached.hasNewer, undefined);
     assert.deepEqual([...detached.items.keys()], ["a1"]);
+  });
+
+  test("artifact_delivery merges into Turn.deliveries, stays preserved across prependHistory, and emits no row", () => {
+    const refRev1: ArtifactRef = {
+      kind: "artifact_revision",
+      environmentId: "00000000-0000-4000-8000-000000000001",
+      artifactId: "10000000-0000-4000-8000-000000000001",
+      revisionId: "20000000-0000-4000-8000-000000000001",
+      manifestId: "30000000-0000-4000-8000-000000000001",
+      entryPath: "demo.html",
+      title: "Demo",
+      artifactKind: "html",
+      mime: "text/html",
+      size: 100,
+    };
+    const refRev2: ArtifactRef = {
+      ...refRev1,
+      revisionId: "20000000-0000-4000-8000-000000000002",
+      manifestId: "30000000-0000-4000-8000-000000000002",
+    };
+    const userItem: Item = {
+      id: "u1",
+      threadId: "t1",
+      turnId: "a",
+      ordinal: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      kind: "user_message",
+      text: "make a demo",
+      resources: [],
+      origin: "user",
+      taskId: null,
+      references: [],
+    };
+    let state = fromHistory(
+      page({
+        sequence: 10,
+        turns: [turn("a", { status: "running", completedAt: null })],
+        items: [userItem],
+      }),
+    );
+    seq = 10;
+    const toolItem: Item = {
+      id: "tool-1",
+      threadId: "t1",
+      turnId: "a",
+      ordinal: 2,
+      createdAt: 15,
+      updatedAt: 18,
+      kind: "tool_call",
+      tool: { kind: "mcp", server: "suco", tool: "publish_artifact", input: {} },
+      status: "completed",
+      output: "ok",
+    };
+    const d1: Item = {
+      id: "deliv-1",
+      threadId: "t1",
+      turnId: "a",
+      ordinal: 3,
+      createdAt: 20,
+      updatedAt: 20,
+      kind: "artifact_delivery",
+      resources: [refRev1],
+    };
+    const d2: Item = {
+      id: "deliv-2",
+      threadId: "t1",
+      turnId: "a",
+      ordinal: 4,
+      createdAt: 30,
+      updatedAt: 30,
+      kind: "artifact_delivery",
+      resources: [refRev2],
+    };
+    state = applyConversationEvent(state, event("item.recorded", { item: toolItem }));
+    state = applyConversationEvent(state, event("item.recorded", { item: d1 }));
+    // Duplicate same item.recorded is strictly idempotent.
+    const afterDup = applyConversationEvent(state, event("item.recorded", { item: d1 }));
+    assert.equal(afterDup.turns.get("a")?.deliveries?.items[0]?.revisionCount, 1);
+    assert.equal(afterDup.turns.get("a")?.deliveries?.total, 1);
+
+    state = applyConversationEvent(afterDup, event("item.recorded", { item: d2 }));
+    state = applyConversationEvent(state, event("item.recorded", { item: item("a1", "a", 5, "Done!") }));
+    state = applyConversationEvent(
+      state,
+      event("turn.completed", {
+        threadId: "t1",
+        turnId: "a",
+        status: "completed",
+        error: null,
+        usage: null,
+        completedAt: 40,
+      }),
+    );
+
+    const turnA = state.turns.get("a");
+    assert.equal(turnA?.deliveries?.total, 1);
+    assert.equal(turnA?.deliveries?.items.length, 1);
+    assert.equal(turnA?.deliveries?.items[0]?.revisionId, refRev2.revisionId);
+    assert.equal(turnA?.deliveries?.items[0]?.revisionCount, 2);
+
+    // artifact_delivery stays in state.items for ordinal continuity, emits NO conversation row,
+    // and never disrupts attachEnds on the final reply.
+    assert.equal(state.items.has("deliv-1"), true);
+    assert.equal(state.items.has("deliv-2"), true);
+    const rawRows = conversationRows(state, []);
+    assert.equal(
+      rawRows.some((r) => r.key === "deliv-1" || r.key === "deliv-2"),
+      false,
+    );
+    const attached = attachEnds(rawRows);
+    const replyRow = attached.find((r) => r.kind === "item" && r.item.id === "a1");
+    assert.ok(replyRow?.kind === "item" && replyRow.end?.id === "a");
+    assert.equal(replyRow.end.deliveries?.items[0]?.revisionId, refRev2.revisionId);
+
+    // prependHistory fills missing deliveries from an older page while preserving newer live deliveries.
+    const withoutLiveDeliveries = fromHistory(
+      page({
+        sequence: 20,
+        turns: [turn("a")],
+        items: [item("a1", "a", 4, "Done!")],
+        hasMore: true,
+      }),
+    );
+    const olderWithDeliveries = page({
+      sequence: 20,
+      turns: [turn("a", { deliveries: turnA?.deliveries })],
+      items: [userItem],
+      hasMore: false,
+    });
+    const prepended = prependHistory(withoutLiveDeliveries, olderWithDeliveries);
+    assert.equal(prepended.turns.get("a")?.deliveries?.items[0]?.revisionId, refRev2.revisionId);
+  });
+
+  test("M8: item.recorded and turn.completed adopt authoritative WS turnDeliveries while capture tools without turnDeliveries leave deliveries untouched", () => {
+    const generatedImg: ArtifactRef = {
+      kind: "artifact_revision",
+      environmentId: "00000000-0000-4000-8000-000000000001",
+      artifactId: "10000000-0000-4000-8000-000000000010",
+      revisionId: "20000000-0000-4000-8000-000000000010",
+      manifestId: "30000000-0000-4000-8000-000000000010",
+      entryPath: "render.png",
+      title: "Render",
+      artifactKind: "image",
+      mime: "image/png",
+      size: 512,
+    };
+    const captureShot: ArtifactRef = {
+      kind: "artifact_revision",
+      environmentId: "00000000-0000-4000-8000-000000000001",
+      artifactId: "10000000-0000-4000-8000-000000000099",
+      revisionId: "20000000-0000-4000-8000-000000000099",
+      manifestId: "30000000-0000-4000-8000-000000000099",
+      entryPath: "capture.png",
+      title: "Capture",
+      artifactKind: "image",
+      mime: "image/png",
+      size: 256,
+    };
+    const authoritativeFromTool: TurnDeliveries = {
+      items: [
+        {
+          artifactId: generatedImg.artifactId,
+          revisionId: generatedImg.revisionId,
+          ref: generatedImg,
+          deliveryOrdinal: 2,
+          deliveredAt: 20,
+          revisionCount: 1,
+        },
+      ],
+      total: 1,
+    };
+    const authoritativeOnComplete: TurnDeliveries = {
+      items: authoritativeFromTool.items,
+      total: 66,
+    };
+    let state = fromHistory(
+      page({
+        sequence: 30,
+        turns: [turn("a", { status: "running", completedAt: null })],
+        items: [],
+      }),
+    );
+    seq = 30;
+
+    // 1. Native deliverable tool_call completion carries authoritative WS turnDeliveries -> updates turn.deliveries.
+    const nativeDeliverableTool: Item = {
+      id: "tool-gen",
+      threadId: "t1",
+      turnId: "a",
+      ordinal: 2,
+      createdAt: 15,
+      updatedAt: 20,
+      kind: "tool_call",
+      tool: { kind: "other", name: "image_generate", input: {} },
+      status: "completed",
+      output: "ok",
+      resources: [generatedImg],
+    };
+    state = applyConversationEvent(
+      state,
+      event("item.recorded", { item: nativeDeliverableTool, turnDeliveries: authoritativeFromTool }),
+    );
+    assert.deepEqual(state.turns.get("a")?.deliveries, authoritativeFromTool);
+
+    // 2. Non-deliverable capture tool_call without turnDeliveries must NOT pollute turn.deliveries.
+    const captureTool: Item = {
+      id: "tool-cap",
+      threadId: "t1",
+      turnId: "a",
+      ordinal: 3,
+      createdAt: 25,
+      updatedAt: 26,
+      kind: "tool_call",
+      tool: { kind: "other", name: "browser_screenshot", input: {} },
+      status: "completed",
+      output: "captured",
+      resources: [captureShot],
+    };
+    state = applyConversationEvent(state, event("item.recorded", { item: captureTool }));
+    assert.deepEqual(state.turns.get("a")?.deliveries, authoritativeFromTool);
+
+    // 3. turn.completed carrying authoritative turnDeliveries overwrites turn.deliveries (e.g. exact >64 count).
+    state = applyConversationEvent(
+      state,
+      event("turn.completed", {
+        threadId: "t1",
+        turnId: "a",
+        status: "completed",
+        error: null,
+        usage: null,
+        completedAt: 40,
+        turnDeliveries: authoritativeOnComplete,
+      }),
+    );
+    assert.deepEqual(state.turns.get("a")?.deliveries, authoritativeOnComplete);
+
+    // 4. R2-S1: Out-of-window tool_call completion (hasMore: true, ordinal < oldestOrdinal) still updates
+    // authoritative turnDeliveries on an already-loaded turn without inserting the out-of-window item.
+    const windowed = fromHistory(
+      page({
+        sequence: 50,
+        turns: [turn("a", { status: "running", completedAt: null })],
+        items: [item("later-msg", "a", 10, "working...")],
+        hasMore: true,
+      }),
+    );
+    seq = 50;
+    const outOfWindowTool: Item = { ...nativeDeliverableTool, id: "tool-earlier", ordinal: 2 };
+    const afterOutOfWindow = applyConversationEvent(
+      windowed,
+      event("item.recorded", { item: outOfWindowTool, turnDeliveries: authoritativeFromTool }),
+    );
+    assert.equal(afterOutOfWindow.items.has("tool-earlier"), false);
+    assert.deepEqual(afterOutOfWindow.turns.get("a")?.deliveries, authoritativeFromTool);
   });
 });

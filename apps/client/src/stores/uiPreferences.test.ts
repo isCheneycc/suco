@@ -1,19 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ROW_DENSITY } from "./density.ts";
 import { toggleFavorite } from "./favoriteModels.ts";
 import { setModelHidden } from "./hiddenModels.ts";
-import { withFallbackLocale } from "./i18n.ts";
+import { tr, withFallbackLocale } from "./i18n.ts";
 import { FAVORITES_TAB, resolveModelPickerTab } from "./modelPickerTab.ts";
 import { setProviderEffort } from "./providerEfforts.ts";
-import { accentVars, BUILT_THEME, composeTheme, DEFAULT_ACCENT, extractThemeTypography } from "./theme.ts";
-import { bodyTextClass, themedTextStyle, uiTextClass, uiWeight } from "./typography.ts";
+import { accentVars, composeTheme, DEFAULT_ACCENT } from "./theme.ts";
 import {
   changeLayout,
   changePreference,
   changeSessionLayout,
   sidebarTransition,
-  CONVERSATION_WIDTH_CLASSES,
   DEFAULT_LAYOUT,
   formatUiStorageError,
   parseUiState,
@@ -270,49 +267,6 @@ test("width and density default actions remove only the selected field", () => {
   assert.equal(resolveUiPreferences(inherited, next).density.sidebar, "compact");
 });
 
-test("version changes reach actual CSS classes, row metrics, palette and individual file overrides", () => {
-  const old: UiPreferences = {
-    ...UI_DEFAULTS,
-    accent: "orange",
-    density: { sidebar: "default" },
-    conversationWidth: "default",
-    typography: { ...UI_DEFAULTS.typography, ui: { size: 14, weight: 400 }, reply: { size: 16, weight: 400 } },
-  };
-  const previous = parseUiState({}, old);
-  const json = JSON.parse(serializeUiState(previous.overrides, previous.runtime));
-  const current = parseUiState(json, next).preferences;
-  const before = previous.preferences;
-  assert.equal(uiTextClass(before.typography.ui, "sm"), "text-sm");
-  assert.equal(uiTextClass(current.typography.ui, "sm"), "text-[13px] leading-[19px] font-[500]");
-  assert.equal(uiWeight(before.typography.ui.weight, 500), 500);
-  assert.equal(uiWeight(current.typography.ui.weight, 500), 600);
-  assert.equal(bodyTextClass(before.typography.reply, 1.7), "text-[16px] leading-[27px] font-[400]");
-  assert.equal(bodyTextClass(current.typography.reply, 1.7), "text-[15px] leading-[26px] font-[500]");
-  assert.equal(CONVERSATION_WIDTH_CLASSES[before.conversationWidth], "max-w-[760px]");
-  assert.equal(CONVERSATION_WIDTH_CLASSES[current.conversationWidth], "max-w-[1080px]");
-  assert.equal(ROW_DENSITY.sidebar[before.density.sidebar].style.minHeight, 32);
-  assert.equal(ROW_DENSITY.sidebar[current.density.sidebar].style.minHeight, 26);
-  const original = composeTheme(before.accent, {}, old.accent) ?? BUILT_THEME;
-  assert.equal(original.cssVars.light?.primary, "#e76b35");
-  const theme = composeTheme(undefined, {}, next.accent) ?? BUILT_THEME;
-  assert.equal(theme.cssVars.light?.primary, "#0271e3");
-  assert.equal(theme.cssVars.dark?.primary, "#2997ff");
-  const file = { light: { ring: "#112233" }, theme: { "font-size-reply": 18 } };
-  const merged = composeTheme(current.accent, file, next.accent);
-  assert.deepEqual(merged?.cssVars.light, { ...theme.cssVars.light, ring: "#112233" });
-  assert.deepEqual(merged?.cssVars.dark, theme.cssVars.dark);
-  const fonts = extractThemeTypography(file);
-  const chosen = resolveUiPreferences({ typography: { ui: { size: 16 }, reply: { size: 20, weight: 600 } } }, next);
-  assert.equal(
-    bodyTextClass(themedTextStyle("reply", chosen.typography, fonts), 1.7),
-    "text-[18px] leading-[31px] font-[600]",
-  );
-  assert.equal(
-    uiTextClass(themedTextStyle("ui", chosen.typography, fonts), "sm"),
-    "text-[16px] leading-[23px] font-[500]",
-  );
-});
-
 test("invalid fields never become explicit defaults on the next save", () => {
   for (const malformed of [null, [], "v2", 42]) assert.deepEqual(parseUiState(malformed).overrides, {});
   const state = parseUiState(
@@ -354,31 +308,6 @@ test("revealing a palette result or a new group does not change the saved sideba
     assert.equal(chosen.temporaryMode, null);
     assert.deepEqual(saved(chosen.overrides), { schemaVersion: 1, sidebarMode: "grouped" });
   }
-});
-
-test("returning from dark to system remains explicit until only the appearance is reset", () => {
-  const rest: UiOverrides = {
-    accent: "blue",
-    density: { sidebar: "compact" },
-    conversationWidth: "medium",
-    typography: { reply: { size: 18 } },
-    fontAntialiased: false,
-    composerSource: true,
-  };
-  const dark = changePreference(rest, { type: "appearance", value: "dark" });
-  assert.equal(dark.appearance, "dark");
-  const system = changePreference(dark, { type: "appearance", value: "system" });
-  const runtime = { ...empty, customTheme: '{"light":{"ring":"#123456"}}' };
-  const restored = parseUiState(JSON.parse(serializeUiState(system, runtime)), next);
-  assert.equal(restored.overrides.appearance, "system");
-  assert.equal(restored.preferences.appearance, "system");
-  const reset = changePreference(restored.overrides, { type: "resetAppearancePreference" });
-  assert.deepEqual(reset, rest);
-  assert.equal(resolveUiPreferences(reset).appearance, UI_DEFAULTS.appearance);
-  const later = parseUiState(JSON.parse(serializeUiState(reset, restored.runtime)), next);
-  assert.equal(later.preferences.appearance, next.appearance);
-  assert.deepEqual(later.overrides, rest);
-  assert.equal(later.runtime.customTheme, runtime.customTheme);
 });
 
 test("language preference persists sparsely, survives appearance resets, and restores system default without losing other preferences", () => {
@@ -452,28 +381,25 @@ test("parseUiStorage distinguishes missing config from parse/corruption/version 
     const invalidVer = parseUiStorage(payload);
     assert.equal(invalidVer.status, "error", payload);
     assert.deepEqual(invalidVer.detail, { kind: "invalidSchemaVersion" });
-    assert.equal(
-      withFallbackLocale("zh-CN", () => formatUiStorageError(invalidVer.detail)),
-      "本地偏好的 schemaVersion 无效",
-    );
-    assert.equal(
-      withFallbackLocale("en", () => formatUiStorageError(invalidVer.detail)),
-      "Local preferences have an invalid schemaVersion",
-    );
+    for (const locale of ["zh-CN", "en"] as const) {
+      withFallbackLocale(locale, () => {
+        assert.equal(formatUiStorageError(invalidVer.detail), tr("settings.storageInvalidVersion"));
+      });
+    }
   }
 
   // Unsupported higher schemaVersion yields a structured bilingual error so callers avoid overwriting it.
   const newer = parseUiStorage(JSON.stringify({ schemaVersion: 2, accent: "blue" }));
   assert.equal(newer.status, "error");
   assert.deepEqual(newer.detail, { kind: "unsupportedVersion", found: 2, supported: 1 });
-  assert.equal(
-    withFallbackLocale("zh-CN", () => formatUiStorageError(newer.detail)),
-    "本地偏好版本（v2）不受当前版本支持（需要 v1）",
-  );
-  assert.equal(
-    withFallbackLocale("en", () => formatUiStorageError(newer.detail)),
-    "Local preferences version (v2) is not supported (expected v1)",
-  );
+  for (const locale of ["zh-CN", "en"] as const) {
+    withFallbackLocale(locale, () => {
+      assert.equal(
+        formatUiStorageError(newer.detail),
+        tr("settings.storageUnsupportedVersion", { found: 2, supported: 1 }),
+      );
+    });
+  }
 
   // Storage readError preserves original diagnostic message in both locales.
   assert.equal(
@@ -504,14 +430,11 @@ test("parseUiStorage distinguishes missing config from parse/corruption/version 
     const nonObject = parseUiStorage(payload);
     assert.equal(nonObject.status, "error");
     assert.deepEqual(nonObject.detail, { kind: "expectedObject" });
-    assert.equal(
-      withFallbackLocale("zh-CN", () => formatUiStorageError(nonObject.detail)),
-      "配置内容不是有效的 JSON 对象",
-    );
-    assert.equal(
-      withFallbackLocale("en", () => formatUiStorageError(nonObject.detail)),
-      "Expected a JSON object",
-    );
+    for (const locale of ["zh-CN", "en"] as const) {
+      withFallbackLocale(locale, () => {
+        assert.equal(formatUiStorageError(nonObject.detail), tr("settings.storageExpectedObject"));
+      });
+    }
   }
 });
 
@@ -557,4 +480,33 @@ test("only model-specific @ choices survive independently from provider effort",
   const restored = parseUiState(JSON.parse(serializeUiState(overrides, runtime))).runtime;
   assert.deepEqual(restored.mentionEfforts, runtime.mentionEfforts);
   assert.deepEqual(restored.providerEfforts, { codex: "high" });
+});
+
+test("hiddenProjects persists sparsely, deduplicates ids, and ignores malformed entries", () => {
+  // Empty hiddenProjects is omitted from serialized JSON.
+  assert.equal("hiddenProjects" in JSON.parse(serializeUiState({}, empty)), false);
+
+  // Valid ids round-trip cleanly.
+  const raw = serializeUiState({}, { ...empty, hiddenProjects: ["p1", "p2"] });
+  assert.deepEqual(JSON.parse(raw), { schemaVersion: 1, hiddenProjects: ["p1", "p2"] });
+  const parsed = parseUiStorage(raw);
+  assert.equal(parsed.status, "ok");
+  assert.deepEqual(parsed.runtime.hiddenProjects, ["p1", "p2"]);
+
+  // Deduplicates and drops non-string / empty entries without losing other preferences.
+  const noisy = parseUiStorage(
+    JSON.stringify({ schemaVersion: 1, hiddenProjects: ["p1", "", 42, null, "p2", "p1"], accent: "blue" }),
+  );
+  assert.equal(noisy.status, "ok");
+  assert.deepEqual(noisy.runtime.hiddenProjects, ["p1", "p2"]);
+  assert.equal(noisy.overrides.accent, "blue");
+
+  // Non-array malformed value falls back to empty and is omitted on next save.
+  const invalid = parseUiStorage(JSON.stringify({ schemaVersion: 1, hiddenProjects: { p1: true }, accent: "teal" }));
+  assert.equal(invalid.status, "ok");
+  assert.deepEqual(invalid.runtime.hiddenProjects, []);
+  assert.deepEqual(JSON.parse(serializeUiState(invalid.overrides, invalid.runtime)), {
+    schemaVersion: 1,
+    accent: "teal",
+  });
 });

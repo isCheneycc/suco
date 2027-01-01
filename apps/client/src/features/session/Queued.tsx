@@ -24,6 +24,7 @@ import {
 } from "./actions.ts";
 import { editQueuedInComposer } from "../../stores/composerPort.ts";
 import { isSlashCommand } from "../../stores/composerText.ts";
+import type { FlightRow } from "./SendFlightOverlay.tsx";
 import { ACTION_ICON, childNotice, UserMessage } from "./Message.tsx";
 import { t, tp } from "../../platform/i18n.ts";
 
@@ -108,6 +109,9 @@ function QueuedQuestionReply(props: { entry: QueueEntry; status: QueuedStatus })
         text={entry().text}
         references={[]}
         resources={entry().resources}
+        inlineAssets={entry().inlineAssets}
+        failedAssets={entry().failedAssets}
+        assetBindingTruncated={entry().assetBindingTruncated}
         provider={guestModel()?.provider ?? threadProvider()}
         waiting
       />
@@ -146,7 +150,7 @@ function QueuedQuestionReply(props: { entry: QueueEntry; status: QueuedStatus })
   );
 }
 
-export function QueuedMessage(props: { entry: QueueEntry; status: QueuedStatus }) {
+export function QueuedMessage(props: { flightRow?: FlightRow; entry: QueueEntry; status: QueuedStatus }) {
   return (
     <If
       when={isQuestionReplyEntry(props.entry)}
@@ -156,7 +160,7 @@ export function QueuedMessage(props: { entry: QueueEntry; status: QueuedStatus }
           else={
             <If
               when={props.entry.origin === "system"}
-              else={<QueuedBubble entry={props.entry} status={props.status} />}
+              else={<QueuedBubble flightRow={props.flightRow} entry={props.entry} status={props.status} />}
             >
               <QueuedNotice entry={props.entry} status={props.status} />
             </If>
@@ -171,7 +175,7 @@ export function QueuedMessage(props: { entry: QueueEntry; status: QueuedStatus }
   );
 }
 
-function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
+function QueuedBubble(props: { flightRow?: FlightRow; entry: QueueEntry; status: QueuedStatus }) {
   const entry = () => props.entry;
   /** Sent to another model for one turn ("本轮 → X"). */
   const guestModel = () => (entry().guest?.invitedBy === "user" ? entry().guest!.model : null);
@@ -204,10 +208,14 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
         id={entry().id}
         threadId={entry().threadId}
         text={entry().text}
+        flightRow={props.flightRow}
         session={entry().session}
         fromParent={entry().origin === "agent" && !entry().session}
         references={mine() ? displayReferences(entry()) : []}
         resources={entry().resources}
+        inlineAssets={entry().inlineAssets}
+        failedAssets={entry().failedAssets}
+        assetBindingTruncated={entry().assetBindingTruncated}
         skills={mine() ? entry().skills : undefined}
         provider={guestModel()?.provider ?? threadProvider()}
         waiting

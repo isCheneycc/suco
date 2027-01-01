@@ -275,6 +275,18 @@ export function fileFormatLabel(path: string, mime?: string): string {
   return "";
 }
 
+export function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+export function formatResourceSubtitle(metaPath: string, mime: string | undefined, bytes: number): string {
+  const fmt = fileFormatLabel(metaPath, mime);
+  const sz = formatFileSize(bytes);
+  return fmt ? `${fmt} · ${sz}` : sz;
+}
+
 /**
  * Whether a file link's anchor label reads as a file path / filename (renders in `codeFont()`) vs natural language
  * prose like `发布脚本说明` or `release script` (keeps `readingFont()`).

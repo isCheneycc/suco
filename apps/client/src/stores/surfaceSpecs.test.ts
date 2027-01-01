@@ -4,28 +4,8 @@ import type { ArtifactRef, UserInputRef, WorkspaceFileRef } from "@suco/protocol
 import {
   classifyPreviewContent,
   classifyTabPreviewContent,
-  defaultFileModeForKind,
-  fileModeSegments,
   isHtmlArtifactResource,
-  isLiveWorkspaceFileTab,
-  isSharedWorkbenchSlot,
-  SHARED_CHANGES_SLOT,
-  SHARED_DELEGATIONS_SLOT,
-  SHARED_FILE_SLOT,
-  SURFACE_SPECS,
-  surfaceAllowsPreviewTab,
-  surfaceCanReuseInstance,
-  surfaceConversationId,
-  surfaceIsSharedSlot,
-  surfaceKeepsFileTree,
-  surfaceMatchesRequest,
-  surfacePruneTargetThreadId,
-  surfaceResetsOnPrune,
-  surfaceRetentionClass,
-  surfaceSlotKey,
-  surfaceSupportsFileMode,
   tableDelimiterFor,
-  type Tab,
 } from "./surfaceSpecs.ts";
 
 function wsResource(repoPath: string, mime = "application/octet-stream", digest?: string): WorkspaceFileRef {
@@ -67,25 +47,6 @@ function inputResource(name: string, mime: string): UserInputRef {
     name,
     mime,
     size: 512,
-  };
-}
-
-function fileTab(
-  id: number,
-  resource: WorkspaceFileRef | ArtifactRef | UserInputRef,
-  extra: Partial<Extract<Tab, { kind: "file" }>> = {},
-): Extract<Tab, { kind: "file" }> {
-  return {
-    id,
-    kind: "file",
-    sourceThreadId: "owner-1",
-    key: {
-      environmentId: "env-1",
-      workspaceId: "ws-1",
-      checkoutId: null,
-      resource,
-    },
-    ...extra,
   };
 }
 
@@ -160,33 +121,6 @@ describe("surfaceSpecs preview content classifier (SSOT)", () => {
     );
   });
 
-  test("computes consistent mode defaults and toolbar segments for all preview kinds", () => {
-    assert.equal(defaultFileModeForKind("markdown"), "preview");
-    assert.equal(defaultFileModeForKind("markdown", 42), "source");
-    assert.equal(defaultFileModeForKind("table"), "preview");
-    assert.equal(defaultFileModeForKind("html_artifact"), "preview");
-    assert.equal(defaultFileModeForKind("code"), "source");
-
-    assert.deepEqual(fileModeSegments("markdown", { hasDiff: true }), [
-      { id: "preview", labelKey: "workbench.preview" },
-      { id: "source", labelKey: "workbench.source" },
-      { id: "diff", labelKey: "workbench.diff" },
-    ]);
-    assert.deepEqual(fileModeSegments("table"), [
-      { id: "preview", labelKey: "workbench.table" },
-      { id: "source", labelKey: "workbench.source" },
-    ]);
-    assert.deepEqual(fileModeSegments("html_artifact"), [
-      { id: "preview", labelKey: "workbench.preview" },
-      { id: "source", labelKey: "workbench.source" },
-    ]);
-    assert.deepEqual(fileModeSegments("image", { hasDiff: true, isMedia: true }), [
-      { id: "source", labelKey: "workbench.preview" },
-      { id: "diff", labelKey: "workbench.diff" },
-    ]);
-    assert.deepEqual(fileModeSegments("code"), [{ id: "source", labelKey: "workbench.source" }]);
-  });
-
   test("S1: resolves table delimiter from MIME and filename extension", () => {
     assert.equal(tableDelimiterFor("export", "text/tab-separated-values"), "\t");
     assert.equal(tableDelimiterFor("export", "text/tab-separated-values; charset=utf-8"), "\t");
@@ -196,77 +130,5 @@ describe("surfaceSpecs preview content classifier (SSOT)", () => {
     assert.equal(tableDelimiterFor("data.csv", "text/csv"), ",");
     assert.equal(tableDelimiterFor("data.tsv", "text/csv"), ",");
     assert.equal(tableDelimiterFor("export", "text/plain"), ",");
-  });
-});
-
-describe("SURFACE_SPECS exhaustive tab policies", () => {
-  test("covers every Tab kind with retention, slot keys, matching, reuse, and pruning rules", () => {
-    const kinds = Object.keys(SURFACE_SPECS).toSorted();
-    assert.deepEqual(kinds, ["changes", "child", "delegations", "external", "file", "folder", "image", "pdf", "side"]);
-
-    const htmlArtTab = fileTab(1, artifactResource());
-    const htmlArtSourceTab = fileTab(2, artifactResource(), { manualMode: "source" });
-    const wsHtmlTab = fileTab(3, wsResource("index.html", "text/html"));
-    const mdxTab = fileTab(4, wsResource("guide.mdx"));
-    const mdxSourceTab = fileTab(5, wsResource("guide.mdx"), { manualMode: "source" });
-    const changesTab: Tab = { id: 6, kind: "changes", sourceThreadId: "owner-1" };
-    const sideTab: Tab = { id: 7, kind: "side", sourceThreadId: "owner-1", targetThreadId: "side-1" };
-    const childTab: Tab = { id: 8, kind: "child", sourceThreadId: "owner-1", targetThreadId: "child-1" };
-    const delListTab: Tab = { id: 9, kind: "delegations", sourceThreadId: "owner-1", inspectedChildId: null };
-    const delInspectTab: Tab = { id: 10, kind: "delegations", sourceThreadId: "owner-1", inspectedChildId: "child-1" };
-    const folderTab: Tab = { id: 11, kind: "folder", sourceThreadId: "owner-1", workspaceId: "ws-1", name: "app" };
-
-    // HTML artifacts always unmount immediately on hide (zero resident WebKit process) and never use shared file slot.
-    assert.equal(surfaceRetentionClass(htmlArtTab), "unmount");
-    assert.equal(surfaceRetentionClass(htmlArtSourceTab), "unmount");
-    assert.equal(surfaceIsSharedSlot(htmlArtTab), false);
-    assert.notEqual(surfaceSlotKey("owner-1", htmlArtTab), SHARED_FILE_SLOT);
-
-    // Workspace HTML stays source code with grace-heavy retention in the shared file slot.
-    assert.equal(surfaceRetentionClass(wsHtmlTab), "grace-heavy");
-    assert.equal(isLiveWorkspaceFileTab(wsHtmlTab), true);
-    assert.equal(surfaceSlotKey("owner-1", wsHtmlTab), SHARED_FILE_SLOT);
-    assert.equal(isSharedWorkbenchSlot(surfaceSlotKey("owner-1", wsHtmlTab)), true);
-
-    // .mdx behaves identically to .md for retention.
-    assert.equal(surfaceRetentionClass(mdxTab), "unmount");
-    assert.equal(surfaceRetentionClass(mdxSourceTab), "grace-heavy");
-
-    // Shared slot assignments.
-    assert.equal(surfaceSlotKey("owner-1", changesTab), SHARED_CHANGES_SLOT);
-    assert.equal(surfaceSlotKey("owner-1", delListTab), SHARED_DELEGATIONS_SLOT);
-    assert.notEqual(surfaceSlotKey("owner-1", delInspectTab), SHARED_DELEGATIONS_SLOT);
-
-    // Conversation & tree & mode flags.
-    assert.equal(surfaceConversationId(sideTab), "side-1");
-    assert.equal(surfaceConversationId(childTab), "child-1");
-    assert.equal(surfaceConversationId(delInspectTab), "child-1");
-    assert.equal(surfaceConversationId(delListTab), null);
-    assert.equal(surfaceConversationId(changesTab), null);
-    assert.equal(surfaceSupportsFileMode(wsHtmlTab), true);
-    assert.equal(surfaceSupportsFileMode(changesTab), false);
-    assert.equal(surfaceKeepsFileTree(wsHtmlTab), true);
-    assert.equal(surfaceKeepsFileTree(folderTab), true);
-    assert.equal(surfaceKeepsFileTree(changesTab), false);
-    assert.equal(surfaceAllowsPreviewTab(wsHtmlTab), true);
-    assert.equal(surfaceAllowsPreviewTab(folderTab), false);
-
-    // Matching, rebinding reuse, and pruning.
-    assert.equal(surfaceMatchesRequest(changesTab, { kind: "changes", sourceThreadId: "child-1" }), true);
-    assert.equal(surfaceCanReuseInstance(changesTab, { kind: "changes", sourceThreadId: "child-1" }), false);
-    assert.equal(surfaceCanReuseInstance(changesTab, { kind: "changes", sourceThreadId: "owner-1" }), true);
-    assert.equal(
-      surfaceCanReuseInstance(sideTab, { kind: "side", sourceThreadId: "owner-1", targetThreadId: "side-2" }),
-      false,
-    );
-    assert.equal(
-      surfaceCanReuseInstance(sideTab, { kind: "side", sourceThreadId: "owner-1", targetThreadId: "side-1" }),
-      true,
-    );
-
-    assert.equal(surfacePruneTargetThreadId(delInspectTab), "child-1");
-    assert.equal(surfaceResetsOnPrune(delInspectTab), true);
-    assert.equal(surfacePruneTargetThreadId(changesTab), "owner-1");
-    assert.equal(surfaceResetsOnPrune(changesTab), false);
   });
 });

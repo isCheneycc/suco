@@ -18,6 +18,7 @@ import {
   type UnknownEvent,
 } from "@suco/protocol/client";
 import { retainedWorkRuns, type HistoryWorkRun } from "./historyWorkRuns.ts";
+import { mergeTurnDeliveries, mergeTurnDelivery } from "./turnDeliveries.ts";
 import type { LiveEpisodeActivity } from "./liveActivity.ts";
 import { isPendingBlockingRequest, requestPendingSurface } from "./requestSpecs.ts";
 import {
@@ -143,12 +144,28 @@ function keepNewer<T extends { id: string }>(current: ReadonlyMap<string, T>, ol
   return next;
 }
 
+function mergeTurns(current: ReadonlyMap<string, Turn>, older: readonly Turn[]): Map<string, Turn> {
+  const next = new Map(current);
+  for (const olderTurn of older) {
+    const existing = next.get(olderTurn.id);
+    if (!existing) {
+      next.set(olderTurn.id, olderTurn);
+      continue;
+    }
+    const mergedDeliveries = mergeTurnDeliveries(existing.deliveries, olderTurn.deliveries);
+    if (mergedDeliveries !== existing.deliveries) {
+      next.set(olderTurn.id, { ...existing, deliveries: mergedDeliveries });
+    }
+  }
+  return next;
+}
+
 /** Adds an older page. What is already loaded is newer than the page (events kept it current), so it wins. */
 export function prependHistory(state: ConversationState, page: ThreadHistory): ConversationState {
   const nextNewest = state.newestOrdinal !== undefined ? highestInPage(page, state.newestOrdinal) : undefined;
   return {
     ...state,
-    turns: keepNewer(state.turns, page.turns),
+    turns: mergeTurns(state.turns, page.turns),
     items: keepNewer(state.items, page.items),
     requests: keepNewer(state.requests, page.requests),
     hasMore: page.hasMore,
@@ -272,11 +289,28 @@ export function applyConversationEvent(
     case "turn.completed": {
       const turn = state.turns.get(event.payload.turnId);
       if (!turn) return advanced;
-      const { status, error, usage, completedAt } = event.payload;
-      return { ...advanced, turns: withEntry(state.turns, turn.id, { ...turn, status, error, usage, completedAt }) };
+      const { status, error, usage, completedAt, turnDeliveries } = event.payload;
+      return {
+        ...advanced,
+        turns: withEntry(state.turns, turn.id, {
+          ...turn,
+          status,
+          error,
+          usage,
+          completedAt,
+          ...(turnDeliveries !== undefined ? { deliveries: turnDeliveries } : {}),
+        }),
+      };
     }
     case "item.recorded": {
       const recorded = event.payload.item;
+      let turns = state.turns;
+      const turn = state.turns.get(recorded.turnId);
+      // Apply authoritative Host `turnDeliveries` to an already-loaded turn even if the item itself sits outside
+      // the loaded contiguous item window (e.g. an earlier tool_call completing after many newer messages, R2-S1).
+      if (turn && event.payload.turnDeliveries !== undefined) {
+        turns = withEntry(state.turns, turn.id, { ...turn, deliveries: event.payload.turnDeliveries });
+      }
       // Maintain the contiguous-window invariant `[oldestOrdinal .. newestOrdinal]`: when older or newer pages remain
       // unloaded, an out-of-window update must not create a hole.
       if (
@@ -285,13 +319,34 @@ export function applyConversationEvent(
         recorded.ordinal < state.oldestOrdinal &&
         !state.items.has(recorded.id)
       ) {
-        return advanced;
+        return turns === state.turns ? advanced : { ...advanced, turns };
       }
       if (detached && !state.items.has(recorded.id)) {
         const newest = highestOrdinal(state);
-        if (newest === null || recorded.ordinal > newest) return advanced;
+        if (newest === null || recorded.ordinal > newest) {
+          return turns === state.turns ? advanced : { ...advanced, turns };
+        }
       }
-      return { ...advanced, items: withEntry(state.items, recorded.id, recorded), ...trackNewest(recorded.ordinal) };
+      if (turn && event.payload.turnDeliveries === undefined && recorded.kind === "artifact_delivery") {
+        const prev = state.items.get(recorded.id);
+        const duplicateSameItem =
+          prev?.kind === "artifact_delivery" &&
+          prev.ordinal === recorded.ordinal &&
+          prev.resources[0].artifactId === recorded.resources[0].artifactId &&
+          prev.resources[0].revisionId === recorded.resources[0].revisionId;
+        if (!duplicateSameItem) {
+          const nextDeliveries = mergeTurnDelivery(turn.deliveries, recorded);
+          if (nextDeliveries !== turn.deliveries) {
+            turns = withEntry(state.turns, turn.id, { ...turn, deliveries: nextDeliveries });
+          }
+        }
+      }
+      return {
+        ...advanced,
+        turns,
+        items: withEntry(state.items, recorded.id, recorded),
+        ...trackNewest(recorded.ordinal),
+      };
     }
     case "thread.rolledBack":
       return rolledBack(advanced, event.payload.fromTurnOrdinal, event.payload.fromOrdinal);
@@ -429,12 +484,15 @@ export interface EpisodeDelegation {
   readonly followups: number;
 }
 
+/** Items that can materialize as visible timeline rows (`artifact_delivery` projects onto `Turn.deliveries`). */
+export type RenderableItem = Exclude<Item, { kind: "artifact_delivery" }>;
+
 /** What the message list shows, oldest first. Keys stay the same when a streaming item is recorded. */
 export type ConversationRow =
   | {
       kind: "item";
       key: string;
-      item: Item;
+      item: RenderableItem;
       turn: Turn | undefined;
       liveOutput: string | null;
       /** The reply a finished turn ends with carries the turn's end (`attachEnds`). */
@@ -850,6 +908,8 @@ export function conversationRowsWithEvidence(
       continue;
     }
     const item = entry.item;
+    // First-class delivery facts project onto `Turn.deliveries` (rendered in `TurnEnd`), never as standalone rows.
+    if (item.kind === "artifact_delivery") continue;
     // The agent's delegate_task call shows as the delegation block instead; an invite_reply call shows as its tool
     // row, so the note it left the invited model is not shown again as a message.
     if (isDelegateCall(item)) {

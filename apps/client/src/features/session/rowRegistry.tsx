@@ -1,8 +1,15 @@
 // Layer 3 registry for conversation message rows (DIP): maps every `CellKind` (`stores/rowSpecs.ts`)
 // to its Layer 4 row renderer while preserving NSH `<List>` in-place cell recycling (`keepWhile`) and
 // wrapping every row in an isolated `<ErrorBoundary>` that auto-resets on `row.key` / `cellKind` change.
-import { computed, effect, ErrorBoundary, type JSX, reduceMotion, Text, untracked, View } from "nsh";
-import type { ContentBlockEnvelope, ModelSelection, Turn } from "@suco/protocol/client";
+import { computed, effect, ErrorBoundary, type JSX, reduceMotion, Text, untracked, View, type ViewRef } from "nsh";
+import type { FlightRow } from "./SendFlightOverlay.tsx";
+import type {
+  ContentBlockEnvelope,
+  FailedAssetBinding,
+  ModelSelection,
+  ResourceRef,
+  Turn,
+} from "@suco/protocol/client";
 import { Button, Icon, ProviderIcon, RADIUS, ShimmerText, ThinkingOrb } from "../../components/index.ts";
 import { uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
@@ -32,6 +39,7 @@ export interface LivePresentationHooks {
 }
 
 export interface RowRenderContext {
+  readonly flightRow?: FlightRow;
   readonly threadId: () => string;
   readonly row: () => ConversationRow;
   readonly found: () => boolean;
@@ -51,6 +59,11 @@ type AssistantRowData = {
   turnId: string;
   threadId: string;
   text: string;
+  resources?: readonly ResourceRef[];
+  presentedAssets?: readonly number[];
+  assetTargets?: readonly string[];
+  failedAssets?: readonly FailedAssetBinding[];
+  assetBindingTruncated?: boolean;
   blocks?: readonly ContentBlockEnvelope[];
   partialSnapshot?: true;
   streaming: boolean;
@@ -70,6 +83,11 @@ function assistantRowOf(row: ConversationRow): AssistantRowData | null {
       turnId: row.live.turnId,
       threadId: row.live.threadId,
       text: row.live.text,
+      resources: undefined,
+      presentedAssets: undefined,
+      assetTargets: undefined,
+      failedAssets: undefined,
+      assetBindingTruncated: undefined,
       blocks: undefined,
       partialSnapshot: undefined,
       streaming: true,
@@ -84,6 +102,11 @@ function assistantRowOf(row: ConversationRow): AssistantRowData | null {
       turnId: row.item.turnId,
       threadId: row.item.threadId,
       text: row.item.text,
+      resources: row.item.resources,
+      presentedAssets: row.item.presentedAssets,
+      assetTargets: row.item.assetTargets,
+      failedAssets: row.item.failedAssets,
+      assetBindingTruncated: row.item.assetBindingTruncated,
       blocks: row.item.blocks,
       partialSnapshot: row.item.partialSnapshot,
       streaming: false,
@@ -256,6 +279,11 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
         turnId={a().turnId}
         threadId={a().threadId}
         text={a().text}
+        resources={a().resources}
+        presentedAssets={a().presentedAssets}
+        assetTargets={a().assetTargets}
+        failedAssets={a().failedAssets}
+        assetBindingTruncated={a().assetBindingTruncated}
         blocks={a().blocks}
         partialSnapshot={a().partialSnapshot}
         streaming={a().streaming}
@@ -279,6 +307,7 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
     });
     return (
       <ItemRow
+        flightRow={ctx.flightRow}
         item={r().item}
         liveOutput={r().liveOutput}
         end={r().end}
@@ -370,7 +399,7 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
   },
   queued: (ctx) => {
     const r = keepWhile(ctx.row, (value) => rowOf(value, "queued"));
-    return <QueuedMessage entry={r().entry} status={r().status} />;
+    return <QueuedMessage flightRow={ctx.flightRow} entry={r().entry} status={r().status} />;
   },
   queueHeld: (ctx) => {
     const r = keepWhile(ctx.row, (value) => rowOf(value, "queueHeld"));
@@ -468,6 +497,7 @@ function RowErrorFallback(props: { error: unknown; reset: () => void; identity: 
  * and isolates row/block render faults via `<ErrorBoundary>` with automatic cell-recycling reset.
  */
 export function ConversationRowHost(props: {
+  flightScope?: FlightRow["scope"] | null;
   threadId: string;
   row: ConversationRow;
   found: boolean;
@@ -479,7 +509,9 @@ export function ConversationRowHost(props: {
   const row = () => props.row;
   const kind = computed(() => rowCellKind(props.row));
   const empty = () => rowIsEmpty(props.row);
+  let rowRef: ViewRef | undefined;
   const ctx: RowRenderContext = {
+    flightRow: props.flightScope ? { scope: props.flightScope, row: () => rowRef } : undefined,
     threadId: () => props.threadId,
     row,
     found: () => props.found,
@@ -490,6 +522,9 @@ export function ConversationRowHost(props: {
   };
   return (
     <View
+      ref={(node) => {
+        rowRef = node;
+      }}
       class={`mx-auto w-full ${conversationWidthClass()} rounded-lg corner-squircle px-6 ${empty() ? "" : "py-1.5"} ${props.found ? "bg-primary/10" : ""}`}
     >
       <ErrorBoundary

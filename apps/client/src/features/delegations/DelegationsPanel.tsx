@@ -28,6 +28,7 @@ import {
   type DelegationSort,
   type DelegationTally,
   delegationTally,
+  taskDeliverablesTruncation,
 } from "../../stores/delegations.ts";
 import { conversations, prefetchConversation } from "../../stores/conversations.ts";
 import { orchestration } from "../../stores/host.ts";
@@ -378,6 +379,10 @@ function TaskRow(props: { entry: DelegationEntry }) {
   const status = () => (props.entry.waiting ? t("delegations.waitingConfirmation") : TASK_STATUS[task().status].label);
   const detail = () => (task().source === "user" ? t("delegations.sourceUser") : t("delegations.sourceAgent"));
   const state = () => (props.entry.childDeleted ? t("delegations.childDeleted") : null);
+  const deliverablesHint = () => {
+    const truncation = taskDeliverablesTruncation(task());
+    return truncation ? t("delegations.deliverablesTruncated", truncation) : null;
+  };
   const hovered = signal(false);
   let lastChildId = untracked(() => task().childThreadId);
   effect(() => {
@@ -407,6 +412,7 @@ function TaskRow(props: { entry: DelegationEntry }) {
           status(),
           ...(props.entry.chatted ? [t("delegations.chattedTag")] : []),
           ...(state() ? [state()!] : []),
+          ...(deliverablesHint() ? [deliverablesHint()!] : []),
         ].join(t("checklist.listJoiner"))}
         disabled={!props.entry.childExists}
         onMouseEnter={() => hovered.set(true)}
@@ -436,6 +442,9 @@ function TaskRow(props: { entry: DelegationEntry }) {
             <Icon name="chat" size={12} class="text-faint" />
           </If>
           <If when={state()}>{(s) => <Text class={`${uiText("xs")} text-faint`}>{s()}</Text>}</If>
+          <If when={deliverablesHint()}>
+            {(hint) => <Text class={`shrink-0 ${uiText("xs")} tabular-nums text-faint`}>{hint()}</Text>}
+          </If>
         </View>
       </PressSurface>
       <View

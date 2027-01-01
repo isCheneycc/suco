@@ -2,7 +2,7 @@
 // filters as the user types, ↑↓ choose, Enter or Tab pick, Esc closes. A picked entry becomes an inline tag that
 // deletes as one; Suco's own commands act at once instead.
 import { mentionEfforts, rememberMentionEffort, openThread } from "../../stores/ui.ts";
-import { orchestration } from "../../stores/host.ts";
+import { orchestration, providers } from "../../stores/host.ts";
 import { randomUUID } from "crypto";
 import { composerInline, inlineTextClass, readingFont, uiFont, uiText } from "../../platform/fonts.ts";
 import { cleanup, effect, signal, Text, untracked, View, windowSize } from "nsh";
@@ -32,7 +32,16 @@ import {
 import { dismissOnNewModal } from "../../platform/modals.ts";
 import { showToast } from "../../stores/toast.ts";
 import type { FavoriteModel } from "../../stores/favoriteModels.ts";
+import { providerDisplayName } from "../../stores/providerMeta.ts";
 import { ensureWorkspaceCommands, getCommandCatalog, skillCatalogState } from "../../stores/workspaceCommands.ts";
+import {
+  getWorkspaceTrust,
+  isLocalDesktopSession,
+  isTrustingWorkspace,
+  requestWorkspaceTrust,
+  syncWorkspaceTrustFromCatalog,
+} from "../../stores/workspaceTrust.ts";
+import { shouldShowMenuTrustFooter, type WorkspaceTrustResolvedTarget } from "../../stores/workspaceTrustLogic.ts";
 import { createTagClipboard } from "./composerClipboard.ts";
 import {
   atModelEntriesResult,
@@ -322,6 +331,7 @@ export interface MenuContext {
   workspaceKey: () => string;
   provider: () => ProviderId | null;
   commandTarget: () => RpcParams<"providers.workspaceCommands"> | null;
+  trustTarget: () => WorkspaceTrustResolvedTarget | null;
   disabledProviders: () => readonly ProviderId[];
   /** Suco's own commands for the current model (`sucoEntries`). */
   suco: () => readonly MenuEntry[];
@@ -352,6 +362,7 @@ interface MenuState {
   /** `/` / `$`: catalog state (`ready` | `loading` | `unauthorized` | `error`). */
   commands: "ready" | "loading" | "unauthorized" | "error";
   commandsError: string | null;
+  unsupportedReason?: string | null;
   emptySkillLabel?: string;
 }
 
@@ -581,6 +592,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
             : "ready";
     const atStart = from <= 1;
     const { entries, truncated } = entriesFor(trigger, query, atStart);
+    const unsupportedReason = cat?.status === "ready" ? cat.unsupportedReason?.trim() || null : null;
     return {
       trigger,
       query,
@@ -591,8 +603,10 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
       error: null,
       truncated,
       commands: status,
-      emptySkillLabel:
-        cat?.status === "ready" && cat.pendingSession && !cat.commands.length
+      unsupportedReason,
+      emptySkillLabel: unsupportedReason
+        ? unsupportedReason
+        : cat?.status === "ready" && cat.pendingSession && !cat.commands.length
           ? t("composerMenu.pendingSkills")
           : cat?.commands?.some((c) => c.kind === "skill")
             ? t("composerMenu.noMatchingSkills")
@@ -604,7 +618,11 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
 
   // Commands that arrive (or fail) while a `/` or `$` list shows update it.
   effect(() => {
-    catalog();
+    const cat = catalog();
+    const trustTarget = context.trustTarget();
+    if (trustTarget && cat?.status === "ready" && cat.workspaceTrust) {
+      untracked(() => syncWorkspaceTrustFromCatalog(trustTarget, cat.workspaceTrust!));
+    }
     const current = untracked(menu);
     if (!current || current.trigger === "at") return;
     const trigger = current.trigger;
@@ -711,13 +729,32 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
   /** The list above the box while a trigger is active and has something to show. */
   const bubble = () => {
     const state = menu();
+    const trustTarget = state && state.trigger !== "at" ? context.trustTarget() : null;
+    const trustEntry = trustTarget ? getWorkspaceTrust(trustTarget) : null;
+    const showTrustFooter =
+      state !== null &&
+      state.trigger !== "at" &&
+      shouldShowMenuTrustFooter({
+        isLocalDesktop: isLocalDesktopSession(),
+        provider: context.provider(),
+        hasWorkspaceTarget: trustTarget !== null,
+        entry: trustEntry,
+      });
+    const showUnsupportedEmpty =
+      state !== null &&
+      state.trigger !== "at" &&
+      state.commands === "ready" &&
+      state.entries.length === 0 &&
+      Boolean(state.unsupportedReason);
     if (
       !state ||
       (state.entries.length === 0 &&
         !state.loading &&
         state.error === null &&
         state.commands === "ready" &&
-        state.trigger !== "skill")
+        state.trigger !== "skill" &&
+        !showUnsupportedEmpty &&
+        !showTrustFooter)
     ) {
       return undefined;
     }
@@ -897,8 +934,16 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
             {state.trigger === "skill" ? t("composerMenu.loadingSkills") : t("composerMenu.loadingCommands")}
           </Text>
         </If>
-        <If when={state.trigger === "skill" && state.commands === "ready" && state.entries.length === 0}>
-          <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>{state.emptySkillLabel}</Text>
+        <If
+          when={
+            state.commands === "ready" &&
+            state.entries.length === 0 &&
+            (state.trigger === "skill" || Boolean(state.unsupportedReason))
+          }
+        >
+          <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>
+            {state.trigger === "skill" ? state.emptySkillLabel : state.unsupportedReason}
+          </Text>
         </If>
         <If when={state.commands === "unauthorized" ? state.commandsError : null}>
           {(error) => (
@@ -942,6 +987,40 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
         </If>
         <If when={state.truncated}>
           <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>{t("composerMenu.truncatedHint")}</Text>
+        </If>
+        <If when={showTrustFooter ? trustTarget : null}>
+          {(target) => {
+            const providerName = () => providerDisplayName(target().provider, providers());
+            const trusting = () => isTrustingWorkspace(target().provider, target().workspaceKey);
+            return (
+              <View class="mt-1 flex-row items-center gap-2 border-t border-border px-2 pb-0.5 pt-1.5">
+                <Icon name="shield" size={12} class="shrink-0 text-warning" />
+                <Text class={`line-clamp-1 min-w-0 flex-1 ${uiText("xs")} text-muted-foreground`}>
+                  {t("composerMenu.untrustedFolder", { provider: providerName() })}
+                </Text>
+                <Button
+                  size="sm"
+                  compact
+                  variant="secondary"
+                  label={trusting() ? t("workspaceTrust.trusting") : t("workspaceTrust.trustAction")}
+                  busy={trusting()}
+                  class="min-h-6 px-2"
+                  onPress={() => {
+                    const currentTarget = target();
+                    const outcome = requestWorkspaceTrust(
+                      currentTarget,
+                      untracked(() => getWorkspaceTrust(currentTarget)),
+                      {
+                        commandTarget: untracked(context.commandTarget),
+                        disabledProviders: untracked(context.disabledProviders),
+                      },
+                    );
+                    if (outcome === "granting") editor.focus();
+                  }}
+                />
+              </View>
+            );
+          }}
         </If>
         <If when={state.trigger === "at"}>
           <View

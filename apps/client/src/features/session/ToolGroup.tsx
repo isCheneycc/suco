@@ -9,6 +9,7 @@ import { episodeBodyMaxHeight } from "../../stores/episodes.ts";
 import { buildToolGroupWorkRows, hasHistoryWorkChunks } from "../../stores/historyWorkRows.ts";
 import type { HistoryWorkRun } from "../../stores/historyWorkRuns.ts";
 import { isToolsExpanded, setToolsExpanded } from "./expanded.ts";
+import { historyWheel } from "./historyPaging.ts";
 import { HistoryWorkList, type HistoryWorkRevealTarget, trackRevealEl } from "./HistoryWorkList.tsx";
 import { ItemRow } from "./Message.tsx";
 
@@ -21,6 +22,7 @@ function ToolGroupBodyScroll(props: {
   revealTarget: HistoryWorkRevealTarget | null;
   searchQuery?: string | null;
 }) {
+  const observeWheel = historyWheel();
   const rowEls = new Map<string, ViewRef>();
   let pendingReveal: HistoryWorkRevealTarget | null = null;
   let revealedSeq = -1;
@@ -57,8 +59,7 @@ function ToolGroupBodyScroll(props: {
 
   return (
     <Scroll
-      // NSH routes wheel observations to the nearest listener. Leave native scrolling here.
-      onWheel={() => {}}
+      onWheel={observeWheel}
       style={{ maxHeight: episodeBodyMaxHeight(windowSize().height) }}
       class="-mx-1.5"
       contentClass="gap-1.5 px-1.5"

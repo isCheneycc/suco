@@ -178,6 +178,7 @@ async function main() {
     <Window
       id="main"
       title="Suco"
+      smoothWheel
       // The app draws its own top bars: the traffic lights sit in their
       // first 48 pt; top bars drag the window and leave the traffic lights room (platform/windowControls.ts).
       titleBar={{ style: "hidden", height: 48 }}

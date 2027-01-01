@@ -1,7 +1,8 @@
-// The conversations the session view shows: each thread's loaded history pages, kept current by the
-// orchestration events after them. A thread loads its latest page when first opened; events
-// that arrive while a page loads are held and applied on top of it. A snapshot reset reloads the threads that
-// were loaded and still exist. A failed load stays failed until the user retries.
+// Single source of truth for loaded conversation history: each thread holds a unidirectional contiguous
+// suffix `[oldestOrdinal .. latest]`, kept current by orchestration events after it.
+// Initial open loads the latest page; `loadOlderConversation` extends older history serially with in-flight
+// event buffering, thumb-drag merge holding, and settled tool-run compaction; snapshot resets reload existing
+// threads; failed loads stay failed until retried.
 import { signal, untracked } from "nsh";
 import {
   CONVERSATION_BUDGET_BYTES,
@@ -10,7 +11,6 @@ import {
   CONVERSATION_TAIL_MAX_ENTRIES,
   ProtectedLruOrder,
 } from "./boundedCache.ts";
-import { createHistoryLoader } from "./historyLoader.ts";
 import { RequestError } from "../services/connection.ts";
 import { connection } from "../services/host.ts";
 import { applyConversationEvent, eventThreadId, type ConversationState } from "./conversation.ts";
@@ -19,18 +19,19 @@ import {
   estimateConversationBytes,
   pruneConversationsWithBudget,
   strongerProtectionTier,
-  trimConversationToTail,
 } from "./conversationBudget.ts";
+import { createHistoryLoader } from "./historyLoader.ts";
 import {
+  createHistoryController,
   HISTORY_WINDOW_PAGE_SIZE,
-  type HistoryWindowPane,
-  type JoinedAnchorPrefetch,
+  type LoadOlderResult,
+  type LoadUntilOrdinalOptions,
+  type LoadUntilOrdinalResult,
   type ThreadHistoryPage,
   type ThreadHistoryQuery,
   type WindowReaderLoad,
-  windowContainsOrdinal,
 } from "./historyWindow.ts";
-import { AnchorPrefetcher, sharedHistoryWindowCache } from "./historyWindowCache.ts";
+import { compactHistoryWork } from "./historyWorkRuns.ts";
 import { deviceCache, liveSessions, onOrchestrationEvent, onOrchestrationReset, orchestration } from "./host.ts";
 import {
   conversationBudgetScaleForPressure,
@@ -42,6 +43,7 @@ import {
 const PAGE = HISTORY_WINDOW_PAGE_SIZE;
 
 export type ConversationLoad = WindowReaderLoad;
+export type { LoadOlderResult, LoadUntilOrdinalOptions, LoadUntilOrdinalResult };
 
 export interface ConversationInvalidationEvent {
   readonly evicted: readonly string[];
@@ -62,11 +64,38 @@ const protectedSources = new Set<{
 }>();
 const warmListeners = new Set<(state: ConversationState) => void>();
 const invalidationListeners = new Set<(event: ConversationInvalidationEvent) => void>();
+const initialWaiters = new Map<string, Set<() => void>>();
+
+function notifyInitialSettled(threadId: string): void {
+  const waiters = initialWaiters.get(threadId);
+  if (!waiters) return;
+  initialWaiters.delete(threadId);
+  for (const resolve of waiters) resolve();
+}
+
+function notifyAllInitialSettled(): void {
+  for (const waiters of initialWaiters.values()) {
+    for (const resolve of waiters) resolve();
+  }
+  initialWaiters.clear();
+}
+
+function waitForInitialLoad(threadId: string): Promise<void> {
+  if (untracked(conversations).get(threadId)?.status !== "loading") return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let waiters = initialWaiters.get(threadId);
+    if (!waiters) {
+      waiters = new Set();
+      initialWaiters.set(threadId, waiters);
+    }
+    waiters.add(resolve);
+  });
+}
 
 /**
  * Registers a provider of thread IDs held by UI views or active features (DIP: avoids importing view modules).
  * - `active`: currently visible/interactive (never evicted or trimmed).
- * - `hot`: mounted in a hidden warm slot (never evicted while mounted, may trim old pages under byte pressure).
+ * - `hot`: mounted in a hidden warm slot (never evicted while mounted, retained across switches).
  * - `background`: non-visible live activity (never evicted, may trim old pages under byte pressure).
  */
 export function addProtectedConversations(
@@ -130,7 +159,7 @@ function classifyLoad(
   load: ConversationLoad,
   tiers: ReadonlyMap<string, ConversationProtectionTier>,
 ): ConversationProtectionTier {
-  if (load.status === "loading") return "active";
+  if (load.status === "loading" || (load.status === "ready" && load.loadingOlder)) return "active";
   return tiers.get(id) ?? "cold";
 }
 
@@ -157,25 +186,9 @@ function pruneMap(
   });
 }
 
-/** All reader windows use summaries. Only expanded tools request their stored output. */
+/** All history pages defer tool output by default; expanded tools fetch stored output on demand. */
 export function requestThreadHistory(query: ThreadHistoryQuery): Promise<ThreadHistoryPage> {
   return connection.request("thread.history", { ...query, toolOutput: query.toolOutput ?? "defer" });
-}
-
-const anchorPrefetcher = new AnchorPrefetcher(
-  (threadId, aroundOrdinal) => requestThreadHistory({ threadId, beforeOrdinal: null, limit: PAGE, aroundOrdinal }),
-  sharedHistoryWindowCache,
-  {
-    getPressure: getMemoryPressureLevel,
-    onWarmed: (state) => {
-      for (const listener of warmListeners) listener(state);
-    },
-  },
-);
-
-/** Joins an in-flight hover anchor prefetch for `(threadId, ordinal)` if one matches, avoiding a duplicate RPC. */
-export function joinHistoryAnchorPrefetch(threadId: string, ordinal: number): Promise<JoinedAnchorPrefetch> | null {
-  return anchorPrefetcher.join(threadId, ordinal);
 }
 
 const history = createHistoryLoader(
@@ -183,12 +196,14 @@ const history = createHistoryLoader(
   {
     loading: (id) => set(id, { status: "loading" }),
     ready: (id, state) => {
-      set(id, { status: "ready", state, loadingOlder: false, olderError: null });
+      set(id, { status: "ready", state: compactHistoryWork(state), loadingOlder: false, olderError: null });
+      notifyInitialSettled(id);
       // Re-evaluate without temporary `extraActiveId` in case the caller unmounted while initial load was in flight.
       scheduleConversationPrune();
     },
     failed: (id, error) => {
       set(id, { status: "failed", error, forbidden: error instanceof RequestError && error.code === "forbidden" });
+      notifyInitialSettled(id);
       scheduleConversationPrune();
     },
     warmed: (_id, state) => {
@@ -196,6 +211,21 @@ const history = createHistoryLoader(
     },
   },
 );
+
+const olderController = createHistoryController({
+  getLoad: (threadId) => untracked(conversations).get(threadId),
+  setLoad: (threadId, next) => {
+    set(threadId, next);
+    if (next.status === "failed" || (next.status === "ready" && !next.loadingOlder)) {
+      scheduleConversationPrune();
+    }
+  },
+  open: (threadId) => openConversation(threadId),
+  waitForInitialLoad,
+  fetchHistory: requestThreadHistory,
+  isForbiddenError: (error) => error instanceof RequestError && error.code === "forbidden",
+  pageSize: PAGE,
+});
 
 function set(threadId: string, value: ConversationLoad | null, touch = true) {
   const next = new Map(untracked(conversations));
@@ -206,6 +236,7 @@ function set(threadId: string, value: ConversationLoad | null, touch = true) {
     conversations.set(pruned.next);
     notifyInvalidated(pruned.evicted, pruned.trimmed);
   } else {
+    olderController.cancelThread(threadId);
     cacheOrder.delete(threadId);
     const existed = next.delete(threadId);
     conversations.set(next);
@@ -232,28 +263,6 @@ export function scheduleConversationPrune(): void {
   });
 }
 
-/**
- * Trims a live-tail entry in global `conversations` on behalf of a settled live-mode `HistoryReader`
- * when no other visible pane is using that live tail.
- */
-export function tryTrimGlobalTail(threadId: string, minOrdinal: number, maxEntries: number, maxBytes: number): boolean {
-  const current = untracked(conversations);
-  const load = current.get(threadId);
-  if (load?.status !== "ready") return false;
-  const trimmedState = trimConversationToTail(load.state, {
-    minOrdinal,
-    maxEntries,
-    maxBytes,
-    allowTrimRunningTurn: true,
-  });
-  if (trimmedState === load.state) return false;
-  const next = new Map(current);
-  next.set(threadId, { ...load, state: trimmedState, olderError: null });
-  conversations.set(next);
-  notifyInvalidated([], [threadId]);
-  return true;
-}
-
 /** Loads the thread's latest page the first time it is opened. A failed load waits for `retryConversation`. */
 export function openConversation(threadId: string): void {
   cacheOrder.touch(threadId);
@@ -276,29 +285,50 @@ export function retryConversation(threadId: string): void {
   }
 }
 
-export function prefetchConversation(threadId: string, pane: HistoryWindowPane = "main"): void {
+/** Speculatively warms the thread's latest tail page without publishing failures. */
+export function prefetchConversation(threadId: string): void {
   if (connection.status().phase !== "ready" || !orchestration().threads.has(threadId)) return;
-  const anchorOrdinal = sharedHistoryWindowCache.getRememberedOrdinal(pane, threadId);
-  const current = untracked(conversations).get(threadId);
-  if (anchorOrdinal !== null) {
-    if (current?.status === "ready" && windowContainsOrdinal(current.state, anchorOrdinal)) return;
-    if (sharedHistoryWindowCache.findCovering(pane, threadId, anchorOrdinal) !== null) {
-      if (!current) void history.load(threadId, true);
-      return;
-    }
-    void anchorPrefetcher.prefetch(threadId, anchorOrdinal);
-    return;
-  }
-  if (current) return;
+  if (untracked(conversations).has(threadId)) return;
   void history.load(threadId, true);
+}
+
+/**
+ * Serially loads the next older page (`beforeOrdinal: oldestOrdinal`) into `conversations`.
+ * Buffers orchestration events while in flight or held during a scrollbar thumb drag, validates cursor progress,
+ * compacts settled tool runs, and keeps existing loaded state on non-forbidden errors.
+ */
+export function loadOlderConversation(threadId: string): Promise<LoadOlderResult> {
+  return olderController.loadOlder(threadId);
+}
+
+/**
+ * Registers or releases a thread-level page-merge hold (e.g. while a native scrollbar thumb drag is active).
+ * Applies to all in-flight older-page fetches for `threadId` (`loadOlder`, `retry`, `loadUntilOrdinal`),
+ * committing any held page + buffered events immediately once the last hold releases.
+ */
+export function setConversationPageMergeHold(threadId: string, token: symbol, held: boolean): void {
+  olderController.setHold(threadId, token, held);
+}
+
+/**
+ * Repeatedly calls `loadOlderConversation` until `targetOrdinal >= oldestOrdinal` or `!hasMore`, bounded by
+ * safety entry/byte limits (after settled tool-run compaction). Preserves `olderError` on failure and stops
+ * cleanly without dropping loaded pages on cancellation.
+ */
+export function loadConversationUntilOrdinal(
+  threadId: string,
+  targetOrdinal: number,
+  options?: LoadUntilOrdinalOptions,
+): Promise<LoadUntilOrdinalResult> {
+  return olderController.loadUntilOrdinal(threadId, targetOrdinal, options);
 }
 
 onOrchestrationEvent((event) => {
   history.event(event);
-  anchorPrefetcher.event(event);
-  sharedHistoryWindowCache.applyEvent(event, getMemoryPressureLevel());
+  olderController.onEvent(event);
   if (event.type === "thread.deleted") {
     set(event.payload.threadId, null);
+    notifyInitialSettled(event.payload.threadId);
     return;
   }
   const threadId = eventThreadId(event);
@@ -306,8 +336,14 @@ onOrchestrationEvent((event) => {
   const current = untracked(conversations);
   const value = current.get(threadId);
   if (value?.status !== "ready") return;
-  const state = applyConversationEvent(value.state, event);
+  let state = applyConversationEvent(value.state, event);
   if (state !== value.state) {
+    if (
+      event.type === "turn.completed" ||
+      ((state.historyWorkRuns?.length ?? 0) > 0 && state.items !== value.state.items)
+    ) {
+      state = compactHistoryWork(state);
+    }
     const changed = new Map(current);
     changed.set(threadId, { ...value, state });
     const pruned = pruneMap(changed);
@@ -318,13 +354,9 @@ onOrchestrationEvent((event) => {
 
 // Events may have been skipped: what is loaded can no longer be trusted. Threads the snapshot still has reload;
 // the others are gone.
-function resetConversations(clearWindowMemory: boolean) {
-  anchorPrefetcher.reset();
-  if (clearWindowMemory) {
-    sharedHistoryWindowCache.clear();
-  } else {
-    sharedHistoryWindowCache.onReset(new Set(untracked(orchestration).threads.keys()));
-  }
+function resetConversations() {
+  olderController.reset();
+  notifyAllInitialSettled();
   conversationEpoch.set(untracked(conversationEpoch) + 1);
   cacheOrder.clear();
   conversations.set(new Map());
@@ -333,27 +365,12 @@ function resetConversations(clearWindowMemory: boolean) {
 
 onOrchestrationReset(() => {
   const loaded = [...untracked(conversations).keys()];
-  resetConversations(false);
+  resetConversations();
   const threads = untracked(orchestration).threads;
   for (const threadId of loaded) if (threads.has(threadId)) void history.load(threadId);
 });
 
-deviceCache.onClear(() => resetConversations(true));
-
-registerManagedCache({
-  name: "stores.historyWindows",
-  estimatedBytes: () => sharedHistoryWindowCache.estimatedBytes(),
-  onThreadDeleted: (threadId) => sharedHistoryWindowCache.deleteThread(threadId),
-  onReset: (liveThreadIds) => {
-    anchorPrefetcher.reset();
-    sharedHistoryWindowCache.onReset(liveThreadIds);
-  },
-  onClear: () => {
-    anchorPrefetcher.reset();
-    sharedHistoryWindowCache.clear();
-  },
-  trim: (level) => sharedHistoryWindowCache.trimForPressure(level),
-});
+deviceCache.onClear(() => resetConversations());
 
 registerManagedCache({
   name: "stores.conversations",

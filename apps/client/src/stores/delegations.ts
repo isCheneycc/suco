@@ -1,7 +1,7 @@
 // The delegations Tab: every task a conversation and everything below it
 // delegated, by wave (default) or by model, newest or oldest first, searched and filtered; and the steps "locate in
 // the conversation" goes through. Pure, for node:test: the panel passes the model labels in.
-import type { ProviderId, Task } from "@suco/protocol/client";
+import { TASK_DELIVERABLES_MAX, type ProviderId, type Task } from "@suco/protocol/client";
 import { containingWorkRun, type HistoryWorkRun } from "./historyWorkRuns.ts";
 import type { OrchestrationState } from "./orchestrationState.ts";
 import { isPendingBlockingRequest, requestLinkedTaskId } from "./requestSpecs.ts";
@@ -108,6 +108,19 @@ export function taskElapsedMs(task: Task, now: number): number | null {
   if (task.workMs > 0) return task.workMs;
   if (task.startedAt !== null && task.completedAt !== null) return Math.max(0, task.completedAt - task.startedAt);
   return null;
+}
+
+/**
+ * Computes the displayed vs total deliverable counts for a task whose deliverables were truncated,
+ * or `null` when nothing is hidden. Uses `TASK_DELIVERABLES_MAX` when `resources` is omitted so
+ * filter predicates and display text never disagree or invert `shown > total`.
+ */
+export function taskDeliverablesTruncation(
+  task: Pick<Task, "deliverablesTruncated" | "totalDeliverables" | "resources">,
+): { shown: number; total: number } | null {
+  if (task.deliverablesTruncated !== true || task.totalDeliverables === undefined) return null;
+  const shown = task.resources?.length ?? TASK_DELIVERABLES_MAX;
+  return task.totalDeliverables > shown ? { shown, total: task.totalDeliverables } : null;
 }
 
 const EMPTY_TALLY: DelegationTally = { total: 0, running: 0, waiting: 0, failed: 0 };
@@ -306,26 +319,20 @@ export type LoadedConversation =
       state: {
         hasMore: boolean;
         oldestOrdinal: number | null;
-        hasNewer?: boolean;
-        newestOrdinal?: number | null;
         historyWorkRuns?: readonly HistoryWorkRun[];
       };
       loadingOlder: boolean;
       olderError: unknown | null;
-      loadingNewer?: boolean;
-      newerError?: unknown | null;
     };
 
 /**
  * The next step to bring the delegation block at `ordinal` into the loaded conversation: wait (loading),
- * fetch older/newer history (via `reader.seek` or paging), show it (loaded across the target), or stop on
- * a failure with its error.
+ * fetch older history, show it (loaded across the target, including inside a compacted work run whose fold
+ * row is already in the window), or stop on a failure with its error.
  */
 export type LocateStep =
   | { kind: "wait" }
-  | { kind: "seek" }
   | { kind: "loadOlder" }
-  | { kind: "loadNewer" }
   | { kind: "show" }
   | { kind: "failed"; error: unknown; retry: "history" | "older" | null };
 
@@ -334,21 +341,13 @@ export function locateStep(load: LoadedConversation, ordinal: number): LocateSte
   if (load.status === "failed") return { kind: "failed", error: load.error, retry: load.forbidden ? null : "history" };
   const { state } = load;
   if (containingWorkRun(state, ordinal)) {
-    return load.loadingOlder || load.loadingNewer ? { kind: "wait" } : { kind: "seek" };
+    return { kind: "show" };
   }
   const below = state.hasMore && (state.oldestOrdinal === null || ordinal < state.oldestOrdinal);
   if (below) {
     if (load.olderError !== null) return { kind: "failed", error: load.olderError, retry: "older" };
-    if (load.loadingOlder || load.loadingNewer === true) return { kind: "wait" };
+    if (load.loadingOlder) return { kind: "wait" };
     return { kind: "loadOlder" };
-  }
-  const above =
-    state.hasNewer === true &&
-    (state.newestOrdinal === undefined || state.newestOrdinal === null || ordinal > state.newestOrdinal);
-  if (above) {
-    if (load.newerError != null) return { kind: "failed", error: load.newerError, retry: "older" };
-    if (load.loadingOlder || load.loadingNewer === true) return { kind: "wait" };
-    return { kind: "loadNewer" };
   }
   return { kind: "show" };
 }
