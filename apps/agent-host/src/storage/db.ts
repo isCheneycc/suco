@@ -7,7 +7,7 @@ import { type Migration, MIGRATIONS } from "./migrations.ts";
 
 export type Database = DatabaseSync;
 
-/** All 17 tables that persist an `environment_id` column (v42 schema). */
+/** All 18 tables that persist an `environment_id` column (v56 schema). */
 export const ENVIRONMENT_SCOPED_TABLES = [
   "workspaces",
   "device_sessions",
@@ -23,6 +23,7 @@ export const ENVIRONMENT_SCOPED_TABLES = [
   "artifact_uploads",
   "workspace_snapshots",
   "resource_pins",
+  "resource_handles",
   "annotations",
   "preview_sessions",
   "worktree_operations",
@@ -39,6 +40,7 @@ export const RESOURCE_SCOPED_TABLES = [
   "artifact_uploads",
   "workspace_snapshots",
   "resource_pins",
+  "resource_handles",
   "annotations",
   "preview_sessions",
 ] as const;
@@ -82,6 +84,7 @@ const PERSISTED_DATA_TABLES = [
   "artifact_uploads",
   "workspace_snapshots",
   "resource_pins",
+  "resource_handles",
   "resource_edit_pins",
   "composer_stashes",
   "stash_resource_pins",

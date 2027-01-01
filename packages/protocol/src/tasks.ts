@@ -1,4 +1,4 @@
-import { ResourceRef } from "./resources.ts";
+import { ResourceRef, TASK_DELIVERABLES_MAX } from "./resources.ts";
 import { z } from "zod";
 import { Id, Timestamp } from "./ids.ts";
 import { Effort, EffortSource, ModelSelection, PermissionMode, type ProviderId } from "./providers.ts";
@@ -82,7 +82,11 @@ export type TaskSource = z.infer<typeof TaskSource>;
 
 export const WorkspaceMode = z.enum(["shared", "worktree"]);
 export const Task = z.object({
-  resources: z.array(ResourceRef).max(16).optional(),
+  resources: z.array(ResourceRef).max(TASK_DELIVERABLES_MAX).optional(),
+  /** Total distinct deliverables produced in the settled generation (may exceed `TASK_DELIVERABLES_MAX` on native image overflow). */
+  totalDeliverables: z.number().int().nonnegative().optional(),
+  /** True when the settled generation exceeded `TASK_DELIVERABLES_MAX` and `resources` was truncated. */
+  deliverablesTruncated: z.literal(true).optional(),
   workspaceMode: WorkspaceMode.optional(),
   workspaceId: Id.optional(),
   id: Id,

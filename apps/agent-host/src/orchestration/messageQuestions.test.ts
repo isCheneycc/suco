@@ -1214,9 +1214,30 @@ describe("Message-attached structured questions vertical slice", () => {
       });
       await new Promise((r) => setImmediate(r));
 
-      // Outer turn completes while q-slow-reject RPC is still held (50ms > 12ms steerSettleMs).
-      session.end("completed");
-      await new Promise((r) => setTimeout(r, 50));
+      // Outer turn completes while q-slow-reject RPC is still held; wait for steerSettleMs to pause ord-unconfirmed.
+      let unsubscribePaused: (() => void) | undefined;
+      const ordinaryPaused = new Promise<void>((resolve) => {
+        unsubscribePaused = h.orchestrator.onCommitted((batch) => {
+          if (
+            batch.some(
+              (e) =>
+                e.type === "queue.paused" &&
+                e.payload.reason === "steer_uncertain" &&
+                e.payload.entryIds.includes("ord-unconfirmed"),
+            )
+          ) {
+            unsubscribePaused?.();
+            unsubscribePaused = undefined;
+            resolve();
+          }
+        });
+      });
+      try {
+        session.end("completed");
+        await ordinaryPaused;
+      } finally {
+        unsubscribePaused?.();
+      }
 
       // Ordinary steer settled by steerSettleMs timer, while q-slow-reject is STILL in-flight (not preempted!).
       assert.equal(h.orchestrator.readModel.queueEntry("ord-unconfirmed")?.pauseReason, "steer_uncertain");

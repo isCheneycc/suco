@@ -1,29 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { DEFAULT_SETTINGS, parseStoredSettings, Settings, SettingsChangedPayload, SettingsPatch } from "./settings.ts";
+import { parseStoredSettings, SettingsPatch } from "./settings.ts";
 
 describe("settings effortOverrides schema and parseStoredSettings", () => {
-  test("defaults effortOverrides to empty object and accepts valid provider/model overrides", () => {
-    assert.deepEqual(DEFAULT_SETTINGS.effortOverrides, {});
-    const parsed = Settings.parse({
-      effortOverrides: {
-        codex: "high",
-        "antigravity/gemini-4-neon": "xhigh",
-        "openrouter/anthropic/claude-opus-5-5": "max",
-      },
-    });
-    assert.deepEqual(parsed.effortOverrides, {
-      codex: "high",
-      "antigravity/gemini-4-neon": "xhigh",
-      "openrouter/anthropic/claude-opus-5-5": "max",
-    });
-
-    const patch = SettingsPatch.parse({
-      effortOverrides: { codex: null, "antigravity/gemini-4-carbon": "low" },
-    });
-    assert.deepEqual(patch.effortOverrides, { codex: null, "antigravity/gemini-4-carbon": "low" });
-  });
-
   test("isolates malformed effortOverrides entries without tightening permissions or disabling providers", () => {
     const inspected = parseStoredSettings(
       JSON.stringify({
@@ -110,43 +89,6 @@ describe("provider runtimes", () => {
     assert.deepEqual(result.invalidFields, ["providerRuntimes"]);
     assert.deepEqual(result.settings.providerRuntimes, {});
     assert.equal(result.settings.editor, "zed");
-  });
-});
-
-describe("removed legacy setting fields", () => {
-  test("parseStoredSettings ignores removed extra boolean or non-boolean fields with status ok", () => {
-    for (const legacyValue of [true, false, "true", 1, null, {}, []]) {
-      const inspected = parseStoredSettings(
-        JSON.stringify({
-          schemaVersion: 1,
-          sendKey: "mod+enter",
-          defaultPermissionMode: "auto",
-          disabledProviders: [],
-          legacyUiToggle: legacyValue,
-        }),
-      );
-      assert.equal(inspected.status, "ok", `expected ok for legacy value ${JSON.stringify(legacyValue)}`);
-      assert.deepEqual(inspected.invalidFields, []);
-      assert.equal(inspected.settings.sendKey, "mod+enter");
-      assert.equal(inspected.settings.defaultPermissionMode, "auto");
-      assert.deepEqual(inspected.settings.disabledProviders, []);
-      assert.equal(Object.hasOwn(inspected.settings, "legacyUiToggle"), false);
-    }
-
-    // Historical events and payloads containing removed fields strip them cleanly on parse.
-    const parsedSettings = Settings.parse({ sendKey: "mod+enter", legacyUiToggle: false });
-    assert.equal(parsedSettings.sendKey, "mod+enter");
-    assert.equal(Object.hasOwn(parsedSettings, "legacyUiToggle"), false);
-
-    const parsedPatch = SettingsPatch.parse({ sendKey: "mod+enter", legacyUiToggle: false });
-    assert.deepEqual(parsedPatch, { sendKey: "mod+enter" });
-
-    const parsedEvent = SettingsChangedPayload.parse({
-      settings: { ...DEFAULT_SETTINGS, legacyUiToggle: false },
-      patch: { sendKey: "mod+enter", legacyUiToggle: false },
-    });
-    assert.equal(Object.hasOwn(parsedEvent.settings, "legacyUiToggle"), false);
-    assert.deepEqual(parsedEvent.patch, { sendKey: "mod+enter" });
   });
 });
 

@@ -2,20 +2,23 @@ import { summaryWithAssetUris } from "../sessions/recordAssets.ts";
 import { bindWorkspace } from "./workspaceDecider.ts";
 import { createHash } from "node:crypto";
 import {
-  deliverableOf,
   ACTIVE_TASK_STATUSES,
   type Command,
   DelegationInputs,
   cutText,
+  deliverableOf,
+  formatAssetUri,
   MAX_DELEGATION_DEPTH,
   MESSAGE_REFERENCES_MAX,
   modelMentionsIn,
   PARENT_REPORT_PREFIX,
   type ProviderId,
+  type ResourceRef,
   SCOPE_PATHS_MAX,
   type QueueEntry,
   type RuntimeRequest,
   type Task,
+  TASK_DELIVERABLES_MAX,
   TASK_SUMMARY_MAX_LENGTH,
   type Thread,
   threadReferencesIn,
@@ -76,35 +79,83 @@ function mentioned(ctx: DecideContext, requester: Thread, target: Task["target"]
   );
 }
 
-/**
- * The conversations a task's text names that its requester may read (the user referenced them there with `@`): the
- * child may read them too. A marker the requester could not read grants nothing.
- */
-function inheritedReferences(ctx: DecideContext, requester: Thread, text: string, asOf?: number): string[] {
-  return threadReferencesIn(text).filter((id) => ctx.readModel.referencedThread(requester.id, id, asOf));
+interface PassedThreadLinks {
+  /** Legacy full-access thread references (`ReadModel.referencedThread`). */
+  references: string[];
+  /** Chat-only links (`ReadModel.hasChatLink`), strictly preserved as `session.kind === "links"`. */
+  chatLinks: string[];
 }
 
 /**
- * What a new child receives once it runs, as of when the task was asked for (`asOf`, its creation: then the count
- * was checked; a conversation the requester came to read while the user decided is not passed on). At most
- * `MESSAGE_REFERENCES_MAX`: a request from before that check could name more, and one message holds no more.
+ * Resolves conversations passed from `requester` to a child task/follow-up, merging explicit
+ * `referencedThreads` with legacy `[suco-thread:<id>]` text markers:
+ * - Any explicit `referencedThreads` ID that `requester` holds neither full reference nor chat-link
+ *   access to (or that does not exist) is rejected with `session_unavailable`.
+ * - Targets with full legacy access go to `references`; targets with chat-only access stay strictly
+ *   downgraded in `chatLinks` (`session: { kind: "links", ownerId: childThreadId, ids }`) and are
+ *   never escalated into `references`.
+ * - Total combined count must not exceed `MESSAGE_REFERENCES_MAX`.
  */
-function passedReferences(ctx: DecideContext, requester: Thread, text: string, asOf: number): string[] {
-  return inheritedReferences(ctx, requester, text, asOf).slice(0, MESSAGE_REFERENCES_MAX);
+function resolvePassedLinks(
+  ctx: DecideContext,
+  requester: Thread,
+  text: string,
+  explicitIds?: readonly string[],
+  asOf?: number,
+): PassedThreadLinks {
+  const { readModel } = ctx;
+  const hasFull = (id: string) => readModel.referencedThread(requester.id, id, asOf);
+  const hasChat = (id: string) => !requester.contextClearPending && readModel.hasChatLink(requester.id, id);
+
+  const explicit = [...new Set(explicitIds ?? [])];
+  for (const id of explicit) {
+    if (!readModel.thread(id) || (!hasFull(id) && !hasChat(id))) {
+      throw new CommandRejected("session_unavailable", `conversation ${id} is not linked to this session`);
+    }
+  }
+
+  const combined = [...new Set([...explicit, ...threadReferencesIn(text)])];
+  const references: string[] = [];
+  const chatLinks: string[] = [];
+  for (const id of combined) {
+    if (hasFull(id)) references.push(id);
+    else if (hasChat(id)) chatLinks.push(id);
+  }
+  const total = references.length + chatLinks.length;
+  if (total > MESSAGE_REFERENCES_MAX) {
+    throw new CommandRejected(
+      "too_many_references",
+      `the task names ${total} conversations to pass on; at most ${MESSAGE_REFERENCES_MAX} fit one task or follow-up: name fewer, or split the work`,
+    );
+  }
+  return { references, chatLinks };
 }
 
 /**
- * A task or follow-up passes on at most `MESSAGE_REFERENCES_MAX` conversations (one message holds no more): said to
- * the agent before anything is created or asked of the user, not found when the event is written and the whole
- * delegation is undone without a reason.
+ * Resolves settled links for an approval request (`delegation_approval`): preserves full legacy `references`
+ * and structured chat-only `sessionLinks` settled when the request was opened. Legacy pre-v57 pending
+ * requests without `sessionLinks` conservatively receive no chat-only links rather than rescanning text
+ * against post-request grants, and chat links never escalate into `references`.
  */
-function requireFewReferences(ctx: DecideContext, requester: Thread, text: string): void {
-  const count = inheritedReferences(ctx, requester, text).length;
-  if (count <= MESSAGE_REFERENCES_MAX) return;
-  throw new CommandRejected(
-    "too_many_references",
-    `the text names ${count} conversations to pass on; at most ${MESSAGE_REFERENCES_MAX} fit one task or follow-up: name fewer, or split the work`,
-  );
+function passedLinksForApproval(
+  ctx: DecideContext,
+  requester: Thread,
+  text: string,
+  asOf: number,
+  settledReferences?: readonly string[],
+  settledSessionLinks?: readonly string[],
+): PassedThreadLinks {
+  const { readModel } = ctx;
+  const references = (
+    settledReferences ?? threadReferencesIn(text).filter((id) => readModel.referencedThread(requester.id, id, asOf))
+  ).slice(0, MESSAGE_REFERENCES_MAX);
+  const fullSet = new Set(references);
+  const remaining = Math.max(0, MESSAGE_REFERENCES_MAX - references.length);
+  const chatLinks =
+    remaining === 0 || settledSessionLinks === undefined
+      ? []
+      : [...new Set(settledSessionLinks)].filter((id) => !fullSet.has(id)).slice(0, remaining);
+  return { references, chatLinks };
 }
 
 /** The agent of a thread delegated (Suco MCP `delegate_task`). */
@@ -127,6 +178,7 @@ export function delegate(command: Of<"task.delegate">, ctx: DecideContext): Even
     contextMode: command.contextMode,
     target: command.target,
     inputResources: command.inputResources ?? [],
+    referencedThreads: command.referencedThreads,
     permissionMode,
     projectId: command.projectId,
     writeScope: command.writeScope ?? null,
@@ -138,6 +190,7 @@ export function delegate(command: Of<"task.delegate">, ctx: DecideContext): Even
 
 interface NewTask {
   inputResources: DelegationInputs;
+  referencedThreads?: readonly string[] | undefined;
   workspaceId?: string | undefined;
   taskId: string;
   childThreadId: string;
@@ -169,7 +222,7 @@ function createTask(ctx: DecideContext, requester: Thread, input: NewTask): Even
   if (input.projectId !== null && !readModel.project(input.projectId)) {
     throw new CommandRejected("project_not_found", `project ${input.projectId} not found`);
   }
-  requireFewReferences(ctx, requester, input.task);
+  const passed = resolvePassedLinks(ctx, requester, input.task, input.referencedThreads);
   const request = waveRequestOf(readModel.latestWaveMessage(requester.id));
   const ownTask = readModel.taskOfChild(requester.id);
   const wave = waveFor({
@@ -233,11 +286,12 @@ function createTask(ctx: DecideContext, requester: Thread, input: NewTask): Even
         task.target,
         input.inputResources,
         input.extraBillingSpeed,
+        passed,
       ),
     );
     return events;
   }
-  events.push(...spawnChild(ctx, task, requester, input.inputResources, undefined, pauseTargetForProvider));
+  events.push(...spawnChild(ctx, task, requester, input.inputResources, passed, pauseTargetForProvider));
   return events;
 }
 
@@ -253,8 +307,10 @@ function approvalRequest(
   target: Task["target"],
   inputResources: DelegationInputs,
   extraBillingSpeed?: string,
+  settledLinks?: PassedThreadLinks,
 ): EventDraft {
   const { now } = ctx;
+  const links = pendingFollowup ? undefined : (settledLinks ?? resolvePassedLinks(ctx, requester, task.task));
   return {
     type: "request.opened",
     payload: {
@@ -276,8 +332,14 @@ function approvalRequest(
           requesterMode: fromMode,
           ...(extraBillingSpeed ? { extraBillingSpeed } : {}),
           projectId: task.projectId,
-          // A new task's are settled now, as counted: approving passes on just these.
-          ...(pendingFollowup ? {} : { references: inheritedReferences(ctx, requester, task.task) }),
+          // A new task's full references and chat-only session links are settled separately (including empty `[]`);
+          // chat-only links never enter `references` and never pick up links granted while awaiting approval.
+          ...(links
+            ? {
+                references: [...links.references],
+                sessionLinks: [...links.chatLinks],
+              }
+            : {}),
           followup: pendingFollowup,
         },
         status: "pending",
@@ -290,13 +352,12 @@ function approvalRequest(
 }
 
 /** Creates the child thread and starts its first turn with the task (and the requester's summary, if any). */
-/** `references`: those its approval settled (absent: worked out now, or as of the task's creation for an old request). */
 function spawnChild(
   ctx: DecideContext,
   task: Task,
   requester: Thread,
   inputResources: DelegationInputs,
-  references?: readonly string[],
+  passed?: PassedThreadLinks,
   pauseForProvider = false,
 ): EventDraft[] {
   const { now } = ctx;
@@ -330,6 +391,11 @@ function spawnChild(
   const text = task.context
     ? `Context from the conversation that delegated this task:\n${task.context}\n\nTask:\n${body}`
     : body;
+  const links = passed ?? passedLinksForApproval(ctx, requester, task.task, task.createdAt);
+  const session =
+    links.chatLinks.length > 0
+      ? ({ kind: "links", ownerId: child.id, ids: links.chatLinks.slice(0, MESSAGE_REFERENCES_MAX) } as const)
+      : undefined;
   const message: TurnMessage = {
     id: ctx.newId(),
     text,
@@ -338,9 +404,8 @@ function spawnChild(
     taskId: task.id,
     delegated: task,
     // From the task alone: the summary is the requester's own words, not what it asked the child to look at.
-    references: references
-      ? references.slice(0, MESSAGE_REFERENCES_MAX)
-      : passedReferences(ctx, requester, task.task, task.createdAt),
+    references: links.references.slice(0, MESSAGE_REFERENCES_MAX),
+    ...(session ? { session } : {}),
   };
   if (pauseForProvider) {
     const entry: QueueEntry = {
@@ -357,6 +422,7 @@ function spawnChild(
       taskId: task.id,
       generation: task.generation,
       references: [...(message.references ?? [])],
+      ...(session ? { session } : {}),
       guest: null,
       createdAt: now,
     };
@@ -387,7 +453,7 @@ export function followup(command: Of<"task.followup">, ctx: DecideContext): Even
   if (readModel.messageIdTaken(command.messageId)) {
     throw new CommandRejected("message_exists", `message ${command.messageId} already exists`);
   }
-  requireFewReferences(ctx, requester, command.message);
+  const passed = resolvePassedLinks(ctx, requester, command.message, command.referencedThreads);
   const { authority, outerTaskId, outerGeneration } = delegationSource(readModel, requester);
   // Still the result its outer task waits for: a follow-up for other work would leave that task waiting forever.
   const bound = runningOuter(ctx, task);
@@ -400,6 +466,8 @@ export function followup(command: Of<"task.followup">, ctx: DecideContext): Even
   const {
     followupModel: _previousFollowup,
     resources: _prevResources,
+    totalDeliverables: _prevTotalDeliverables,
+    deliverablesTruncated: _prevDeliverablesTruncated,
     resultModel: _prevModel,
     resultAppliedEffort: _prevEffort,
     resultEffortSource: _prevSource,
@@ -424,9 +492,13 @@ export function followup(command: Of<"task.followup">, ctx: DecideContext): Even
   const inputResources = command.inputResources ?? [];
   if (command.extraBillingSpeed !== undefined || !atLeastAsStrict(child.permissionMode, authority)) {
     const waiting: Task = { ...next, status: "pending_approval", startedAt: null };
-    // What it passes on is settled now, as counted: approving later passes on just these.
-    const references = inheritedReferences(ctx, requester, command.message);
-    const pending = { messageId: command.messageId, message: command.message, references };
+    // Full references and chat-only links are settled separately (including empty `[]`); chat-only links never enter `references`.
+    const pending = {
+      messageId: command.messageId,
+      message: command.message,
+      references: [...passed.references],
+      sessionLinks: [...passed.chatLinks],
+    };
     return [
       taskEvent(ctx, waiting),
       approvalRequest(
@@ -441,13 +513,11 @@ export function followup(command: Of<"task.followup">, ctx: DecideContext): Even
       ),
     ];
   }
-  const references = inheritedReferences(ctx, requester, command.message);
-  return queueFollowup(ctx, next, child, command.messageId, command.message, references, inputResources, true);
+  return queueFollowup(ctx, next, child, command.messageId, command.message, passed, inputResources, true);
 }
 
 /**
- * Runs generation `next` of the task with `message`, behind whatever the child is doing. `references`:
- * the conversations it passes on, settled when it was asked for.
+ * Runs generation `next` of the task with `message`, behind whatever the child is doing.
  */
 function queueFollowup(
   ctx: DecideContext,
@@ -455,7 +525,7 @@ function queueFollowup(
   child: Thread,
   messageId: string,
   message: string,
-  references: readonly string[],
+  passed: PassedThreadLinks,
   inputResources: DelegationInputs,
   fresh = false,
 ) {
@@ -470,6 +540,10 @@ function queueFollowup(
       ? freshOriginSince(ctx, next.requesterThreadId, next.outerTaskId, next.outerGeneration)
       : generationOriginSince(ctx, next, next.generation),
   );
+  const session =
+    passed.chatLinks.length > 0
+      ? ({ kind: "links", ownerId: child.id, ids: passed.chatLinks.slice(0, MESSAGE_REFERENCES_MAX) } as const)
+      : undefined;
   const entry: QueueEntry = {
     id: messageId,
     threadId: child.id,
@@ -484,7 +558,8 @@ function queueFollowup(
     origin: "agent",
     taskId: running.id,
     generation: running.generation,
-    references: references.slice(0, MESSAGE_REFERENCES_MAX),
+    references: passed.references.slice(0, MESSAGE_REFERENCES_MAX),
+    ...(session ? { session } : {}),
     guest: null,
     createdAt: now,
   };
@@ -530,7 +605,12 @@ export function authorizeFollowup(
       waiting,
       requester,
       task.permissionMode,
-      { messageId: entry.id, message: entry.text, references: entry.references },
+      {
+        messageId: entry.id,
+        message: entry.text,
+        references: [...entry.references],
+        sessionLinks: entry.session?.kind === "links" ? [...entry.session.ids] : [],
+      },
       task.followupModel ?? child.model,
       DelegationInputs.parse(entry.resources),
     ),
@@ -810,6 +890,9 @@ function settle(
   const reply = turnId === null ? null : readModel.lastReplyMessage(task.childThreadId, turnId);
   const resultTurn = turnId === null ? undefined : readModel.turn(turnId);
   const {
+    resources: _prevResources,
+    totalDeliverables: _prevTotalDeliverables,
+    deliverablesTruncated: _prevDeliverablesTruncated,
     resultModel: _prevModel,
     resultAppliedEffort: _prevEffort,
     resultEffortSource: _prevSource,
@@ -821,12 +904,19 @@ function settle(
       resultTurn.model.provider !== task.target.provider ||
       resultTurn.model.model !== task.target.model ||
       resultTurn.model.speed !== task.target.speed);
-  const resources = readModel.outputResources(task.childThreadId, { taskId: task.id, generation: task.generation });
+  const deliverables = readModel.deliverablesSummary(
+    task.childThreadId,
+    { taskId: task.id, generation: task.generation },
+    TASK_DELIVERABLES_MAX,
+  );
+  const formatRef = (ref: ResourceRef) => readModel.formatShortRef(ref) ?? formatAssetUri(ref);
   const done: Task = {
     ...taskBase,
-    ...(resources.length ? { resources } : {}),
+    ...(deliverables.resources.length ? { resources: deliverables.resources } : {}),
+    ...(deliverables.totalDeliverables > 0 ? { totalDeliverables: deliverables.totalDeliverables } : {}),
+    ...(deliverables.deliverablesTruncated ? { deliverablesTruncated: true as const } : {}),
     status,
-    summary: reply === null ? null : summarize(summaryWithAssetUris(reply)),
+    summary: reply === null ? null : summarize(summaryWithAssetUris(reply, formatRef)),
     error: status === "failed" ? error : null,
     workMs: accumulatedWorkMs(task, workEndAt),
     resultTurnId: turnId,
@@ -889,10 +979,18 @@ export function answerDelegation(ctx: DecideContext, request: DelegationRequest,
       // Loosened again while the user decided: what they approved no longer covers it, so they are asked again.
       if (!atLeastAsStrict(child.permissionMode, request.permissionMode)) {
         // Settled before the task's time moves on (a request from before they were kept has none yet).
+        const settled = passedLinksForApproval(
+          ctx,
+          requester,
+          request.followup.message,
+          task.updatedAt,
+          request.followup.references,
+          request.followup.sessionLinks,
+        );
         const asked = {
           ...request.followup,
-          references:
-            request.followup.references ?? passedReferences(ctx, requester, request.followup.message, task.updatedAt),
+          references: [...settled.references],
+          sessionLinks: [...settled.chatLinks],
         };
         const waiting: Task = { ...task, permissionMode: child.permissionMode, updatedAt: now };
         return [
@@ -911,15 +1009,21 @@ export function answerDelegation(ctx: DecideContext, request: DelegationRequest,
       }
       ctx.admission?.checkExecution((task.followupModel ?? child.model).provider, child.permissionMode);
       // A request from before references were kept: as of when it was asked (the task changed last then).
-      const references =
-        request.followup.references ?? passedReferences(ctx, requester, request.followup.message, task.updatedAt);
+      const passed = passedLinksForApproval(
+        ctx,
+        requester,
+        request.followup.message,
+        task.updatedAt,
+        request.followup.references,
+        request.followup.sessionLinks,
+      );
       return queueFollowup(
         ctx,
         task,
         child,
         request.followup.messageId,
         request.followup.message,
-        references,
+        passed,
         request.inputResources ?? [],
       );
     }
@@ -956,9 +1060,17 @@ export function answerDelegation(ctx: DecideContext, request: DelegationRequest,
     startedAt: pauseTargetForProvider ? null : now,
     updatedAt: now,
   };
+  const passed = passedLinksForApproval(
+    ctx,
+    requester,
+    task.task,
+    task.createdAt,
+    request.references,
+    request.sessionLinks,
+  );
   return [
     taskEvent(ctx, running),
-    ...spawnChild(ctx, running, requester, request.inputResources ?? [], request.references, pauseTargetForProvider),
+    ...spawnChild(ctx, running, requester, request.inputResources ?? [], passed, pauseTargetForProvider),
   ];
 }
 
@@ -1023,7 +1135,7 @@ function wake(
   const entry: QueueEntry = {
     id: ctx.newId(),
     threadId: requester.id,
-    text: wakeText(task, why),
+    text: wakeText(task, why, (ref) => readModel.formatShortRef(ref)),
     resources: [],
     position: (queueNow(ctx, requester.id)[0]?.position ?? 1) - 1,
     steering: false,
@@ -1043,7 +1155,7 @@ function wake(
 }
 
 /** What the requester's agent reads (ask it to report the result, not just the status). */
-export function wakeText(task: Task, why: WakeReason): string {
+export function wakeText(task: Task, why: WakeReason, formatShortRef?: (ref: ResourceRef) => string | null): string {
   const who = `${task.target.provider}/${task.target.model}`;
   const name = `delegated task ${task.id} ("${task.title}", ${who})`;
   switch (why) {
@@ -1057,7 +1169,11 @@ export function wakeText(task: Task, why: WakeReason): string {
       const head = `[Suco] ${name[0]!.toUpperCase()}${name.slice(1)} ${task.status} (generation ${task.generation}).`;
       const summary = task.summary ? `\nResult summary: ${cutText(task.summary, 500, "…")}` : "";
       const error = task.error ? `\nError: ${cutText(task.error, 500, "…")}` : "";
-      return `${head}${summary}${error}\ndeliverables: ${JSON.stringify((task.resources ?? []).map(deliverableOf))}\nCall task_status with taskId "${task.id}" to read the full result, then continue: report the result to the user, or act on it.`;
+      const deliverables = (task.resources ?? []).map((ref) => deliverableOf(ref, formatShortRef?.(ref)));
+      const truncation = task.deliverablesTruncated
+        ? ` (${deliverables.length} of ${task.totalDeliverables ?? deliverables.length} shown; truncated)`
+        : "";
+      return `${head}${summary}${error}\ndeliverables${truncation}: ${JSON.stringify(deliverables)}\nCall task_status with taskId "${task.id}" to read the full result, then continue: report the result to the user, or act on it.`;
     }
   }
 }

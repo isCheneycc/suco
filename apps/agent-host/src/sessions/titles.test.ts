@@ -677,8 +677,17 @@ describe("titleHandler", () => {
 
     // detect() settles to ready before discover() returns: onChange wakes the worker, but models is null (not stale []),
     // so the title effect stays pending instead of exiting early with [].
+    const detectReady = new Promise<void>((resolve) => {
+      const stop = registry.onChange(() => {
+        if (registry.snapshot("codex")?.status.state === "ready") {
+          stop();
+          resolve();
+        }
+      });
+    });
     releaseDetect();
-    await new Promise((r) => setTimeout(r, 10));
+    await detectReady;
+    await new Promise<void>((resolve) => setImmediate(resolve));
     await worker.idle();
     assert.equal(registry.snapshot("codex")?.status.state, "ready");
     assert.equal(registry.snapshot("codex")?.models, null);

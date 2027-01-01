@@ -12,12 +12,13 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { formatAssetUri, type Command, type ModelSelection } from "@suco/protocol";
+import { formatAssetUri, parseAssetLocator, type ArtifactRef, type Command, type ModelSelection } from "@suco/protocol";
 import { finishClear } from "../api/rpc.ts";
 import { resolveWorkspaceFile } from "../files/resolveFile.ts";
 import { ProviderRegistry } from "../harnesses/registry.ts";
 import { startHost } from "../host.ts";
 import { deletionDigest, deletionTargets } from "../orchestration/decider.ts";
+import { sideVersion } from "../orchestration/sideDecider.ts";
 import { Orchestrator } from "../orchestration/orchestrator.ts";
 import {
   ARTIFACT_MAX_FILES,
@@ -75,12 +76,57 @@ function createFixture(t: test.TestContext, options: { draftsInsideWorkspace?: b
     permissionMode: "auto",
   });
 
-  return { root, workspaceDir, scratchRoot, resourcesRoot, draftsRoot, db, orchestrator, tools, dispatch };
+  const startTurn = (threadId: string, text = "go") => {
+    dispatch({ type: "thread.sendMessage", threadId, messageId: `m-${randomUUID()}`, text });
+    const turn = orchestrator.readModel.activeTurn(threadId)!;
+    dispatch({
+      type: "turn.markStarted",
+      threadId,
+      turnId: turn.id,
+      nativeTurnId: `nt-${randomUUID()}`,
+      conversation: null,
+    });
+    return turn;
+  };
+  const completeTurn = (threadId: string, turnId: string) => {
+    dispatch({
+      type: "turn.markCompleted",
+      threadId,
+      turnId,
+      status: "completed",
+      error: null,
+      usage: null,
+    });
+  };
+  const resolveRef = (handle: string, threadId = "t1"): ArtifactRef => {
+    const resolved = orchestrator.resources.assets.resolve(handle, { threadId });
+    assert.equal(resolved.kind, "resolved");
+    assert.equal(resolved.ref.kind, "artifact_revision");
+    return resolved.ref;
+  };
+
+  return {
+    root,
+    workspaceDir,
+    scratchRoot,
+    resourcesRoot,
+    draftsRoot,
+    db,
+    orchestrator,
+    tools,
+    dispatch,
+    startTurn,
+    completeTurn,
+    resolveRef,
+  };
 }
+
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
 describe("Suco MCP artifact tools & session drafts", () => {
   test("publish_artifact supports inline content, SVG MIME normalization, multi-file bundles, and idempotency before disk I/O (S2)", async (t) => {
     const f = createFixture(t);
+    f.startTurn("t1", "create previews");
 
     // Inline HTML
     const html = (await f.tools.call("t1", "publish_artifact", {
@@ -88,21 +134,23 @@ describe("Suco MCP artifact tools & session drafts", () => {
       entryPath: "preview.html",
       content: "<!doctype html><h1>Motion</h1>",
       clientRequestId: "req-html-1",
-    })) as { artifactId: string; revisionId: string; kind: string; uri: string; entryPath: string; mime: string };
+    })) as { ref: string; delivered: boolean; kind: string; entryPath: string; mime: string };
     assert.equal(html.kind, "html");
     assert.equal(html.entryPath, "preview.html");
     assert.equal(html.mime, "text/html");
-    assert.equal(html.uri, `suco://artifact/${html.artifactId}/${html.revisionId}`);
+    assert.equal(html.delivered, true);
+    assert.match(html.ref, /^suco:\/\/ref\/\d+-\d$/);
+    assert.doesNotMatch(JSON.stringify(html), UUID_RE);
 
-    // Idempotent retry returns the exact same revision and leaves no staging residue.
+    // Idempotent retry returns the exact same handle and leaves no staging residue.
     const retry = (await f.tools.call("t1", "publish_artifact", {
       title: "Model Motion Preview",
       entryPath: "preview.html",
       content: "<!doctype html><h1>Motion</h1>",
       clientRequestId: "req-html-1",
-    })) as { artifactId: string; revisionId: string };
-    assert.equal(retry.artifactId, html.artifactId);
-    assert.equal(retry.revisionId, html.revisionId);
+    })) as { ref: string; delivered: boolean };
+    assert.equal(retry.ref, html.ref);
+    assert.equal(retry.delivered, true);
     assert.equal(f.orchestrator.resources.list("t1").length, 1);
     assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM artifact_uploads").get()?.n, 0);
     const stagingDir = join(f.resourcesRoot, "staging");
@@ -126,23 +174,22 @@ describe("Suco MCP artifact tools & session drafts", () => {
     const fromFile = (await f.tools.call("t1", "publish_artifact", {
       path: transientPath,
       clientRequestId: "req-file-1",
-    })) as { artifactId: string; revisionId: string };
+    })) as { ref: string };
     rmSync(transientPath);
     const replayedAfterDelete = (await f.tools.call("t1", "publish_artifact", {
       path: transientPath,
       clientRequestId: "req-file-1",
-    })) as { artifactId: string; revisionId: string };
-    assert.equal(replayedAfterDelete.artifactId, fromFile.artifactId);
-    assert.equal(replayedAfterDelete.revisionId, fromFile.revisionId);
+    })) as { ref: string };
+    assert.equal(replayedAfterDelete.ref, fromFile.ref);
 
     // Inline SVG stores as application/xml (not image/svg+xml) so assets.resolve + content never fail raster checks.
     const svg = (await f.tools.call("t1", "publish_artifact", {
       title: "diagram.svg",
       content: '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
-    })) as { kind: string; mime: string; uri: string };
+    })) as { kind: string; mime: string; ref: string };
     assert.equal(svg.kind, "file");
     assert.equal(svg.mime, "application/xml");
-    const resolvedSvg = f.orchestrator.resources.assets.resolve(svg.uri, { threadId: "t1" });
+    const resolvedSvg = f.orchestrator.resources.assets.resolve(svg.ref, { threadId: "t1" });
     assert.equal(resolvedSvg.kind, "resolved");
 
     // Inline multi-file HTML bundle auto-picks index.html.
@@ -152,16 +199,19 @@ describe("Suco MCP artifact tools & session drafts", () => {
         { path: "styles.css", content: "body{margin:0}" },
         { path: "index.html", content: "<link rel=stylesheet href=styles.css><h1>App</h1>" },
       ],
-    })) as { kind: string; entryPath: string; files: { path: string; uri: string }[] };
+    })) as { ref: string; kind: string; entryPath: string; files: { path: string; ref: string }[] };
     assert.equal(bundle.kind, "html");
     assert.equal(bundle.entryPath, "index.html");
     assert.equal(bundle.files.length, 2);
+    assert.ok(bundle.files.every((entry) => entry.ref.startsWith(`${bundle.ref}/`)));
+    assert.doesNotMatch(JSON.stringify(bundle), UUID_RE);
   });
 
   test("M1: workspace containing .suco-dev/drafts cannot leak another thread's drafts via path, dir, assets, or files.resolve", async (t) => {
     // Dynamically created draftsRoot inside workspace (does not exist yet when WorkspaceFileAccess is constructed).
     const f = createFixture(t, { draftsInsideWorkspace: true });
     assert.equal(existsSync(f.draftsRoot), false);
+    const turn = f.startTurn("t1", "hi");
 
     const dirA = f.orchestrator.drafts.ensureDir("t1");
     const dirB = f.orchestrator.drafts.ensureDir("t2");
@@ -194,8 +244,6 @@ describe("Suco MCP artifact tools & session drafts", () => {
     assert.equal(bound.resolveRegular(relAHtml), null);
 
     // 3. assets.resolve (including recordAssets image pinning) refuses relative Markdown links into .suco-dev/drafts.
-    f.dispatch({ type: "thread.sendMessage", threadId: "t1", messageId: "m1", text: "hi" });
-    const turn = f.orchestrator.readModel.activeTurn("t1")!;
     const rec = recordAssets(f.orchestrator.resources.assets, "t1", turn.id, `![leak](${relBPng}) [leak](${relBHtml})`);
     assert.equal(rec.resources, undefined);
 
@@ -214,6 +262,7 @@ describe("Suco MCP artifact tools & session drafts", () => {
 
   test("publish_artifact imports files/dirs safely and enforces scan, file count, symlink, hardlink, and size bounds (S4)", async (t) => {
     const f = createFixture(t);
+    f.startTurn("t1", "import files");
     const draftDir = f.orchestrator.drafts.ensureDir("t1");
     const otherDraftDir = f.orchestrator.drafts.ensureDir("t2");
 
@@ -343,7 +392,7 @@ describe("Suco MCP artifact tools & session drafts", () => {
     );
   });
 
-  test("S1 + M3 + S2 + S5: pin-scoped fork isolation, unique extractToDraft, revise replay after delete, and paginated listing", async (t) => {
+  test("S1 + M3 + S2 + S5: pin-scoped fork isolation, unique extractToDraft, revise CAS & replay after delete, and paginated listing", async (t) => {
     const f = createFixture(t);
     const thread = f.orchestrator.readModel.thread("t1")!;
     const instructions = f.tools.instructions(thread);
@@ -351,8 +400,7 @@ describe("Suco MCP artifact tools & session drafts", () => {
     assert.ok(instructions.includes("publish_artifact"));
     assert.ok(instructions.includes("revise_artifact"));
 
-    f.dispatch({ type: "thread.sendMessage", threadId: "t1", messageId: "m1", text: "Make a prototype" });
-    const turn = f.orchestrator.readModel.activeTurn("t1")!;
+    const turn = f.startTurn("t1", "Make a prototype");
 
     const v1 = (await f.tools.call("t1", "publish_artifact", {
       title: "Prototype",
@@ -360,29 +408,12 @@ describe("Suco MCP artifact tools & session drafts", () => {
         { path: "index.html", content: "<h1>v1</h1>" },
         { path: "app.js", content: "window.v=1;" },
       ],
-    })) as { artifactId: string; revisionId: string; uri: string };
+    })) as { ref: string; delivered: boolean };
+    const v1Ref = f.resolveRef(v1.ref);
 
-    // Record V1 on turn 1, complete turn, and create an independent fork inheriting ONLY V1.
-    f.dispatch({
-      type: "item.record",
-      threadId: "t1",
-      turnId: turn.id,
-      itemId: "a1",
-      content: {
-        kind: "assistant_message",
-        text: `See [Prototype](${v1.uri})`,
-        ...recordAssets(f.orchestrator.resources.assets, "t1", turn.id, `See [Prototype](${v1.uri})`),
-      },
-    });
-    f.dispatch({ type: "turn.markStarted", threadId: "t1", turnId: turn.id, nativeTurnId: "nt-1", conversation: null });
-    f.dispatch({
-      type: "turn.markCompleted",
-      threadId: "t1",
-      turnId: turn.id,
-      status: "completed",
-      error: null,
-      usage: null,
-    });
+    // Complete turn 1 (without pasting the handle in assistant prose: artifact_delivery already pins V1 on the turn!),
+    // and create an independent fork inheriting ONLY V1.
+    f.completeTurn("t1", turn.id);
     f.dispatch({
       type: "thread.fork",
       threadId: "t1-fork",
@@ -395,96 +426,117 @@ describe("Suco MCP artifact tools & session drafts", () => {
 
     // Extract V1 twice in t1: M3 creates unique folders so edits in extract1 are never overwritten.
     const extract1 = (await f.tools.call("t1", "read_artifact", {
-      artifactId: v1.artifactId,
+      ref: v1.ref,
       extractToDraft: true,
-    })) as { extractedDir: string; extractedEntryPath: string };
+    })) as { extractedDir: string; extractedEntryPath: string; ref: string; headRef: string };
+    const { extractedDir: _ed, extractedEntryPath: _eep, ...extractMeta } = extract1;
+    assert.doesNotMatch(JSON.stringify(extractMeta), UUID_RE);
+    assert.match(extract1.extractedDir, /artifact-ref-\d+/);
+    assert.equal(extract1.extractedDir.includes(v1Ref.artifactId), false);
+    assert.equal(extract1.extractedDir.includes(v1Ref.revisionId), false);
     writeFileSync(join(extract1.extractedDir, "index.html"), "<h1>v2 secret after fork</h1>");
     const extract2 = (await f.tools.call("t1", "read_artifact", {
-      artifactId: v1.artifactId,
+      ref: v1.ref,
       extractToDraft: true,
     })) as { extractedDir: string };
     assert.notEqual(extract2.extractedDir, extract1.extractedDir);
     assert.equal(readFileSync(join(extract1.extractedDir, "index.html"), "utf8"), "<h1>v2 secret after fork</h1>");
 
-    // Start turn 2 in t1 and publish V2 from extract1, then delete extract1 and replay revise_artifact (S2).
-    f.dispatch({ type: "thread.sendMessage", threadId: "t1", messageId: "m2", text: "revise" });
+    // Start turn 2 in t1 and publish V2 via base CAS handle from extract1, then delete extract1 and replay revise_artifact (S2).
+    f.startTurn("t1", "revise");
     const v2 = (await f.tools.call("t1", "revise_artifact", {
-      artifactId: v1.artifactId,
+      base: v1.ref,
       dir: extract1.extractedDir,
       clientRequestId: "rev-2",
-    })) as { artifactId: string; revisionId: string; parentRevisionId: string; uri: string };
-    assert.equal(v2.parentRevisionId, v1.revisionId);
+    })) as { ref: string; previousRef: string; delivered: boolean };
+    assert.equal(v2.previousRef, v1.ref);
+    assert.equal(v2.delivered, true);
+    assert.doesNotMatch(JSON.stringify(v2), UUID_RE);
     rmSync(extract1.extractedDir, { recursive: true, force: true });
 
     // Advance to V3, then replay rev-2 with deleted source dir: must return V2 cleanly without disk I/O or CAS failure!
     const v3 = (await f.tools.call("t1", "revise_artifact", {
-      artifactId: v1.artifactId,
+      base: v2.ref,
       content: "<h1>v3</h1>",
-    })) as { revisionId: string; uri: string };
+    })) as { ref: string; previousRef: string };
+    assert.equal(v3.previousRef, v2.ref);
     const v2Replay = (await f.tools.call("t1", "revise_artifact", {
-      artifactId: v1.artifactId,
+      base: v1.ref,
       dir: extract1.extractedDir,
       clientRequestId: "rev-2",
-    })) as { revisionId: string };
-    assert.equal(v2Replay.revisionId, v2.revisionId);
+    })) as { ref: string };
+    assert.equal(v2Replay.ref, v2.ref);
 
-    // Stale expectedHeadRevisionId fails with revision_conflict.
+    // Stale base handle fails with revision_conflict (without leaking raw UUIDs).
     await assert.rejects(
       f.tools.call("t1", "revise_artifact", {
-        artifactId: v1.artifactId,
-        expectedHeadRevisionId: v1.revisionId,
+        base: v1.ref,
         content: "<h1>stale</h1>",
       }),
-      (e: unknown) => e instanceof ToolError && /revision_conflict/.test(e.message),
+      (e: unknown) =>
+        e instanceof ToolError &&
+        /revision_conflict/.test(e.message) &&
+        e.message.includes(v3.ref) &&
+        !UUID_RE.test(e.message),
+    );
+    // Legacy artifactId without expectedHeadRevisionId is rejected (no silent overwrite).
+    await assert.rejects(
+      f.tools.call("t1", "revise_artifact", {
+        artifactId: v1Ref.artifactId,
+        content: "<h1>no cas</h1>",
+      }),
+      (e: unknown) => e instanceof ToolError && /expectedHeadRevisionId is required/.test(e.message),
     );
 
     // S1: Independent fork sees ONLY its pinned V1 in list, default read, and extractToDraft — never V2/V3!
     const forkList = (await f.tools.call("t1-fork", "read_artifact", {})) as {
-      artifacts: { artifactId: string; headRevisionId: string; uri: string; canRevise: boolean }[];
+      artifacts: { ref: string; headRef: string; canRevise: boolean }[];
     };
     assert.equal(forkList.artifacts.length, 1);
-    assert.equal(forkList.artifacts[0]!.headRevisionId, v1.revisionId);
-    assert.equal(forkList.artifacts[0]!.uri, v1.uri);
+    assert.equal(forkList.artifacts[0]!.ref, v1.ref);
+    assert.equal(forkList.artifacts[0]!.headRef, v1.ref);
     assert.equal(forkList.artifacts[0]!.canRevise, false);
+    assert.doesNotMatch(JSON.stringify(forkList.artifacts), UUID_RE);
 
     const forkRead = (await f.tools.call("t1-fork", "read_artifact", {
-      artifactId: v1.artifactId,
+      ref: v1.ref,
       extractToDraft: true,
-    })) as { revisionId: string; headRevisionId: string; content: string; extractedDir: string; canRevise: boolean };
-    assert.equal(forkRead.revisionId, v1.revisionId);
-    assert.equal(forkRead.headRevisionId, v1.revisionId);
+    })) as { ref: string; headRef: string; content: string; extractedDir: string; canRevise: boolean };
+    assert.equal(forkRead.ref, v1.ref);
+    assert.equal(forkRead.headRef, v1.ref);
     assert.equal(forkRead.content, "<h1>v1</h1>");
     assert.equal(forkRead.canRevise, false);
     assert.equal(readFileSync(join(forkRead.extractedDir, "index.html"), "utf8"), "<h1>v1</h1>");
 
     // Independent fork is refused access to post-fork revisions V2 and V3.
     await assert.rejects(
-      f.tools.call("t1-fork", "read_artifact", { artifactId: v1.artifactId, revisionId: v2.revisionId }),
+      f.tools.call("t1-fork", "read_artifact", { ref: v2.ref }),
       (e: unknown) => e instanceof ToolError && /not accessible/.test(e.message),
     );
     await assert.rejects(
-      f.tools.call("t1-fork", "read_artifact", { artifactId: v1.artifactId, revisionId: v3.revisionId }),
+      f.tools.call("t1-fork", "read_artifact", { ref: v3.ref }),
       (e: unknown) => e instanceof ToolError && /not accessible/.test(e.message),
     );
 
-    // turn_assets reflects the latest revision (V3) published in turn 2.
-    const assets = (await f.tools.call("t1", "turn_assets", {})) as { deliverables: { uri: string }[] };
-    assert.ok(assets.deliverables.some((d) => d.uri === v3.uri));
+    // turn_assets reflects the latest revision (V3) published in turn 2 using short handle.
+    const assets = (await f.tools.call("t1", "turn_assets", {})) as { deliverables: { ref?: string; uri: string }[] };
+    assert.ok(assets.deliverables.some((d) => d.uri === v3.ref && d.ref === v3.ref));
+    assert.doesNotMatch(JSON.stringify(assets), UUID_RE);
 
-    // S5: Paginated listing returns stable pages with accurate hasMore and rejects limit/offset with artifactId.
+    // S5: Paginated listing returns stable pages with accurate hasMore and rejects limit/offset with ref.
     for (let i = 1; i <= 4; i++) {
       await f.tools.call("t1", "publish_artifact", { title: `Extra-${i}`, content: `body-${i}` });
     }
     const p1 = (await f.tools.call("t1", "read_artifact", { limit: 2, offset: 0 })) as {
-      artifacts: { artifactId: string }[];
+      artifacts: { ref: string }[];
       hasMore: boolean;
     };
     const p2 = (await f.tools.call("t1", "read_artifact", { limit: 2, offset: 2 })) as {
-      artifacts: { artifactId: string }[];
+      artifacts: { ref: string }[];
       hasMore: boolean;
     };
     const p3 = (await f.tools.call("t1", "read_artifact", { limit: 2, offset: 4 })) as {
-      artifacts: { artifactId: string }[];
+      artifacts: { ref: string }[];
       hasMore: boolean;
     };
     assert.equal(p1.artifacts.length, 2);
@@ -493,16 +545,16 @@ describe("Suco MCP artifact tools & session drafts", () => {
     assert.equal(p2.hasMore, true);
     assert.equal(p3.artifacts.length, 1);
     assert.equal(p3.hasMore, false);
-    const uniqueIds = new Set([...p1.artifacts, ...p2.artifacts, ...p3.artifacts].map((a) => a.artifactId));
-    assert.equal(uniqueIds.size, 5);
+    const uniqueRefs = new Set([...p1.artifacts, ...p2.artifacts, ...p3.artifacts].map((a) => a.ref));
+    assert.equal(uniqueRefs.size, 5);
     await assert.rejects(
-      f.tools.call("t1", "read_artifact", { artifactId: v1.artifactId, limit: 2 }),
+      f.tools.call("t1", "read_artifact", { ref: v1.ref, limit: 2 }),
       (e: unknown) => e instanceof ToolError && /only valid when listing/.test(e.message),
     );
 
     // Unrelated thread t2 cannot read or revise; archived thread refuses publish/revise/extract.
     await assert.rejects(
-      f.tools.call("t2", "read_artifact", { artifactId: v1.artifactId }),
+      f.tools.call("t2", "read_artifact", { ref: v1.ref }),
       (e: unknown) => e instanceof ToolError && /not accessible/.test(e.message),
     );
     f.dispatch({ type: "thread.archive", threadId: "t1", includeChildren: false });
@@ -511,7 +563,7 @@ describe("Suco MCP artifact tools & session drafts", () => {
       (e: unknown) => e instanceof ToolError && /archived/.test(e.message),
     );
     await assert.rejects(
-      f.tools.call("t1", "read_artifact", { artifactId: v1.artifactId, extractToDraft: true }),
+      f.tools.call("t1", "read_artifact", { ref: v1.ref, extractToDraft: true }),
       (e: unknown) => e instanceof ToolError && /archived/.test(e.message),
     );
   });
@@ -620,28 +672,15 @@ describe("Suco MCP artifact tools & session drafts", () => {
     const archivedDraftDir = host.orchestrator.drafts.ensureDir("archived-thread");
     writeFileSync(join(archivedDraftDir, "keep.html"), "<p>archived</p>");
 
+    const resolveHostRef = (handle: string, threadId: string): ArtifactRef => {
+      const resolved = host.resources.assets.resolve(handle, { threadId });
+      assert.equal(resolved.kind, "resolved");
+      assert.equal(resolved.ref.kind, "artifact_revision");
+      return resolved.ref;
+    };
+
     dispatch({ type: "thread.sendMessage", threadId: "owner", messageId: "m1", text: "go" });
     const turn = host.orchestrator.readModel.activeTurn("owner")!;
-    const orphanArt = (await tools.call("owner", "publish_artifact", {
-      title: "OnlyOwner",
-      content: "<h1>orphan</h1>",
-    })) as { artifactId: string; revisionId: string };
-    const sharedArt = (await tools.call("owner", "publish_artifact", {
-      title: "SharedWithFork",
-      content: "<h1>shared</h1>",
-    })) as { artifactId: string; revisionId: string; uri: string };
-
-    dispatch({
-      type: "item.record",
-      threadId: "owner",
-      turnId: turn.id,
-      itemId: "a1",
-      content: {
-        kind: "assistant_message",
-        text: `[Shared](${sharedArt.uri})`,
-        ...recordAssets(host.resources.assets, "owner", turn.id, `[Shared](${sharedArt.uri})`),
-      },
-    });
     dispatch({
       type: "turn.markStarted",
       threadId: "owner",
@@ -649,6 +688,12 @@ describe("Suco MCP artifact tools & session drafts", () => {
       nativeTurnId: "nt-owner",
       conversation: null,
     });
+    const sharedRes = (await tools.call("owner", "publish_artifact", {
+      title: "SharedWithFork",
+      content: "<h1>shared</h1>",
+    })) as { ref: string };
+    const sharedArt = resolveHostRef(sharedRes.ref, "owner");
+
     dispatch({
       type: "turn.markCompleted",
       threadId: "owner",
@@ -667,8 +712,33 @@ describe("Suco MCP artifact tools & session drafts", () => {
       conversations: [],
     });
 
-    // Also test parent delegation task summary pin: create parent + delegated child, child publishes artifact,
-    // task completes pinning deliverable on parent's tasks.resources, then delete child and verify parent keeps it!
+    // Publish orphanArt on a second turn AFTER the fork so only `owner` holds it.
+    dispatch({ type: "thread.sendMessage", threadId: "owner", messageId: "m2", text: "post-fork" });
+    const turn2 = host.orchestrator.readModel.activeTurn("owner")!;
+    dispatch({
+      type: "turn.markStarted",
+      threadId: "owner",
+      turnId: turn2.id,
+      nativeTurnId: "nt-owner-2",
+      conversation: null,
+    });
+    const orphanRes = (await tools.call("owner", "publish_artifact", {
+      title: "OnlyOwner",
+      content: "<h1>orphan</h1>",
+    })) as { ref: string };
+    const orphanArt = resolveHostRef(orphanRes.ref, "owner");
+    dispatch({
+      type: "turn.markCompleted",
+      threadId: "owner",
+      turnId: turn2.id,
+      status: "completed",
+      error: null,
+      usage: null,
+    });
+
+    // Also test parent delegation task summary pin: create parent + delegated child, child publishes artifact
+    // (auto-delivered via artifact_delivery without even citing it in assistant prose!), task completes pinning
+    // deliverable on parent's tasks.resources, then delete child and verify parent keeps it!
     dispatch({
       type: "thread.create",
       threadId: "parent",
@@ -695,24 +765,24 @@ describe("Suco MCP artifact tools & session drafts", () => {
     const childDraftDir = host.orchestrator.drafts.ensureDir("child-del-1");
     writeFileSync(join(childDraftDir, "scratch.html"), "<p>child</p>");
     const childTurn = host.orchestrator.readModel.activeTurn("child-del-1")!;
-    const childArt = (await tools.call("child-del-1", "publish_artifact", {
-      title: "DelegatedDeliverable",
-      content: "<h1>from child</h1>",
-    })) as { artifactId: string; revisionId: string; uri: string };
-    const childRecorded = recordAssets(host.resources.assets, "child-del-1", childTurn.id, `[Out](${childArt.uri})`);
-    dispatch({
-      type: "item.record",
-      threadId: "child-del-1",
-      turnId: childTurn.id,
-      itemId: "child-a1",
-      content: { kind: "assistant_message", text: `[Out](${childArt.uri})`, ...childRecorded },
-    });
     dispatch({
       type: "turn.markStarted",
       threadId: "child-del-1",
       turnId: childTurn.id,
       nativeTurnId: "nt-child",
       conversation: null,
+    });
+    const childRes = (await tools.call("child-del-1", "publish_artifact", {
+      title: "DelegatedDeliverable",
+      content: "<h1>from child</h1>",
+    })) as { ref: string };
+    const childArt = resolveHostRef(childRes.ref, "child-del-1");
+    dispatch({
+      type: "item.record",
+      threadId: "child-del-1",
+      turnId: childTurn.id,
+      itemId: "child-a1",
+      content: { kind: "assistant_message", text: "Published the preview." },
     });
     dispatch({
       type: "turn.markCompleted",
@@ -761,15 +831,21 @@ describe("Suco MCP artifact tools & session drafts", () => {
     assert.equal(existsSync(join(root, "resources", "artifacts", orphanArt.artifactId, orphanArt.revisionId)), false);
     assert.ok(host.db.prepare("SELECT 1 FROM artifacts WHERE id=?").get(sharedArt.artifactId));
     assert.ok(host.db.prepare("SELECT 1 FROM artifacts WHERE id=?").get(childArt.artifactId));
+    // GC'd orphan handle returns invalid_reference (never reused or dangling).
+    assert.equal(parseAssetLocator(orphanRes.ref).kind, "suco_ref");
+    assert.deepEqual(host.resources.assets.resolve(orphanRes.ref, { threadId: "forked" }), {
+      kind: "error",
+      reason: "invalid_reference",
+    });
 
-    // Forked thread can STILL read sharedArt even though owner thread was deleted (S1)!
+    // Forked thread can STILL read sharedArt via short handle even though owner thread was deleted (S1)!
     const afterOwnerDeleteForkRead = (await tools.call("forked", "read_artifact", {
-      artifactId: sharedArt.artifactId,
+      ref: sharedRes.ref,
     })) as { content: string };
     assert.equal(afterOwnerDeleteForkRead.content, "<h1>shared</h1>");
 
     // Parent thread can STILL read childArt via its task pin even though child-del-1 was deleted!
-    const parentRead = (await tools.call("parent", "read_artifact", { artifactId: childArt.artifactId })) as {
+    const parentRead = (await tools.call("parent", "read_artifact", { ref: childRes.ref })) as {
       content: string;
     };
     assert.equal(parentRead.content, "<h1>from child</h1>");
@@ -910,13 +986,12 @@ describe("Suco MCP artifact tools & session drafts", () => {
 
   test("read_artifact list omits tool captures while explicit read returns role=capture and revise_artifact rejects captures", async (t) => {
     const f = createFixture(t);
-    f.dispatch({ type: "thread.sendMessage", threadId: "t1", messageId: "m-cap", text: "capture check" });
-    const turn = f.orchestrator.readModel.activeTurn("t1")!;
+    const turn = f.startTurn("t1", "capture check");
     const published = (await f.tools.call("t1", "publish_artifact", {
       title: "Report",
       entryPath: "report.md",
       content: "# Report",
-    })) as { artifactId: string; uri: string };
+    })) as { ref: string };
     const capture = f.orchestrator.resources.saveImageSync({ threadId: "t1", turnId: turn.id }, "image-1", PNG)!;
     const deliverableToolImage = f.orchestrator.resources.saveImageSync(
       { threadId: "t1", turnId: turn.id },
@@ -924,21 +999,23 @@ describe("Suco MCP artifact tools & session drafts", () => {
       PNG,
       "deliverable",
     )!;
+    const captureHandle = f.orchestrator.resources.formatShortRef(capture)!;
+    const deliverableToolHandle = f.orchestrator.resources.formatShortRef(deliverableToolImage)!;
 
     const listed = (await f.tools.call("t1", "read_artifact", {})) as {
-      artifacts: { artifactId: string; role: string; canRevise: boolean }[];
+      artifacts: { ref: string; role: string; canRevise: boolean }[];
     };
     assert.deepEqual(
       listed.artifacts
-        .map((a) => ({ id: a.artifactId, role: a.role, canRevise: a.canRevise }))
-        .toSorted((a, b) => a.id.localeCompare(b.id)),
+        .map((a) => ({ ref: a.ref, role: a.role, canRevise: a.canRevise }))
+        .toSorted((a, b) => a.ref.localeCompare(b.ref)),
       [
-        { id: published.artifactId, role: "deliverable", canRevise: true },
-        { id: deliverableToolImage.artifactId, role: "deliverable", canRevise: true },
-      ].toSorted((a, b) => a.id.localeCompare(b.id)),
+        { ref: published.ref, role: "deliverable", canRevise: true },
+        { ref: deliverableToolHandle, role: "deliverable", canRevise: true },
+      ].toSorted((a, b) => a.ref.localeCompare(b.ref)),
     );
 
-    const detail = (await f.tools.call("t1", "read_artifact", { artifactId: capture.artifactId })) as {
+    const detail = (await f.tools.call("t1", "read_artifact", { ref: captureHandle })) as {
       role: string;
       canRevise: boolean;
       isImage: boolean;
@@ -948,8 +1025,435 @@ describe("Suco MCP artifact tools & session drafts", () => {
     assert.equal(detail.isImage, true);
 
     await assert.rejects(
-      f.tools.call("t1", "revise_artifact", { artifactId: capture.artifactId, content: "nope" }),
-      /tool capture and cannot be revised/,
+      f.tools.call("t1", "revise_artifact", { base: captureHandle, content: "nope" }),
+      /tool captures cannot be revised/,
     );
+  });
+
+  test("P1: deliver intent enforces running non-interrupted turn, attaches Turn.deliveries within history budget, copies on running side promotion, and rolls back", async (t) => {
+    const f = createFixture(t);
+
+    // 1. No active turn -> turn_stale
+    await assert.rejects(
+      f.tools.call("t1", "publish_artifact", { title: "NoTurn", content: "x" }),
+      (e: unknown) => e instanceof ToolError && /turn_stale/.test(e.message),
+    );
+
+    // 2. Pending (not yet running) turn -> turn_stale
+    f.dispatch({ type: "thread.sendMessage", threadId: "t1", messageId: "m-pending", text: "pending" });
+    const pendingTurn = f.orchestrator.readModel.activeTurn("t1")!;
+    assert.equal(pendingTurn.status, "pending");
+    await assert.rejects(
+      f.tools.call("t1", "publish_artifact", { title: "PendingTurn", content: "x" }),
+      (e: unknown) => e instanceof ToolError && /turn_stale/.test(e.message),
+    );
+
+    // 3. Running turn -> atomic artifact.published + artifact_delivery item + Turn.deliveries
+    f.dispatch({
+      type: "turn.markStarted",
+      threadId: "t1",
+      turnId: pendingTurn.id,
+      nativeTurnId: "nt-p1",
+      conversation: null,
+    });
+    const pub = (await f.tools.call("t1", "publish_artifact", {
+      title: "LiveReport",
+      entryPath: "report.html",
+      content: "<h1>Live</h1>",
+    })) as { ref: string; delivered: boolean };
+    assert.equal(pub.delivered, true);
+    const pubRef = f.resolveRef(pub.ref, "t1");
+
+    const history = f.orchestrator.readModel.history("t1", null, 50);
+    const deliveryItem = history.items.find((i) => i.kind === "artifact_delivery");
+    assert.ok(deliveryItem && deliveryItem.kind === "artifact_delivery");
+    assert.equal(deliveryItem.turnId, pendingTurn.id);
+    assert.equal(deliveryItem.resources[0]?.artifactId, pubRef.artifactId);
+    const turnInHistory = history.turns.find((tr) => tr.id === pendingTurn.id);
+    assert.equal(turnInHistory?.deliveries?.total, 1);
+    assert.equal(turnInHistory?.deliveries?.items[0]?.artifactId, pubRef.artifactId);
+    assert.equal(turnInHistory?.deliveries?.items[0]?.revisionCount, 1);
+    assert.ok(f.orchestrator.resources.outputs("t1").some((row) => row.ref.artifactId === pubRef.artifactId));
+
+    // Verify fitHistoryRange maxBytes counts Turn.deliveries serialized bytes (S5):
+    // pick a budget strictly between "without deliveries" and "with deliveries" so removing Turn.deliveries
+    // byte accounting would cause this assertion to fail.
+    assert.ok(turnInHistory?.deliveries);
+    const envelopeBytes = Buffer.byteLength(
+      JSON.stringify({ threadId: "t1", turns: [], items: [], requests: [], hasMore: false, hasNewer: false }),
+    );
+    const itemRows = f.db
+      .prepare("SELECT octet_length(content) AS bytes FROM items WHERE thread_id = 't1' ORDER BY ordinal")
+      .all() as { bytes: number }[];
+    assert.equal(itemRows.length, 2);
+    const baseTurnRow = f.db
+      .prepare(
+        `SELECT octet_length(model)
+          + coalesce(octet_length(handoff), 0)
+          + coalesce(octet_length(checklist), 0)
+          + coalesce(octet_length(guest), 0)
+          + coalesce(octet_length(usage), 0)
+          + coalesce(octet_length(error), 0)
+          + coalesce(octet_length(native_turn_id), 0) AS bytes
+         FROM turns WHERE id = ?`,
+      )
+      .get(pendingTurn.id) as { bytes: number };
+    const deliveryBytes = Buffer.byteLength(JSON.stringify(turnInHistory.deliveries)) + 16;
+    const withoutDeliveriesBytes =
+      envelopeBytes + baseTurnRow.bytes + 1 + itemRows[0]!.bytes + 1 + itemRows[1]!.bytes + 1;
+    const withDeliveriesBytes = withoutDeliveriesBytes + deliveryBytes;
+    const thresholdBudget = withoutDeliveriesBytes + Math.floor(deliveryBytes / 2);
+    assert.ok(thresholdBudget > withoutDeliveriesBytes && thresholdBudget < withDeliveriesBytes);
+
+    const boundedPage = f.orchestrator.readModel.history("t1", null, 50, { maxBytes: thresholdBudget });
+    assert.equal(boundedPage.items.length, 1);
+    assert.equal(boundedPage.hasMore, true);
+    const fittingPage = f.orchestrator.readModel.history("t1", null, 50, { maxBytes: withDeliveriesBytes });
+    assert.equal(fittingPage.items.length, 2);
+    assert.equal(fittingPage.hasMore, false);
+
+    // 4. Open a side chat while pendingTurn is running (holding artifact_delivery) and promote it:
+    //    copyRunningTurn must copy the artifact_delivery item and preserve Turn.deliveries on the promoted thread!
+    const t1Items = f.orchestrator.readModel.history("t1", null, 20).items;
+    const maxOrd = Math.max(...t1Items.map((i) => i.ordinal));
+    f.dispatch({
+      type: "side.open",
+      threadId: "t1-side",
+      ownerThreadId: "t1",
+      anchor: {
+        mainProvider: MODEL.provider,
+        mainNativeId: null,
+        throughTurnId: null,
+        claudeMessageUuid: null,
+        codexLastTurnId: null,
+        throughOrdinal: maxOrd,
+        mainTurnRunning: true,
+        mainRunningPrompt: "pending",
+        runningTurnId: pendingTurn.id,
+        mainRunningPartial: null,
+        contextAfter: 0,
+      },
+    });
+    f.dispatch({
+      type: "side.promote",
+      sideThreadId: "t1-side",
+      threadId: "t1-promoted",
+      title: "Promoted",
+      expectedVersion: sideVersion(f.orchestrator.readModel, f.orchestrator.readModel.thread("t1-side")!),
+      conversations: [],
+    });
+    const promotedHistory = f.orchestrator.readModel.history("t1-promoted", null, 20);
+    assert.ok(
+      promotedHistory.items.some(
+        (i) => i.kind === "artifact_delivery" && i.resources[0]?.artifactId === pubRef.artifactId,
+      ),
+    );
+    assert.ok(promotedHistory.turns.some((tr) => tr.deliveries?.items[0]?.artifactId === pubRef.artifactId));
+
+    // 5. Interrupted running turn -> turn_stale on both publish_artifact and revise_artifact
+    f.dispatch({ type: "turn.interrupt", threadId: "t1", turnId: pendingTurn.id });
+    await assert.rejects(
+      f.tools.call("t1", "publish_artifact", { title: "Interrupted", content: "x" }),
+      (e: unknown) => e instanceof ToolError && /turn_stale/.test(e.message),
+    );
+    await assert.rejects(
+      f.tools.call("t1", "revise_artifact", { base: pub.ref, content: "<h1>Interrupted</h1>" }),
+      (e: unknown) => e instanceof ToolError && /turn_stale/.test(e.message),
+    );
+    f.completeTurn("t1", pendingTurn.id);
+
+    // 6. Rollback deletes artifact_delivery item and clears Turn.deliveries & outputs
+    f.dispatch({
+      type: "thread.rollBack",
+      threadId: "t1",
+      fromTurnId: pendingTurn.id,
+      scope: null,
+      conversations: [],
+    });
+    const afterRollback = f.orchestrator.readModel.history("t1", null, 50);
+    assert.equal(
+      afterRollback.items.some((i) => i.kind === "artifact_delivery"),
+      false,
+    );
+    assert.equal(afterRollback.turns.length, 0);
+    assert.deepEqual(f.orchestrator.resources.outputs("t1"), []);
+  });
+
+  test("P1: 16-deliverable Shift-Left guard blocks 17th distinct deliverable while allowing revisions, and native overflow exposes totalDeliverables & deliverablesTruncated", async (t) => {
+    const f = createFixture(t);
+    // Task 1: publish 16 distinct deliverables via publish_artifact, revise #1 (allowed), then 17th rejects.
+    f.dispatch({
+      type: "task.delegate",
+      taskId: "task-cap-1",
+      threadId: "t1",
+      childThreadId: "child-cap-1",
+      title: "Cap test",
+      task: "produce 16",
+      summary: null,
+      contextMode: "task_only",
+      target: MODEL,
+      permissionMode: "auto",
+      projectId: null,
+      writeScope: null,
+      needsApproval: false,
+    });
+    const childTurn1 = f.orchestrator.readModel.activeTurn("child-cap-1")!;
+    f.dispatch({
+      type: "turn.markStarted",
+      threadId: "child-cap-1",
+      turnId: childTurn1.id,
+      nativeTurnId: "nt-cap-1",
+      conversation: null,
+    });
+    let firstRef = "";
+    for (let i = 0; i < 16; i++) {
+      const res = (await f.tools.call("child-cap-1", "publish_artifact", {
+        title: `Art-${i}`,
+        content: `body-${i}`,
+      })) as { ref: string };
+      if (i === 0) firstRef = res.ref;
+    }
+    // Revising an already-delivered artifact does NOT consume a new slot.
+    const revised = (await f.tools.call("child-cap-1", "revise_artifact", {
+      base: firstRef,
+      content: "body-0-v2",
+    })) as { ref: string; previousRef: string };
+    assert.equal(revised.previousRef, firstRef);
+    // 17th distinct artifact is rejected Shift-Left with deliverables_limit_exceeded.
+    await assert.rejects(
+      f.tools.call("child-cap-1", "publish_artifact", { title: "Art-16", content: "overflow" }),
+      (e: unknown) => e instanceof ToolError && /deliverables_limit_exceeded/.test(e.message),
+    );
+    f.completeTurn("child-cap-1", childTurn1.id);
+    const status1 = (await f.tools.call("t1", "task_status", { taskId: "task-cap-1" })) as {
+      deliverables: { uri: string }[];
+      deliverablesTruncated?: boolean;
+    };
+    assert.equal(status1.deliverables.length, 16);
+    assert.equal(status1.deliverablesTruncated, undefined);
+    assert.ok(status1.deliverables.some((d) => d.uri === revised.ref));
+
+    // Task 2: native deliverable tool overflow (>16) sets totalDeliverables & deliverablesTruncated on Task & task_status.
+    f.dispatch({
+      type: "task.delegate",
+      taskId: "task-cap-2",
+      threadId: "t1",
+      childThreadId: "child-cap-2",
+      title: "Overflow test",
+      task: "generate 18 images",
+      summary: null,
+      contextMode: "task_only",
+      target: MODEL,
+      permissionMode: "auto",
+      projectId: null,
+      writeScope: null,
+      needsApproval: false,
+    });
+    const childTurn2 = f.orchestrator.readModel.activeTurn("child-cap-2")!;
+    f.dispatch({
+      type: "turn.markStarted",
+      threadId: "child-cap-2",
+      turnId: childTurn2.id,
+      nativeTurnId: "nt-cap-2",
+      conversation: null,
+    });
+    for (let i = 0; i < 18; i++) {
+      const img = f.orchestrator.resources.saveImageSync(
+        { threadId: "child-cap-2", turnId: childTurn2.id },
+        `gen-${i}`,
+        PNG,
+        "deliverable",
+      )!;
+      f.dispatch({
+        type: "item.record",
+        threadId: "child-cap-2",
+        turnId: childTurn2.id,
+        itemId: `tool-gen-${i}`,
+        content: {
+          kind: "tool_call",
+          tool: { kind: "other", name: "image_generation", category: "image", input: {} },
+          status: "completed",
+          output: null,
+          resources: [img],
+        },
+      });
+    }
+    f.completeTurn("child-cap-2", childTurn2.id);
+    const task2 = f.orchestrator.readModel.task("task-cap-2")!;
+    assert.equal(task2.resources?.length, 16);
+    assert.equal(task2.totalDeliverables, 18);
+    assert.equal(task2.deliverablesTruncated, true);
+    const status2 = (await f.tools.call("t1", "task_status", { taskId: "task-cap-2" })) as {
+      deliverables: { uri: string }[];
+      totalDeliverables?: number;
+      deliverablesTruncated?: boolean;
+    };
+    assert.equal(status2.deliverables.length, 16);
+    assert.equal(status2.totalDeliverables, 18);
+    assert.equal(status2.deliverablesTruncated, true);
+  });
+
+  test("S3: tool schemas use valid Damm example suco://ref/42-7, clarify revise_artifact.base, and support >1024-char encoded Chinese member handles", async (t) => {
+    const f = createFixture(t);
+    const listedTools = f.tools.list("t1");
+    const serialized = JSON.stringify(listedTools);
+    assert.equal(serialized.includes("suco://ref/42-5"), false);
+    assert.equal(serialized.includes("suco://ref/42-7"), true);
+    assert.equal(parseAssetLocator("suco://ref/42-7").kind, "suco_ref");
+    const reviseTool = listedTools.find((tool) => tool.name === "revise_artifact");
+    assert.ok(reviseTool);
+    const baseDesc = String(
+      (reviseTool.inputSchema as { properties?: { base?: { description?: string } } }).properties?.base?.description ??
+        "",
+    );
+    assert.match(baseDesc, /publish_artifact/);
+    assert.match(baseDesc, /revise_artifact/);
+    assert.match(baseDesc, /headRef/);
+
+    f.startTurn("t1", "publish unicode bundle");
+    const longChinesePath = `${"中文目录".repeat(16)}/${"测试文档".repeat(16)}.txt`;
+    const pub = (await f.tools.call("t1", "publish_artifact", {
+      title: "UnicodeBundle",
+      entryPath: "index.html",
+      files: [
+        { path: "index.html", content: "<h1>Index</h1>" },
+        { path: longChinesePath, content: "你好世界" },
+      ],
+    })) as { ref: string; files: { path: string; ref: string }[] };
+    const memberEntry = pub.files.find((entry) => entry.path === longChinesePath);
+    assert.ok(memberEntry);
+    assert.ok(memberEntry.ref.length > 1024, `expected encoded ref length > 1024, got ${memberEntry.ref.length}`);
+    assert.ok(memberEntry.ref.length <= 8192);
+
+    const readBack = (await f.tools.call("t1", "read_artifact", { ref: memberEntry.ref })) as {
+      filePath: string;
+      content: string;
+      ref: string;
+    };
+    assert.equal(readBack.filePath, longChinesePath);
+    assert.equal(readBack.content, "你好世界");
+    assert.equal(readBack.ref, memberEntry.ref);
+    const resolved = f.orchestrator.resources.assets.resolve(memberEntry.ref, { threadId: "t1" });
+    assert.equal(resolved.kind, "resolved");
+  });
+
+  test("S4: clientRequestId replay reports honest delivered status across same turn, later turn, idle state, and rollback", async (t) => {
+    const f = createFixture(t);
+    const turn1 = f.startTurn("t1", "turn 1");
+
+    const pubArgs = {
+      title: "Report",
+      entryPath: "report.html",
+      content: "<h1>v1</h1>",
+      clientRequestId: "pub-s4",
+    };
+    const pub1 = (await f.tools.call("t1", "publish_artifact", pubArgs)) as {
+      ref: string;
+      delivered: boolean;
+      replayed?: boolean;
+    };
+    assert.equal(pub1.delivered, true);
+    assert.equal(pub1.replayed, undefined);
+
+    // Same running turn replay: artifact_delivery is in this turn -> delivered: true, replayed: true.
+    const pubReplaySame = (await f.tools.call("t1", "publish_artifact", pubArgs)) as {
+      ref: string;
+      delivered: boolean;
+      replayed?: boolean;
+    };
+    assert.equal(pubReplaySame.ref, pub1.ref);
+    assert.equal(pubReplaySame.delivered, true);
+    assert.equal(pubReplaySame.replayed, true);
+
+    const revArgs = {
+      base: pub1.ref,
+      content: "<h1>v2</h1>",
+      clientRequestId: "rev-s4",
+    };
+    const rev1 = (await f.tools.call("t1", "revise_artifact", revArgs)) as {
+      ref: string;
+      previousRef: string;
+      delivered: boolean;
+      replayed?: boolean;
+    };
+    assert.equal(rev1.delivered, true);
+    assert.equal(rev1.replayed, undefined);
+
+    const revReplaySame = (await f.tools.call("t1", "revise_artifact", revArgs)) as {
+      ref: string;
+      delivered: boolean;
+      replayed?: boolean;
+    };
+    assert.equal(revReplaySame.ref, rev1.ref);
+    assert.equal(revReplaySame.delivered, true);
+    assert.equal(revReplaySame.replayed, true);
+
+    // After turn 1 completes (idle): replay must report delivered: false, replayed: true.
+    f.completeTurn("t1", turn1.id);
+    const pubReplayIdle = (await f.tools.call("t1", "publish_artifact", pubArgs)) as {
+      ref: string;
+      delivered: boolean;
+      replayed?: boolean;
+    };
+    assert.equal(pubReplayIdle.ref, pub1.ref);
+    assert.equal(pubReplayIdle.delivered, false);
+    assert.equal(pubReplayIdle.replayed, true);
+
+    const revReplayIdle = (await f.tools.call("t1", "revise_artifact", revArgs)) as {
+      ref: string;
+      delivered: boolean;
+      replayed?: boolean;
+    };
+    assert.equal(revReplayIdle.ref, rev1.ref);
+    assert.equal(revReplayIdle.delivered, false);
+    assert.equal(revReplayIdle.replayed, true);
+
+    // In a later running turn (turn 2): replay must still report delivered: false, replayed: true.
+    const turn2 = f.startTurn("t1", "turn 2");
+    const pubReplayNext = (await f.tools.call("t1", "publish_artifact", pubArgs)) as {
+      ref: string;
+      delivered: boolean;
+      replayed?: boolean;
+    };
+    assert.equal(pubReplayNext.ref, pub1.ref);
+    assert.equal(pubReplayNext.delivered, false);
+    assert.equal(pubReplayNext.replayed, true);
+
+    const revReplayNext = (await f.tools.call("t1", "revise_artifact", revArgs)) as {
+      ref: string;
+      delivered: boolean;
+      replayed?: boolean;
+    };
+    assert.equal(revReplayNext.ref, rev1.ref);
+    assert.equal(revReplayNext.delivered, false);
+    assert.equal(revReplayNext.replayed, true);
+    f.completeTurn("t1", turn2.id);
+
+    // After rollback removes turn 1's artifact_delivery items: replay (idle & during a new turn) reports delivered: false, replayed: true.
+    f.dispatch({
+      type: "thread.rollBack",
+      threadId: "t1",
+      fromTurnId: turn1.id,
+      scope: null,
+      conversations: [],
+    });
+    const pubReplayRolledBack = (await f.tools.call("t1", "publish_artifact", pubArgs)) as {
+      ref: string;
+      delivered: boolean;
+      replayed?: boolean;
+    };
+    assert.equal(pubReplayRolledBack.ref, pub1.ref);
+    assert.equal(pubReplayRolledBack.delivered, false);
+    assert.equal(pubReplayRolledBack.replayed, true);
+
+    f.startTurn("t1", "turn after rollback");
+    const revReplayRolledBack = (await f.tools.call("t1", "revise_artifact", revArgs)) as {
+      ref: string;
+      delivered: boolean;
+      replayed?: boolean;
+    };
+    assert.equal(revReplayRolledBack.ref, rev1.ref);
+    assert.equal(revReplayRolledBack.delivered, false);
+    assert.equal(revReplayRolledBack.replayed, true);
   });
 });

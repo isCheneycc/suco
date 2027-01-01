@@ -87,12 +87,8 @@ test("queued Codex selections reach Antigravity as confirmed skills or intact pl
     },
   };
 
-  const codex = Object.assign(new FakeAdapter({ provider: "codex", displayName: "Codex" }), {
-    skillDiscovery: codexDiscovery,
-  });
-  const agy = Object.assign(new FakeAdapter({ provider: "antigravity", displayName: "Antigravity" }), {
-    skillDiscovery: agyDiscovery,
-  });
+  const codex = new FakeAdapter({ provider: "codex", displayName: "Codex", skillDiscovery: codexDiscovery });
+  const agy = new FakeAdapter({ provider: "antigravity", displayName: "Antigravity", skillDiscovery: agyDiscovery });
 
   const orchestrator = new Orchestrator(db, {
     scratchRoot: scratch,
@@ -174,28 +170,31 @@ test("R1-3: stop and permissionMode change during async resolveMentions are re-c
     gateResolve = r;
   });
 
-  const codex = Object.assign(new FakeAdapter({ provider: "codex", displayName: "Codex" }), {
-    skillDiscovery: {
-      provider: "codex" as const,
-      async discover() {
-        onLookupStarted();
-        await lookupGate;
-        return {
-          skills: [
-            {
-              name: "demo",
-              description: "Demo",
-              argumentHint: null,
-              kind: "skill" as const,
-              source: "repo",
-              identity: demoId,
-              handle: "/repo/.agents/skills/demo/SKILL.md",
-            },
-          ],
-          error: null,
-        };
-      },
+  const codexSkillDiscovery: SkillDiscovery<string> = {
+    provider: "codex" as const,
+    async discover() {
+      onLookupStarted();
+      await lookupGate;
+      return {
+        skills: [
+          {
+            name: "demo",
+            description: "Demo",
+            argumentHint: null,
+            kind: "skill" as const,
+            source: "repo",
+            identity: demoId,
+            handle: "/repo/.agents/skills/demo/SKILL.md",
+          },
+        ],
+        error: null,
+      };
     },
+  };
+  const codex = new FakeAdapter({
+    provider: "codex",
+    displayName: "Codex",
+    skillDiscovery: codexSkillDiscovery,
   });
 
   const orchestrator = new Orchestrator(db, { scratchRoot: scratch });
@@ -253,7 +252,7 @@ test("R1-3: stop and permissionMode change during async resolveMentions are re-c
   const lookup2Gate = new Promise<void>((r) => {
     gate2Resolve = r;
   });
-  codex.skillDiscovery.discover = async () => {
+  codexSkillDiscovery.discover = async () => {
     onLookup2();
     await lookup2Gate;
     return {
@@ -397,7 +396,9 @@ test("partial results preserve mixed queue input and failed discovery does not b
   const missingId = hashSkillRealPath("/repo/.agents/skills/broken/SKILL.md");
 
   let discoveryMode: "partial_error" | "throw" | "clean_missing" = "partial_error";
-  const codex = Object.assign(new FakeAdapter({ provider: "codex", displayName: "Codex" }), {
+  const codex = new FakeAdapter({
+    provider: "codex",
+    displayName: "Codex",
     skillDiscovery: {
       provider: "codex" as const,
       async discover() {

@@ -242,38 +242,6 @@ export function enrichAssistantItemWithOpenUiSearch<T extends Item>(
 }
 
 /**
- * Attaches transient `openUiSearch` entries to eligible OpenUI assistant items BEFORE history page budget
- * slicing (`fitHistoryPageToBudget`), so every loaded OpenUI message on the returned page is guaranteed to
- * carry its deterministic ⌘F projection while total page size strictly respects `HISTORY_PAGE_BYTES` (M6).
- */
-export function attachHistoryOpenUiSearch<T extends HistoryPagePayload>(history: T, options?: OpenUiSearchOptions): T {
-  let hasOpenUiCandidate = false;
-  for (const item of history.items) {
-    if (item.kind === "assistant_message" && item.openUiSearch === undefined && mayContainOpenUiFences(item.text)) {
-      hasOpenUiCandidate = true;
-      break;
-    }
-  }
-  if (!hasOpenUiCandidate) return history;
-
-  const cache = options?.cache ?? defaultOpenUiSearchCache;
-  let changed = false;
-  const nextItems = history.items.map((item) => {
-    if (item.kind !== "assistant_message" || item.openUiSearch !== undefined || !mayContainOpenUiFences(item.text)) {
-      return item;
-    }
-    const batch = cache.getOrProject(item.text);
-    if (batch.entries.length === 0 || batch.wireBytes > OPENUI_SEARCH_MAX_MESSAGE_WIRE_BYTES) {
-      return item;
-    }
-    changed = true;
-    return { ...item, openUiSearch: [...batch.entries] };
-  });
-
-  return changed ? { ...history, items: nextItems } : history;
-}
-
-/**
  * Fits a raw history page to `pageByteBudget` in a single pass while preserving `openUiSearch` on every
  * loaded OpenUI message (MF-5):
  * - Multi-item pages slice strictly inside `pageByteBudget` AFTER attaching bounded `openUiSearch`.

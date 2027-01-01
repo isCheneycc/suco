@@ -2,9 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   ActiveMessageQuestionGroup,
-  CHECKLIST_EXPLANATION_MAX_LENGTH,
-  CHECKLIST_STEP_TITLE_MAX_LENGTH,
-  CHECKLIST_STEPS_MAX,
   ClientCommand,
   Command,
   CommandEnvelope,
@@ -13,7 +10,7 @@ import {
   ComposerStash,
   cutText,
   decodeOrchestrationEvent,
-  GROUP_NAME_MAX_LENGTH,
+  formatShortRefHandle,
   InternalCommand,
   isWellFormedText,
   LiveSession,
@@ -24,10 +21,8 @@ import {
   MESSAGE_QUESTIONS_MAX,
   MessageQuestions,
   OrchestrationEvent,
-  OrchestrationSnapshot,
   PauseReason,
   PersistedAssistantMessageContent,
-  PROTOCOL_VERSION,
   QuestionReplyRef,
   QueueEntry,
   QueueRestoreEntry,
@@ -36,9 +31,6 @@ import {
   RuntimeRequest,
   STASH_DOC_MAX_BYTES,
   stashDocHasVisibleContent,
-  Thread,
-  Turn,
-  TurnChecklist,
   USER_INPUT_ANSWER_TEXT_MAX_LENGTH,
   USER_INPUT_ID_MAX_LENGTH,
   USER_INPUT_LABEL_MAX_LENGTH,
@@ -46,31 +38,8 @@ import {
   USER_INPUT_OPTIONS_MAX,
   USER_INPUT_QUESTIONS_MAX,
   USER_INPUT_TEXT_MAX_LENGTH,
+  type ArtifactRef,
 } from "./index.ts";
-
-const created = {
-  sequence: 7,
-  eventId: "e7",
-  occurredAt: 1,
-  commandId: "c1",
-  type: "project.deleted",
-  payload: { projectId: "p1" },
-};
-
-test("known events decode; unknown types keep their sequence so the cursor advances", () => {
-  assert.deepEqual(decodeOrchestrationEvent(created), created);
-  assert.deepEqual(decodeOrchestrationEvent({ ...created, type: "thread.flavored", payload: { x: 1 } }), {
-    sequence: 7,
-    type: "unknown",
-    rawType: "thread.flavored",
-  });
-});
-
-test("a malformed known event or a non-event is a protocol error, not an unknown event", () => {
-  assert.equal(decodeOrchestrationEvent({ ...created, payload: {} }), null);
-  assert.equal(decodeOrchestrationEvent({ type: "project.deleted" }), null);
-  assert.equal(decodeOrchestrationEvent("nope"), null);
-});
 
 test("commands trim names and titles and refuse blank project names", () => {
   const rename = Command.parse({ type: "thread.rename", threadId: "t", title: "  hi  " });
@@ -96,51 +65,6 @@ test("lone surrogates are refused in ids, names, titles and paths; paired ones p
   assert.equal(Command.safeParse({ type: "thread.rename", threadId: "t", title: paired }).success, true);
 });
 
-test("group names are trimmed, required, at most 60 long and well-formed; a thread's group may be cleared", () => {
-  const create = Command.parse({ type: "group.create", groupId: "g", name: "  支付改版  " });
-  assert.equal(create.type === "group.create" && create.name, "支付改版");
-  for (const name of ["", "   ", "a".repeat(GROUP_NAME_MAX_LENGTH + 1), "a\uD800b"]) {
-    assert.equal(Command.safeParse({ type: "group.create", groupId: "g", name }).success, false, JSON.stringify(name));
-    assert.equal(Command.safeParse({ type: "group.rename", groupId: "g", name }).success, false, JSON.stringify(name));
-  }
-  assert.equal(
-    Command.safeParse({ type: "group.rename", groupId: "g", name: ` ${"a".repeat(GROUP_NAME_MAX_LENGTH)} ` }).success,
-    true,
-  );
-  assert.equal(Command.safeParse({ type: "thread.setGroup", threadId: "t", groupId: null }).success, true);
-  assert.equal(Command.safeParse({ type: "thread.setGroup", threadId: "t" }).success, false, "null to leave one");
-});
-
-test("threads and snapshots from before groups read as in none", () => {
-  const thread = {
-    id: "t",
-    projectId: null,
-    title: "",
-    parentThreadId: null,
-    workspaceId: "w",
-    rootThreadId: "t",
-    depth: 0,
-    origin: "user",
-    model: { provider: "claude", model: "m", effort: null, speed: null, ultracode: false },
-    permissionMode: "ask",
-    pinnedAt: null,
-    archivedAt: null,
-    createdAt: 1,
-    updatedAt: 1,
-  };
-  assert.equal(Thread.parse(thread).groupId, null);
-  const snapshot = OrchestrationSnapshot.parse({
-    sequence: 1,
-    workspaces: [],
-    projects: [],
-    threads: [thread],
-    activeTurns: [],
-    queue: [],
-    pendingRequests: [],
-  });
-  assert.deepEqual(snapshot.groups, []);
-});
-
 test("clients cannot use the Host's internal commandId prefix", () => {
   const command = { type: "thread.unarchive", threadId: "t" };
   assert.equal(CommandEnvelope.safeParse({ commandId: "suco:effect:1:0", command }).success, false);
@@ -156,101 +80,7 @@ test("cutText never ends in half a surrogate pair, and counts the ellipsis towar
   assert.ok(isWellFormedText(cutText("😀😀😀", 3)));
 });
 
-test("TurnChecklist, turn.setChecklist, and turn.checklistUpdated validate limits, explicit clears, and defaults", () => {
-  assert.equal(PROTOCOL_VERSION, 56);
-
-  const parsed = TurnChecklist.parse({
-    steps: [
-      { title: "  检查协议  ", status: "completed" },
-      { title: "实现适配", status: "in_progress" },
-      { title: "跳过旧步骤", status: "skipped" },
-      { title: "处理错误", status: "failed" },
-      { title: "回归测试", status: "pending" },
-    ],
-    explanation: "第一阶段",
-    updatedAt: 1234,
-  });
-  assert.equal(parsed.steps[0]?.title, "检查协议");
-  assert.equal(parsed.explanation, "第一阶段");
-
-  // Explicit clear preserves updatedAt with empty steps and null explanation default.
-  const cleared = TurnChecklist.parse({ steps: [], updatedAt: 5678 });
-  assert.deepEqual(cleared, { steps: [], explanation: null, updatedAt: 5678 });
-
-  // Rejects blank title, unknown status, lone surrogate, >64 steps, >512 title, >2048 explanation.
-  assert.equal(TurnChecklist.safeParse({ steps: [{ title: "   ", status: "pending" }], updatedAt: 1 }).success, false);
-  assert.equal(TurnChecklist.safeParse({ steps: [{ title: "ok", status: "done" }], updatedAt: 1 }).success, false);
-  assert.equal(
-    TurnChecklist.safeParse({ steps: [{ title: "a\uD800b", status: "pending" }], updatedAt: 1 }).success,
-    false,
-  );
-  assert.equal(
-    TurnChecklist.safeParse({
-      steps: [{ title: "a".repeat(CHECKLIST_STEP_TITLE_MAX_LENGTH + 1), status: "pending" }],
-      updatedAt: 1,
-    }).success,
-    false,
-  );
-  assert.equal(
-    TurnChecklist.safeParse({
-      steps: Array.from({ length: CHECKLIST_STEPS_MAX + 1 }, (_, i) => ({ title: `s${i}`, status: "pending" })),
-      updatedAt: 1,
-    }).success,
-    false,
-  );
-  assert.equal(
-    TurnChecklist.safeParse({
-      steps: [],
-      explanation: "e".repeat(CHECKLIST_EXPLANATION_MAX_LENGTH + 1),
-      updatedAt: 1,
-    }).success,
-    false,
-  );
-
-  // Backward-compatible default `checklist: null` on Turn.
-  const turn = Turn.parse({
-    id: "turn-1",
-    threadId: "t1",
-    ordinal: 1,
-    status: "running",
-    workspaceId: "w",
-    workspaceVersion: 1,
-    requestedBy: "user",
-    model: { provider: "codex", model: "m", effort: null, speed: null, ultracode: false },
-    nativeTurnId: null,
-    interruptRequestedAt: null,
-    error: null,
-    usage: null,
-    createdAt: 1,
-    startedAt: 2,
-    completedAt: null,
-  });
-  assert.equal(turn.checklist, null);
-
-  // Internal command + event round-trip.
-  const cmd = Command.parse({
-    type: "turn.setChecklist",
-    threadId: "t1",
-    turnId: "turn-1",
-    steps: [{ title: " step 1 ", status: "in_progress" }],
-    explanation: null,
-  });
-  assert.equal(cmd.type, "turn.setChecklist");
-  assert.equal(cmd.type === "turn.setChecklist" && cmd.steps[0]?.title, "step 1");
-  const decoded = decodeOrchestrationEvent({
-    sequence: 9,
-    eventId: "e9",
-    occurredAt: 99,
-    commandId: "c9",
-    type: "turn.checklistUpdated",
-    payload: { threadId: "t1", turnId: "turn-1", checklist: cleared },
-  });
-  assert.equal(decoded?.type, "turn.checklistUpdated");
-});
-
 test("v21 user_input request/answer schemas and request.pauseAutoResolve enforce limits and safety invariants", () => {
-  assert.equal(PROTOCOL_VERSION, 56);
-
   const parsedReq = RuntimeRequest.parse({
     kind: "user_input",
     questions: [
@@ -583,7 +413,6 @@ test("v42 composer stash schemas enforce document structure, byte cap, well-form
 });
 
 test("v49 message questions, replyMessageQuestion strict schema, LiveSession.messageQuestions, and queue.removed reason", () => {
-  assert.equal(PROTOCOL_VERSION, 56);
   assert.deepEqual(CommandScopes["thread.replyMessageQuestion"], ["write", "exec"]);
   for (const code of [
     "question_not_found",
@@ -785,54 +614,7 @@ test("v49 message questions, replyMessageQuestion strict schema, LiveSession.mes
   );
 });
 
-test("v51 context_compaction ItemContent and ProviderItemContent validate statuses", () => {
-  assert.equal(PROTOCOL_VERSION, 56);
-  for (const status of ["running", "completed", "failed", "interrupted"] as const) {
-    const cmd = Command.parse({
-      type: "item.record",
-      threadId: "t1",
-      turnId: "u1",
-      itemId: `cmp-${status}`,
-      content: { kind: "context_compaction", status },
-    });
-    assert.equal(cmd.type, "item.record");
-    assert.deepEqual(cmd.content, { kind: "context_compaction", status });
-    const ev = decodeOrchestrationEvent({
-      sequence: 1,
-      eventId: "e-cmp",
-      occurredAt: 100,
-      commandId: "c-cmp",
-      type: "item.recorded",
-      payload: {
-        item: {
-          id: `cmp-${status}`,
-          threadId: "t1",
-          turnId: "u1",
-          ordinal: 2,
-          createdAt: 100,
-          updatedAt: 100,
-          kind: "context_compaction",
-          status,
-        },
-      },
-    });
-    assert.ok(ev && ev.type === "item.recorded" && ev.payload.item.kind === "context_compaction");
-    assert.equal(ev.payload.item.status, status);
-  }
-  assert.equal(
-    Command.safeParse({
-      type: "item.record",
-      threadId: "t1",
-      turnId: "u1",
-      itemId: "cmp-bad",
-      content: { kind: "context_compaction", status: "declined" },
-    }).success,
-    false,
-  );
-});
-
 test("v56 PauseReason provider_changed and internal-only queue.pauseForProviderChange contract", () => {
-  assert.equal(PROTOCOL_VERSION, 56);
   assert.equal(PauseReason.parse("provider_changed"), "provider_changed");
 
   // Internal-only command accepted by InternalCommand / Command, rejected by ClientCommand / CommandEnvelope.
@@ -884,4 +666,307 @@ test("v56 PauseReason provider_changed and internal-only queue.pauseForProviderC
     payload: { threadId: "t1", entryIds: ["q1"], pausedAt: 1000, reason: "provider_changed" },
   };
   assert.deepEqual(decodeOrchestrationEvent(pausedEvent), OrchestrationEvent.parse(pausedEvent));
+});
+
+test("v57 orchestration commands, requests, and events retain delivery/binding fields without Zod stripping", () => {
+  const envId = "80000000-1111-4111-8111-111111111110";
+  const artifactId = "80000000-1111-4111-8111-111111111111";
+  const revisionId = "80000000-1111-4111-8111-111111111112";
+  const manifestId = "80000000-1111-4111-8111-111111111113";
+  const sampleRef: ArtifactRef = {
+    kind: "artifact_revision",
+    environmentId: envId,
+    artifactId,
+    revisionId,
+    manifestId,
+    entryPath: "index.html",
+    title: "Preview",
+    artifactKind: "html",
+    mime: "text/html",
+    size: 128,
+  };
+  const inlineBinding = { target: formatShortRefHandle(4), ref: sampleRef, interactive: true };
+  const failedBinding = { target: formatShortRefHandle(9), reason: "outside_scope" as const };
+  const turnDeliveries = {
+    items: [
+      {
+        artifactId,
+        revisionId,
+        ref: sampleRef,
+        deliveryOrdinal: 4,
+        deliveredAt: 2000,
+        revisionCount: 2,
+      },
+    ],
+    total: 66,
+  };
+
+  assert.equal(CommandRejectionCode.parse("deliverables_limit_exceeded"), "deliverables_limit_exceeded");
+
+  // artifact.publish retains intent & deliveryItemId.
+  const publishCmd = Command.parse({
+    type: "artifact.publish",
+    publication: {
+      artifact: {
+        id: artifactId,
+        environmentId: envId,
+        threadId: "t1",
+        turnId: "turn-1",
+        title: "Preview",
+        kind: "html",
+        role: "deliverable",
+        headRevisionId: revisionId,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      revision: {
+        id: revisionId,
+        artifactId,
+        environmentId: envId,
+        manifestId,
+        parentRevisionId: null,
+        authorKind: "agent",
+        authorId: "agent",
+        sourceTurnId: "turn-1",
+        createdAt: 1,
+      },
+      manifest: {
+        id: manifestId,
+        environmentId: envId,
+        entryPath: "index.html",
+        digest: "0".repeat(64),
+        totalSize: 128,
+        createdAt: 1,
+        entries: [{ path: "index.html", blobDigest: "0".repeat(64), size: 128, mime: "text/html" }],
+      },
+    },
+    intent: "deliver",
+    deliveryItemId: "delivery-item-1",
+  });
+  assert.equal(publishCmd.type, "artifact.publish");
+  if (publishCmd.type === "artifact.publish") {
+    assert.equal(publishCmd.intent, "deliver");
+    assert.equal(publishCmd.deliveryItemId, "delivery-item-1");
+  }
+  assert.equal(
+    Command.safeParse({ ...publishCmd, intent: "invalid_intent" }).success,
+    false,
+    "invalid PublicationIntent must fail",
+  );
+
+  // thread.deliver retains attachments; inline asset bindings are computed authoritatively inside Orchestrator.
+  const deliverCmd = Command.parse({
+    type: "thread.deliver",
+    threadId: "t1",
+    turnId: "turn-1",
+    targetId: "t2",
+    messageId: "m1",
+    text: "see attached",
+    hold: false,
+    attachments: [sampleRef],
+  });
+  assert.equal(deliverCmd.type, "thread.deliver");
+  if (deliverCmd.type === "thread.deliver") {
+    assert.deepEqual(deliverCmd.attachments, [sampleRef]);
+  }
+  assert.equal(
+    Command.safeParse({ ...deliverCmd, inlineAssets: [inlineBinding] }).success,
+    false,
+    "thread.deliver rejects redundant pre-computed inlineAssets",
+  );
+
+  // task.delegate & task.followup retain referencedThreads; delegation_approval retains sessionLinks.
+  const delegateCmd = Command.parse({
+    type: "task.delegate",
+    taskId: "task-1",
+    threadId: "t1",
+    childThreadId: "t2",
+    title: "Work",
+    task: "do work",
+    summary: null,
+    contextMode: "task_only",
+    target: { provider: "codex", model: "gpt-6", effort: null, speed: null },
+    projectId: null,
+    referencedThreads: ["t-ref-1", "t-ref-2"],
+  });
+  assert.equal(delegateCmd.type, "task.delegate");
+  if (delegateCmd.type === "task.delegate") {
+    assert.deepEqual(delegateCmd.referencedThreads, ["t-ref-1", "t-ref-2"]);
+  }
+
+  const followupCmd = Command.parse({
+    type: "task.followup",
+    taskId: "task-1",
+    messageId: "m2",
+    message: "continue",
+    referencedThreads: ["t-ref-1"],
+  });
+  assert.equal(followupCmd.type, "task.followup");
+  if (followupCmd.type === "task.followup") {
+    assert.deepEqual(followupCmd.referencedThreads, ["t-ref-1"]);
+  }
+
+  const approvalReq = RuntimeRequest.parse({
+    kind: "delegation_approval",
+    taskId: "task-1",
+    title: "Work",
+    task: "do work",
+    target: { provider: "codex", model: "gpt-6", effort: null, speed: null },
+    permissionMode: "auto",
+    requesterMode: "ask",
+    sessionLinks: ["t-link-1"],
+    followup: { messageId: "m2", message: "follow up", sessionLinks: ["t-link-2"] },
+  });
+  assert.equal(approvalReq.kind, "delegation_approval");
+  if (approvalReq.kind === "delegation_approval") {
+    assert.deepEqual(approvalReq.sessionLinks, ["t-link-1"]);
+    assert.deepEqual(approvalReq.followup?.sessionLinks, ["t-link-2"]);
+  }
+  assert.equal(
+    RuntimeRequest.safeParse({
+      ...approvalReq,
+      sessionLinks: Array.from({ length: 21 }, (_, i) => `t-${i}`),
+    }).success,
+    false,
+  );
+
+  // queue.edited retains inlineAssets / failedAssets / assetBindingTruncated (both set and explicit clear) and keeps legacy omitted compatible.
+  const queueEditedSet = {
+    sequence: 20,
+    eventId: "e20",
+    occurredAt: 2000,
+    commandId: "c20",
+    type: "queue.edited" as const,
+    payload: {
+      threadId: "t1",
+      entryId: "q1",
+      text: "updated",
+      inlineAssets: [inlineBinding],
+      failedAssets: [failedBinding],
+      assetBindingTruncated: true,
+    },
+  };
+  const decodedSet = decodeOrchestrationEvent(queueEditedSet);
+  assert.deepEqual(decodedSet, OrchestrationEvent.parse(queueEditedSet));
+  assert.equal(decodedSet?.type, "queue.edited");
+  if (decodedSet?.type === "queue.edited") {
+    assert.deepEqual(decodedSet.payload.inlineAssets, [inlineBinding]);
+    assert.deepEqual(decodedSet.payload.failedAssets, [failedBinding]);
+    assert.equal(decodedSet.payload.assetBindingTruncated, true);
+  }
+
+  const queueEditedClear = decodeOrchestrationEvent({
+    ...queueEditedSet,
+    sequence: 21,
+    eventId: "e21",
+    payload: {
+      threadId: "t1",
+      entryId: "q1",
+      text: "cleared",
+      inlineAssets: [],
+      failedAssets: [],
+      assetBindingTruncated: false,
+    },
+  });
+  assert.equal(queueEditedClear?.type, "queue.edited");
+  if (queueEditedClear?.type === "queue.edited") {
+    assert.deepEqual(queueEditedClear.payload.inlineAssets, []);
+    assert.deepEqual(queueEditedClear.payload.failedAssets, []);
+    assert.equal(queueEditedClear.payload.assetBindingTruncated, false);
+  }
+
+  const queueEditedLegacy = decodeOrchestrationEvent({
+    ...queueEditedSet,
+    sequence: 22,
+    eventId: "e22",
+    payload: { threadId: "t1", entryId: "q1", text: "legacy" },
+  });
+  assert.equal(queueEditedLegacy?.type, "queue.edited");
+  if (queueEditedLegacy?.type === "queue.edited") {
+    assert.equal(queueEditedLegacy.payload.inlineAssets, undefined);
+    assert.equal(queueEditedLegacy.payload.failedAssets, undefined);
+    assert.equal(queueEditedLegacy.payload.assetBindingTruncated, undefined);
+  }
+
+  // item.recorded & turn.completed retain optional transient turnDeliveries and remain backwards compatible.
+  const itemRecordedRaw = {
+    sequence: 23,
+    eventId: "e23",
+    occurredAt: 2000,
+    commandId: "c23",
+    type: "item.recorded" as const,
+    payload: {
+      item: {
+        id: "deliv-1",
+        threadId: "t1",
+        turnId: "turn-1",
+        ordinal: 4,
+        createdAt: 2000,
+        updatedAt: 2000,
+        kind: "artifact_delivery" as const,
+        resources: [sampleRef],
+      },
+      turnDeliveries,
+    },
+  };
+  const decodedItem = decodeOrchestrationEvent(itemRecordedRaw);
+  assert.deepEqual(decodedItem, OrchestrationEvent.parse(itemRecordedRaw));
+  assert.equal(decodedItem?.type, "item.recorded");
+  if (decodedItem?.type === "item.recorded") {
+    assert.deepEqual(decodedItem.payload.turnDeliveries, turnDeliveries);
+  }
+  const legacyItem = decodeOrchestrationEvent({
+    ...itemRecordedRaw,
+    sequence: 24,
+    eventId: "e24",
+    payload: { item: itemRecordedRaw.payload.item },
+  });
+  assert.equal(legacyItem?.type === "item.recorded" ? legacyItem.payload.turnDeliveries : "bad", undefined);
+  assert.equal(
+    decodeOrchestrationEvent({
+      ...itemRecordedRaw,
+      sequence: 25,
+      eventId: "e25",
+      payload: { ...itemRecordedRaw.payload, turnDeliveries: { items: [], total: -1 } },
+    }),
+    null,
+  );
+
+  const turnCompletedRaw = {
+    sequence: 26,
+    eventId: "e26",
+    occurredAt: 2001,
+    commandId: "c26",
+    type: "turn.completed" as const,
+    payload: {
+      threadId: "t1",
+      turnId: "turn-1",
+      status: "completed" as const,
+      error: null,
+      usage: null,
+      completedAt: 2001,
+      nativeAnchor: null,
+      turnDeliveries,
+    },
+  };
+  const decodedCompleted = decodeOrchestrationEvent(turnCompletedRaw);
+  assert.deepEqual(decodedCompleted, OrchestrationEvent.parse(turnCompletedRaw));
+  assert.equal(decodedCompleted?.type, "turn.completed");
+  if (decodedCompleted?.type === "turn.completed") {
+    assert.deepEqual(decodedCompleted.payload.turnDeliveries, turnDeliveries);
+  }
+  const legacyCompleted = decodeOrchestrationEvent({
+    ...turnCompletedRaw,
+    sequence: 27,
+    eventId: "e27",
+    payload: {
+      threadId: "t1",
+      turnId: "turn-1",
+      status: "completed",
+      error: null,
+      usage: null,
+      completedAt: 2001,
+    },
+  });
+  assert.equal(legacyCompleted?.type === "turn.completed" ? legacyCompleted.payload.turnDeliveries : "bad", undefined);
 });

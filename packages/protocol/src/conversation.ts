@@ -1,4 +1,12 @@
-import { ResourceRef, ArtifactRef, MESSAGE_MAX_ATTACHMENTS } from "./resources.ts";
+import {
+  ASSET_BINDINGS_MAX,
+  ArtifactRef,
+  FailedAssetBinding,
+  InlineAssetBinding,
+  MESSAGE_MAX_ATTACHMENTS,
+  ResourceRef,
+  TurnDeliveries,
+} from "./resources.ts";
 export { MESSAGE_MAX_ATTACHMENTS } from "./resources.ts";
 import { z } from "zod";
 import {
@@ -216,6 +224,8 @@ export const Turn = z.object({
   handoff: TurnHandoff.nullable().default(null),
   /** Latest step checklist snapshot reported during this turn (`null`: never reported). */
   checklist: TurnChecklist.nullable().default(null),
+  /** Bounded per-turn formal deliverable summary (`thread.history` read projection only; not a `turns` column). */
+  deliveries: TurnDeliveries.optional(),
   /**
    * The delegated task this turn works on, and which follow-up of it: when it ends, the task's
    * requester is woken. `null`: a turn of the thread's own (the user chatting in a child thread wakes no one).
@@ -619,6 +629,12 @@ const UserMessageContent = z.object({
   codexRetry: z.object({ mode: z.enum(["resume", "fresh"]), before: z.number().int().positive() }).optional(),
   text: text(),
   resources: MessageResources,
+  /** Closed inline asset bindings extracted from prose (never mixed into `resources` attachments). */
+  inlineAssets: z.array(InlineAssetBinding).max(ASSET_BINDINGS_MAX).optional(),
+  /** Persisted failure reasons for `suco://` candidates rejected at persistence time. */
+  failedAssets: z.array(FailedAssetBinding).max(ASSET_BINDINGS_MAX).optional(),
+  /** True when inline asset targets exceeded the per-message binding cap and some targets were left unbound. */
+  assetBindingTruncated: z.literal(true).optional(),
   origin: MessageOrigin.default("user"),
   /** The delegated task the message is about: the task itself or a follow-up (`agent`), a finished one (`system`). */
   taskId: Id.nullable().default(null),
@@ -653,9 +669,31 @@ export type AssistantMessagePhase = z.infer<typeof AssistantMessagePhase>;
  * intentionally excludes transient wire-only `openUiSearch` so `Command.parse` strips it before persistence (M7).
  */
 export const PersistedAssistantMessageContent = z.object({
-  resources: z.array(ResourceRef).max(32).optional(),
-  embeddedAssets: z.array(z.int().min(0).max(31)).max(32).optional(),
-  assetTargets: z.array(text().max(8192)).max(32).optional(),
+  resources: z.array(ResourceRef).max(ASSET_BINDINGS_MAX).optional(),
+  embeddedAssets: z
+    .array(
+      z
+        .int()
+        .min(0)
+        .max(ASSET_BINDINGS_MAX - 1),
+    )
+    .max(ASSET_BINDINGS_MAX)
+    .optional(),
+  /** Indices into `resources` that correspond to explicit Markdown link/image targets (used for delivery deduplication). */
+  presentedAssets: z
+    .array(
+      z
+        .int()
+        .min(0)
+        .max(ASSET_BINDINGS_MAX - 1),
+    )
+    .max(ASSET_BINDINGS_MAX)
+    .optional(),
+  assetTargets: z.array(text().max(8192)).max(ASSET_BINDINGS_MAX).optional(),
+  /** Persisted failure reasons for `suco://` candidates rejected at persistence time. */
+  failedAssets: z.array(FailedAssetBinding).max(ASSET_BINDINGS_MAX).optional(),
+  /** True when inline asset targets exceeded the per-message binding cap and some targets were left unbound. */
+  assetBindingTruncated: z.literal(true).optional(),
   kind: z.literal("assistant_message"),
   text: text(),
   phase: AssistantMessagePhase.optional(),
@@ -702,6 +740,13 @@ export const ContextCompactionContent = z.object({
 });
 export type ContextCompactionContent = z.infer<typeof ContextCompactionContent>;
 
+/** First-class Host-generated delivery fact committed alongside `artifact.published` (never reported by providers). */
+export const ArtifactDeliveryContent = z.strictObject({
+  kind: z.literal("artifact_delivery"),
+  resources: z.tuple([ArtifactRef]),
+});
+export type ArtifactDeliveryContent = z.infer<typeof ArtifactDeliveryContent>;
+
 /** The part of an item that varies by kind; the Host adds ids, ordering and timestamps. */
 export const ItemContent = z.discriminatedUnion("kind", [
   UserMessageContent,
@@ -709,6 +754,7 @@ export const ItemContent = z.discriminatedUnion("kind", [
   ReasoningContent,
   ToolCallContent,
   ContextCompactionContent,
+  ArtifactDeliveryContent,
 ]);
 export type ItemContent = z.infer<typeof ItemContent>;
 /** Content a provider reports for a turn. Neither search projections nor deferred markers are persisted. */
@@ -758,6 +804,12 @@ export const QueueEntry = z.object({
   threadId: Id,
   text: MessageBody,
   resources: MessageResources,
+  /** Closed inline asset bindings preserved across queueing until materialized into `user_message`. */
+  inlineAssets: z.array(InlineAssetBinding).max(ASSET_BINDINGS_MAX).optional(),
+  /** Persisted failure reasons for `suco://` candidates rejected at queueing/edit time. */
+  failedAssets: z.array(FailedAssetBinding).max(ASSET_BINDINGS_MAX).optional(),
+  /** True when inline asset targets exceeded the per-message binding cap. */
+  assetBindingTruncated: z.literal(true).optional(),
   /** Lower runs first. */
   position: z.number().int(),
   /** "Send now" is being injected into the running turn; skipped when picking the next turn. */

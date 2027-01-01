@@ -237,7 +237,7 @@ for (const id of ["b", "nested"]) {
     await h.sessions.idle();
     assert.equal(h.read.activeTurn(id)?.status, "running");
     const busy = await h.preview(first);
-    assert.equal(busy.filesUnavailable, "同一目录有其他会话正在运行");
+    assert.equal(busy.filesUnavailableReason, "restore_busy");
     assert.equal(busy.files, null);
     await assert.rejects(h.rollback(first, plan.scope, plan.files!.planId), refused("restore_busy"));
     await h.rollback(first, busy.scope, null);
@@ -288,7 +288,7 @@ for (const peer of ["b", "nested", "child"]) {
       );
     }
     await h.change("changed", peer);
-    assert.equal((await h.preview(id)).filesUnavailable, "部分文件被其他会话修改过");
+    assert.equal((await h.preview(id)).filesUnavailableReason, "restore_conflict");
     await assert.rejects(h.undoPreview(id), refused("restore_conflict"));
     await assert.rejects(h.rollback(id, plan.scope, plan.files!.planId), refused("restore_conflict"));
     assert.equal(h.text("sub/a"), "changed");
@@ -325,7 +325,7 @@ test("an unowned shell edit or addition blocks even the owned files, including a
   ]);
   await h.finish(s2);
   const preview = await h.preview(id);
-  assert.equal(preview.filesUnavailable, "存在无法确认归属的文件改动");
+  assert.equal(preview.filesUnavailableReason, "restore_unknown");
   assert.equal(preview.files, null);
   await assert.rejects(h.rollback(id, preview.scope, "forged"), refused("restore_stale"));
   assert.equal(h.text("sub/a"), "owned");
@@ -338,12 +338,12 @@ test("a gap between turns, a missing end or an overlapping end blocks the full c
   const first = await h.change();
   h.write("sub/a", "between");
   const second = await h.change("second");
-  assert.equal((await h.preview(first)).filesUnavailable, "回合结束后文件已有外部修改");
+  assert.equal((await h.preview(first)).filesUnavailableReason, "restore_external");
   h.sessions.endOverlapped = (id) => id === second;
-  assert.equal((await h.preview(first)).filesUnavailable, "回合快照不完整或与并行改动重叠");
+  assert.equal((await h.preview(first)).filesUnavailableReason, "restore_snapshot");
   h.sessions.endOverlapped = () => false;
   await h.checkpoints.drop(h.root, endCheckpoint(first));
-  assert.equal((await h.preview(first)).filesUnavailable, "回合快照不完整或与并行改动重叠");
+  assert.equal((await h.preview(first)).filesUnavailableReason, "restore_snapshot");
 });
 
 test("both first previews wait for queued tool and turn touches and include all eight files", async () => {
@@ -391,7 +391,7 @@ test("a pending turn touch with no progress times out for both previews and exec
     assert.rejects(h.undo(id, plan.planId), refused("restore_unknown")),
   ]);
   assert.equal(preview.files, null);
-  assert.equal(preview.filesUnavailable, "存在无法确认归属的文件改动");
+  assert.equal(preview.filesUnavailableReason, "restore_unknown");
   assert.equal(h.read.turn(id)?.undoneAt, null);
   assert.equal(h.text("sub/a"), "changed");
 });
@@ -406,7 +406,7 @@ test("pending, failed and missing outbox evidence never counts as settled", asyn
   const preview = h.preview(id);
   await new Promise((resolve) => setImmediate(resolve));
   update.run("failed");
-  assert.equal((await preview).filesUnavailable, "存在无法确认归属的文件改动");
+  assert.equal((await preview).filesUnavailableReason, "restore_unknown");
   await assert.rejects(h.undoPreview(id), refused("restore_unknown"));
   await assert.rejects(h.rollback(id, plan.scope, plan.files!.planId), refused("restore_unknown"));
   assert.equal(h.text("sub/a"), "changed");
@@ -421,7 +421,7 @@ test("mode alone invalidates both plans, even without another reported touch", a
   const plan = await h.preview(id);
   const undo = await h.undoPreview(id);
   chmodSync(join(h.root, "sub/a"), 0o755);
-  assert.equal((await h.preview(id)).filesUnavailable, "回合结束后文件已有外部修改");
+  assert.equal((await h.preview(id)).filesUnavailableReason, "restore_external");
   await assert.rejects(h.undo(id, undo.planId), refused("restore_stale"));
   await assert.rejects(h.rollback(id, plan.scope, plan.files!.planId), refused("restore_stale"));
   assert.equal(h.text("sub/a"), "changed");
@@ -477,7 +477,7 @@ test("6 and 1000 fully attributed paths are returned uncut, 1001 cannot be confi
       assert.equal((await h.undoPreview(id)).total, n);
     } else {
       assert.equal(plan.files, null);
-      assert.equal(plan.filesUnavailable, "受影响文件过多，无法完整核对");
+      assert.equal(plan.filesUnavailableReason, "restore_limit");
       await assert.rejects(h.undo(id, "fake"), refused("restore_stale"));
       await assert.rejects(h.rollback(id, plan.scope, "fake"), refused("restore_stale"));
       assert.equal(h.text("file-1001-1000"), "new");
@@ -539,7 +539,7 @@ test("a response larger than one frame has no preview plan and cannot execute", 
   });
   const preview = await h.preview(id);
   assert.equal(preview.files, null);
-  assert.equal(preview.filesUnavailable, "受影响文件过多，无法完整核对");
+  assert.equal(preview.filesUnavailableReason, "restore_limit");
   await assert.rejects(h.undoPreview(id), refused("restore_limit"));
   await assert.rejects(h.undo(id, "forged"), refused("restore_stale"));
   await assert.rejects(h.rollback(id, preview.scope, "forged"), refused("restore_stale"));

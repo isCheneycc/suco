@@ -2,9 +2,12 @@ import { fitHistoryRange, historyPosition, type HistoryPosition } from "./histor
 import { displayReferences, shownText } from "@suco/protocol";
 import { legacyWorkspaceId } from "../workspaces/binding.ts";
 import type {
+  ArtifactRef,
   ComposerStash,
   Effort,
   EffortSource,
+  FailedAssetBinding,
+  InlineAssetBinding,
   ResourceRef,
   FileConflict,
   FileIdentity,
@@ -40,13 +43,14 @@ import type {
   TokenUsage,
   Turn,
   TurnChecklist,
+  TurnDeliveries,
   TurnHandoff,
   TurnRequester,
   TurnStatus,
   UiSubmittedActionRef,
 } from "@suco/protocol";
 import {
-  assetIdentityOf,
+  ArtifactRef as ArtifactRefSchema,
   isCodexWriterConflict,
   ComposerStash as ComposerStashSchema,
   ResourceRef as RefSchema,
@@ -61,9 +65,11 @@ import {
   type Settings,
   type StoredSettingsInspection,
   SideAnchor,
+  TASK_DELIVERABLES_MAX,
   TASK_WAVE_TITLE_MAX_LENGTH,
   TurnChecklist as TurnChecklistSchema,
 } from "@suco/protocol";
+import { ResourceCatalog } from "../resources/model.ts";
 import {
   type MessageSearchOptions,
   searchMessages,
@@ -74,15 +80,26 @@ import type { Database } from "../storage/db.ts";
 
 // The captured_touches view uses turn completion for display. A conflict window must
 // use each matching tool's own time, including the two endpoints of a split rename.
-const capturedEdits = `SELECT c.thread_id,c.project_id,c.path,c.turn_id,c.physical_key,i.updated_at AS touched_at
-  FROM captured_touches c
-  JOIN turn_change_sets s ON s.turn_id=c.turn_id
-    AND s.capture_version=(SELECT max(capture_version) FROM turn_change_sets WHERE turn_id=c.turn_id)
-  JOIN turn_file_changes f ON f.change_set_id=s.id
-    AND (f.repo_path=s.scope_prefix||c.path OR f.old_repo_path=s.scope_prefix||c.path)
-  JOIN json_each(f.tool_evidence) e ON json_extract(e.value,'$.repoPath')=s.scope_prefix||c.path
-    AND json_extract(e.value,'$.physicalKey')=c.physical_key
-  JOIN items i ON i.id=json_extract(e.value,'$.itemId') AND i.turn_id=c.turn_id`;
+// Query turn_file_changes once and pin the join order with CROSS JOIN so SQLite looks
+// up each matching tool item by primary key (id) instead of scanning items_turn × turn_file_changes.
+const capturedEdits = `SELECT h.project_id,t.thread_id,substr(ep.repo_path,length(s.scope_prefix)+1) AS path,
+    t.id AS turn_id,ep.physical_key,i.updated_at AS touched_at
+  FROM (
+    SELECT change_set_id,repo_path,json_extract(runtime_evidence,'$.physicalKey') AS physical_key,tool_evidence
+      FROM turn_file_changes WHERE attribution!='unknown'
+    UNION ALL
+    SELECT change_set_id,old_repo_path,json_extract(runtime_evidence,'$.oldPhysicalKey'),tool_evidence
+      FROM turn_file_changes WHERE attribution!='unknown' AND old_repo_path IS NOT NULL
+  ) ep
+  JOIN turn_change_sets s ON s.id=ep.change_set_id
+  JOIN turns t ON t.id=s.turn_id
+  JOIN threads h ON h.id=t.thread_id
+  CROSS JOIN json_each(ep.tool_evidence) e
+  CROSS JOIN items i ON i.id=json_extract(e.value,'$.itemId') AND i.turn_id=t.id
+  WHERE h.origin!='side'
+    AND json_extract(e.value,'$.repoPath')=ep.repo_path
+    AND json_extract(e.value,'$.physicalKey')=ep.physical_key
+    AND s.capture_version=(SELECT max(capture_version) FROM turn_change_sets WHERE turn_id=t.id)`;
 
 /** The latest change a conversation recorded of a file (`file_touches`). */
 export interface FileTouch {
@@ -255,6 +272,9 @@ interface QueueRow {
   thread_id: string;
   text: string;
   resources: string;
+  inline_assets: string | null;
+  failed_assets: string | null;
+  asset_binding_truncated: number;
   position: number;
   steering: number;
   preparing: number;
@@ -435,6 +455,9 @@ const toQueueEntry = (r: QueueRow): QueueEntry => {
     threadId: r.thread_id,
     text: r.text,
     resources: JSON.parse(r.resources) as ResourceRef[],
+    ...(r.inline_assets ? { inlineAssets: JSON.parse(r.inline_assets) as InlineAssetBinding[] } : {}),
+    ...(r.failed_assets ? { failedAssets: JSON.parse(r.failed_assets) as FailedAssetBinding[] } : {}),
+    ...(r.asset_binding_truncated === 1 ? { assetBindingTruncated: true as const } : {}),
     position: r.position,
     steering: r.steering === 1,
     preparing: r.preparing === 1,
@@ -456,6 +479,8 @@ const toQueueEntry = (r: QueueRow): QueueEntry => {
 
 interface TaskRow {
   resources: string | null;
+  total_deliverables: number | null;
+  deliverables_truncated: number;
   worktree_id: string | null;
   id: string;
   requester_thread_id: string;
@@ -514,6 +539,10 @@ const toTask = (r: TaskRow): Task => {
     id: r.id,
     requesterThreadId: r.requester_thread_id,
     ...(r.resources ? { resources: JSON.parse(r.resources) as ResourceRef[] } : {}),
+    ...(r.total_deliverables !== null && r.total_deliverables !== undefined
+      ? { totalDeliverables: r.total_deliverables }
+      : {}),
+    ...(r.deliverables_truncated === 1 ? { deliverablesTruncated: true as const } : {}),
     childThreadId: r.child_thread_id,
     title: r.title,
     task: r.task,
@@ -584,10 +613,29 @@ const TURN_CHANGE_SET_COLUMNS = `s.id, s.environment_id AS environmentId, s.work
 export class ReadModel {
   readonly #db: Database;
   readonly #knownProviders: readonly ProviderId[];
+  #cachedCatalog: ResourceCatalog | null | undefined;
 
-  constructor(db: Database, options: { knownProviders?: readonly ProviderId[] } = {}) {
+  constructor(db: Database, options: { knownProviders?: readonly ProviderId[]; environmentId?: string } = {}) {
     this.#db = db;
     this.#knownProviders = options.knownProviders ?? DEFAULT_KNOWN_PROVIDERS;
+    if (options.environmentId) {
+      this.#cachedCatalog = new ResourceCatalog(db, options.environmentId);
+    }
+  }
+
+  #catalog(): ResourceCatalog | null {
+    if (this.#cachedCatalog !== undefined) return this.#cachedCatalog;
+    const row = this.#db.prepare("SELECT value FROM host_meta WHERE key = 'environment_id'").get() as
+      | { value: string }
+      | undefined;
+    if (!row) return null;
+    this.#cachedCatalog = new ResourceCatalog(this.#db, String(row.value));
+    return this.#cachedCatalog;
+  }
+
+  /** Read-only short handle formatter for projections (`null` if no handle has been allocated). */
+  formatShortRef(ref: ResourceRef): string | null {
+    return this.#catalog()?.formatShortRef(ref) ?? null;
   }
 
   workspace(id: string): Workspace | undefined {
@@ -746,6 +794,45 @@ export class ReadModel {
       .prepare("SELECT * FROM turns WHERE thread_id = ? AND native_turn_id = ? ORDER BY ordinal DESC LIMIT 1")
       .get(threadId, nativeTurnId) as TurnRow | undefined;
     return row && toTurn(row);
+  }
+
+  /** All items recorded on `turnId`, in thread ordinal order. */
+  turnItems(turnId: string): Item[] {
+    return (
+      this.#db.prepare("SELECT * FROM items WHERE turn_id = ? ORDER BY ordinal").all(turnId) as unknown as ItemRow[]
+    ).map(toItem);
+  }
+
+  /** Only `user_message` and `assistant_message` items on `turnId` (skips tool outputs & reasoning). */
+  turnMessageItems(turnId: string): Array<Extract<Item, { kind: "user_message" | "assistant_message" }>> {
+    return (
+      this.#db
+        .prepare(
+          "SELECT * FROM items WHERE turn_id = ? AND kind IN ('user_message', 'assistant_message') ORDER BY ordinal",
+        )
+        .all(turnId) as unknown as ItemRow[]
+    )
+      .map(toItem)
+      .filter(
+        (i): i is Extract<Item, { kind: "user_message" | "assistant_message" }> =>
+          i.kind === "user_message" || i.kind === "assistant_message",
+      );
+  }
+
+  /** Narrow `EXISTS` check for whether `turnId` has a formal `artifact_delivery` item carrying `revisionId`. */
+  hasTurnArtifactDelivery(threadId: string, turnId: string, revisionId: string): boolean {
+    const row = this.#db
+      .prepare(
+        `SELECT 1 FROM items
+         WHERE turn_id = ? AND thread_id = ? AND kind = 'artifact_delivery'
+           AND EXISTS (
+             SELECT 1 FROM json_each(content, '$.resources') j
+             WHERE json_extract(j.value, '$.revisionId') = ?
+           )
+         LIMIT 1`,
+      )
+      .get(turnId, threadId, revisionId);
+    return row !== undefined;
   }
 
   /** All `tool_call` items recorded on `turnId`, in thread ordinal order. */
@@ -1473,6 +1560,7 @@ export class ReadModel {
     if (!entries.length) return null;
     const ids = [...new Set(entries.flatMap((entry) => (entry.turnId ? [entry.turnId] : [])))];
     const turnSizes = new Map<string, number>();
+    let deliveriesMap: Map<string, TurnDeliveries> | undefined;
     if (ids.length) {
       const sizes = this.#db
         .prepare(
@@ -1489,6 +1577,13 @@ export class ReadModel {
       for (const row of sizes) {
         if (row.thread_id === threadId) turnSizes.set(row.id, row.bytes);
       }
+      deliveriesMap = this.#catalog()?.turnDeliveries(threadId, ids);
+      if (deliveriesMap) {
+        for (const [turnId, deliveries] of deliveriesMap) {
+          const deliveryBytes = Buffer.byteLength(JSON.stringify(deliveries)) + 16;
+          turnSizes.set(turnId, (turnSizes.get(turnId) ?? 0) + deliveryBytes);
+        }
+      }
     }
     const { first, last } = fitHistoryRange(entries, position, {
       threadId,
@@ -1496,7 +1591,7 @@ export class ReadModel {
       entryBytes: (entry) => entry.bytes,
       turnBytes: (id) => turnSizes.get(id) ?? 0,
     });
-    return { low: entries[first]!.ordinal, high: entries[last]!.ordinal };
+    return { low: entries[first]!.ordinal, high: entries[last]!.ordinal, deliveriesMap };
   }
 
   /**
@@ -1557,6 +1652,7 @@ export class ReadModel {
     const last = takeRight ? right[takeRight - 1] : left[0];
     let items: ItemRow[] = [];
     let requests: RequestRow[] = [];
+    let precomputedDeliveries: Map<string, TurnDeliveries> | undefined;
     if (first && last) {
       let fetchFirst = first.ordinal;
       let fetchLast = last.ordinal;
@@ -1575,6 +1671,7 @@ export class ReadModel {
           hasNewer ||= range.high < fetchLast;
           fetchFirst = range.low;
           fetchLast = range.high;
+          precomputedDeliveries = range.deliveriesMap;
         }
       }
       const bounds = [threadId, fetchFirst, fetchLast] as const;
@@ -1589,6 +1686,8 @@ export class ReadModel {
     const turnIds = [
       ...new Set([...items.map((i) => i.turn_id), ...requests.flatMap((r) => (r.turn_id ? [r.turn_id] : []))]),
     ];
+    const deliveriesMap =
+      turnIds.length === 0 ? undefined : (precomputedDeliveries ?? this.#catalog()?.turnDeliveries(threadId, turnIds));
     // Restrict by primary key. Including thread_id in this query lets SQLite scan
     // every turn in the thread just to produce an ordered page.
     const turns =
@@ -1601,7 +1700,11 @@ export class ReadModel {
           )
             .filter((turn) => turn.thread_id === threadId)
             .toSorted((a, b) => a.ordinal - b.ordinal)
-            .map(toTurn);
+            .map((row) => {
+              const turn = toTurn(row);
+              const deliveries = deliveriesMap?.get(turn.id);
+              return deliveries ? { ...turn, deliveries } : turn;
+            });
 
     return {
       sequence: this.headSequence(),
@@ -1801,7 +1904,8 @@ export class ReadModel {
   hasChatLink(owner: string, target: string, turnId?: string): boolean {
     return !!this.#db
       .prepare(`SELECT 1 FROM items i JOIN turns t ON i.turn_id=t.id
-      WHERE i.thread_id=:owner AND i.kind='user_message' AND i.content->>'origin'='user'
+      WHERE i.thread_id=:owner AND i.kind='user_message'
+      AND (i.content->>'origin'='user' OR (i.content->>'origin'='agent' AND i.content->>'taskId' IS NOT NULL))
       AND i.content->>'$.session.kind'='links' AND i.content->>'$.session.ownerId'=:owner
       AND (:turn IS NULL OR i.turn_id=:turn)
       AND t.ordinal >= coalesce((SELECT max(ordinal) FROM turns WHERE thread_id=:owner AND fresh_context=1),0)
@@ -1834,35 +1938,211 @@ export class ReadModel {
       }) as unknown as ItemRow[];
     const hasMore = !ids && rows.length > limit;
     if (hasMore) rows.pop();
-    const items = rows.toReversed().map((row) => {
+    const items: Item[] = rows.toReversed().map((row) => {
       const item = toItem(row);
-      return item.kind === "user_message"
-        ? { ...item, text: shownText(item.text, displayReferences(item)), resources: [] }
-        : { ...item, resources: [] };
+      if (item.kind === "user_message") {
+        const { inlineAssets: _inline, failedAssets: _failed, assetBindingTruncated: _trunc, ...rest } = item;
+        return { ...rest, text: shownText(item.text, displayReferences(item)), resources: [] };
+      }
+      if (item.kind === "assistant_message") {
+        const {
+          assetTargets: _targets,
+          embeddedAssets: _embedded,
+          presentedAssets: _presented,
+          failedAssets: _failed,
+          assetBindingTruncated: _trunc,
+          ...rest
+        } = item;
+        return { ...rest, resources: [] };
+      }
+      return item;
     });
     const turns = [...new Set(rows.map((row) => row.turn_id))].flatMap((id) => this.turn(id) ?? []);
     return { items, turns, requests: [], nextBefore: hasMore ? items[0]?.ordinal : undefined };
   }
 
+  /**
+   * Distinct deliverable `artifact_id`s already formally delivered in `(threadId, taskId, generation)`
+   * via `artifact_delivery` items or completed deliverable `tool_call` items (`role = 'deliverable'`).
+   * Used by `decider.ts` for Shift-Left enforcement of `TASK_DELIVERABLES_MAX`.
+   */
+  taskDeliverableArtifactIds(threadId: string, taskId: string, generation: number): Set<string> {
+    const catalog = this.#catalog();
+    if (!catalog) return new Set();
+    const rows = this.#db
+      .prepare(
+        `SELECT DISTINCT r.artifact_id AS artifactId
+         FROM resource_pins p
+         JOIN items i ON i.id = p.owner_id AND i.thread_id = p.thread_id
+         JOIN turns t ON t.id = i.turn_id
+         JOIN artifact_revisions r
+           ON r.id = json_extract(p.ref_json, '$.revisionId')
+          AND r.environment_id = p.environment_id
+          AND r.artifact_id = p.artifact_id
+         JOIN artifacts a
+           ON a.id = r.artifact_id
+          AND a.environment_id = r.environment_id
+         WHERE p.environment_id = ?
+           AND p.thread_id = ?
+           AND p.owner_kind = 'item'
+           AND t.task_id = ?
+           AND t.generation = ?
+           AND a.role = 'deliverable'
+           AND (
+             i.kind = 'artifact_delivery'
+             OR (i.kind = 'tool_call' AND json_extract(i.content, '$.status') = 'completed')
+           )`,
+      )
+      .all(catalog.environmentId, threadId, taskId, generation) as Array<{ artifactId: string }>;
+    return new Set(rows.map((r) => String(r.artifactId)));
+  }
+
+  /**
+   * Formal deliverable summary for a turn or task generation:
+   * - Priority 1: `artifact_delivery` items + completed deliverable `tool_call` items (`role = 'deliverable'`).
+   * - Priority 2 (legacy compatibility only for turns without any `artifact_delivery` item): deliverable
+   *   artifacts referenced in `assistant_message` (`role = 'deliverable'`).
+   * Excludes `role = 'capture'`, `user_input`, and `workspace_file`; folds revisions per `artifact_id`
+   * to the latest revision; reports true `totalDeliverables` and `deliverablesTruncated`.
+   */
+  deliverablesSummary(
+    threadId: string,
+    scope: { turnId: string } | { taskId: string; generation: number },
+    limit = TASK_DELIVERABLES_MAX,
+  ): { resources: ArtifactRef[]; totalDeliverables: number; deliverablesTruncated: boolean } {
+    const catalog = this.#catalog();
+    if (!catalog) return { resources: [], totalDeliverables: 0, deliverablesTruncated: false };
+    const turn = "turnId" in scope;
+    const scopeWhere = turn ? "t.id = :turnId" : "t.task_id = :taskId AND t.generation = :generation";
+    const rows = this.#db
+      .prepare(
+        `WITH raw_deliverables AS (
+           SELECT
+             r.artifact_id AS artifactId,
+             r.id AS revisionId,
+             r.rowid AS revRowid,
+             r.manifest_id AS manifestId,
+             i.ordinal AS ordinal,
+             1 AS priority
+           FROM resource_pins p
+           JOIN items i ON i.id = p.owner_id AND i.thread_id = p.thread_id
+           JOIN turns t ON t.id = i.turn_id
+           JOIN artifact_revisions r
+             ON r.id = json_extract(p.ref_json, '$.revisionId')
+            AND r.environment_id = p.environment_id
+            AND r.artifact_id = p.artifact_id
+           JOIN artifacts a
+             ON a.id = r.artifact_id
+            AND a.environment_id = r.environment_id
+           WHERE p.environment_id = :envId
+             AND p.thread_id = :threadId
+             AND p.owner_kind = 'item'
+             AND ${scopeWhere}
+             AND a.role = 'deliverable'
+             AND (
+               i.kind = 'artifact_delivery'
+               OR (i.kind = 'tool_call' AND json_extract(i.content, '$.status') = 'completed')
+             )
+           UNION ALL
+           SELECT
+             r.artifact_id AS artifactId,
+             r.id AS revisionId,
+             r.rowid AS revRowid,
+             r.manifest_id AS manifestId,
+             i.ordinal AS ordinal,
+             2 AS priority
+           FROM resource_pins p
+           JOIN items i ON i.id = p.owner_id AND i.thread_id = p.thread_id
+           JOIN turns t ON t.id = i.turn_id
+           JOIN artifact_revisions r
+             ON r.id = json_extract(p.ref_json, '$.revisionId')
+            AND r.environment_id = p.environment_id
+            AND r.artifact_id = p.artifact_id
+           JOIN artifacts a
+             ON a.id = r.artifact_id
+            AND a.environment_id = r.environment_id
+           WHERE p.environment_id = :envId
+             AND p.thread_id = :threadId
+             AND p.owner_kind = 'item'
+             AND ${scopeWhere}
+             AND a.role = 'deliverable'
+             AND i.kind = 'assistant_message'
+             AND NOT EXISTS (
+               SELECT 1 FROM items d
+               WHERE d.turn_id = i.turn_id AND d.thread_id = i.thread_id AND d.kind = 'artifact_delivery'
+             )
+         ),
+         per_artifact AS (
+           SELECT
+             artifactId,
+             MIN(priority) AS minPriority,
+             MAX(ordinal) AS deliveryOrdinal
+           FROM raw_deliverables
+           GROUP BY artifactId
+         ),
+         ranked AS (
+           SELECT
+             artifactId,
+             revisionId,
+             revRowid,
+             manifestId,
+             ROW_NUMBER() OVER (
+               PARTITION BY artifactId
+               ORDER BY revRowid DESC, ordinal DESC
+             ) AS rn
+           FROM raw_deliverables
+         )
+         SELECT
+           p.artifactId,
+           r.revisionId,
+           r.manifestId,
+           a.environment_id AS environmentId,
+           a.title,
+           a.kind AS artifactKind,
+           m.entry_path AS entryPath,
+           e.size,
+           e.mime,
+           e.blob_digest AS digest
+         FROM per_artifact p
+         JOIN ranked r ON r.artifactId = p.artifactId AND r.rn = 1
+         JOIN artifacts a ON a.id = p.artifactId AND a.environment_id = :envId
+         JOIN manifests m ON m.id = r.manifestId AND m.environment_id = a.environment_id
+         JOIN manifest_entries e ON e.manifest_id = m.id AND e.environment_id = m.environment_id AND e.path = m.entry_path
+         ORDER BY p.minPriority ASC, p.deliveryOrdinal ASC, r.revRowid ASC, p.artifactId ASC`,
+      )
+      .all(
+        turn
+          ? { envId: catalog.environmentId, threadId, turnId: scope.turnId }
+          : { envId: catalog.environmentId, threadId, taskId: scope.taskId, generation: scope.generation },
+      ) as Array<Record<string, unknown>>;
+
+    const totalDeliverables = rows.length;
+    const deliverablesTruncated = totalDeliverables > limit;
+    const resources = rows.slice(0, limit).map((row) => {
+      const mime = String(row.mime);
+      return ArtifactRefSchema.parse({
+        kind: "artifact_revision",
+        environmentId: row.environmentId,
+        artifactId: row.artifactId,
+        revisionId: row.revisionId,
+        manifestId: row.manifestId,
+        entryPath: row.entryPath,
+        title: row.title,
+        artifactKind: row.artifactKind,
+        size: row.size,
+        mime,
+        ...(mime.startsWith("image/") ? { blobDigest: row.digest } : {}),
+      });
+    });
+    return { resources, totalDeliverables, deliverablesTruncated };
+  }
+
   outputResources(
     threadId: string,
     scope: { turnId: string } | { taskId: string; generation: number },
-    limit = 16,
+    limit = TASK_DELIVERABLES_MAX,
   ): ResourceRef[] {
-    const result = new Map<string, ResourceRef>();
-    const turn = "turnId" in scope;
-    const rows = this.#db
-      .prepare(`SELECT j.value ref_json FROM items i JOIN turns t ON t.id=i.turn_id,
-     json_each(i.content,'$.resources') j WHERE i.thread_id=? AND i.kind IN ('assistant_message','tool_call') AND
-     ${turn ? "t.id=?" : "t.task_id=? AND t.generation=?"}
-     ORDER BY i.kind='assistant_message' DESC, i.ordinal DESC,j.key`)
-      .iterate(threadId, ...(turn ? [scope.turnId] : [scope.taskId, scope.generation]));
-    for (const row of rows) {
-      const ref = RefSchema.parse(JSON.parse(String(row.ref_json)));
-      result.set(assetIdentityOf(ref), ref);
-      if (result.size === limit) break;
-    }
-    return [...result.values()];
+    return this.deliverablesSummary(threadId, scope, limit).resources;
   }
 
   lastReply(threadId: string, turnId?: string): string | null {

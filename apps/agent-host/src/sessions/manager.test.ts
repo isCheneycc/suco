@@ -1,15 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { ITEM_TEXT_MAX_LENGTH, requestTarget } from "@suco/protocol";
+import { ITEM_TEXT_MAX_LENGTH, requestTarget, resourceKey } from "@suco/protocol";
 import { LiveItem } from "@suco/protocol/client";
 import assert from "node:assert/strict";
-import { existsSync, rmSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { afterEach, describe, test } from "node:test";
 import type { Command, Item, ProviderStatus, RuntimeRequest } from "@suco/protocol";
 import { makeTempDir } from "../temp.ts";
 import { createRpcHandlers } from "../api/rpc.ts";
 
-import { titleHandler } from "./titles.ts";
 import { type FakeAdapterOptions, FakeAdapter, type FakeSession } from "../harnesses/fake/adapter.ts";
 import { ProviderRegistry } from "../harnesses/registry.ts";
 import { HOST_RESTARTED } from "../orchestration/conversationDecider.ts";
@@ -19,7 +18,7 @@ import { project } from "../orchestration/projector.ts";
 import { DatabaseSync } from "node:sqlite";
 import { migrate, openDatabase, transaction } from "../storage/db.ts";
 import { MIGRATIONS } from "../storage/migrations.ts";
-import { confirm, confirmCurrent, TEST_MODEL, THREAD_DEFAULTS } from "../testing/fixtures.ts";
+import { confirm, confirmCurrent, deferred, TEST_MODEL, THREAD_DEFAULTS } from "../testing/fixtures.ts";
 import { HandoffDeliveryUnknown, TurnDeliveryUnknown } from "../harnesses/contract.ts";
 import { FORCE_STOPPED, type LiveMessage, PROVIDER_RESTARTED, SessionManager } from "./manager.ts";
 
@@ -112,7 +111,23 @@ async function setup(options: SetupOptions = {}) {
 
 const rejectedWith = (code: string) => (error: unknown) => error instanceof CommandRejected && error.code === code;
 const short = (t: string) => (t.length > 20 ? `${t[0]}×${t.length}` : t);
-const texts = (items: Item[]) => items.map((i) => ("text" in i ? `${i.kind}:${i.text}` : `${i.kind}:${i.status}`));
+const texts = (items: Item[]) =>
+  items.map((i) =>
+    "text" in i
+      ? `${i.kind}:${i.text}`
+      : i.kind === "artifact_delivery"
+        ? `${i.kind}:${i.resources[0]?.artifactId ?? ""}`
+        : `${i.kind}:${i.status}`,
+  );
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+const waitForLive = (sessions: SessionManager, match: (message: LiveMessage) => boolean): Promise<void> =>
+  new Promise<void>((resolve) => {
+    const off = sessions.onLive((message) => {
+      if (!match(message)) return;
+      off();
+      resolve();
+    });
+  });
 
 describe("session manager", () => {
   test("stop drains scratch creation before teardown and refuses late requests", async () => {
@@ -269,13 +284,14 @@ describe("session manager", () => {
     assert.deepEqual(h.session().turns, [], "never started");
   });
 
-  test("a stop the provider never confirms is forced: the session is stopped by force and dropped", async () => {
+  test("a stop the provider never confirms is forced: the session is stopped by force and dropped", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = await setup({ interruptEndsTurn: false, interruptTimeoutMs: 20 });
     await h.send("m1");
     h.run({ type: "turn.interrupt", threadId: "t1", turnId: h.read.activeTurn("t1")!.id });
     await h.sessions.idle();
     assert.equal(h.read.activeTurn("t1")?.status, "running");
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    t.mock.timers.tick(20);
     await h.sessions.idle();
     const [turn] = h.read.history("t1", null, 10).turns;
     assert.equal(turn?.status, "interrupted");
@@ -461,59 +477,6 @@ describe("session manager", () => {
     await h.sessions.idle();
     assert.equal(h.read.item("m2")?.kind, "user_message");
     await assert.rejects(rpc["resources.import"]({ path: "relative.txt" }), /absolute/);
-  });
-
-  test("a conversation is named after its first message, then by a small model unless the user renamed it", async () => {
-    const h = await setup({
-      discovery: {
-        models: [
-          {
-            id: "claude-haiku-4",
-            label: "Claude Haiku",
-            efforts: ["low", "high"],
-            defaultEffort: "high",
-            speeds: [],
-            isDefault: true,
-          },
-        ],
-        commands: [],
-        plugins: [],
-      },
-    });
-    await h.send("m1", "请帮我排查 Host 重启后队列暂停的问题，顺便补测试");
-    const first = h.read.activeTurn("t1")!.id;
-    assert.equal(h.read.thread("t1")?.title, "请帮我排查 Host 重启后队列暂停的问");
-    await h.send("m2", "second");
-    assert.equal(h.read.thread("t1")?.title, "请帮我排查 Host 重启后队列暂停的问", "only the first message names it");
-    Object.assign(h.adapter, { complete: async () => "“排查队列暂停”。" });
-    const generate = titleHandler(h.orchestrator, h.providers);
-    h.session().reply("Looking.");
-    await h.sessions.idle();
-    // Another provider ready, but not one that can write a title: wait for this one rather than give up.
-    const [own] = h.providers.snapshots();
-    const other = { ...own!, provider: own!.provider === "claude" ? ("codex" as const) : ("claude" as const) };
-    const registry = {
-      identityChangedSince: () => false,
-      isDisabled: () => false,
-      snapshots: () => [{ ...own!, status: { state: "checking" as const } }, other],
-      adapter: (id: string) => (id === own!.provider ? h.adapter : {}),
-    } as unknown as typeof h.providers;
-    await assert.rejects(
-      titleHandler(h.orchestrator, registry)({ threadId: "t1", turnId: first }, {} as never),
-      /ready/,
-    );
-    const [command] = (await generate({ threadId: "t1", turnId: first }, {} as never)) ?? [];
-    assert.deepEqual(command, {
-      type: "thread.setGeneratedTitle",
-      turnId: first,
-      threadId: "t1",
-      title: "排查队列暂停",
-      replaces: "请帮我排查 Host 重启后队列暂停的问",
-    });
-    h.run({ type: "thread.rename", threadId: "t1", title: "我起的名字" });
-    h.run(command!);
-    assert.equal(h.read.thread("t1")?.title, "我起的名字", "a name the user gave stays");
-    assert.deepEqual(await generate({ threadId: "t1", turnId: first }, {} as never), []);
   });
 
   test("/clear waits while a send-now is unconfirmed: it may still join the old conversation", async () => {
@@ -960,7 +923,8 @@ describe("session manager", () => {
     );
   });
 
-  test("a steer whose fate is unknown pauses instead of blocking the queue or being sent twice", async () => {
+  test("a steer whose fate is unknown pauses instead of blocking the queue or being sent twice", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = await setup({ steerSettleMs: 10 });
     await h.send("m1");
     await h.send("m2");
@@ -972,13 +936,13 @@ describe("session manager", () => {
     h.run({ type: "queue.sendNow", threadId: "t1", messageId: "m2" });
     await h.sessions.idle();
     s.end("completed");
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    t.mock.timers.tick(10);
     await h.sessions.idle();
     const m2 = h.read.queueEntry("m2");
     assert.equal(m2?.steering, false);
     assert.equal(m2?.pauseReason, "steer_uncertain");
     assert.deepEqual(
-      s.turns.map((t) => t.inputId),
+      s.turns.map((turn) => turn.inputId),
       ["m1", "m3"],
       "the rest of the queue goes on; the uncertain one waits",
     );
@@ -1036,18 +1000,19 @@ describe("session manager", () => {
     );
   });
 
-  test("an unconfirmed stop times out from the stop itself; the next message gets a fresh session", async () => {
+  test("an unconfirmed stop times out from the stop itself; the next message gets a fresh session", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = await setup({ interruptEndsTurn: false, interruptHangs: true, interruptTimeoutMs: 20 });
     await h.send("m1");
     h.run({ type: "turn.interrupt", threadId: "t1", turnId: h.read.activeTurn("t1")!.id });
     await h.send("m2");
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    t.mock.timers.tick(20);
     await h.sessions.idle();
     const [first] = h.read.history("t1", null, 10).turns;
     assert.equal(first?.error, FORCE_STOPPED);
     assert.equal(h.adapter.sessions.length, 2, "the stuck session was replaced");
     assert.deepEqual(
-      h.session(1).turns.map((t) => t.inputId),
+      h.session(1).turns.map((turn) => turn.inputId),
       ["m2"],
     );
     assert.equal(h.read.activeTurn("t1")?.status, "running");
@@ -1056,16 +1021,23 @@ describe("session manager", () => {
     assert.ok(!texts(h.items()).includes("assistant_message:late"));
   });
 
-  test("a session opened for a turn that was stopped meanwhile still closes when idle", async () => {
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    const h = await setup({ beforeOpen: () => gate, idleCloseMs: 10 });
+  test("a session opened for a turn that was stopped meanwhile still closes when idle", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const openEntered = deferred();
+    const openGate = deferred();
+    const h = await setup({
+      beforeOpen: async () => {
+        openEntered.resolve();
+        await openGate.promise;
+      },
+      idleCloseMs: 10,
+    });
     h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m1", text: "x" });
-    await new Promise((resolve) => setImmediate(resolve));
+    await openEntered.promise;
     h.run({ type: "turn.interrupt", threadId: "t1", turnId: h.read.activeTurn("t1")!.id });
-    release();
+    openGate.resolve();
     await h.sessions.idle();
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    t.mock.timers.tick(10);
     await h.sessions.idle();
     assert.equal(h.session().closed, true);
   });
@@ -1509,24 +1481,26 @@ describe("session manager", () => {
     assert.equal(appliedModes.at(-1), "full");
   });
 
-  test("an idle session closes after the idle timeout and the next turn resumes it", async () => {
+  test("an idle session closes after the idle timeout and the next turn resumes it", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = await setup({ idleCloseMs: 10 });
     await h.send("m1");
     h.session().reply("r1");
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    t.mock.timers.tick(10);
     await h.sessions.idle();
     assert.equal(h.session().closed, true);
     await h.send("m2");
     assert.equal(h.session(1).input.resume, h.session().nativeThreadId);
   });
 
-  test("the plugins a session loaded stay with the thread, named by provider, after the session closes", async () => {
+  test("the plugins a session loaded stay with the thread, named by provider, after the session closes", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = await setup({ idleCloseMs: 10 });
     await h.send("m1");
     const list = [{ id: "review-kit", name: "review-kit", version: "1.2.0" }];
     h.session().emit({ type: "plugins.updated", plugins: list });
     h.session().reply("r1");
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    t.mock.timers.tick(10);
     await h.sessions.idle();
     assert.equal(h.session().closed, true);
     const last = h.live.filter((m) => m.type === "live.session" && m.session.threadId === "t1").at(-1);
@@ -1535,7 +1509,8 @@ describe("session manager", () => {
     assert.deepEqual(last.session.plugins, { provider: TEST_MODEL.provider, list });
   });
 
-  test("a goal the session reports shows on the live session, with its provider; it goes with a Claude session", async () => {
+  test("a goal the session reports shows on the live session, with its provider; it goes with a Claude session", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = await setup({ idleCloseMs: 10 });
     await h.send("m1", "/goal tests pass");
     const goal = { condition: "tests pass", status: "active" as const, iterations: 2, lastReason: "1 fails", setAt: 5 };
@@ -1547,7 +1522,7 @@ describe("session manager", () => {
     };
     assert.deepEqual(lastSession().goal, { ...goal, provider: TEST_MODEL.provider });
     h.session().reply("r1");
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    t.mock.timers.tick(10);
     await h.sessions.idle();
     assert.equal(lastSession().state, "closed");
     assert.equal(lastSession().goal, null, "Claude's goal lives in its session");
@@ -1556,7 +1531,7 @@ describe("session manager", () => {
     h.session(1).goalPersists = true;
     h.session(1).emit({ type: "goal.updated", goal: { ...goal, status: "paused" } });
     h.session(1).reply("r2");
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    t.mock.timers.tick(10);
     await h.sessions.idle();
     assert.equal(lastSession().state, "closed");
     assert.equal(lastSession().goal?.status, "paused");
@@ -1574,7 +1549,8 @@ describe("session manager", () => {
     assert.equal(h.adapter.sessions.length, openedBefore);
   });
 
-  test("thread.goal.get and clear pin the main native id while a guest runs and never re-bind on read error", async () => {
+  test("thread.goal.get and clear pin the main native id while a guest runs and never re-bind on read error", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = await setup({ idleCloseMs: 20 });
     const rpc = createRpcHandlers(h.orchestrator, h.providers, h.sessions);
     const readCalls: string[] = [];
@@ -1639,7 +1615,7 @@ describe("session manager", () => {
 
     // Unbound main + active guest: clearGoal leaves guest display intact without opening or clearing anything.
     guestSession.reply("guest done");
-    await new Promise((resolve) => setTimeout(resolve, 35));
+    t.mock.timers.tick(20);
     await h.sessions.idle();
 
     // Cold read failure returns raw error and never opens/re-binds a fresh native thread.
@@ -1766,7 +1742,8 @@ describe("session manager", () => {
     assert.equal(h.read.thread("t1"), undefined);
   });
 
-  test("a forced stop that needs the provider restarted restarts it at once when nothing else runs on it", async () => {
+  test("a forced stop that needs the provider restarted restarts it at once when nothing else runs on it", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = await setup({
       interruptEndsTurn: false,
       interruptHangs: true,
@@ -1776,14 +1753,15 @@ describe("session manager", () => {
     });
     await h.send("m1");
     h.run({ type: "turn.interrupt", threadId: "t1", turnId: h.read.activeTurn("t1")!.id });
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    t.mock.timers.tick(20);
     await h.sessions.idle();
     assert.equal(h.adapter.restarts, 1);
     const [turn] = h.read.history("t1", null, 10).turns;
     assert.deepEqual([turn?.status, turn?.error], ["interrupted", FORCE_STOPPED]);
   });
 
-  test("a restart that would interrupt other sessions waits for the user: a delete names them, then they end like a stop", async () => {
+  test("a restart that would interrupt other sessions waits for the user: a delete names them, then they end like a stop", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = await setup({
       interruptEndsTurn: false,
       interruptHangs: true,
@@ -1797,7 +1775,7 @@ describe("session manager", () => {
     await h.send("m2", "work", "other");
     await h.send("m3", "queued", "other");
     h.run({ type: "turn.interrupt", threadId: "t1", turnId: h.read.activeTurn("t1")!.id });
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    t.mock.timers.tick(20);
     await h.sessions.idle();
     assert.equal(h.adapter.restarts, 0, "the other session is running: the user decides");
     assert.ok(h.read.activeTurn("t1"), "not stopped yet: it stays running");
@@ -1822,7 +1800,8 @@ describe("session manager", () => {
     );
   });
 
-  test("a restart waiting for the user happens by itself once the other sessions are done", async () => {
+  test("a restart waiting for the user happens by itself once the other sessions are done", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = await setup({
       interruptEndsTurn: false,
       interruptHangs: true,
@@ -1834,7 +1813,7 @@ describe("session manager", () => {
     await h.send("m1");
     await h.send("m2", "work", "other");
     h.run({ type: "turn.interrupt", threadId: "t1", turnId: h.read.activeTurn("t1")!.id });
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    t.mock.timers.tick(20);
     await h.sessions.idle();
     assert.equal(h.adapter.restarts, 0);
     h.session(1).end("completed");
@@ -1890,9 +1869,10 @@ describe("session manager", () => {
     assert.ok(Date.now() - started < 5000, "not the 17 s wait for a turn to end");
   });
 
-  test("a restart ends a session that was still opening as interrupted, and starts nothing behind it", async () => {
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
+  test("a restart ends a session that was still opening as interrupted, and starts nothing behind it", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const openEntered = deferred();
+    const openGate = deferred();
     let opens = 0;
     const h = await setup({
       interruptEndsTurn: false,
@@ -1900,19 +1880,29 @@ describe("session manager", () => {
       interruptTimeoutMs: 20,
       forceStopResult: "restart",
       sharedProcess: true,
-      beforeOpen: () => (++opens === 2 ? gate : Promise.resolve()),
+      beforeOpen: async () => {
+        if (++opens !== 2) return;
+        openEntered.resolve();
+        await openGate.promise;
+      },
     });
     h.run({ type: "thread.create", threadId: "other", projectId: null, title: "", ...THREAD_DEFAULTS });
     await h.send("m1");
     h.run({ type: "thread.sendMessage", threadId: "other", messageId: "m2", text: "opening" });
     h.run({ type: "thread.sendMessage", threadId: "other", messageId: "m3", text: "queued" });
-    await new Promise((resolve) => setImmediate(resolve));
+    await openEntered.promise;
+    const restartWaiting = waitForLive(
+      h.sessions,
+      (m) => m.type === "live.session" && m.session.threadId === "t1" && m.session.stop?.phase === "restart",
+    );
     h.run({ type: "turn.interrupt", threadId: "t1", turnId: h.read.activeTurn("t1")!.id });
     // Not idle(): the other session's open is held back on purpose.
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    t.mock.timers.tick(20);
+    await restartWaiting;
+    await flush();
     assert.equal(h.adapter.restarts, 0, "the other session counts as running: the user decides");
     await h.sessions.restartProvider("claude");
-    release();
+    openGate.resolve();
     await h.sessions.idle();
     const [other] = h.read.history("other", null, 10).turns;
     assert.deepEqual([other?.status, other?.error], ["interrupted", PROVIDER_RESTARTED]);
@@ -1923,7 +1913,9 @@ describe("session manager", () => {
     );
   });
 
-  test("a start the provider fails late does not end a turn that waits for a restart", async () => {
+  test("a start the provider fails late does not end a turn that waits for a restart", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const startEntered = deferred();
     let failStart!: (error: Error) => void;
     let starts = 0;
     const h = await setup({
@@ -1933,19 +1925,27 @@ describe("session manager", () => {
       forceStopResult: "restart",
       sharedProcess: true,
       // t1's start hangs, then fails after its stop already went to "waits for a restart".
-      startTurnGate: () =>
-        ++starts === 2 ? new Promise<void>((_, reject) => (failStart = reject)) : Promise.resolve(),
+      startTurnGate: () => {
+        if (++starts !== 2) return Promise.resolve();
+        startEntered.resolve();
+        return new Promise<void>((_, reject) => (failStart = reject));
+      },
     });
     const rpc = createRpcHandlers(h.orchestrator, h.providers, h.sessions);
     h.run({ type: "thread.create", threadId: "other", projectId: null, title: "", ...THREAD_DEFAULTS });
     await h.send("m0", "work", "other");
     h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m1", text: "slow" });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await startEntered.promise;
+    const restartWaiting = waitForLive(
+      h.sessions,
+      (m) => m.type === "live.session" && m.session.threadId === "t1" && m.session.stop?.phase === "restart",
+    );
     h.run({ type: "turn.interrupt", threadId: "t1", turnId: h.read.activeTurn("t1")!.id });
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    t.mock.timers.tick(20);
+    await restartWaiting;
     assert.deepEqual(h.sessions.restartNeeded(["t1"]), { provider: "claude", othersRunning: 1 });
     failStart(new Error("turn/start timed out"));
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await h.sessions.idle();
     assert.ok(h.read.activeTurn("t1"), "still waiting for the restart");
     await assert.rejects(
       rpc["orchestration.dispatch"]({
@@ -1956,61 +1956,83 @@ describe("session manager", () => {
     );
   });
 
-  test("a start with no answer, stopped meanwhile, is forced by the stop's deadline instead of taken for failed", async () => {
+  test("a start with no answer, stopped meanwhile, is forced by the stop's deadline instead of taken for failed", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const startEntered = deferred();
     let failStart!: (error: Error) => void;
     const h = await setup({
       interruptEndsTurn: false,
       interruptHangs: true,
       interruptTimeoutMs: 60,
-      startTurnGate: () => new Promise<void>((_, reject) => (failStart = reject)),
+      startTurnGate: () => {
+        startEntered.resolve();
+        return new Promise<void>((_, reject) => (failStart = reject));
+      },
     });
     h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m1", text: "slow" });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await startEntered.promise;
     h.run({ type: "turn.interrupt", threadId: "t1", turnId: h.read.activeTurn("t1")!.id });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(h.adapter.sessions[0]!.interrupts, 1);
     failStart(new TurnDeliveryUnknown("turn/start timed out"));
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await h.sessions.idle();
     assert.ok(h.read.activeTurn("t1"), "it may be running: not ended as failed");
     assert.equal(h.adapter.sessions[0]!.forceStops, 0);
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    t.mock.timers.tick(60);
     await h.sessions.idle();
     assert.equal(h.adapter.sessions[0]!.forceStops, 1, "the deadline forced it");
     assert.equal(h.read.activeTurn("t1"), undefined);
   });
 
   test("a start with no answer and no stop is forced at once, then fails: a delete cannot pass it by", async () => {
+    const startEntered = deferred();
+    const forceEntered = deferred();
+    const forceGate = deferred();
     let failStart!: (error: Error) => void;
-    let releaseForce!: () => void;
     const h = await setup({
-      startTurnGate: () => new Promise<void>((_, reject) => (failStart = reject)),
-      forceStopGate: () => new Promise<void>((resolve) => (releaseForce = resolve)),
+      startTurnGate: () => {
+        startEntered.resolve();
+        return new Promise<void>((_, reject) => (failStart = reject));
+      },
+      forceStopGate: async () => {
+        forceEntered.resolve();
+        await forceGate.promise;
+      },
     });
     const rpc = createRpcHandlers(h.orchestrator, h.providers, h.sessions);
     h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m1", text: "slow" });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await startEntered.promise;
     failStart(new TurnDeliveryUnknown("turn/start timed out"));
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await forceEntered.promise;
     assert.ok(h.read.activeTurn("t1"), "it may be running: not ended until made sure of");
     assert.equal(h.adapter.sessions[0]!.forceStops, 1);
     // A delete meanwhile waits for the forced stop, then goes through.
+    let deletedDone = false;
     const deleted = rpc["orchestration.dispatch"]({
       commandId: "del",
       command: { type: "thread.delete", threadId: "t1", confirmed: confirm(["t1"]) },
+    }).then(() => {
+      deletedDone = true;
     });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await flush();
+    assert.equal(deletedDone, false);
     assert.ok(h.read.activeTurn("t1"), "not deleted while it may run");
-    releaseForce();
+    forceGate.resolve();
     await deleted;
     assert.equal(h.read.thread("t1"), undefined);
   });
 
   test("a start with no answer ends as failed with its error once its forced stop made sure", async () => {
+    const startEntered = deferred();
     let failStart!: (error: Error) => void;
-    const h = await setup({ startTurnGate: () => new Promise<void>((_, reject) => (failStart = reject)) });
+    const h = await setup({
+      startTurnGate: () => {
+        startEntered.resolve();
+        return new Promise<void>((_, reject) => (failStart = reject));
+      },
+    });
     h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m1", text: "slow" });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await startEntered.promise;
     failStart(new TurnDeliveryUnknown("turn/start timed out"));
-    await new Promise((resolve) => setTimeout(resolve, 10));
     await h.sessions.idle();
     const [turn] = h.read.history("t1", null, 10).turns;
     assert.equal(turn?.status, "failed");
@@ -2105,8 +2127,10 @@ describe("session manager", () => {
     assert.equal(other?.error, PROVIDER_RESTARTED);
   });
 
-  test("a forced stop that returns after a restart ended its turn changes nothing", async () => {
-    let release!: () => void;
+  test("a forced stop that returns after a restart ended its turn changes nothing", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const secondForceEntered = deferred();
+    const secondForceGate = deferred();
     let forced = 0;
     const h = await setup({
       interruptEndsTurn: false,
@@ -2114,18 +2138,28 @@ describe("session manager", () => {
       interruptTimeoutMs: 20,
       forceStopResult: "restart",
       sharedProcess: true,
-      forceStopGate: () => (++forced === 2 ? new Promise<void>((resolve) => (release = resolve)) : Promise.resolve()),
+      forceStopGate: async () => {
+        if (++forced !== 2) return;
+        secondForceEntered.resolve();
+        await secondForceGate.promise;
+      },
     });
     h.run({ type: "thread.create", threadId: "other", projectId: null, title: "", ...THREAD_DEFAULTS });
     await h.send("m1");
     await h.send("m2", "work", "other");
+    const t1Waiting = waitForLive(
+      h.sessions,
+      (m) => m.type === "live.session" && m.session.threadId === "t1" && m.session.stop?.phase === "restart",
+    );
     h.run({ type: "turn.interrupt", threadId: "t1", turnId: h.read.activeTurn("t1")!.id });
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    t.mock.timers.tick(20);
+    await t1Waiting;
     h.run({ type: "turn.interrupt", threadId: "other", turnId: h.read.activeTurn("other")!.id }); // its forced stop hangs
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    t.mock.timers.tick(20);
+    await secondForceEntered.promise;
     await h.sessions.restartProvider("claude");
     assert.equal(h.read.activeTurn("other"), undefined, "ended by the restart");
-    release();
+    secondForceGate.resolve();
     await h.sessions.idle();
     assert.equal(h.sessions.restartNeeded(["other"]), null, "the stale result did not bring it back");
     // Its next turn stops as any turn does.
@@ -2135,56 +2169,79 @@ describe("session manager", () => {
     assert.ok(h.adapter.sessions.at(-1)!.interrupts > 0);
   });
 
-  test("a forced stop that returns while a restart is under way leaves the turn to the restart", async () => {
-    let releaseForce!: () => void;
+  test("a forced stop that returns while a restart is under way leaves the turn to the restart", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const forceEntered = deferred();
+    const forceGate = deferred();
     const h = await setup({
       interruptEndsTurn: false,
       interruptHangs: true,
       interruptTimeoutMs: 20,
       sharedProcess: true,
-      forceStopGate: () => new Promise<void>((resolve) => (releaseForce = resolve)),
+      forceStopGate: async () => {
+        forceEntered.resolve();
+        await forceGate.promise;
+      },
     });
     await h.send("m1");
+    const forceSettled = deferred();
+    const origForceStop = h.session().forceStop.bind(h.session());
+    h.session().forceStop = async () => {
+      try {
+        return await origForceStop();
+      } finally {
+        forceSettled.resolve();
+      }
+    };
     h.run({ type: "turn.interrupt", threadId: "t1", turnId: h.read.activeTurn("t1")!.id });
-    await new Promise((resolve) => setTimeout(resolve, 40)); // its forced stop hangs
-    let releaseRestart!: () => void;
-    h.adapter.restartGate = new Promise<void>((resolve) => (releaseRestart = resolve));
+    t.mock.timers.tick(20);
+    await forceEntered.promise; // its forced stop hangs
+    const restartGate = deferred();
+    h.adapter.restartGate = restartGate.promise;
     const restart = h.sessions.restartProvider("claude");
-    releaseForce(); // answers "stopped" while the restart, which took the turn over, is not done
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    forceGate.resolve(); // answers "stopped" while the restart, which took the turn over, is not done
+    await forceSettled.promise;
+    await flush();
     assert.ok(h.read.activeTurn("t1"), "the restart ends it, not the stale result");
-    releaseRestart();
+    restartGate.resolve();
     await restart;
     assert.equal(h.read.activeTurn("t1"), undefined);
     assert.equal(h.adapter.restarts, 1);
   });
 
-  test("a restart taking over a forced stop wakes a delete waiting on it, also when the restart fails", async () => {
-    let releaseForce!: () => void;
+  test("a restart taking over a forced stop wakes a delete waiting on it, also when the restart fails", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const forceEntered = deferred();
+    const forceGate = deferred();
     const h = await setup({
       interruptEndsTurn: false,
       interruptHangs: true,
       interruptTimeoutMs: 20,
       sharedProcess: true,
       restartFailures: 1,
-      forceStopGate: () => new Promise<void>((resolve) => (releaseForce = resolve)),
+      forceStopGate: async () => {
+        forceEntered.resolve();
+        await forceGate.promise;
+      },
     });
     await h.send("m1");
     h.run({ type: "turn.interrupt", threadId: "t1", turnId: h.read.activeTurn("t1")!.id });
-    await new Promise((resolve) => setTimeout(resolve, 40)); // its forced stop hangs
+    t.mock.timers.tick(20);
+    await forceEntered.promise; // its forced stop hangs
     let woke = false;
     const waiting = h.sessions.stopTurns(["t1"], 10_000).then(() => (woke = true));
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await flush();
     assert.equal(woke, false, "waits on the forced stop");
     await assert.rejects(h.sessions.restartProvider("claude"));
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await waiting;
     assert.equal(woke, true, "the turn waits for a restart now: the delete asks instead of waiting out its time");
     assert.deepEqual(h.sessions.restartNeeded(["t1"]), { provider: "claude", othersRunning: 0 });
-    releaseForce();
-    await waiting;
+    forceGate.resolve();
+    await h.sessions.idle();
   });
 
-  test("after a failed restart, a turn it held can be deleted on its own once the restart is confirmed", async () => {
+  test("after a failed restart, a turn it held can be deleted on its own once the restart is confirmed", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = await setup({
       interruptEndsTurn: false,
       interruptHangs: true,
@@ -2197,8 +2254,13 @@ describe("session manager", () => {
     h.run({ type: "thread.create", threadId: "other", projectId: null, title: "", ...THREAD_DEFAULTS });
     await h.send("m1");
     await h.send("m2", "work", "other");
+    const t1Waiting = waitForLive(
+      h.sessions,
+      (m) => m.type === "live.session" && m.session.threadId === "t1" && m.session.stop?.phase === "restart",
+    );
     h.run({ type: "turn.interrupt", threadId: "t1", turnId: h.read.activeTurn("t1")!.id });
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    t.mock.timers.tick(20);
+    await t1Waiting;
     await assert.rejects(h.sessions.restartProvider("claude"), /survived/);
     assert.deepEqual(h.sessions.restartNeeded(["other"]), { provider: "claude", othersRunning: 0 });
     await rpc["orchestration.dispatch"]({
@@ -2212,14 +2274,15 @@ describe("session manager", () => {
 
   test("stopping the Host waits for a restart under way", async () => {
     const h = await setup({ sharedProcess: true });
-    let release!: () => void;
-    h.adapter.restartGate = new Promise<void>((resolve) => (release = resolve));
+    const restartGate = deferred();
+    h.adapter.restartGate = restartGate.promise;
     const restart = h.sessions.restartProvider("claude");
+    assert.equal(h.adapter.restarts, 1);
     let stopped = false;
     const stop = h.sessions.stop().then(() => (stopped = true));
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await flush();
     assert.equal(stopped, false);
-    release();
+    restartGate.resolve();
     await Promise.all([restart, stop]);
     assert.equal(stopped, true);
   });
@@ -2414,12 +2477,16 @@ const switchTo = (h: Harness, model: typeof TEST_MODEL) => h.run({ type: "thread
 describe("parallel edits in the next message (PRD §4.9)", () => {
   test("a project turn ends once its files are saved, and the next turn starts after that save", async () => {
     const saves: string[] = [];
-    const gate: { open?: () => void } = {};
+    const endEntered = deferred();
+    const endGate = deferred();
     const h = await setup({
       checkpoints: {
         save: async (_cwd, id) => {
           saves.push(id);
-          if (id.endsWith(":end")) await new Promise<void>((done) => (gate.open = done));
+          if (id.endsWith(":end")) {
+            endEntered.resolve();
+            await endGate.promise;
+          }
           return true;
         },
       },
@@ -2430,10 +2497,10 @@ describe("parallel edits in the next message (PRD §4.9)", () => {
     const first = h.read.activeTurn("pa")!.id;
     h.run({ type: "thread.sendMessage", threadId: "pa", messageId: "m2", text: "two" });
     h.session().reply("done");
-    await new Promise((done) => setTimeout(done, 10));
+    await endEntered.promise;
     assert.equal(h.read.turn(first)?.status, "running", "not completed while its files are being saved");
     assert.deepEqual(saves, [first, `${first}:end`]);
-    gate.open?.();
+    endGate.resolve();
     await h.sessions.idle();
     assert.equal(h.read.turn(first)?.status, "completed");
     const second = h.read.activeTurn("pa")!.id;
@@ -2441,12 +2508,16 @@ describe("parallel edits in the next message (PRD §4.9)", () => {
   });
 
   test("a provider turn started while the end was being saved: that end cannot be told apart as the turn's", async () => {
-    const gate: { open?: () => void } = {};
+    const endEntered = deferred();
+    const endGate = deferred();
     const dropped: string[] = [];
     const h = await setup({
       checkpoints: {
         save: async (_cwd, id) => {
-          if (id.endsWith(":end")) await new Promise<void>((done) => (gate.open = done));
+          if (id.endsWith(":end")) {
+            endEntered.resolve();
+            await endGate.promise;
+          }
           return true;
         },
         drop: async (_cwd, id) => {
@@ -2466,18 +2537,20 @@ describe("parallel edits in the next message (PRD §4.9)", () => {
     h.run({ type: "queue.sendNow", threadId: "pa", messageId: "m2" });
     await h.sessions.idle();
     s.end("completed");
-    await new Promise((done) => setTimeout(done, 10));
+    await endEntered.promise;
     // The steer runs as the provider's own next turn while the end is still being saved.
     s.emit({ type: "turn.started", turnId: "native-late", inputIds: ["m2"] });
-    gate.open?.();
+    endGate.resolve();
     await h.sessions.idle();
     assert.equal(h.read.turn(first)?.status, "completed");
     assert.equal(h.sessions.endOverlapped(first), true);
     assert.deepEqual(dropped, [`${first}:end`], "the overlapped end ref is dropped so a restart cannot read it");
   });
 
-  test("forced stop during an overlapped end save keeps the overlap, drops the ref, and does not re-save", async () => {
-    const gate: { open?: () => void } = {};
+  test("forced stop during an overlapped end save keeps the overlap, drops the ref, and does not re-save", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const endEntered = deferred();
+    const endGate = deferred();
     const saves: string[] = [];
     const dropped: string[] = [];
     const h = await setup({
@@ -2486,7 +2559,10 @@ describe("parallel edits in the next message (PRD §4.9)", () => {
       checkpoints: {
         save: async (_cwd, id) => {
           saves.push(id);
-          if (id.endsWith(":end")) await new Promise<void>((done) => (gate.open = done));
+          if (id.endsWith(":end")) {
+            endEntered.resolve();
+            await endGate.promise;
+          }
           return true;
         },
         drop: async (_cwd, id) => {
@@ -2500,16 +2576,24 @@ describe("parallel edits in the next message (PRD §4.9)", () => {
     const first = h.read.activeTurn("pa")!.id;
     const s = h.session();
     s.end("completed");
-    await new Promise((done) => setTimeout(done, 10));
+    await endEntered.promise;
     s.emit({ type: "turn.started", turnId: "native-late", inputIds: [] });
     // Force-stop while the end save is still blocked: detaches the session and clears held events.
+    const turnEnded = new Promise<void>((resolve) => {
+      const off = h.orchestrator.onCommitted((events) => {
+        if (!events.some((e) => e.type === "turn.completed" && e.payload.turnId === first)) return;
+        off();
+        resolve();
+      });
+    });
     h.run({ type: "turn.interrupt", threadId: "pa", turnId: h.read.activeTurn("pa")!.id });
-    await new Promise((done) => setTimeout(done, 50));
+    t.mock.timers.tick(20);
+    await turnEnded;
     assert.equal(h.read.turn(first)?.status, "interrupted");
     assert.equal(h.sessions.endOverlapped(first), true);
     assert.deepEqual(saves, [first, `${first}:end`], "forced stop must not start a second end save");
     const waiting = h.sessions.endSaved(first);
-    gate.open?.();
+    endGate.resolve();
     await waiting;
     await h.sessions.idle();
     assert.deepEqual(dropped, [`${first}:end`]);
@@ -2776,18 +2860,25 @@ describe("cross-provider handoff", () => {
   });
 
   test("injected ahead of the turn: a stop during the injection keeps the turn from starting", async () => {
-    let release!: () => void;
+    const prepareEntered = deferred();
+    const prepareGate = deferred();
     const h = await setup({
-      codex: { injectHandoff: true, prepareGate: () => new Promise<void>((resolve) => (release = resolve)) },
+      codex: {
+        injectHandoff: true,
+        prepareGate: async () => {
+          prepareEntered.resolve();
+          await prepareGate.promise;
+        },
+      },
     });
     await h.send("m1", "start");
     h.session().reply("ok");
     await h.sessions.idle();
     switchTo(h, CODEX);
     h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m2", text: "go" });
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await prepareEntered.promise;
     h.run({ type: "turn.interrupt", threadId: "t1", turnId: h.read.activeTurn("t1")!.id });
-    release();
+    prepareGate.resolve();
     await h.sessions.idle();
     const codex = codexSession(h);
     assert.equal(codex.injected.length, 1);
@@ -3969,90 +4060,440 @@ describe("next prompt suggestions", () => {
   });
 });
 
-test("logs slow rollback close and pre-turn breakdown at >=150ms, keeps /clear and fast paths quiet, and omits sensitive fields", async (t) => {
-  let clock = 1_000;
-  t.mock.method(performance, "now", () => clock);
+test("M3: replaying a zero-binding assistant message or backfilling phase on a segmented item never resurrects bindings or creates new pins", async () => {
+  const h = await setup({ codex: {} });
+  switchTo(h, CODEX);
+  const resources = h.orchestrator.resources;
+  const png = Buffer.from(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
+    "hex",
+  );
 
-  let openDelayMs = 0;
-  let handoffDelayMs = 0;
-  let startTurnDelayMs = 0;
-  const h = await setup({
-    injectHandoff: true,
-    beforeOpen: async () => {
-      clock += openDelayMs;
-    },
-    prepareGate: async () => {
-      clock += handoffDelayMs;
-    },
-    startTurnGate: async () => {
-      clock += startTurnDelayMs;
-    },
-  });
-
-  await h.send("m1", "first secret");
-  h.session(0).reply("r1");
-  await h.sessions.idle();
-  await h.send("m2", "second secret");
-  const secondTurnId = h.read.activeTurn("t1")!.id;
-  h.session(0).reply("r2");
-  await h.sessions.idle();
-  assert.equal(h.logs.length, 0);
-
-  // Slow rollback close blocks a quick resend on the same thread chain.
-  let closeEntered!: () => void;
-  const onCloseEntered = new Promise<void>((resolve) => (closeEntered = resolve));
-  let releaseClose!: () => void;
-  const closeGate = new Promise<void>((resolve) => (releaseClose = resolve));
-  const firstSession = h.session(0);
-  const origClose = firstSession.close.bind(firstSession);
-  firstSession.close = async () => {
-    closeEntered();
-    await closeGate;
-    await origClose();
+  // Create another thread holding an artifact inaccessible to t1 at first.
+  h.run({ type: "thread.create", threadId: "other", projectId: null, title: "Other", ...THREAD_DEFAULTS });
+  const otherUpload = resources.stageArtifact(png, "agent");
+  const otherParams = {
+    commandId: "m3-other-secret",
+    threadId: "other",
+    title: "secret.png",
+    kind: "image" as const,
+    draft: { entryPath: "secret.png", entries: [{ path: "secret.png", mime: "image/png", upload: otherUpload }] },
   };
+  const otherImg = resources.publish(otherParams, h.orchestrator.identity("agent", otherParams), "agent");
+  const secretHandle = resources.formatShortRef(otherImg)!;
 
-  const nativeId = firstSession.nativeThreadId;
+  const ws = h.read.requireWorkspace(h.read.thread("t1")!.workspaceId);
+  mkdirSync(ws.path, { recursive: true });
+  const lateFilePath = join(ws.path, "late.png");
+
+  await h.send("m1", "check");
+  const s = h.codex!.sessions[0]!;
+  const nativeTurnId = s.turnId!;
+
+  // 1. Direct replay of a zero-binding assistant message (both unauthorized short ref and missing workspace file).
+  const zeroText = `See [secret](${secretHandle}) and ![late](late.png)`;
+  s.emit({ type: "message.completed", turnId: nativeTurnId, itemId: "zero-msg", text: zeroText });
+  const turnId = h.read.activeTurn("t1")!.id;
+  const zeroItemId = `${turnId}:zero-msg`;
+  const beforeReplay = h.read.item(zeroItemId);
+  assert.ok(beforeReplay && beforeReplay.kind === "assistant_message");
+  assert.equal(beforeReplay.resources, undefined);
+  assert.deepEqual(beforeReplay.failedAssets, [{ target: secretHandle, reason: "outside_scope" }]);
+
+  // 2. Segmented message: stream segment 1 (zero-binding, no phase), split on steer.
+  const segText = `Part 1 [secret](${secretHandle}) ![late](late.png)`;
+  s.emit({ type: "message.delta", turnId: nativeTurnId, itemId: "seg-msg", text: segText });
+  await h.send("m-steer", "steer now");
+  h.run({ type: "queue.sendNow", threadId: "t1", messageId: "m-steer" });
+  await h.sessions.idle();
+  s.emit({ type: "input.steered", turnId: nativeTurnId, inputId: "m-steer" });
+  const seg1Id = `${turnId}:seg-msg`;
+  const seg1Before = h.read.item(seg1Id);
+  assert.ok(seg1Before && seg1Before.kind === "assistant_message");
+  assert.equal(seg1Before.phase, undefined);
+  assert.equal(seg1Before.resources, undefined);
+  assert.deepEqual(seg1Before.failedAssets, [{ target: secretHandle, reason: "outside_scope" }]);
+
+  // Now create late.png AND grant t1 read access to otherImg via an edit pin!
+  writeFileSync(lateFilePath, png);
+  h.db
+    .prepare("INSERT INTO resource_edit_pins (thread_id, resource_key, ref, expires_at) VALUES (?, ?, ?, ?)")
+    .run(
+      "t1",
+      JSON.stringify([resources.environmentId, "artifact_revision", otherImg.revisionId]),
+      JSON.stringify(otherImg),
+      Date.now() + 60_000,
+    );
+  const itemPinsBefore = (
+    h.db.prepare("SELECT count(*) AS n FROM resource_pins WHERE thread_id = 't1' AND owner_kind = 'item'").get() as {
+      n: number;
+    }
+  ).n;
+
+  // Replay the exact same zero-binding itemId + text, AND complete seg-msg with phase: "final" (backfilling seg1).
+  s.emit({ type: "message.completed", turnId: nativeTurnId, itemId: "zero-msg", text: zeroText });
+  s.emit({ type: "message.delta", turnId: nativeTurnId, itemId: "seg-msg", text: "Part 2 plain" });
+  s.emit({
+    type: "message.completed",
+    turnId: nativeTurnId,
+    itemId: "seg-msg",
+    text: `${segText}Part 2 plain`,
+    phase: "final",
+  });
+  s.emit({ type: "turn.completed", turnId: nativeTurnId, status: "completed", error: null, usage: null });
+  await h.sessions.idle();
+
+  const afterReplay = h.read.item(zeroItemId);
+  assert.ok(afterReplay && afterReplay.kind === "assistant_message");
+  assert.equal(afterReplay.resources, undefined);
+  assert.deepEqual(afterReplay.failedAssets, [{ target: secretHandle, reason: "outside_scope" }]);
+
+  const seg1After = h.read.item(seg1Id);
+  assert.ok(seg1After && seg1After.kind === "assistant_message");
+  assert.equal(seg1After.phase, "final");
+  assert.equal(seg1After.resources, undefined);
+  assert.deepEqual(seg1After.failedAssets, [{ target: secretHandle, reason: "outside_scope" }]);
+
+  const itemPinsAfter = (
+    h.db.prepare("SELECT count(*) AS n FROM resource_pins WHERE thread_id = 't1' AND owner_kind = 'item'").get() as {
+      n: number;
+    }
+  ).n;
+  assert.equal(itemPinsAfter, itemPinsBefore, "no new item resource_pins created on replay or phase backfill");
+});
+
+test("M5: queue.edit incrementally updates inlineAssets/failedAssets/pins and queue.restore recovers trusted undo bindings without resurrecting unbound refs", async () => {
+  const h = await setup();
+  const resources = h.orchestrator.resources;
+  const png = Buffer.from(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
+    "hex",
+  );
+  h.run({ type: "thread.create", threadId: "other", projectId: null, title: "Other", ...THREAD_DEFAULTS });
+
+  await h.send("m1", "keep turn 1 busy");
+  const turn1 = h.read.activeTurn("t1")!;
+  const refA = resources.saveImageSync({ threadId: "t1", turnId: turn1.id }, "a", png, "deliverable")!;
+  const refB = resources.saveImageSync({ threadId: "t1", turnId: turn1.id }, "b", png, "deliverable")!;
+  const uploadC = resources.stageArtifact(png, "agent");
+  const paramsC = {
+    commandId: "m5-other-c",
+    threadId: "other",
+    title: "c.png",
+    kind: "image" as const,
+    draft: { entryPath: "c.png", entries: [{ path: "c.png", mime: "image/png", upload: uploadC }] },
+  };
+  const refC = resources.publish(paramsC, h.orchestrator.identity("agent", paramsC), "agent");
+  const shortA = resources.formatShortRef(refA)!;
+  const shortB = resources.formatShortRef(refB)!;
+  const shortC = resources.formatShortRef(refC)!;
+
+  const queuePinRevs = (entryId: string) =>
+    (
+      h.db
+        .prepare(
+          "SELECT json_extract(ref_json, '$.revisionId') AS rev FROM resource_pins WHERE thread_id = 't1' AND owner_kind = 'queue' AND owner_id = ? ORDER BY rev",
+        )
+        .all(entryId) as { rev: string }[]
+    ).map((r) => r.rev);
+
+  // 1. Queue message q1 referencing authorized A and unauthorized C.
   h.run({
-    type: "thread.rollBack",
+    type: "thread.sendMessage",
     threadId: "t1",
-    fromTurnId: secondTurnId,
-    scope: null,
-    conversations: [{ provider: "claude", guestModel: null, from: nativeId, to: null, anchors: [] }],
+    messageId: "q1",
+    text: `Check [A](${shortA}) and [C](${shortC})`,
   });
-  await onCloseEntered;
+  const q1Init = h.read.queueEntry("q1")!;
+  assert.deepEqual(
+    q1Init.inlineAssets?.map((b) => ({
+      target: b.target,
+      rev: b.ref.kind === "artifact_revision" ? b.ref.revisionId : "",
+      interactive: b.interactive,
+    })),
+    [{ target: shortA, rev: refA.revisionId, interactive: true }],
+  );
+  assert.deepEqual(q1Init.failedAssets, [{ target: shortC, reason: "outside_scope" }]);
+  assert.deepEqual(queuePinRevs("q1"), [refA.revisionId]);
 
-  clock += 20;
-  openDelayMs = 90;
-  handoffDelayMs = 40;
-  startTurnDelayMs = 500; // Model / startTurn wait must not count toward pre-turn total.
-  h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m3", text: "top-secret-resend" });
-  clock += 180;
-  releaseClose();
+  // Grant t1 access to C AFTER q1 was queued!
+  h.db
+    .prepare("INSERT INTO resource_edit_pins (thread_id, resource_key, ref, expires_at) VALUES (?, ?, ?, ?)")
+    .run(
+      "t1",
+      JSON.stringify([resources.environmentId, "artifact_revision", refC.revisionId]),
+      JSON.stringify(refC),
+      Date.now() + 60_000,
+    );
+
+  // 2. Edit q1: replace A -> B while keeping C (C must stay failed, never resurrect!).
+  h.run({
+    type: "queue.edit",
+    threadId: "t1",
+    messageId: "q1",
+    text: `Check [B](${shortB}) and [C](${shortC})`,
+  });
+  const q1Edited = h.read.queueEntry("q1")!;
+  assert.deepEqual(
+    q1Edited.inlineAssets?.map((b) => ({
+      target: b.target,
+      rev: b.ref.kind === "artifact_revision" ? b.ref.revisionId : "",
+      interactive: b.interactive,
+    })),
+    [{ target: shortB, rev: refB.revisionId, interactive: true }],
+  );
+  assert.deepEqual(q1Edited.failedAssets, [{ target: shortC, reason: "outside_scope" }]);
+  assert.deepEqual(queuePinRevs("q1"), [refB.revisionId]);
+
+  // 3. Edit q1 removing B completely -> inlineAssets & queue pins clear while C stays failed.
+  h.run({
+    type: "queue.edit",
+    threadId: "t1",
+    messageId: "q1",
+    text: `Only [C](${shortC})`,
+  });
+  assert.equal(h.read.queueEntry("q1")?.inlineAssets, undefined);
+  assert.deepEqual(h.read.queueEntry("q1")?.failedAssets, [{ target: shortC, reason: "outside_scope" }]);
+  assert.deepEqual(queuePinRevs("q1"), []);
+
+  // 4. Edit q1 adding B back (as bare text -> interactive: false), then remove and restore!
+  const textBeforeRemove = `With bare ${shortB} and [C](${shortC})`;
+  h.run({
+    type: "queue.edit",
+    threadId: "t1",
+    messageId: "q1",
+    text: textBeforeRemove,
+  });
+  assert.deepEqual(
+    h.read.queueEntry("q1")?.inlineAssets?.map((b) => ({ target: b.target, interactive: b.interactive })),
+    [{ target: shortB, interactive: false }],
+  );
+  assert.deepEqual(queuePinRevs("q1"), [refB.revisionId]);
+
+  const snapshotPos = h.read.queueEntry("q1")!.position;
+  h.run({ type: "queue.remove", threadId: "t1", messageId: "q1" });
+  assert.equal(h.read.queueEntry("q1"), undefined);
+  assert.deepEqual(queuePinRevs("q1"), []);
+
+  // Tampered text on restore must NOT match the undo snapshot and conservatively yields empty bindings.
+  h.run({
+    type: "queue.restore",
+    threadId: "t1",
+    entries: [
+      {
+        messageId: "q-tampered",
+        text: `Spoofed [B](${shortB}) [C](${shortC})`,
+        resources: [],
+        references: [],
+        position: snapshotPos + 10,
+        pauseReason: null,
+      },
+    ],
+  });
+  assert.equal(h.read.queueEntry("q-tampered")?.inlineAssets, undefined);
+  assert.equal(h.read.queueEntry("q-tampered")?.failedAssets, undefined);
+  h.run({ type: "queue.remove", threadId: "t1", messageId: "q-tampered" });
+
+  // Exact restore of q1 recovers B and failed C from server undo snapshot (C still never resurrects).
+  h.run({
+    type: "queue.restore",
+    threadId: "t1",
+    entries: [
+      {
+        messageId: "q1",
+        text: textBeforeRemove,
+        resources: [],
+        references: [],
+        position: snapshotPos,
+        pauseReason: null,
+      },
+    ],
+  });
+  const q1Restored = h.read.queueEntry("q1")!;
+  assert.deepEqual(
+    q1Restored.inlineAssets?.map((b) => ({ target: b.target, interactive: b.interactive })),
+    [{ target: shortB, interactive: false }],
+  );
+  assert.deepEqual(q1Restored.failedAssets, [{ target: shortC, reason: "outside_scope" }]);
+  assert.deepEqual(queuePinRevs("q1"), [refB.revisionId]);
+
+  // 5. Complete turn 1 so restored q1 dequeues into turn 2 with exact bindings and item pin.
+  h.session().reply("turn 1 done");
+  await h.sessions.idle();
+  const dequeued = h.read.item("q1");
+  assert.ok(dequeued && dequeued.kind === "user_message");
+  assert.deepEqual(
+    dequeued.inlineAssets?.map((b) => ({ target: b.target, interactive: b.interactive })),
+    [{ target: shortB, interactive: false }],
+  );
+  assert.deepEqual(dequeued.failedAssets, [{ target: shortC, reason: "outside_scope" }]);
+  const itemPinRevs = (
+    h.db
+      .prepare(
+        "SELECT json_extract(ref_json, '$.revisionId') AS rev FROM resource_pins WHERE thread_id = 't1' AND owner_kind = 'item' AND owner_id = 'q1'",
+      )
+      .all() as { rev: string }[]
+  ).map((r) => r.rev);
+  assert.deepEqual(itemPinRevs, [refB.revisionId]);
+});
+
+test("R2-M1 & R2-M2: queue.restore rechecks live thread auth (rejecting expired edit_pin) and deduplicates same-batch duplicate messageIds matching decider", async () => {
+  const h = await setup();
+  h.run({ type: "thread.create", threadId: "owner", projectId: null, title: "Owner", ...THREAD_DEFAULTS });
+  h.run({ type: "thread.create", threadId: "guest", projectId: null, title: "Guest", ...THREAD_DEFAULTS });
+
+  const upload = h.orchestrator.resources.stageArtifact(Buffer.from("secret artifact"), "agent:owner");
+  const refOwned = h.orchestrator.resources.publish(
+    {
+      commandId: `cmd-r2-m1-${randomUUID()}`,
+      threadId: "owner",
+      title: "Owned",
+      kind: "file",
+      draft: { entryPath: "owned.txt", entries: [{ path: "owned.txt", mime: "text/plain", upload }] },
+    },
+    h.orchestrator.identity("agent:owner", { k: "r2-m1" }),
+    "agent",
+  );
+  const shortOwned = h.orchestrator.resources.formatShortRef(refOwned)!;
+
+  // Give guest a temporary unexpired edit_pin so guest can legitimately queue a reference to refOwned.
+  const now = Date.now();
+  const keyOwned = resourceKey(refOwned);
+  h.db
+    .prepare("INSERT INTO resource_edit_pins(thread_id, resource_key, ref, expires_at) VALUES (?, ?, ?, ?)")
+    .run("guest", keyOwned, JSON.stringify(refOwned), now + 60_000);
+
+  // Start a turn on guest so subsequent sends queue.
+  h.run({ type: "thread.sendMessage", threadId: "guest", messageId: "g-m1", text: "busy" });
   await h.sessions.idle();
 
-  assert.equal(h.logs.length, 2);
-  assert.match(h.logs[0]!, /\bclose=200ms\b/);
-  assert.match(h.logs[1]!, /\btotal=310ms\b.*\bqueue=180ms\b.*\bsession=90ms\b.*\bcheckpoint=0ms\b.*\bhandoff=40ms\b/);
-  const joined = h.logs.join("\n");
-  for (const forbidden of ["t1", secondTurnId, nativeId, h.scratchRoot, "top-secret-resend", "claude"]) {
-    assert.equal(joined.includes(forbidden), false, `slow log must not contain ${forbidden}`);
-  }
+  const origText = `Check [Owned](${shortOwned})`;
+  h.run({ type: "thread.sendMessage", threadId: "guest", messageId: "g-q1", text: origText });
+  assert.equal(h.read.queueEntry("g-q1")?.inlineAssets?.length, 1);
 
-  // Slow /clear close must not emit a rollback close log, and fast pre-turn stays silent even with slow startTurn.
-  h.session(1).reply("r3");
+  // Remove g-q1 -> creates undo snapshot + edit_pin.
+  const pos1 = h.read.queueEntry("g-q1")!.position;
+  h.run({ type: "queue.remove", threadId: "guest", messageId: "g-q1" });
+
+  // R2-M2 (a): same messageId with tampered text must NOT match undo snapshot.
+  h.run({
+    type: "queue.restore",
+    threadId: "guest",
+    entries: [
+      { messageId: "g-q1", text: "Altered text", resources: [], references: [], position: pos1, pauseReason: null },
+    ],
+  });
+  assert.equal(h.read.queueEntry("g-q1")?.text, "Altered text");
+  assert.equal(h.read.queueEntry("g-q1")?.inlineAssets, undefined);
+  h.run({ type: "queue.remove", threadId: "guest", messageId: "g-q1" });
+
+  // Re-create & withdraw g-q2 for duplicate-id batch tests.
+  h.run({ type: "thread.sendMessage", threadId: "guest", messageId: "g-q2", text: origText });
+  const pos2 = h.read.queueEntry("g-q2")!.position;
+  h.run({ type: "queue.remove", threadId: "guest", messageId: "g-q2" });
+
+  // R2-M2 (b): duplicate messageId in ONE batch with altered text FIRST and original text SECOND ->
+  // restored entry takes altered text and MUST have NO stolen binding from the second entry.
+  h.run({
+    type: "queue.restore",
+    threadId: "guest",
+    entries: [
+      { messageId: "g-q2", text: "Altered first", resources: [], references: [], position: pos2, pauseReason: null },
+      { messageId: "g-q2", text: origText, resources: [], references: [], position: pos2 + 1, pauseReason: null },
+    ],
+  });
+  assert.equal(h.read.queueEntry("g-q2")?.text, "Altered first");
+  assert.equal(h.read.queueEntry("g-q2")?.inlineAssets, undefined);
+  assert.equal(
+    h.db
+      .prepare("SELECT 1 FROM resource_pins WHERE thread_id = 'guest' AND owner_kind = 'queue' AND owner_id = 'g-q2'")
+      .get(),
+    undefined,
+  );
+
+  // R2-M2 (c) & R2-M1 positive control: duplicate messageId with ORIGINAL text FIRST while edit_pin is still valid ->
+  // restores cleanly with binding.
+  h.run({ type: "thread.sendMessage", threadId: "guest", messageId: "g-q3", text: origText });
+  const pos3 = h.read.queueEntry("g-q3")!.position;
+  h.run({ type: "queue.remove", threadId: "guest", messageId: "g-q3" });
+  h.run({
+    type: "queue.restore",
+    threadId: "guest",
+    entries: [
+      { messageId: "g-q3", text: origText, resources: [], references: [], position: pos3, pauseReason: null },
+      {
+        messageId: "g-q3",
+        text: "Altered second",
+        resources: [],
+        references: [],
+        position: pos3 + 1,
+        pauseReason: null,
+      },
+    ],
+  });
+  assert.equal(h.read.queueEntry("g-q3")?.text, origText);
+  assert.equal(h.read.queueEntry("g-q3")?.inlineAssets?.length, 1);
+
+  // R2-M1: withdraw g-q3, expire guest's edit_pin WITHOUT running sweep, then restore g-q3 ->
+  // expired edit_pin must NOT re-grant access; restore drops inlineAssets, records outside_scope, adds no queue pin.
+  h.run({ type: "queue.remove", threadId: "guest", messageId: "g-q3" });
+  h.db
+    .prepare("UPDATE resource_edit_pins SET expires_at = ? WHERE thread_id = 'guest' AND resource_key = ?")
+    .run(now - 1000, keyOwned);
+  h.run({
+    type: "queue.restore",
+    threadId: "guest",
+    entries: [{ messageId: "g-q3", text: origText, resources: [], references: [], position: pos3, pauseReason: null }],
+  });
+  const expiredRestored = h.read.queueEntry("g-q3")!;
+  assert.equal(expiredRestored.inlineAssets, undefined);
+  assert.deepEqual(expiredRestored.failedAssets, [{ target: shortOwned, reason: "outside_scope" }]);
+  assert.equal(
+    h.db
+      .prepare("SELECT 1 FROM resource_pins WHERE thread_id = 'guest' AND owner_kind = 'queue' AND owner_id = 'g-q3'")
+      .get(),
+    undefined,
+  );
+  assert.deepEqual(h.orchestrator.resources.assets.resolve(shortOwned, { threadId: "guest" }), {
+    kind: "error",
+    reason: "outside_scope",
+  });
+
+  // S1: authorized queue.restore whose blob fails integrity check records `outside_scope` (via shared
+  // `classifyAssetResolveError`) rather than misreporting `resource_missing`, and adds no queue pin.
+  h.run({ type: "thread.sendMessage", threadId: "owner", messageId: "o-m1", text: "owner busy" });
   await h.sessions.idle();
-  const logsBeforeClear = h.logs.length;
-  const secondSession = h.session(1);
-  const origClose2 = secondSession.close.bind(secondSession);
-  secondSession.close = async () => {
-    clock += 220;
-    await origClose2();
-  };
-  h.run({ type: "thread.clearContext", threadId: "t1" });
-  await h.sessions.idle();
-  openDelayMs = 40;
-  handoffDelayMs = 20;
-  startTurnDelayMs = 500;
-  await h.send("m4", "fast after clear");
-  assert.deepEqual(h.logs.slice(logsBeforeClear), []);
+  h.run({ type: "thread.sendMessage", threadId: "owner", messageId: "o-q-tamper", text: origText });
+  const posTamper = h.read.queueEntry("o-q-tamper")!.position;
+  assert.equal(h.read.queueEntry("o-q-tamper")?.inlineAssets?.length, 1);
+  h.run({ type: "queue.remove", threadId: "owner", messageId: "o-q-tamper" });
+  const blobDigest = h.orchestrator.resources.manifest(refOwned.manifestId).entries[0]!.blobDigest;
+  const blobPath = join(h.orchestrator.resources.root, "blobs", h.orchestrator.resources.environmentId, blobDigest);
+  rmSync(blobPath);
+  writeFileSync(blobPath, "tampered-bytes");
+  h.run({
+    type: "queue.restore",
+    threadId: "owner",
+    entries: [
+      {
+        messageId: "o-q-tamper",
+        text: origText,
+        resources: [],
+        references: [],
+        position: posTamper,
+        pauseReason: null,
+      },
+    ],
+  });
+  const tamperedRestored = h.read.queueEntry("o-q-tamper")!;
+  assert.equal(tamperedRestored.inlineAssets, undefined);
+  assert.deepEqual(tamperedRestored.failedAssets, [{ target: shortOwned, reason: "outside_scope" }]);
+  assert.equal(
+    h.db
+      .prepare(
+        "SELECT 1 FROM resource_pins WHERE thread_id = 'owner' AND owner_kind = 'queue' AND owner_id = 'o-q-tamper'",
+      )
+      .get(),
+    undefined,
+  );
 });

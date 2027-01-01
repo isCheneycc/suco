@@ -16,6 +16,7 @@ import {
   type RpcError,
   type RpcMethod,
   RpcMethods,
+  type TurnDeliveries,
   WS_PATH,
 } from "@suco/protocol";
 import { randomUUID } from "node:crypto";
@@ -508,6 +509,15 @@ export class WsGateway {
       if (visible) {
         let outgoing = visible;
         let bytes = Buffer.byteLength(JSON.stringify(outgoing)) + 1;
+        const turnDeliveries = this.#turnDeliveriesForEvent(outgoing);
+        if (turnDeliveries) {
+          const candidate = { ...outgoing, payload: { ...outgoing.payload, turnDeliveries } } as typeof outgoing;
+          const candidateBytes = Buffer.byteLength(JSON.stringify(candidate)) + 1;
+          if (candidateBytes <= FRAME_BUDGET - 2048) {
+            outgoing = candidate;
+            bytes = candidateBytes;
+          }
+        }
         if (batch.length && size + bytes > FRAME_BUDGET - 2048 && !flush(position)) return false;
         if (outgoing.type === "item.recorded" && outgoing.payload.item.kind === "assistant_message") {
           const headroom = FRAME_BUDGET - 4096 - size - bytes;
@@ -529,6 +539,26 @@ export class WsGateway {
     if (head) position = head.sequence;
     // Live hidden-only commits wait for the next visible event or the periodic checkpoint.
     return (!head && batch.length === 0) || flush(position, head?.cursor);
+  }
+
+  /** Computes transient wire-only authoritative `turnDeliveries` for delivery items and completed turns. */
+  #turnDeliveriesForEvent(event: ReturnType<ViewAuthorizer["event"]>): TurnDeliveries | undefined {
+    if (!event) return undefined;
+    if (event.type === "item.recorded") {
+      const { item } = event.payload;
+      const isDelivery =
+        item.kind === "artifact_delivery" ||
+        (item.kind === "tool_call" &&
+          item.status === "completed" &&
+          item.resources?.some((r) => r.kind === "artifact_revision") === true);
+      if (!isDelivery) return undefined;
+      return this.#options.orchestrator.resources.turnDeliveries(item.threadId, [item.turnId]).get(item.turnId);
+    }
+    if (event.type === "turn.completed") {
+      const { threadId, turnId } = event.payload;
+      return this.#options.orchestrator.resources.turnDeliveries(threadId, [turnId]).get(turnId);
+    }
+    return undefined;
   }
 
   /**

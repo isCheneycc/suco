@@ -20,6 +20,7 @@ export function authorizeArtifactAccess(
   catalog: Pick<ResourceCatalog, "pinnedRevisionIds">,
   thread: Thread,
   artifact: Artifact,
+  now?: number,
 ): ArtifactAccessGrant | null {
   if (artifact.threadId === thread.id) {
     return {
@@ -32,7 +33,7 @@ export function authorizeArtifactAccess(
   if (owner && hasFullSessionAccess(readModel, thread, owner)) {
     return { mode: "tree", canRevise: false, visibleHeadRevisionId: artifact.headRevisionId };
   }
-  const pinnedRevisions = catalog.pinnedRevisionIds(thread.id, artifact.id);
+  const pinnedRevisions = catalog.pinnedRevisionIds(thread.id, artifact.id, now);
   if (pinnedRevisions.length > 0) {
     return {
       mode: "pinned",
@@ -51,8 +52,9 @@ export function isArtifactRevisionAuthorized(
   thread: Thread,
   artifact: Artifact,
   revisionId: string,
+  now?: number,
 ): boolean {
-  const access = authorizeArtifactAccess(readModel, catalog, thread, artifact);
+  const access = authorizeArtifactAccess(readModel, catalog, thread, artifact, now);
   if (!access) return false;
   if (access.mode === "pinned") return access.allowedRevisionIds.has(revisionId);
   return true;

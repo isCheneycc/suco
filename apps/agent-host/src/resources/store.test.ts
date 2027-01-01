@@ -1685,18 +1685,62 @@ test("recording pins snapshot bytes, ignores CommonMark code and maps materializ
   assert.equal(s.ids().length, 1);
 });
 
-test("large images use a verified read-only local file instead of MCP pixels", async (t) => {
+function collectStrings(value: unknown, out: string[] = []): string[] {
+  if (typeof value === "string") {
+    out.push(value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) collectStrings(item, out);
+  } else if (value && typeof value === "object") {
+    for (const v of Object.values(value)) collectStrings(v, out);
+  }
+  return out;
+}
+
+const UUID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+test("large images and images:false return a UUID-free file descriptor without localPath (M9)", async (t) => {
   const { VisualDelivery } = await import("../harnesses/visualDelivery.ts");
   const { s, send } = setup(t);
+  const small = await s.save("small.png", "image/png", PNG);
   const bytes = Buffer.alloc(IMAGE_MAX_BYTES + 1);
   PNG.copy(bytes);
-  const input = await s.save("large.png", "image/png", bytes);
-  send([input]);
+  const large = await s.save("large.png", "image/png", bytes);
+  send([small, large]);
   const delivery = new VisualDelivery(s);
-  const result = delivery.view(s.assets.authorize(input), { threadId: "t", nativeThreadId: "session" });
-  assert.ok("localPath" in result && result.localPath);
-  assert.equal(result.localPath, s.pathOf(input));
-  assert.deepEqual(readFileSync(result.localPath), bytes);
+
+  const unsupported = delivery.view(s.assets.authorize(small), {
+    threadId: "t",
+    nativeThreadId: "session",
+    images: false,
+  });
+  const smallHandle = s.formatShortRef(small)!;
+  assert.deepEqual(unsupported, {
+    ref: smallHandle,
+    uri: smallHandle,
+    status: "file",
+    mime: "image/png",
+    size: PNG.length,
+    reason: "images_unsupported",
+  });
+  assert.equal("localPath" in unsupported, false);
+  for (const str of collectStrings(unsupported)) {
+    assert.doesNotMatch(str, UUID_PATTERN);
+  }
+
+  const oversized = delivery.view(s.assets.authorize(large), { threadId: "t", nativeThreadId: "session" });
+  const largeHandle = s.formatShortRef(large)!;
+  assert.deepEqual(oversized, {
+    ref: largeHandle,
+    uri: largeHandle,
+    status: "file",
+    mime: "image/png",
+    size: bytes.length,
+    reason: "cannot_inline_image",
+  });
+  assert.equal("localPath" in oversized, false);
+  for (const str of collectStrings(oversized)) {
+    assert.doesNotMatch(str, UUID_PATTERN);
+  }
 });
 
 test("manifest members stay distinct for preview, local access, download and delivery", async (t) => {
@@ -1742,7 +1786,8 @@ test("manifest members stay distinct for preview, local access, download and del
     itemId: "a",
     content: { kind: "assistant_message", text, ...content },
   });
-  assert.deepEqual(o.readModel.outputResources("t", { turnId }).map(formatAssetUri), [formatAssetUri(root), uri]);
+  // Formal deliverables fold per artifact_id (one entry per artifact, never duplicated by member references).
+  assert.deepEqual(o.readModel.outputResources("t", { turnId }).map(formatAssetUri), [formatAssetUri(root)]);
   assert.throws(() => s.read({ ...shot, memberPath: "index.html" } as ResourceRef));
 });
 
@@ -1755,8 +1800,8 @@ function flipUuidHex(id: string, positions: number[]) {
   return chars.join("");
 }
 
-test("artifact URI resolution returns resource_missing for nonexistent targets and safely recovers 1-2 char UUID typos within thread scope", async (t) => {
-  const { formatAssetUri } = await import("@suco/protocol");
+test("artifact URI and short-handle resolution classifies errors honestly and rejects UUID typos without fuzzy recovery (P3 & P5a)", async (t) => {
+  const { formatAssetUri, formatShortRefHandle, parseAssetLocator } = await import("@suco/protocol");
   const { recordAssets, summaryWithAssetUris } = await import("../sessions/recordAssets.ts");
   const { s, run, o, rpc, db } = setup(t);
   run({
@@ -1800,38 +1845,88 @@ test("artifact URI resolution returns resource_missing for nonexistent targets a
     },
   });
 
-  // Nonexistent artifact / revision / member path -> resource_missing (never resource_io_error)
+  const v1Short = s.formatShortRef(v1)!;
+  const v2Short = s.formatShortRef(v2)!;
+  assert.match(v1Short, /^suco:\/\/ref\/\d+-\d$/);
+  assert.match(v2Short, /^suco:\/\/ref\/\d+-\d$/);
+
+  // Nonexistent artifact / revision -> invalid_reference; missing member path on existing authorized artifact -> resource_missing
   assert.deepEqual(s.assets.resolve(`suco://artifact/${randomUUID()}/${randomUUID()}`, { threadId: "t", turnId }), {
     kind: "error",
-    reason: "resource_missing",
+    reason: "invalid_reference",
   });
   assert.deepEqual(s.assets.resolve(`suco://artifact/${v1.artifactId}/${randomUUID()}`, { threadId: "t", turnId }), {
     kind: "error",
-    reason: "resource_missing",
+    reason: "invalid_reference",
   });
   assert.deepEqual(s.assets.resolve(`${formatAssetUri(v1)}/missing.png`, { threadId: "t", turnId }), {
     kind: "error",
     reason: "resource_missing",
   });
+  assert.deepEqual(s.assets.resolve(`${v1Short}/missing.png`, { threadId: "t", turnId }), {
+    kind: "error",
+    reason: "resource_missing",
+  });
 
-  // 1-char typo in artifactId (the exact failure mode from LLM transcription) recovers owned revision
+  // Short handle resolution succeeds for owned artifact (root and member path), rejects bad Damm check digit & unknown serial.
+  const resolvedShort = s.assets.resolve(v1Short, { threadId: "t", turnId });
+  assert.equal(resolvedShort.kind, "resolved");
+  if (resolvedShort.kind === "resolved") assert.deepEqual(resolvedShort.ref, v1);
+  const resolvedEntryPath = s.assets.resolve(`${v1Short}/shot.png`, { threadId: "t", turnId });
+  assert.equal(resolvedEntryPath.kind, "resolved");
+  if (resolvedEntryPath.kind === "resolved") assert.deepEqual(resolvedEntryPath.ref, v1);
+  // Multi-file artifact preserves explicit non-entry memberPath via short handle.
+  const bundle = await rpc["artifacts.create"]({
+    threadId: "t",
+    commandId: randomUUID(),
+    kind: "html",
+    title: "bundle",
+    draft: {
+      entryPath: "index.html",
+      entries: [
+        { path: "index.html", upload: s.stageArtifact(Buffer.from("<p>hi</p>"), "host"), mime: "text/html" },
+        { path: "img/shot.png", upload: s.stageArtifact(PNG, "host"), mime: "image/png" },
+      ],
+    },
+  });
+  const bundleShort = s.formatShortRef(bundle)!;
+  const resolvedMember = s.assets.resolve(`${bundleShort}/img/shot.png`, { threadId: "t", turnId });
+  assert.equal(resolvedMember.kind, "resolved");
+  if (resolvedMember.kind === "resolved" && resolvedMember.ref.kind === "artifact_revision") {
+    assert.equal(resolvedMember.ref.memberPath, "img/shot.png");
+  }
+  const parsedV1 = parseAssetLocator(v1Short);
+  assert.equal(parsedV1.kind, "suco_ref");
+  if (parsedV1.kind === "suco_ref") {
+    const badCheck = `suco://ref/${parsedV1.serial}-${(parsedV1.check + 1) % 10}`;
+    assert.deepEqual(s.assets.resolve(badCheck, { threadId: "t", turnId }), {
+      kind: "error",
+      reason: "invalid_reference",
+    });
+  }
+  assert.deepEqual(s.assets.resolve(formatShortRefHandle(999_999), { threadId: "t", turnId }), {
+    kind: "error",
+    reason: "invalid_reference",
+  });
+
+  // P5a: 1-char and 2-char UUID typos are NEVER fuzzily recovered (always invalid_reference)
   const typo1ArtUri = `suco://artifact/${flipUuidHex(v1.artifactId, [0])}/${v1.revisionId}`;
-  const recoveredArt = s.assets.resolve(typo1ArtUri, { threadId: "t", turnId });
-  assert.equal(recoveredArt.kind, "resolved");
-  if (recoveredArt.kind === "resolved") assert.deepEqual(recoveredArt.ref, v1);
-
-  // 2-char typo in revisionId recovers owned revision when unambiguous
+  assert.deepEqual(s.assets.resolve(typo1ArtUri, { threadId: "t", turnId }), {
+    kind: "error",
+    reason: "invalid_reference",
+  });
   const typo2RevUri = `suco://artifact/${v1.artifactId}/${flipUuidHex(v1.revisionId, [0, 1])}`;
-  const recoveredRev = s.assets.resolve(typo2RevUri, { threadId: "t", turnId });
-  assert.equal(recoveredRev.kind, "resolved");
-  if (recoveredRev.kind === "resolved") assert.deepEqual(recoveredRev.ref, v1);
+  assert.deepEqual(s.assets.resolve(typo2RevUri, { threadId: "t", turnId }), {
+    kind: "error",
+    reason: "invalid_reference",
+  });
 
-  // recordAssets pins the canonical ArtifactRef, and summaryWithAssetUris rewrites markdown links, images, bare URIs, and autolinks
-  const mixedText = `![shot](${typo1ArtUri})\n[open](${typo1ArtUri})\n${typo1ArtUri}\n<${typo1ArtUri}>`;
+  // recordAssets binds exact short handles, and summaryWithAssetUris rewrites markdown links, images, bare handles, and autolinks
+  const mixedText = `![shot](${v1Short})\n[open](${v1Short})\n${v1Short}\n<${v1Short}>`;
   const rec = recordAssets(s.assets, "t", turnId, mixedText);
   assert.equal(rec.resources?.length, 1);
   assert.deepEqual(rec.resources?.[0], v1);
-  assert.deepEqual(rec.assetTargets, [typo1ArtUri]);
+  assert.deepEqual(rec.assetTargets, [v1Short]);
   const canonicalV1 = formatAssetUri(v1);
   assert.equal(
     summaryWithAssetUris({ text: mixedText, ...rec }),
@@ -1839,48 +1934,48 @@ test("artifact URI resolution returns resource_missing for nonexistent targets a
   );
 
   // Security boundaries:
-  // 1) Cross-thread access is forbidden for BOTH exact URIs and typo URIs when neither owned nor pinned
+  // 1) Cross-thread access is forbidden for BOTH canonical URIs and short handles when neither owned nor pinned
   assert.deepEqual(s.assets.resolve(formatAssetUri(v1), { threadId: "other" }), {
     kind: "error",
     reason: "outside_scope",
   });
-  assert.deepEqual(s.assets.resolve(typo1ArtUri, { threadId: "other" }), {
+  assert.deepEqual(s.assets.resolve(v1Short, { threadId: "other" }), {
     kind: "error",
-    reason: "resource_missing",
+    reason: "outside_scope",
   });
-  // recordAssets on an unrelated thread must never create a pin from an unauthorized exact URI
+  // recordAssets on an unrelated thread must never create a pin from an unauthorized handle or URI,
+  // while preserving honest failedAssets classification (S2) without leaking resource metadata.
   run({ type: "thread.sendMessage", threadId: "other", messageId: "m-other-unauth", text: "probe" });
   const otherTurnId = o.readModel.activeTurn("other")!.id;
-  assert.deepEqual(recordAssets(s.assets, "other", otherTurnId, `![leak](${formatAssetUri(v1)})`), {});
-  // 2) Cross-artifact pairing (artB.artifactId + v1.revisionId) is rejected
+  assert.deepEqual(
+    recordAssets(s.assets, "other", otherTurnId, `![leak](${v1Short}) ![leak2](${formatAssetUri(v1)})`),
+    {
+      failedAssets: [
+        { target: v1Short, reason: "outside_scope" },
+        { target: formatAssetUri(v1), reason: "outside_scope" },
+      ],
+    },
+  );
+  // 2) Cross-artifact pairing (artB.artifactId + v1.revisionId) is rejected as invalid_reference
   assert.deepEqual(s.assets.resolve(`suco://artifact/${artB.artifactId}/${v1.revisionId}`, { threadId: "t", turnId }), {
     kind: "error",
-    reason: "resource_missing",
+    reason: "invalid_reference",
   });
-  // 3) Distance > 2 is rejected
-  assert.deepEqual(
-    s.assets.resolve(`suco://artifact/${flipUuidHex(v1.artifactId, [0, 1, 2])}/${v1.revisionId}`, {
-      threadId: "t",
-      turnId,
-    }),
-    { kind: "error", reason: "resource_missing" },
-  );
-  // 4) Non-owner thread with v1 pinned can resolve/recover v1, but NEVER exact or typo v2
+  // 3) Non-owner thread with v1 pinned can resolve v1 (both URI and short handle), but NEVER unpinned v2
   run({ type: "thread.sendMessage", threadId: "other", messageId: "m-other", text: "pin v1", resources: [v1] });
   const pinnedExact = s.assets.resolve(formatAssetUri(v1), { threadId: "other" });
   assert.equal(pinnedExact.kind, "resolved");
-  const pinnedRecovery = s.assets.resolve(typo1ArtUri, { threadId: "other" });
-  assert.equal(pinnedRecovery.kind, "resolved");
+  const pinnedShort = s.assets.resolve(v1Short, { threadId: "other" });
+  assert.equal(pinnedShort.kind, "resolved");
   assert.deepEqual(s.assets.resolve(formatAssetUri(v2), { threadId: "other" }), {
     kind: "error",
     reason: "outside_scope",
   });
-  const unpinnedV2Typo = `suco://artifact/${flipUuidHex(v2.artifactId, [0])}/${v2.revisionId}`;
-  assert.deepEqual(s.assets.resolve(unpinnedV2Typo, { threadId: "other" }), {
+  assert.deepEqual(s.assets.resolve(v2Short, { threadId: "other" }), {
     kind: "error",
-    reason: "resource_missing",
+    reason: "outside_scope",
   });
-  // 5) Materialized disk path does NOT use typo recovery and enforces thread authorization
+  // 4) Materialized disk path enforces thread authorization and rejects typo paths
   const badMaterialized = join(s.root, "artifacts", flipUuidHex(v1.artifactId, [0]), v1.revisionId, "shot.png");
   assert.deepEqual(s.assets.resolve(badMaterialized, { threadId: "t", turnId, record: true }), {
     kind: "error",
@@ -1891,7 +1986,7 @@ test("artifact URI resolution returns resource_missing for nonexistent targets a
     kind: "error",
     reason: "outside_scope",
   });
-  // 6) Corrupt manifest metadata maps to deterministic outside_scope (non-retryable) and invokes onError
+  // 5) Corrupt manifest metadata maps to deterministic outside_scope (non-retryable) and invokes onError
   db.prepare("UPDATE manifests SET digest = ? WHERE id = ?").run("0".repeat(64), v2.manifestId);
   let loggedError: unknown = null;
   assert.deepEqual(
@@ -2279,4 +2374,354 @@ test("outputs in another thread never follow unshared edits or count attached in
     [shared],
   );
   assert.deepEqual(rows[0]!.revisionIds, [shared.revisionId]);
+});
+
+test("P2 & P3: user_input and workspace_snapshot allocate handles, enforce unified thread isolation across managed and materialized paths, and recordInlineAssets/recordAssets flag truncation", async (t) => {
+  const { formatAssetUri, threadReference } = await import("@suco/protocol");
+  const { recordAssets, recordInlineAssets } = await import("../sessions/recordAssets.ts");
+  const { dir, s, o, run } = setup(t);
+
+  // Create a shared project workspace and bind "t", unrelated "other", and "chat-linked" to it.
+  const repo = join(dir, "repo");
+  mkdirSync(repo, { recursive: true });
+  run({ type: "project.create", projectId: "proj-p2", name: "Repo", path: repo });
+  run({ type: "thread.create", threadId: "owner-p2", projectId: "proj-p2", title: "Owner", ...THREAD_DEFAULTS });
+  run({ type: "thread.create", threadId: "other", projectId: "proj-p2", title: "Other", ...THREAD_DEFAULTS });
+  run({
+    type: "thread.create",
+    threadId: "chat-linked",
+    projectId: "proj-p2",
+    title: "ChatLinked",
+    ...THREAD_DEFAULTS,
+  });
+
+  // 1. Commit a user_input on "owner-p2" -> handle allocated in the same transaction.
+  const inputRef = await s.save("secret-input.png", "image/png", PNG);
+  run({ type: "thread.sendMessage", threadId: "owner-p2", messageId: "m-in", text: "attached", resources: [inputRef] });
+  const turnT = o.readModel.activeTurn("owner-p2")!;
+  run({ type: "turn.markStarted", threadId: "owner-p2", turnId: turnT.id, nativeTurnId: "n-t", conversation: "c-t" });
+  const inputShort = s.formatShortRef(inputRef);
+  assert.ok(inputShort && /^suco:\/\/ref\/\d+-\d$/.test(inputShort));
+  const inputMaterialized = s.pathOf(inputRef);
+
+  // 2. Pin a workspace_snapshot on "owner-p2" -> handle allocated in the same transaction.
+  writeFileSync(join(repo, "private-shot.png"), PNG);
+  const recSnap = recordAssets(s.assets, "owner-p2", turnT.id, "![shot](private-shot.png)");
+  assert.equal(recSnap.resources?.length, 1);
+  const snapRef = recSnap.resources![0]!;
+  assert.equal(snapRef.kind, "workspace_file");
+  run({
+    type: "item.record",
+    threadId: "owner-p2",
+    turnId: turnT.id,
+    itemId: "a-snap",
+    content: { kind: "assistant_message", text: "![shot](private-shot.png)", ...recSnap },
+  });
+  const snapShort = s.formatShortRef(snapRef);
+  assert.ok(snapShort && /^suco:\/\/ref\/\d+-\d$/.test(snapShort));
+  const snapMaterialized = s.pathOf(snapRef);
+
+  // Give "chat-linked" a chat-only link to "owner-p2": must NEVER grant resource access.
+  run({
+    type: "thread.sendMessage",
+    threadId: "chat-linked",
+    messageId: "m-cl",
+    text: threadReference("owner-p2"),
+    sessionIds: ["owner-p2"],
+  });
+  const turnCL = o.readModel.activeTurn("chat-linked")!;
+
+  // Owner thread resolves both managed & materialized paths.
+  assert.equal(s.assets.resolve(inputShort, { threadId: "owner-p2" }).kind, "resolved");
+  assert.equal(s.assets.resolve(formatAssetUri(inputRef), { threadId: "owner-p2" }).kind, "resolved");
+  assert.equal(
+    s.assets.resolve(inputMaterialized, { threadId: "owner-p2", turnId: turnT.id, record: true }).kind,
+    "resolved",
+  );
+  assert.equal(s.assets.resolve(snapShort, { threadId: "owner-p2" }).kind, "resolved");
+  assert.equal(s.assets.resolve(formatAssetUri(snapRef), { threadId: "owner-p2" }).kind, "resolved");
+  assert.equal(
+    s.assets.resolve(snapMaterialized, { threadId: "owner-p2", turnId: turnT.id, record: true }).kind,
+    "resolved",
+  );
+
+  // Member paths on non-artifact short handles are rejected as invalid_reference.
+  assert.deepEqual(s.assets.resolve(`${inputShort}/extra`, { threadId: "owner-p2" }), {
+    kind: "error",
+    reason: "invalid_reference",
+  });
+  assert.deepEqual(s.assets.resolve(`${snapShort}/extra`, { threadId: "owner-p2" }), {
+    kind: "error",
+    reason: "invalid_reference",
+  });
+
+  // Unrelated thread sharing the SAME workspace AND chat-only linked thread are denied on all 6 paths!
+  const managedLocators: string[] = [inputShort, formatAssetUri(inputRef), snapShort, formatAssetUri(snapRef)];
+  for (const unauthorizedThread of ["other", "chat-linked"]) {
+    const uTurnId = unauthorizedThread === "chat-linked" ? turnCL.id : undefined;
+    for (const locator of managedLocators) {
+      assert.deepEqual(
+        s.assets.resolve(locator, { threadId: unauthorizedThread }),
+        { kind: "error", reason: "outside_scope" },
+        `${unauthorizedThread} must not resolve ${locator}`,
+      );
+    }
+    for (const matPath of [inputMaterialized, snapMaterialized]) {
+      assert.deepEqual(
+        s.assets.resolve(matPath, {
+          threadId: unauthorizedThread,
+          ...(uTurnId ? { turnId: uTurnId } : {}),
+          record: true,
+        }),
+        { kind: "error", reason: "outside_scope" },
+        `${unauthorizedThread} must not resolve materialized ${matPath}`,
+      );
+    }
+  }
+
+  // Same-tree child thread may render/inspect parent's resources, but purpose: "delegate" requires a direct pin.
+  run({
+    type: "task.delegate",
+    taskId: "task-p2",
+    threadId: "owner-p2",
+    childThreadId: "child-p2",
+    title: "Child",
+    task: "inspect",
+    summary: null,
+    contextMode: "task_only",
+    target: THREAD_DEFAULTS.model,
+    permissionMode: THREAD_DEFAULTS.permissionMode,
+    projectId: "proj-p2",
+    writeScope: null,
+    needsApproval: false,
+  });
+  assert.ok(o.readModel.thread("child-p2"));
+  assert.equal(s.assets.resolve(inputShort, { threadId: "child-p2", purpose: "inspect" }).kind, "resolved");
+  assert.equal(s.assets.resolve(snapShort, { threadId: "child-p2", purpose: "inspect" }).kind, "resolved");
+  assert.deepEqual(s.assets.resolve(inputShort, { threadId: "child-p2", purpose: "delegate" }), {
+    kind: "error",
+    reason: "outside_scope",
+  });
+  assert.deepEqual(s.assets.resolve(snapShort, { threadId: "child-p2", purpose: "delegate" }), {
+    kind: "error",
+    reason: "outside_scope",
+  });
+
+  // 3. User message freezes inline short handles into inlineAssets without polluting UserMessage.resources.
+  run({
+    type: "turn.markCompleted",
+    threadId: "owner-p2",
+    turnId: turnT.id,
+    status: "completed",
+    error: null,
+    usage: null,
+  });
+  run({
+    type: "thread.sendMessage",
+    threadId: "owner-p2",
+    messageId: "m-inline",
+    text: `Check ${inputShort} and ${snapShort}`,
+  });
+  const inlineTurn = o.readModel.activeTurn("owner-p2")!;
+  const inlineItem = o.readModel.item("m-inline");
+  assert.ok(inlineItem && inlineItem.kind === "user_message");
+  assert.deepEqual(inlineItem.resources, []);
+  assert.deepEqual(
+    inlineItem.inlineAssets?.map((b) => b.target),
+    [inputShort, snapShort],
+  );
+  assert.equal(inlineItem.assetBindingTruncated, undefined);
+
+  // 4. Truncation flag when exceeding the 32-binding cap on both recordInlineAssets and recordAssets.
+  const handles: string[] = [];
+  for (let i = 0; i < 34; i++) {
+    const img = s.saveImageSync({ threadId: "owner-p2", turnId: inlineTurn.id }, `cap-${i}`, PNG, "deliverable")!;
+    handles.push(s.formatShortRef(img)!);
+  }
+  const bulkText = handles.map((h, idx) => `[a${idx}](${h})`).join(" ");
+  const bulkInline = recordInlineAssets(s.assets, "owner-p2", inlineTurn.id, bulkText);
+  assert.equal(bulkInline.inlineAssets?.length, 32);
+  assert.equal(bulkInline.assetBindingTruncated, true);
+  const bulkAssistant = recordAssets(s.assets, "owner-p2", inlineTurn.id, bulkText);
+  assert.equal(bulkAssistant.resources?.length, 32);
+  assert.equal(bulkAssistant.assetBindingTruncated, true);
+});
+
+test("M2: expired un-swept artifact edit_pin is denied across read_artifact, listAccessiblePage, assets.resolve, and transferSource while unexpired edit_pin succeeds", async (t) => {
+  const { formatAssetUri } = await import("@suco/protocol");
+  const { s, o, db, rpc, run, create } = setup(t);
+  const providers = new ProviderRegistry([], { log: () => {}, quotaIntervalMs: 0 });
+  const tools = new SucoTools({ orchestrator: o, providers, log: () => {} });
+
+  const ref = await create("<h1>Shared via edit pin</h1>");
+  const shortHandle = s.formatShortRef(ref)!;
+  const longUri = formatAssetUri(ref);
+
+  run({ type: "thread.create", threadId: "other", projectId: null, title: "Other", ...THREAD_DEFAULTS });
+  const otherThread = o.readModel.thread("other")!;
+  const key = resourceKey(ref);
+
+  // Positive control: unexpired edit_pin grants read access across all paths.
+  const futureExpiry = Date.now() + 60_000;
+  db.prepare("INSERT INTO resource_edit_pins (thread_id, resource_key, ref, expires_at) VALUES (?, ?, ?, ?)").run(
+    "other",
+    key,
+    JSON.stringify(ref),
+    futureExpiry,
+  );
+  assert.equal(
+    db
+      .prepare(
+        "SELECT count(*) AS n FROM resource_pins WHERE thread_id = 'other' AND owner_kind = 'edit_pin' AND resource_key = ?",
+      )
+      .get(key)?.n,
+    1,
+  );
+  assert.equal(s.listAccessiblePage("other", 10, 0).items.length, 1);
+  const listedLive = (await tools.call("other", "read_artifact", {})) as { artifacts: { ref: string }[] };
+  assert.deepEqual(
+    listedLive.artifacts.map((a) => a.ref),
+    [shortHandle],
+  );
+  const readLive = (await tools.call("other", "read_artifact", { ref: shortHandle })) as { content: string };
+  assert.equal(readLive.content, "<h1>Shared via edit pin</h1>");
+  assert.equal(s.assets.resolve(shortHandle, { threadId: "other" }).kind, "resolved");
+  assert.equal(s.assets.resolve(longUri, { threadId: "other" }).kind, "resolved");
+  assert.deepEqual(s.assets.transferSource(shortHandle, otherThread), ref);
+  assert.deepEqual(s.assets.transferSource(longUri, otherThread), ref);
+
+  // Expire the edit_pin WITHOUT running sweep (the resource_pins row still exists).
+  db.prepare("UPDATE resource_edit_pins SET expires_at = ? WHERE thread_id = 'other' AND resource_key = ?").run(
+    Date.now() - 1000,
+    key,
+  );
+  assert.equal(
+    db
+      .prepare(
+        "SELECT count(*) AS n FROM resource_pins WHERE thread_id = 'other' AND owner_kind = 'edit_pin' AND resource_key = ?",
+      )
+      .get(key)?.n,
+    1,
+    "un-swept edit_pin row still present in resource_pins",
+  );
+
+  // Every read/resolve/transfer path must immediately reject the expired edit_pin.
+  assert.deepEqual(s.listAccessiblePage("other", 10, 0).items, []);
+  const listedExpired = (await tools.call("other", "read_artifact", {})) as { artifacts: { ref: string }[] };
+  assert.deepEqual(listedExpired.artifacts, []);
+  await assert.rejects(tools.call("other", "read_artifact", { ref: shortHandle }), /outside_scope/);
+  assert.deepEqual(s.assets.resolve(shortHandle, { threadId: "other" }), { kind: "error", reason: "outside_scope" });
+  assert.deepEqual(s.assets.resolve(longUri, { threadId: "other" }), { kind: "error", reason: "outside_scope" });
+  assert.throws(() => s.assets.transferSource(shortHandle, otherThread), /unavailable/);
+  assert.throws(() => s.assets.transferSource(longUri, otherThread), /unavailable/);
+  // Owner thread remains unaffected.
+  assert.equal((await rpc["artifacts.get"]({ artifactId: ref.artifactId })).ref.revisionId, ref.revisionId);
+});
+
+test("M4 & S2: markdownTargets ignores label text inside interactive nodes, separates presentedAssets/interactive from bare prose, and records deduplicated failedAssets", async (t) => {
+  const { formatShortRefHandle } = await import("@suco/protocol");
+  const { markdownTargets, recordAssets, recordInlineAssets } = await import("../sessions/recordAssets.ts");
+  const { s, o, rpc, run, part } = setup(t);
+
+  run({ type: "thread.create", threadId: "other", projectId: null, title: "Other", ...THREAD_DEFAULTS });
+  run({ type: "thread.sendMessage", threadId: "t", messageId: "m-m4", text: "go" });
+  const turnId = o.readModel.activeTurn("t")!.id;
+
+  const docA = await rpc["artifacts.create"]({
+    commandId: randomUUID(),
+    threadId: "t",
+    kind: "html",
+    title: "DocA",
+    draft: {
+      entryPath: "index.html",
+      entries: [part("index.html", "<h1>A</h1>"), part("sub.txt", "sub-body")],
+    },
+  });
+  const docB = await rpc["artifacts.create"]({
+    commandId: randomUUID(),
+    threadId: "t",
+    kind: "file",
+    title: "DocB",
+    draft: { entryPath: "b.txt", entries: [part("b.txt", "B")] },
+  });
+  const secretOther = await rpc["artifacts.create"]({
+    commandId: randomUUID(),
+    threadId: "other",
+    kind: "file",
+    title: "Secret",
+    draft: { entryPath: "secret.txt", entries: [part("secret.txt", "secret")] },
+  });
+
+  const refA = s.formatShortRef(docA)!;
+  const refB = s.formatShortRef(docB)!;
+  const refAMember = `${refA}/sub.txt`;
+  const refAMissing = `${refA}/nope.txt`;
+  const refSecret = s.formatShortRef(secretOther)!;
+  const refUnknown = formatShortRefHandle(999_999);
+  const refBadCheck = "suco://ref/42-5";
+
+  // 1. `[refA](refB)` and formatted `[**refA**](refB)` must NOT scan refA from link label text.
+  const labelTargets = markdownTargets(`See [${refA}](${refB}) and [**${refSecret}**](${refB})`);
+  assert.deepEqual([...labelTargets.entries()], [[refB, { embedded: false, interactive: true }]]);
+  const labelRec = recordAssets(s.assets, "t", turnId, `See [${refA}](${refB})`);
+  assert.deepEqual(labelRec.assetTargets, [refB]);
+  assert.deepEqual(labelRec.presentedAssets, [0]);
+  assert.equal(labelRec.failedAssets, undefined);
+
+  // 1b. R2-M3: `[![alt](bad)](refA)` image-wrapped link is NOT interactive in assistant replies (`presentedAssets: []`).
+  const imgLinkTargets = markdownTargets(`[![Preview](suco://ref/48)](${refA})`);
+  assert.deepEqual(imgLinkTargets.get(refA), { embedded: false, interactive: false });
+  const imgLinkRec = recordAssets(s.assets, "t", turnId, `[![Preview](suco://ref/48)](${refA})`);
+  assert.deepEqual(imgLinkRec.assetTargets, [refA]);
+  assert.deepEqual(imgLinkRec.presentedAssets, []);
+  assert.deepEqual(imgLinkRec.failedAssets, [{ target: "suco://ref/48", reason: "invalid_reference" }]);
+
+  // 2. Bare prose short handle binds resource, records explicitly empty `presentedAssets: []` and `interactive: false`.
+  const bareRec = recordAssets(s.assets, "t", turnId, `Mentions ${refA} in plain prose.`);
+  assert.deepEqual(bareRec.assetTargets, [refA]);
+  assert.deepEqual(bareRec.presentedAssets, []);
+  const bareInline = recordInlineAssets(s.assets, "t", turnId, `Mentions ${refA} in plain prose.`);
+  assert.deepEqual(
+    bareInline.inlineAssets?.map((b) => ({ target: b.target, interactive: b.interactive })),
+    [{ target: refA, interactive: false }],
+  );
+
+  // 3. Mix of bare prose, explicit link, autolink, member link, and all three failure classes (deduplicated).
+  const mixed = [
+    `Bare ${refA}`,
+    `Linked [doc](${refB})`,
+    `Member [sub](${refAMember})`,
+    `Autolink <${refB}>`,
+    `Denied [x](${refSecret}) and ${refSecret}`,
+    `Missing [m](${refAMissing})`,
+    `Unknown ${refUnknown}`,
+    `BadCheck [bad](${refBadCheck})`,
+  ].join("\n");
+
+  const mixedRec = recordAssets(s.assets, "t", turnId, mixed);
+  assert.deepEqual(mixedRec.assetTargets, [refA, refB, refAMember]);
+  // refA is bare-only (index 0 not interactive), refB (index 1) and refAMember (index 2) are interactive.
+  assert.deepEqual(mixedRec.presentedAssets, [1, 2]);
+  assert.deepEqual(mixedRec.failedAssets, [
+    { target: refSecret, reason: "outside_scope" },
+    { target: refAMissing, reason: "resource_missing" },
+    { target: refUnknown, reason: "invalid_reference" },
+    { target: refBadCheck, reason: "invalid_reference" },
+  ]);
+
+  const mixedInline = recordInlineAssets(s.assets, "t", turnId, mixed);
+  assert.deepEqual(
+    mixedInline.inlineAssets?.map((b) => ({ target: b.target, interactive: b.interactive })),
+    [
+      { target: refA, interactive: false },
+      { target: refB, interactive: true },
+      { target: refAMember, interactive: true },
+    ],
+  );
+  assert.deepEqual(mixedInline.failedAssets, [
+    { target: refSecret, reason: "outside_scope" },
+    { target: refAMissing, reason: "resource_missing" },
+    { target: refUnknown, reason: "invalid_reference" },
+    { target: refBadCheck, reason: "invalid_reference" },
+  ]);
 });

@@ -6,7 +6,10 @@ import {
   ResourceRef,
   ResourcePath,
   resourceKey,
+  type Artifact,
+  type ArtifactRevision,
   type AssetLocator,
+  type FailedAssetReason,
   type ResolvedAssetItem,
   type ContentTarget,
   type Thread,
@@ -21,7 +24,7 @@ import {
 import type { Orchestrator } from "../orchestration/orchestrator.ts";
 import type { ReadModel } from "../orchestration/readModel.ts";
 import type { Database } from "../storage/db.ts";
-import { isArtifactRevisionAuthorized } from "./artifactAccess.ts";
+import { isArtifactRevisionAuthorized, isUserInputAuthorized, isWorkspaceSnapshotAuthorized } from "./access.ts";
 import { inferArtifactKind, inferArtifactMime, payloadFingerprint, publishPreparedArtifact } from "./artifactImport.ts";
 import { matchesDirectoryIdentity } from "./sessionDrafts.ts";
 import type { ResourceStore } from "./store.ts";
@@ -40,25 +43,16 @@ import { invalid, reference } from "./model.ts";
 type Resolved = Extract<ResolvedAssetItem, { kind: "resolved" }>;
 const authorized = Symbol("authorized");
 export type AuthorizedAsset = Resolved & { readonly [authorized]: true };
-type Context = {
+export type AssetResolvePurpose = "render" | "inspect" | "revise" | "delegate" | "deliver";
+export type AssetResolveContext = {
   threadId: string;
   turnId?: string;
   record?: boolean;
+  purpose?: AssetResolvePurpose;
   homeDir?: string;
   onError?: (error: unknown) => void;
 };
-const MAX_UUID_TYPO_DISTANCE = 2;
 
-function uuidHammingDistance(a: string, b: string): number {
-  const left = a.toLowerCase();
-  const right = b.toLowerCase();
-  if (left.length !== right.length) return Number.POSITIVE_INFINITY;
-  let diff = 0;
-  for (let i = 0; i < left.length; i++) {
-    if (left[i] !== right[i]) diff++;
-  }
-  return diff;
-}
 export function imageTarget(asset: AuthorizedAsset): ContentTarget {
   const { ref, revision, filePath } = asset;
   return {
@@ -68,49 +62,76 @@ export function imageTarget(asset: AuthorizedAsset): ContentTarget {
     ...(revision && ref.kind === "workspace_file" ? { live: { workspaceId: ref.workspaceId, revision } } : {}),
   };
 }
+
 const refused = { kind: "error", reason: "outside_scope" } as const;
+const invalidRef = { kind: "error", reason: "invalid_reference" } as const;
+const missingResource = { kind: "error", reason: "resource_missing" } as const;
+
+export function classifyAssetResolveError(
+  error: unknown,
+  onError?: (error: unknown) => void,
+): { readonly kind: "error"; readonly reason: FailedAssetReason } {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  if (
+    error instanceof ResourceIntegrityError ||
+    error instanceof AttachmentTooLarge ||
+    error instanceof AttachmentIsFolder ||
+    code === "EACCES" ||
+    code === "EPERM"
+  ) {
+    return refused;
+  }
+  // Corrupt manifest/schema or resource metadata integrity mismatch is deterministic (non-retryable), not transient I/O.
+  if ((error instanceof CommandRejected && error.code === "resource_invalid") || error instanceof ZodError) {
+    onError?.(error);
+    return refused;
+  }
+  const reason = code === "ENOENT" ? "resource_missing" : "resource_io_error";
+  if (reason === "resource_io_error") onError?.(error);
+  return { kind: "error", reason };
+}
+
 export class AssetResolutionPipeline {
   readonly #store: ResourceStore;
   readonly #model: ReadModel;
   readonly #db: Database;
   readonly #host?: Orchestrator;
+
   constructor(store: ResourceStore, model: ReadModel, db: Database, host?: Orchestrator) {
     this.#store = store;
     this.#model = model;
     this.#db = db;
     this.#host = host;
   }
+
   authorize(ref: ResourceRef): AuthorizedAsset {
     this.#store.read(ref);
     return { [authorized]: true, kind: "resolved", ref, mime: ref.mime };
   }
+
+  /** Resolves a previously persisted closed-turn binding without touching `resource_handles`. */
+  resolveBound(
+    ref: ResourceRef,
+    onError?: (error: unknown) => void,
+  ): AuthorizedAsset | Exclude<ResolvedAssetItem, Resolved> {
+    try {
+      return this.authorize(ref);
+    } catch (error) {
+      return classifyAssetResolveError(error, onError);
+    }
+  }
+
+  #authorizeBoundIdentity(ref: ResourceRef): AuthorizedAsset {
+    return { [authorized]: true, kind: "resolved", ref, mime: ref.mime };
+  }
+
   /** Forward only an exact, immutable selection. A path/URI in generated prose grants no access. */
   transferSource(uri: string, thread: Thread): ResourceRef {
-    const loc = parseAssetLocator(uri);
-    if (loc.kind === "suco_artifact") {
-      const asset = this.#resolveArtifact(loc, thread);
-      if (asset.kind === "resolved") return asset.ref;
-    } else if (loc.kind === "suco_input" || (loc.kind === "suco_workspace" && loc.digest)) {
-      const environmentId = this.#store.environmentId;
-      const key =
-        loc.kind === "suco_input"
-          ? resourceKey({ environmentId, kind: "user_input", inputId: loc.inputId })
-          : resourceKey({
-              environmentId,
-              kind: "workspace_file",
-              workspaceId: loc.workspaceId,
-              repoPath: loc.path,
-              digest: loc.digest,
-            });
-      const row = this.#db
-        .prepare(
-          "SELECT ref_json FROM resource_pins WHERE thread_id=? AND owner_kind IN ('item','task') AND resource_key=? LIMIT 1",
-        )
-        .get(thread.id, key);
-      if (row) return ResourceRef.parse(JSON.parse(String(row.ref_json)));
-    }
+    const asset = this.resolve(uri, { threadId: thread.id, purpose: "delegate" });
+    if (asset.kind === "resolved" && !asset.revision) return asset.ref;
     return invalid("attachment is unavailable in this conversation or does not select an immutable file");
   }
+
   #snapshot(row: Record<string, unknown>) {
     return ResourceRef.parse({
       kind: "workspace_file",
@@ -124,101 +145,207 @@ export class AssetResolutionPipeline {
       ...(row.mode == null ? {} : { mode: row.mode }),
     });
   }
-  #resolveArtifact(
-    loc: Extract<AssetLocator, { kind: "suco_artifact" }>,
+
+  #resolveArtifactEntity(
+    artifact: Artifact,
+    revision: ArtifactRevision,
+    memberPath: string | undefined,
     thread: Thread,
-    allowTypoRecovery = false,
+    ctx: AssetResolveContext,
   ): AuthorizedAsset | Exclude<ResolvedAssetItem, Resolved> {
     const store = this.#store;
-    let artifact = store.findArtifact(loc.artifactId);
-    let revision = artifact ? store.findRevision(artifact.id, loc.revisionId) : null;
-
-    // Models transcribing 72-character `<artifactId>/<revisionId>` URIs can occasionally flip 1–2 hex characters.
-    // Supported conservative scope: exactly one UUID is exact while the other differs by Hamming distance <= 2
-    // (collision probability < 10^-33 on UUIDv4), strictly within the current thread's owned or pinned revisions.
-    // Typos across both UUIDs or malformed UUID syntax are intentionally left unrecovered.
-    if ((!artifact || !revision) && allowTypoRecovery) {
-      const revById = store.findRevisionById(loc.revisionId);
-      if (
-        revById &&
-        uuidHammingDistance(loc.artifactId, revById.artifactId) <= MAX_UUID_TYPO_DISTANCE &&
-        store.isRevisionAccessible(thread.id, revById.artifactId, revById.id)
-      ) {
-        artifact = store.findArtifact(revById.artifactId);
-        revision = revById;
-      } else if (artifact && !revision) {
-        const matches = store
-          .accessibleRevisionsOf(thread.id, artifact.id)
-          .filter((cand) => uuidHammingDistance(loc.revisionId, cand.id) <= MAX_UUID_TYPO_DISTANCE);
-        if (matches.length === 1) revision = matches[0]!;
+    const purpose = ctx.purpose ?? "render";
+    if (purpose === "revise") {
+      if (artifact.threadId !== thread.id || artifact.role !== "deliverable" || memberPath !== undefined) {
+        return refused;
       }
-    }
-
-    if (!artifact || !revision) return { kind: "error", reason: "resource_missing" };
-    // Enforce thread-level artifact/revision authorization uniformly on exact hits, typo recoveries, and materialized paths.
-    if (!isArtifactRevisionAuthorized(this.#model, store, thread, artifact, revision.id)) {
+    } else if (purpose === "deliver") {
+      if (artifact.threadId !== thread.id) return refused;
+    } else if (!isArtifactRevisionAuthorized(this.#model, store, thread, artifact, revision.id)) {
       return refused;
     }
     const manifest = store.manifest(revision.manifestId);
-    const targetPath = loc.path ?? manifest.entryPath;
+    const targetPath = memberPath ?? manifest.entryPath;
     if (!manifest.entries.some((entry) => entry.path === targetPath)) {
-      return { kind: "error", reason: "resource_missing" };
+      return missingResource;
     }
-    return this.authorize(reference(artifact, revision, manifest, loc.path));
+    const ref = reference(artifact, revision, manifest, memberPath);
+    if (ctx.record) {
+      store.deliveryManifest(revision.manifestId);
+      return this.#authorizeBoundIdentity(ref);
+    }
+    return this.authorize(ref);
   }
-  #managed(loc: AssetLocator, thread: Thread, allowTypoRecovery = false) {
+
+  #resolveArtifact(
+    loc: Extract<AssetLocator, { kind: "suco_artifact" }>,
+    thread: Thread,
+    ctx: AssetResolveContext,
+  ): AuthorizedAsset | Exclude<ResolvedAssetItem, Resolved> {
     const store = this.#store;
+    const artifact = store.findArtifact(loc.artifactId);
+    const revision = artifact ? store.findRevision(artifact.id, loc.revisionId) : null;
+    if (!artifact || !revision) return invalidRef;
+    return this.#resolveArtifactEntity(artifact, revision, loc.path, thread, ctx);
+  }
+
+  #resolveUserInput(
+    inputId: string,
+    thread: Thread,
+    ctx: AssetResolveContext,
+  ): AuthorizedAsset | Exclude<ResolvedAssetItem, Resolved> {
+    const store = this.#store;
+    const row = this.#db
+      .prepare(
+        "SELECT id inputId,environment_id environmentId,blob_digest blobDigest,media_kind mediaKind,name,mime,size,state FROM user_inputs WHERE id=? AND environment_id=?",
+      )
+      .get(inputId, store.environmentId) as Record<string, unknown> | undefined;
+    if (!row) return invalidRef;
+    if (row.state !== "committed") return refused;
+    const purpose = ctx.purpose ?? "render";
+    if (purpose === "revise" || purpose === "deliver") return refused;
+    if (
+      !isUserInputAuthorized(this.#model, this.#db, store.environmentId, thread, inputId, {
+        directOnly: purpose === "delegate",
+      })
+    ) {
+      return refused;
+    }
+    const { state: _state, ...fields } = row;
+    const ref = ResourceRef.parse({ ...fields, kind: "user_input" });
+    if (ctx.record) return this.#authorizeBoundIdentity(ref);
+    return this.authorize(ref);
+  }
+
+  #resolveWorkspaceSnapshot(
+    workspaceId: string,
+    repoPath: string,
+    digest: string,
+    thread: Thread,
+    ctx: AssetResolveContext,
+  ): AuthorizedAsset | Exclude<ResolvedAssetItem, Resolved> {
+    const store = this.#store;
+    const row = this.#db
+      .prepare(
+        "SELECT * FROM workspace_snapshots WHERE environment_id=? AND workspace_id=? AND repo_path=? AND digest=?",
+      )
+      .get(store.environmentId, workspaceId, repoPath, digest) as Record<string, unknown> | undefined;
+    if (!row) return invalidRef;
+    const purpose = ctx.purpose ?? "render";
+    if (purpose === "revise" || purpose === "deliver") return refused;
+    if (
+      !isWorkspaceSnapshotAuthorized(
+        this.#model,
+        this.#db,
+        store.environmentId,
+        thread,
+        workspaceId,
+        repoPath,
+        digest,
+        {
+          directOnly: purpose === "delegate",
+        },
+      )
+    ) {
+      return refused;
+    }
+    const ref = this.#snapshot(row);
+    if (ctx.record) return this.#authorizeBoundIdentity(ref);
+    return this.authorize(ref);
+  }
+
+  #resolveShortRef(
+    loc: Extract<AssetLocator, { kind: "suco_ref" }>,
+    thread: Thread,
+    ctx: AssetResolveContext,
+  ): AuthorizedAsset | Exclude<ResolvedAssetItem, Resolved> {
+    const target = this.#store.lookupHandleTarget(loc.serial);
+    if (!target) return invalidRef;
+    switch (target.kind) {
+      case "artifact_revision": {
+        const revision = this.#store.findRevisionById(target.revisionId);
+        const artifact = revision ? this.#store.findArtifact(revision.artifactId) : null;
+        if (!artifact || !revision) return invalidRef;
+        return this.#resolveArtifactEntity(artifact, revision, loc.path, thread, ctx);
+      }
+      case "user_input":
+        return loc.path === undefined ? this.#resolveUserInput(target.inputId, thread, ctx) : invalidRef;
+      case "workspace_file":
+        return loc.path === undefined
+          ? this.#resolveWorkspaceSnapshot(target.workspaceId, target.repoPath, target.digest, thread, ctx)
+          : invalidRef;
+    }
+  }
+
+  #managed(loc: AssetLocator, thread: Thread, ctx: AssetResolveContext) {
+    if (loc.kind === "suco_ref") {
+      return this.#resolveShortRef(loc, thread, ctx);
+    }
     if (loc.kind === "suco_artifact") {
-      return this.#resolveArtifact(loc, thread, allowTypoRecovery);
+      return this.#resolveArtifact(loc, thread, ctx);
     }
     if (loc.kind === "suco_input") {
-      const row = this.#db
-        .prepare(
-          "SELECT id inputId,environment_id environmentId,blob_digest blobDigest,media_kind mediaKind,name,mime,size FROM user_inputs WHERE id=? AND environment_id=? AND state='committed'",
-        )
-        .get(loc.inputId, store.environmentId);
-      if (!row) return refused;
-      return this.authorize(ResourceRef.parse({ ...row, kind: "user_input" }));
+      return this.#resolveUserInput(loc.inputId, thread, ctx);
     }
     if (loc.kind === "suco_workspace" && loc.digest) {
-      const row = this.#db
-        .prepare(
-          "SELECT * FROM workspace_snapshots WHERE environment_id=? AND workspace_id=? AND repo_path=? AND digest=?",
-        )
-        .get(store.environmentId, loc.workspaceId, loc.path, loc.digest);
-      return row ? this.authorize(this.#snapshot(row)) : refused;
+      return this.#resolveWorkspaceSnapshot(loc.workspaceId, loc.path, loc.digest, thread, ctx);
     }
     return null;
   }
-  #materialized(path: string, thread: Thread) {
+
+  #materialized(path: string, thread: Thread, ctx: AssetResolveContext) {
     const store = this.#store;
     const storeRoot = normalizeDarwinPath(tryRealpath(store.root));
     const [area, id, revision, ...parts] = relative(storeRoot, path).split("/");
     if (!id || !revision) return refused;
     if (area === "artifacts") {
       const entry = ResourcePath.parse(parts.join("/"));
-      const asset = this.#managed({ kind: "suco_artifact", artifactId: id, revisionId: revision, path: entry }, thread);
-      if (asset?.kind !== "resolved") return refused;
-      store.materialize(asset.ref);
+      const asset = this.#resolveArtifact(
+        { kind: "suco_artifact", artifactId: id, revisionId: revision, path: entry },
+        thread,
+        ctx,
+      );
+      if (asset.kind !== "resolved") return refused;
+      const expectedPath = normalizeDarwinPath(tryRealpath(join(storeRoot, "artifacts", id, revision, entry)));
+      if (expectedPath !== path) return refused;
+      if (!ctx.record) store.materialize(asset.ref);
       return asset;
     }
     if (area === "inputs") {
-      const asset = this.#managed({ kind: "suco_input", inputId: id }, thread);
-      if (asset?.kind === "resolved" && normalizeDarwinPath(tryRealpath(store.pathOf(asset.ref))) === path)
-        return asset;
+      if (parts.length > 0) return refused;
+      const asset = this.#resolveUserInput(id, thread, ctx);
+      if (asset.kind !== "resolved" || asset.ref.kind !== "user_input") return refused;
+      if (revision !== safeName(asset.ref.name)) return refused;
+      const expectedPath = normalizeDarwinPath(tryRealpath(join(storeRoot, "inputs", id, safeName(asset.ref.name))));
+      if (expectedPath !== path) return refused;
+      return asset;
     }
     if (area === "snapshots") {
+      if (parts.length > 0) return refused;
       for (const row of this.#db
         .prepare("SELECT * FROM workspace_snapshots WHERE environment_id=? AND repo_path LIKE ?")
         .iterate(store.environmentId, "%" + basename(path))) {
-        const ref = this.#snapshot(row);
-        if (digestOf(resourceKey(ref)) === id && normalizeDarwinPath(tryRealpath(store.pathOf(ref))) === path)
-          return this.authorize(ref);
+        const candidate = this.#snapshot(row as Record<string, unknown>);
+        if (candidate.kind !== "workspace_file" || !candidate.digest) continue;
+        if (digestOf(resourceKey(candidate)) !== id || revision !== safeName(candidate.name)) continue;
+        const asset = this.#resolveWorkspaceSnapshot(
+          candidate.workspaceId,
+          candidate.repoPath,
+          candidate.digest,
+          thread,
+          ctx,
+        );
+        if (asset.kind !== "resolved") return refused;
+        const expectedPath = normalizeDarwinPath(
+          tryRealpath(join(storeRoot, "snapshots", id, safeName(candidate.name))),
+        );
+        if (expectedPath === path) return asset;
       }
     }
     return refused;
   }
-  #ingestDraft(normalized: string, ctx: Context): AuthorizedAsset | Exclude<ResolvedAssetItem, Resolved> {
+
+  #ingestDraft(normalized: string, ctx: AssetResolveContext): AuthorizedAsset | Exclude<ResolvedAssetItem, Resolved> {
     const host = this.#host;
     if (!host) return refused;
     const thread = this.#model.thread(ctx.threadId);
@@ -268,18 +395,34 @@ export class AssetResolutionPipeline {
     });
     return this.authorize(ref);
   }
-  resolve(raw: string, ctx: Context): AuthorizedAsset | Exclude<ResolvedAssetItem, Resolved> {
+
+  resolve(raw: string, ctx: AssetResolveContext): AuthorizedAsset | Exclude<ResolvedAssetItem, Resolved> {
     const store = this.#store;
+    const purpose = ctx.purpose ?? "render";
     const thread = this.#model.thread(ctx.threadId);
     const turn = ctx.turnId ? this.#model.turn(ctx.turnId) : undefined;
     if (!thread || (ctx.turnId && turn?.threadId !== thread.id)) return refused;
     let loc = parseAssetLocator(raw);
     try {
+      if (loc.kind === "invalid") {
+        return raw.startsWith("suco://") ? invalidRef : refused;
+      }
       if (loc.kind === "host_path_candidate" && loc.path.split("/").includes("..")) return refused;
-      const managed = this.#managed(loc, thread, true);
+      const managed = this.#managed(loc, thread, { ...ctx, purpose });
       if (managed) return managed;
+      if (purpose !== "render") {
+        return raw.startsWith("suco://") ? invalidRef : refused;
+      }
       if (loc.kind === "external_url") return loc;
-      const workspaceId = loc.kind === "suco_workspace" ? loc.workspaceId : (turn?.workspaceId ?? thread.workspaceId);
+      const allowedWorkspaceId = turn?.workspaceId ?? thread.workspaceId;
+      if (
+        loc.kind === "suco_workspace" &&
+        loc.workspaceId !== allowedWorkspaceId &&
+        loc.workspaceId !== thread.workspaceId
+      ) {
+        return refused;
+      }
+      const workspaceId = loc.kind === "suco_workspace" ? loc.workspaceId : allowedWorkspaceId;
       const workspace = this.#model.requireWorkspace(workspaceId);
       if (workspace.environmentId !== store.environmentId) return refused;
       let files: ReturnType<ResourceStore["workspaceFiles"]["bind"]>;
@@ -290,7 +433,7 @@ export class AssetResolutionPipeline {
         const normalized = normalizeDarwinPath(resolve(expanded));
         const storeRoot = normalizeDarwinPath(tryRealpath(store.root));
         if (inside(storeRoot, normalized)) {
-          return ctx.record ? this.#materialized(normalized, thread) : refused;
+          return ctx.record ? this.#materialized(normalized, thread, { ...ctx, purpose }) : refused;
         }
         if (this.#host?.drafts.containsPath(normalized, ctx.homeDir)) {
           return ctx.record ? this.#ingestDraft(normalized, ctx) : refused;
@@ -314,12 +457,12 @@ export class AssetResolutionPipeline {
           const stat = files.stat(parsed.data);
           if (stat.exists && stat.kind !== "file") return refused;
         }
-        return { kind: "error", reason: "resource_missing" };
+        return missingResource;
       }
       const path = resolved.repoPath;
       if (hasSensitiveSegment(path)) return refused;
       const stat = files.stat(path);
-      if (!stat.exists) return { kind: "error", reason: "resource_missing" };
+      if (!stat.exists) return missingResource;
       if (stat.kind !== "file") return refused;
       const ref = ResourceRef.parse({
         kind: "workspace_file",
@@ -337,21 +480,7 @@ export class AssetResolutionPipeline {
       if (ctx.record && mime) return this.authorize(store.pinImage(ref, files.download(path, stat.revision)));
       return { [authorized]: true, kind: "resolved", ref, mime: ref.mime, revision: stat.revision };
     } catch (error) {
-      if (
-        error instanceof ResourceIntegrityError ||
-        error instanceof AttachmentTooLarge ||
-        error instanceof AttachmentIsFolder ||
-        ["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")
-      )
-        return refused;
-      // Corrupt manifest/schema or resource metadata integrity mismatch is deterministic (non-retryable), not transient I/O.
-      if ((error instanceof CommandRejected && error.code === "resource_invalid") || error instanceof ZodError) {
-        ctx.onError?.(error);
-        return refused;
-      }
-      const reason = (error as NodeJS.ErrnoException).code === "ENOENT" ? "resource_missing" : "resource_io_error";
-      if (reason === "resource_io_error") ctx.onError?.(error);
-      return { kind: "error", reason };
+      return classifyAssetResolveError(error, ctx.onError);
     }
   }
 }

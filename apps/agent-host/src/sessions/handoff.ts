@@ -1,4 +1,4 @@
-import { resourceName, formatAssetUri } from "@suco/protocol";
+import { resourceName, formatAssetUri, type ResourceRef } from "@suco/protocol";
 // Cross-provider handoff: no LLM summary. Records are picked from the thread's own history
 // under a token budget, in a fixed priority order, and rendered oldest first. The package is what the provider
 // gets; Suco's history keeps only what the user wrote, so the next handoff never packs an old package again.
@@ -6,6 +6,7 @@ import { relative, sep } from "node:path";
 import type { ModelSelection, ProviderId, ToolCall } from "@suco/protocol";
 import { type HandoffPackage, renderHandoff } from "../harnesses/contract.ts";
 import type { HandoffSource, OlderRecords } from "../orchestration/readModel.ts";
+import { assistantAssetBindings, rewriteBoundAssetTargets } from "./recordAssets.ts";
 
 /** Default package budget (16k tokens, at most 64 KB of text). */
 export const HANDOFF_BUDGET_TOKENS = 16_000;
@@ -31,6 +32,7 @@ export type RecordKind =
   | "user_input"
   | "reply"
   | "progress"
+  | "delivery"
   | "command"
   | "file_change"
   | "tool"
@@ -47,6 +49,7 @@ export type AuthorRole = "user" | "agent" | "system" | "assistant";
 export type RecordContent =
   | "message"
   | "user input"
+  | "artifact delivery"
   | "command and output"
   | "file changes"
   | "tool call"
@@ -133,6 +136,8 @@ const named = (model: Pick<ModelSelection, "provider" | "model">) => `${model.pr
 export interface RecordOptions {
   /** The thread the records are read from, named in the `thread_read` hint at a cut (another thread than the reader's). */
   threadId?: string;
+  /** Formats a bound resource as a short handle (`suco://ref/...`); falls back to canonical URI when null/omitted. */
+  formatRef?: (ref: ResourceRef) => string | null;
 }
 
 /**
@@ -161,14 +166,18 @@ export function handoffRecords(
     return turn ? { provider: turn.model.provider, model: turn.model.model } : null;
   };
   const by = (w: ReturnType<typeof writer>) => (w ? named(w) : "assistant");
+  const refText = (ref: ResourceRef) => options.formatRef?.(ref) ?? formatAssetUri(ref);
   for (const item of source.items) {
     const w = writer(item.turnId);
     const authored = { provider: w?.provider ?? null, model: w?.model ?? null } as const;
     switch (item.kind) {
       case "user_message": {
-        const files = item.resources.map((a) => `${resourceName(a)} ${formatAssetUri(a)}`);
-        const text =
-          files.length > 0 ? `${item.text}${item.text ? "\n" : ""}[attached: ${files.join(", ")}]` : item.text;
+        const bodyText =
+          options.formatRef && item.inlineAssets?.length
+            ? rewriteBoundAssetTargets(item.text, item.inlineAssets, refText)
+            : item.text;
+        const files = item.resources.map((a) => `${resourceName(a)} ${refText(a)}`);
+        const text = files.length > 0 ? `${bodyText}${bodyText ? "\n" : ""}[attached: ${files.join(", ")}]` : bodyText;
         const guest = item.guest;
         if (guest?.invitedBy === "agent") {
           // The thread's agent handing another model the floor: its note is the inviting model's, not the guest's.
@@ -209,14 +218,30 @@ export function handoffRecords(
       case "assistant_message": {
         if (!item.text.trim()) break;
         const kind = lastReply.get(item.turnId) === item.ordinal ? "reply" : "progress";
+        const bindings = options.formatRef ? assistantAssetBindings(item) : [];
+        const bodyText = bindings.length ? rewriteBoundAssetTargets(item.text, bindings, refText) : item.text;
+        const extraRefs = (item.resources ?? []).map(refText).filter((uri) => !bodyText.includes(uri));
         add({
           ordinal: item.ordinal,
           kind,
           authorRole: "assistant",
           ...authored,
           content: "message",
-          text: [item.text, ...(item.resources ?? []).map(formatAssetUri)].join("\n"),
+          text: [bodyText, ...extraRefs].join("\n"),
           label: `${kind} (${by(w)})`,
+        });
+        break;
+      }
+      case "artifact_delivery": {
+        const ref = item.resources[0];
+        add({
+          ordinal: item.ordinal,
+          kind: "delivery",
+          authorRole: "assistant",
+          ...authored,
+          content: "artifact delivery",
+          text: `${ref.title} (${ref.artifactKind}, ${ref.mime}, ${ref.size} B) ${refText(ref)}`,
+          label: `delivered artifact (${by(w)})`,
         });
         break;
       }
@@ -229,7 +254,7 @@ export function handoffRecords(
           authorRole: "assistant",
           ...authored,
           content: rendered.content,
-          text: [rendered.text, ...(item.resources ?? []).map((a) => `${a.title} ${formatAssetUri(a)}`)].join("\n"),
+          text: [rendered.text, ...(item.resources ?? []).map((a) => `${a.title} ${refText(a)}`)].join("\n"),
           label: `${rendered.label} (${by(w)})`,
           // A command keeps its line and the end of its output (the last 2000 characters).
           ...(rendered.kind === "command"

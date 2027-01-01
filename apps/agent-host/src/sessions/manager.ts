@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { dirname, resolve as resolvePath } from "node:path";
-import { fileKeys, fileVersion, resolveCheckout } from "../workspaces/checkoutIdentity.ts";
+import { contains, fileKeys, fileVersion, resolveCheckout } from "../workspaces/checkoutIdentity.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
   appendLiveText,
@@ -15,10 +15,13 @@ import {
   type ContentBlockEnvelope,
   type Effort,
   type EffortSource,
+  formatAssetUri,
   formatHostTurnError,
   HOST_STOP_REASONS,
   HOST_TURN_ERROR_CODES,
+  type Item,
   type ResourceRef,
+  resourceName,
   type ArtifactRef,
   resolveExecutionEffort,
   type Command,
@@ -44,6 +47,7 @@ import {
   type RuntimeAnswer,
   type RuntimeRequest,
   type Thread,
+  threadReference,
   TOOL_IMAGES_MAX,
   type Turn,
   type ToolCall,
@@ -85,6 +89,7 @@ import type { InputPart } from "../skills/contract.ts";
 import type { Log } from "../log.ts";
 import type { ResolvedMessageQuestionAnswer } from "../orchestration/messageQuestions.ts";
 import type { CommittedLocalData, Orchestrator } from "../orchestration/orchestrator.ts";
+import type { ReadModel } from "../orchestration/readModel.ts";
 import { sideAnchorMoved } from "../orchestration/sideDecider.ts";
 import { CommandRejected } from "../orchestration/types.ts";
 import { hasRedactedSecretAnswer } from "../orchestration/userInputValidation.ts";
@@ -217,6 +222,14 @@ export const PROVIDER_RESTARTED = HOST_STOP_REASONS.providerRestarted;
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+function canonicalizeWorkspacePath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolvePath(path);
+  }
+}
+
 /**
  * What the provider gets as the turn's message: the user's words as written; a note the thread's agent left a guest
  * (`invite_reply`) says who handed it the floor, so the guest does not take it for the user's.
@@ -229,6 +242,59 @@ export function providerText(turn: Turn, text: string): string {
     `[Suco: ${inviter} handed you the floor in this conversation for one reply. You are ` +
     `${guest.model.provider}/${guest.model.model}; answer in your own voice. Its note to you:]\n${text}`
   );
+}
+
+/**
+ * Appends Host-generated discovery context for structured links (`references` / `session.kind === "links"`)
+ * and incoming `thread_send` deliverables that are not already named in `message.text`, while leaving the
+ * persisted SQLite `item.text` immutable and preserving leading UTF-16 offsets for user skill mentions.
+ */
+function appendDiscoveryContext(
+  baseText: string,
+  message: Pick<Extract<Item, { kind: "user_message" }>, "text" | "origin" | "references" | "session" | "resources">,
+  read: ReadModel,
+  formatShortRef: (ref: ResourceRef) => string | null,
+): string {
+  const sections: string[] = [];
+
+  if (message.origin !== "system") {
+    const fullSet = new Set(message.references);
+    const linkedLines: string[] = [];
+    const seen = new Set<string>();
+    const addLinked = (id: string, access: "full" | "chat-only") => {
+      if (seen.has(id) || message.text.includes(threadReference(id))) return;
+      seen.add(id);
+      const title = read.thread(id)?.title.trim();
+      const scope = access === "chat-only" ? "chat-only" : "full history";
+      linkedLines.push(title ? `- ${id} (${JSON.stringify(title)}, ${scope})` : `- ${id} (${scope})`);
+    };
+    for (const id of message.references) addLinked(id, "full");
+    if (message.session?.kind === "links") {
+      for (const id of message.session.ids) {
+        if (!fullSet.has(id)) addLinked(id, "chat-only");
+      }
+    }
+    if (linkedLines.length > 0) {
+      sections.push(`[Suco] Linked conversations available via thread_info / thread_read:\n${linkedLines.join("\n")}`);
+    }
+  }
+
+  if (message.session?.kind === "incoming" && message.resources.length > 0) {
+    const attachmentLines: string[] = [];
+    for (const ref of message.resources) {
+      const handle = formatShortRef(ref) ?? formatAssetUri(ref);
+      if (message.text.includes(handle)) continue;
+      attachmentLines.push(`- ${JSON.stringify(resourceName(ref))}: ${handle}`);
+    }
+    if (attachmentLines.length > 0) {
+      sections.push(
+        `[Suco] Attached deliverables (inspect with read_artifact or view_resource):\n${attachmentLines.join("\n")}`,
+      );
+    }
+  }
+
+  if (sections.length === 0) return baseText;
+  return baseText ? `${baseText}\n\n${sections.join("\n\n")}` : sections.join("\n\n");
 }
 
 /** Turns `endOverlapped` remembers. */
@@ -344,6 +410,8 @@ interface ThreadState {
   /** The mode settled for the next turn (see `#applyMode`); a new mode is asked for once. */
   modeFor: PermissionMode | null;
   opening: boolean;
+  /** Set when folder trust changed while this session was busy; closed once idle or before reuse. */
+  pendingTrustReload: boolean;
   /** Suco turn we called startTurn for and whose `turn.started` has not arrived yet. */
   expecting: { turnId: string; messageId: string; appliedEffort: Effort | null; effortSource: EffortSource } | null;
   /** The Suco turn the provider is running. */
@@ -888,6 +956,119 @@ export class SessionManager {
     await (stopSignal ? Promise.race([draining, stopSignal]) : draining);
   }
 
+  /**
+   * Closes idle `provider` sessions whose bound non-scratch workspace equals or sits beneath any path in
+   * `cwdOrPaths`, so the next interaction reopens with updated folder trust (loading project rules & skills).
+   * Busy sessions / active turns are never killed; instead they are marked `pendingTrustReload` so they drop
+   * cleanly once idle (or before their next turn) and report `activeSessionPendingReload: true`.
+   */
+  async closeIdleSessionsForWorkspace(
+    provider: ProviderId,
+    cwdOrPaths: string | readonly string[],
+  ): Promise<{ reopenedSessions: number; activeSessionPendingReload: boolean }> {
+    if (this.#stopped) return { reopenedSessions: 0, activeSessionPendingReload: false };
+    const rawPaths = typeof cwdOrPaths === "string" ? [cwdOrPaths] : cwdOrPaths;
+    const canonicalTargets = [...new Set(rawPaths.filter(Boolean).map(canonicalizeWorkspacePath))];
+    if (canonicalTargets.length === 0) return { reopenedSessions: 0, activeSessionPendingReload: false };
+    const matchesWorkspace = (workspacePath: string): boolean => {
+      const candidate = canonicalizeWorkspacePath(workspacePath);
+      return canonicalTargets.some((target) => contains(target, candidate));
+    };
+
+    const read = this.#orchestrator.readModel;
+    const idleCandidates: ThreadState[] = [];
+    let activeSessionPendingReload = false;
+
+    for (const state of this.#threads.values()) {
+      const thread = read.thread(state.threadId);
+      if (!thread) continue;
+      const workspace = read.workspace(thread.workspaceId);
+      if (!workspace || workspace.kind === "scratch") continue;
+      if (!matchesWorkspace(workspace.path)) continue;
+
+      const activeTurn = read.activeTurn(state.threadId);
+      if (state.provider !== provider) {
+        if (activeTurn?.model.provider === provider) activeSessionPendingReload = true;
+        continue;
+      }
+      if (state.runtime === null && !state.opening && state.starting === null) {
+        if (activeTurn?.model.provider === provider) activeSessionPendingReload = true;
+        continue;
+      }
+      if (this.#isSessionIdle(state, provider)) {
+        idleCandidates.push(state);
+      } else {
+        if (state.runtime !== null || state.opening || state.starting !== null) {
+          state.pendingTrustReload = true;
+        }
+        activeSessionPendingReload = true;
+      }
+    }
+
+    if (idleCandidates.length === 0) {
+      return { reopenedSessions: 0, activeSessionPendingReload };
+    }
+
+    let reopenedSessions = 0;
+    const stopSignal = this.#stopPromise;
+    const draining = Promise.allSettled(
+      idleCandidates.map(
+        (state) =>
+          new Promise<void>((resolve) => {
+            const queued = this.#enqueue(state, async () => {
+              try {
+                if (this.#stopped) return;
+                if (!this.#isSessionIdle(state, provider)) {
+                  if (
+                    state.provider === provider &&
+                    (state.runtime !== null ||
+                      state.opening ||
+                      state.starting !== null ||
+                      read.activeTurn(state.threadId)?.model.provider === provider)
+                  ) {
+                    if (state.runtime !== null || state.opening || state.starting !== null) {
+                      state.pendingTrustReload = true;
+                    }
+                    activeSessionPendingReload = true;
+                  }
+                  return;
+                }
+                const runtime = state.runtime!;
+                if (await this.#hasLocalServices(runtime)) {
+                  state.pendingTrustReload = true;
+                  activeSessionPendingReload = true;
+                  return;
+                }
+                if (this.#stopped || state.runtime !== runtime || !this.#isSessionIdle(state, provider)) {
+                  if (
+                    state.provider === provider &&
+                    (state.runtime !== null ||
+                      state.opening ||
+                      state.starting !== null ||
+                      read.activeTurn(state.threadId)?.model.provider === provider)
+                  ) {
+                    if (state.runtime !== null || state.opening || state.starting !== null) {
+                      state.pendingTrustReload = true;
+                    }
+                    activeSessionPendingReload = true;
+                  }
+                  return;
+                }
+                this.#clearIdle(state);
+                await this.#drop(state);
+                reopenedSessions++;
+              } finally {
+                resolve();
+              }
+            });
+            if (!queued) resolve();
+          }),
+      ),
+    );
+    await (stopSignal ? Promise.race([draining, stopSignal]) : draining);
+    return { reopenedSessions, activeSessionPendingReload };
+  }
+
   /** Resolves once every thread's queued harness work has run (tests). */
   async idle(): Promise<void> {
     for (;;) {
@@ -940,6 +1121,7 @@ export class SessionManager {
     } finally {
       const remaining = this.#decCount(state.runtimeUsersByProvider, provider);
       if (notifyOnRelease && remaining === 0) this.#notifyIdle(provider);
+      if (remaining === 0) this.#trySchedulePendingTrustReload(state);
     }
   }
 
@@ -1364,12 +1546,12 @@ export class SessionManager {
             state.runtimeIdentityEpoch !== null &&
             currentIdentity !== undefined &&
             state.runtimeIdentityEpoch !== currentIdentity;
+          const hasActiveTurn = this.#orchestrator.readModel.activeTurn(state.threadId) !== undefined;
           const reuseCurrent =
             state.runtime !== null &&
             !staleIdentity &&
-            (Boolean(options.mcpOperation) ||
-              Boolean(options.readOnly) ||
-              this.#orchestrator.readModel.activeTurn(state.threadId) !== undefined);
+            (hasActiveTurn ||
+              (!state.pendingTrustReload && (Boolean(options.mcpOperation) || Boolean(options.readOnly))));
           const runtime = reuseCurrent
             ? state.runtime!
             : await this.#ensureSession(state, thread, thread.model, {
@@ -1616,8 +1798,10 @@ export class SessionManager {
         for (const id of state.segments.keys()) if (id.startsWith(`${turnId}:`)) state.segments.delete(id);
         if (state.stopTimer) clearTimeout(state.stopTimer);
         state.stopTimer = null;
-        this.#armIdle(state);
-        if (event.payload.status === "completed") this.#offerPrediction(state, turnId);
+        if (!this.#trySchedulePendingTrustReload(state)) {
+          this.#armIdle(state);
+          if (event.payload.status === "completed") this.#offerPrediction(state, turnId);
+        }
         this.#notifyIdle(completedProvider);
         return;
       }
@@ -1749,7 +1933,11 @@ export class SessionManager {
       await this.#startTurn(state, turnId, queuedAt, authorize, expectedIdentity, rejectedAtRequest);
     } finally {
       // A turn that ended without starting (stopped, failed) leaves an open session idle.
-      if (!this.#stopped && !this.#orchestrator.readModel.activeTurn(state.threadId)) this.#armIdle(state);
+      if (!this.#stopped && !this.#orchestrator.readModel.activeTurn(state.threadId)) {
+        if (!this.#trySchedulePendingTrustReload(state)) {
+          this.#armIdle(state);
+        }
+      }
     }
   }
 
@@ -1803,9 +1991,12 @@ export class SessionManager {
       }
     };
     const incoming = message.session?.kind === "incoming" ? message.session : null;
-    const text = incoming
+    const baseText = incoming
       ? `Message from Suco session ${JSON.stringify(incoming.fromTitle)} (${incoming.fromId}). ${incoming.replyTo ? "This is a reply. Report back to the user; do not reply automatically." : "To answer, call thread_send once with replyTo " + JSON.stringify(message.id) + "."}\n\n${message.text}`
       : providerText(turn, message.text);
+    const text = appendDiscoveryContext(baseText, message, read, (ref) =>
+      this.#orchestrator.resources.formatShortRef(ref),
+    );
     // From here a failing session ends this turn even before the provider knows about it (session.failed).
     state.starting = turnId;
     try {
@@ -1929,7 +2120,9 @@ export class SessionManager {
       let resetForClearEffort = false;
       let permissionReopens = 0;
       const rawUserSkills =
-        message.origin === "user" && message.skills?.length && text === message.text ? message.skills : undefined;
+        message.origin === "user" && message.skills?.length && text.startsWith(message.text)
+          ? message.skills
+          : undefined;
       let resolvedParts: InputPart<unknown>[] | undefined;
       let resolvedSkillKey: string | null = null;
       // Configure until a pass needs no await: reopen if launch-fixed permissions changed, apply model (with
@@ -2204,7 +2397,11 @@ export class SessionManager {
     if (start >= ordinal) return null;
     const source = read.handoffSource(threadId, conversation, start - 1, ordinal, HANDOFF_SOURCE_LIMIT);
     this.#orchestrator.resources.validate(source.items);
-    const selection = selectHandoff(handoffRecords(source, cwd), budget, source.older);
+    const selection = selectHandoff(
+      handoffRecords(source, cwd, { formatRef: (ref) => this.#orchestrator.resources.formatShortRef(ref) }),
+      budget,
+      source.older,
+    );
     if (!selection) return null;
     const seen = conversation !== null && read.conversationSeen(threadId, conversation, start);
     return { ...selection, mode: seen ? "delta" : "full", after: start - 1, through: ordinal - 1, fromParent: false };
@@ -2233,7 +2430,10 @@ export class SessionManager {
             errors: found.errors.filter((e) => e.turn.id !== running),
           };
     this.#orchestrator.resources.validate(source.items);
-    const records = handoffRecords(source, this.#cwdPath(parent), { threadId: parent.id });
+    const records = handoffRecords(source, this.#cwdPath(parent), {
+      threadId: parent.id,
+      formatRef: (ref) => this.#orchestrator.resources.formatShortRef(ref),
+    });
     // What `own` takes in the package (its header is left out there, so this is at most what it takes), with room for
     // the line between them; the summary gets the rest of the turn's budget and of the byte limit.
     const encoder = new TextEncoder();
@@ -2399,7 +2599,13 @@ export class SessionManager {
         state.runtime.canClearEffort !== true;
       mustReopenForMode =
         !options.readOnly && state.runtime.requiresReopenForPermissionMode?.(initialTargetMode) === true;
-      if (!fresh && !staleIdentity && !avoid && !mustResetToClearEffort && !mustReopenForMode) return state.runtime;
+      const mustReloadForTrust = state.pendingTrustReload;
+      if (!fresh && !staleIdentity && !avoid && !mustResetToClearEffort && !mustReopenForMode) {
+        if (!mustReloadForTrust) return state.runtime;
+        // Preserve running local services when trust reload is the only reason to recreate the runtime;
+        // keep `pendingTrustReload = true` so idle reload drops the session once local services stop.
+        if (await this.#hasLocalServices(state.runtime)) return state.runtime;
+      }
     }
     const adapter = this.#providers.adapter(selection.provider);
     if (!adapter) throw new Error(`provider ${selection.provider} is not configured on this Host`);
@@ -2449,6 +2655,7 @@ export class SessionManager {
         `cannot open a new ${this.#providers.providerName(selection.provider)} conversation for an archived session`,
       );
     }
+    state.pendingTrustReload = false;
     state.opening = true;
     state.provider = selection.provider;
     state.guestModel = guestModel;
@@ -2701,6 +2908,7 @@ export class SessionManager {
         state.runtimeIdentityEpoch = null;
         state.provider = null;
         state.guestModel = null;
+        state.pendingTrustReload = false;
       }
       throw error;
     } finally {
@@ -3154,8 +3362,11 @@ export class SessionManager {
         }
       };
       checkDelivery();
+      const steerText = questionRef
+        ? entry.text
+        : appendDiscoveryContext(entry.text, entry, read, (ref) => this.#orchestrator.resources.formatShortRef(ref));
       let resolvedSteerParts = undefined;
-      if (!questionRef && entry.origin === "user" && entry.skills?.length) {
+      if (!questionRef && entry.origin === "user" && entry.skills?.length && steerText.startsWith(entry.text)) {
         const target = this.skillTarget(
           read.requireWorkspace(active.workspaceId),
           active.threadId,
@@ -3165,7 +3376,7 @@ export class SessionManager {
           resolvedSteerParts = await this.#providers.skillResolver.resolveMentions(
             active.model.provider,
             target,
-            entry.text,
+            steerText,
             entry.skills,
           );
         } catch (error) {
@@ -3194,7 +3405,7 @@ export class SessionManager {
         await runtime.steerTurn(
           {
             inputId: entry.id,
-            text: entry.text,
+            text: steerText,
             origin: entry.origin,
             ...(!questionRef && entry.origin === "user" && entry.skills?.length ? { skills: entry.skills } : {}),
             ...(resolvedSteerParts ? { parts: resolvedSteerParts } : {}),
@@ -3386,6 +3597,7 @@ export class SessionManager {
       );
     } finally {
       // notifyOnRelease above already notifies once runtimeUsersByProvider drops to 0.
+      this.#trySchedulePendingTrustReload(state);
     }
   }
 
@@ -3756,6 +3968,7 @@ export class SessionManager {
           !state.runtime?.mcpLoginPending &&
           !this.#orchestrator.readModel.activeTurn(threadId)
         ) {
+          this.#trySchedulePendingTrustReload(state);
           this.#notifyIdle(state.provider);
         }
         return;
@@ -3777,7 +3990,11 @@ export class SessionManager {
           type: "live.mcpLogin",
           result: { threadId, server: event.server, success: event.success, error: event.error },
         });
-        if (!this.#orchestrator.readModel.activeTurn(threadId)) this.#armIdle(state);
+        if (!this.#orchestrator.readModel.activeTurn(threadId)) {
+          if (!this.#trySchedulePendingTrustReload(state)) {
+            this.#armIdle(state);
+          }
+        }
         if (!state.runtime?.busy && !state.runtime?.mcpLoginPending) this.#notifyIdle(state.provider);
         return;
       case "goal.updated": {
@@ -4309,11 +4526,14 @@ export class SessionManager {
       try {
         const previous = this.#orchestrator.readModel.item(command.itemId);
         const assets =
-          previous?.kind === "assistant_message" && previous.text === command.content.text && previous.resources
+          previous?.kind === "assistant_message" && previous.text === command.content.text
             ? {
-                resources: previous.resources,
-                assetTargets: previous.assetTargets,
-                embeddedAssets: previous.embeddedAssets,
+                ...(previous.resources ? { resources: previous.resources } : {}),
+                ...(previous.assetTargets ? { assetTargets: previous.assetTargets } : {}),
+                ...(previous.embeddedAssets ? { embeddedAssets: previous.embeddedAssets } : {}),
+                ...(previous.presentedAssets !== undefined ? { presentedAssets: previous.presentedAssets } : {}),
+                ...(previous.failedAssets ? { failedAssets: previous.failedAssets } : {}),
+                ...(previous.assetBindingTruncated ? { assetBindingTruncated: true as const } : {}),
               }
             : recordAssets(
                 this.#orchestrator.resources.assets,
@@ -4359,6 +4579,7 @@ export class SessionManager {
         appliedEffortOverrides: null,
         appliedMode: null,
         opening: false,
+        pendingTrustReload: false,
         expecting: null,
         current: null,
         turnsByNative: new Map(),
@@ -4482,6 +4703,7 @@ export class SessionManager {
     state.runtime = null;
     state.runtimeInstanceId = null;
     state.runtimeIdentityEpoch = null;
+    state.pendingTrustReload = false;
     state.generation++;
     // What the old session said while a turn's files were being saved goes with it (`#saveEnd`).
     state.held = null;
@@ -4559,6 +4781,43 @@ export class SessionManager {
       this.#settleSteers(state, steers);
     }, this.#steerSettleMs);
     state.steerTimer.unref();
+  }
+
+  #trySchedulePendingTrustReload(state: ThreadState): boolean {
+    if (
+      this.#stopped ||
+      !state.pendingTrustReload ||
+      !state.runtime ||
+      this.#hasPendingNativeRequests(state) ||
+      this.#orchestrator.readModel.activeTurn(state.threadId) !== undefined
+    ) {
+      return false;
+    }
+    this.#schedulePendingTrustReload(state);
+    return true;
+  }
+
+  #schedulePendingTrustReload(state: ThreadState): void {
+    if (this.#stopped || !state.pendingTrustReload || !state.runtime) return;
+    this.#enqueue(state, async () => {
+      if (this.#stopped || !state.pendingTrustReload || !state.runtime) return;
+      if (!this.#isSessionIdle(state)) {
+        if (!this.#orchestrator.readModel.activeTurn(state.threadId) && !this.#hasPendingNativeRequests(state)) {
+          this.#armIdle(state);
+        }
+        return;
+      }
+      const runtime = state.runtime;
+      if (await this.#hasLocalServices(runtime)) {
+        if (state.runtime === runtime && this.#isSessionIdle(state)) this.#armIdle(state);
+        return;
+      }
+      if (this.#stopped || !state.pendingTrustReload || state.runtime !== runtime || !this.#isSessionIdle(state)) {
+        return;
+      }
+      this.#clearIdle(state);
+      await this.#drop(state);
+    });
   }
 
   /** Closes the session after `delay` if the thread still has no turn and no open native request by then. */

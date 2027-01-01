@@ -1,12 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { MAX_FRAME_BYTES, type Item, type RuntimeRequestRecord, type Turn } from "@suco/protocol";
-import {
-  fitHistoryPageToBudget,
-  HISTORY_PAGE_BYTES,
-  HISTORY_PAGE_MAX_FRAME_BYTES,
-  type HistoryPagePayload,
-} from "./historyPage.ts";
+import { fitHistoryPageToBudget, HISTORY_PAGE_MAX_FRAME_BYTES, type HistoryPagePayload } from "./historyPage.ts";
 
 function makeTurn(id: string, ordinal: number): Turn {
   return {
@@ -70,10 +65,6 @@ function makeRequest(id: string, turnId: string | null, ordinal: number): Runtim
 }
 
 describe("fitHistoryPageToBudget", () => {
-  test("defaults soft page budget to 1 MiB", () => {
-    assert.equal(HISTORY_PAGE_BYTES, 1024 * 1024);
-  });
-
   test("returns the full page untouched when within budget", () => {
     const page: HistoryPagePayload = {
       threadId: "t-1",

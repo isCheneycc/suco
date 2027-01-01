@@ -1,12 +1,21 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { Id, type Thread, type PermissionMode, type ProviderId, text } from "@suco/protocol";
+import {
+  type ArtifactRef,
+  Id,
+  MESSAGE_MAX_ATTACHMENTS,
+  type Thread,
+  type PermissionMode,
+  type ProviderId,
+  text,
+} from "@suco/protocol";
 import { checkProviderPermission, describeUnsupportedPermission } from "../harnesses/permissionSupport.ts";
 import type { ProviderRegistry } from "../harnesses/registry.ts";
 import { deliveryParties } from "../orchestration/communicationDecider.ts";
 import type { Orchestrator } from "../orchestration/orchestrator.ts";
 import type { ReadModel } from "../orchestration/readModel.ts";
 import { sessionAccess } from "../orchestration/sessionAccess.ts";
+import { mergeVerifiedDeliveryArtifacts, resolveDeliveryAttachments } from "../resources/delivery.ts";
 import { CHUNK_UNITS, chunkCount, chunkOf, handoffRecords, renderRecord } from "../sessions/handoff.ts";
 
 export class ToolError extends Error {}
@@ -26,6 +35,7 @@ export const SendArgs = z.strictObject({
   replyTo: Id.optional(),
   message: text().min(1).max(20000),
   mode: z.enum(["auto", "hold"]).default("auto"),
+  attachments: z.array(z.string().min(1).max(8192)).max(MESSAGE_MAX_ATTACHMENTS).optional(),
 });
 
 function accessible(read: ReadModel, thread: Thread, id: string) {
@@ -90,6 +100,12 @@ export function sendToSession(
     .digest("hex");
   const messageId = "mail-" + key;
   const commandId = "suco:mcp:" + messageId;
+  // Validate attachments and derive delivered artifact revisions up front so invalid attachments
+  // fail immediately even on an idempotent retry, and replays verify exact attachment parity.
+  const attachments = args.attachments?.length
+    ? resolveDeliveryAttachments(host.resources, thread.id, args.attachments)
+    : undefined;
+  const delivered = mergeVerifiedDeliveryArtifacts(host.resources, thread.id, args.message, attachments);
   if (!host.receipt(commandId)) {
     const route = { threadId: thread.id, turnId: turn.id, targetId, replyTo: args.replyTo };
     const { target } = deliveryParties(read, route);
@@ -110,6 +126,7 @@ export function sendToSession(
         messageId,
         text: args.message,
         hold: args.mode === "hold" || (!!speed && (!tier || tier.extraBilling)),
+        ...(attachments?.length ? { attachments } : {}),
       },
     });
   }
@@ -117,8 +134,18 @@ export function sendToSession(
   const item = read.item(messageId);
   const sent = entry ?? (item?.kind === "user_message" ? item : undefined);
   if (!sent) throw new ToolError("Message withdrawn; it was not sent again");
-  if (sent.text !== args.message)
-    throw new ToolError("A different message was already sent to this session in this turn");
+  const requestedRevisionIds = delivered.map((ref) => ref.revisionId).toSorted();
+  const sentRevisionIds = sent.resources
+    .filter((ref): ref is ArtifactRef => ref.kind === "artifact_revision")
+    .map((ref) => ref.revisionId)
+    .toSorted();
+  if (
+    sent.text !== args.message ||
+    requestedRevisionIds.length !== sentRevisionIds.length ||
+    requestedRevisionIds.some((id, index) => id !== sentRevisionIds[index])
+  ) {
+    throw new ToolError("A different message or attachment set was already sent to this session in this turn");
+  }
   const status = entry
     ? entry.pausedAt === null
       ? "queued"
@@ -160,7 +187,10 @@ export function readConversation(
         ? read.recordsByRef(target.id, args.ids)
         : read.recordPage(target.id, before, limit);
   host.resources.validate(source.items);
-  const records = handoffRecords(source, cwd(target), target.id === thread.id ? {} : { threadId: target.id });
+  const records = handoffRecords(source, cwd(target), {
+    ...(target.id === thread.id ? {} : { threadId: target.id }),
+    formatRef: (ref) => host.resources.formatShortRef(ref),
+  });
   if (args.chunk === undefined) {
     const found = new Set(records.map((r) => r.id));
     const missing = (args.ids ?? []).filter((id) => !found.has(id));

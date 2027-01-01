@@ -8,7 +8,7 @@ import { afterEach, describe, test } from "node:test";
 import type { Command, Item, ModelSelection } from "@suco/protocol";
 import { FORK_TITLE_SUFFIX } from "@suco/shared";
 import { makeTempDir } from "../temp.ts";
-import { createRpcHandlers } from "../api/rpc.ts";
+import { createRpcHandlers, InvalidRequest } from "../api/rpc.ts";
 import { Checkpoints, type FileChange } from "../checkpoints/checkpoints.ts";
 import { TOOL_TOUCHES_EFFECT, touchesReactor, toolTouchesHandler, TURN_TOUCHES_EFFECT } from "../git/touches.ts";
 import { EffectWorker } from "../orchestration/effects.ts";
@@ -318,7 +318,10 @@ describe("rollback (PRD §7.2 D)", () => {
     assert.ok(preview.files?.planId);
     assert.deepEqual(preview.files.files, changes);
     const confirmed = { threadId: "t1", fromTurnId: running.id, scope: preview.scope, operationId: "op1" };
-    await assert.rejects(h.rpc["thread.rollback"]({ ...confirmed, planId: "stale" }), /工作区文件已变化/);
+    await assert.rejects(
+      h.rpc["thread.rollback"]({ ...confirmed, planId: "stale" }),
+      (error: unknown) => error instanceof InvalidRequest && error.reason === "restore_stale",
+    );
     assert.equal(h.read.turnsFrom("t1").length, 2, "nothing rolled back");
     assert.deepEqual(restored, []);
     const done = await h.rpc["thread.rollback"]({ ...confirmed, planId: preview.files!.planId });
@@ -438,19 +441,13 @@ describe("rollback (PRD §7.2 D)", () => {
   });
 
   test("thread.rollbackStatus waits for an in-flight rollback before reporting committed vs not_started", async () => {
-    let markRestoring!: () => void;
-    let releaseRestore!: () => void;
-    const restoring = new Promise<void>((resolve) => {
-      markRestoring = resolve;
-    });
-    const release = new Promise<void>((resolve) => {
-      releaseRestore = resolve;
-    });
+    const restoring = deferred();
+    const release = deferred();
     const h = await setup({
       fork: { renumber: true },
       onRestore: async () => {
-        markRestoring();
-        await release;
+        restoring.resolve();
+        await release.promise;
       },
     });
     await h.exchange("m1");
@@ -467,7 +464,7 @@ describe("rollback (PRD §7.2 D)", () => {
       operationId: "op1",
       planId: preview.files!.planId,
     });
-    await restoring;
+    await restoring.promise;
     const { environmentId, expectedScope } = await h.rpc["data.clearPreview"]({});
     await assert.rejects(
       h.rpc["orchestration.dispatch"]({
@@ -481,9 +478,9 @@ describe("rollback (PRD §7.2 D)", () => {
       settled = true;
       return r;
     });
-    await new Promise((done) => setTimeout(done, 15));
+    await new Promise((resolve) => setImmediate(resolve));
     assert.equal(settled, false, "must wait behind the in-flight rollback in sessions.exclusive");
-    releaseRestore();
+    release.resolve();
     await rolling;
     assert.deepEqual(await status, { status: "committed" });
     assert.deepEqual(await h.rpc["thread.rollbackStatus"]({ threadId: "t1", operationId: "other" }), {

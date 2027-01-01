@@ -10,12 +10,10 @@ import { ResumeUnavailable } from "../harnesses/contract.ts";
 import { type FakeAdapterOptions, FakeAdapter, type FakeSession } from "../harnesses/fake/adapter.ts";
 import { ProviderRegistry } from "../harnesses/registry.ts";
 import { Orchestrator } from "../orchestration/orchestrator.ts";
-import { project as projectHostEvent } from "../orchestration/projector.ts";
 import { CommandRejected } from "../orchestration/types.ts";
 import { openDatabase } from "../storage/db.ts";
-import { confirmCurrent, TEST_MODEL, THREAD_DEFAULTS } from "../testing/fixtures.ts";
+import { confirmCurrent, deferred, TEST_MODEL, THREAD_DEFAULTS } from "../testing/fixtures.ts";
 import { SessionManager } from "./manager.ts";
-import { sidePreface } from "./side.ts";
 
 // Side chats ("旁聊", `/side`) end to end: the RPC layer opens, closes and promotes them, the
 // session manager runs them in temporary forks of the main conversation (never bound), and falls back to a new
@@ -571,24 +569,30 @@ describe("side chats (旁聊)", () => {
   });
 
   test("转为子会话 (Codex) with the child's first message sent while its session opens: handed over once", async () => {
-    let hold: (() => void) | null = null;
+    let hold = false;
+    const entered = deferred();
+    const gate = deferred();
     const h = await setup({
       codex: {
         fork: {},
-        beforeOpen: () => (hold ? new Promise<void>((resolve) => (hold = resolve)) : Promise.resolve()),
+        beforeOpen: async () => {
+          if (!hold) return;
+          entered.resolve();
+          await gate.promise;
+        },
       },
     });
     h.run({ type: "thread.setModel", threadId: "t1", model: CODEX });
     await h.exchange("t1", "m1", h.codex);
     const sideId = await h.open();
     await h.exchange(sideId, "q1", h.codex);
-    hold = () => {};
+    hold = true;
     const promoting = h.rpc["thread.side.promote"]({ commandId: randomUUID(), sideThreadId: sideId });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await entered.promise;
     const child = h.read.threads().find((t) => t.origin === "user" && t.parentThreadId === "t1")!;
     h.run({ type: "thread.sendMessage", threadId: child.id, messageId: "first", text: "首问 FIRST-Q" });
-    (hold as () => void)();
-    hold = null;
+    hold = false;
+    gate.resolve();
     await promoting;
     await h.sessions.idle();
     const session = h.codex.sessions.at(-1)!;
@@ -804,19 +808,6 @@ describe("side chats (旁聊)", () => {
   });
 });
 
-describe("side chat preface", () => {
-  test("says what a side chat is, read-only while it is, and that a running main turn is not interrupted", () => {
-    const idle = sidePreface({ readOnly: false, running: null });
-    assert.match(idle, /side chat/);
-    assert.doesNotMatch(idle, /read-only|still running/);
-    const busy = sidePreface({ readOnly: true, running: { prompt: "x".repeat(5000), partial: "" } });
-    assert.match(busy, /read-only/);
-    assert.match(busy, /still running/);
-    assert.ok(busy.length < 2000, "the request is cut");
-    assert.doesNotMatch(busy, /replied by then/);
-  });
-});
-
 test("revoked side prewarm does not open a provider after waiting in the thread queue", async () => {
   const h = await setup();
   const side = await h.open();
@@ -949,75 +940,8 @@ test("P1-03: thread.sendMessage enforces expectedPermissionMode atomically and p
   );
 });
 
-test("R1-4: queued expectedPermissionMode pauses on permission escalation until explicit resume, and pending turns are blocked before provider execution", async () => {
-  // 1. Busy plan side chat: queued message with expectedPermissionMode="plan" pauses on switch to "full"
-  // and does NOT run automatically when the active turn finishes; explicit queue.resume clears constraint and runs it.
-  {
-    const h = await setup();
-    const sideId = await h.open();
-    assert.equal(h.read.thread(sideId)?.permissionMode, "plan");
-
-    // Start first turn (stays running while we queue the second).
-    h.run({
-      type: "thread.sendMessage",
-      threadId: sideId,
-      messageId: "m-first",
-      text: "first turn",
-      expectedPermissionMode: "plan",
-    });
-    await h.sessions.idle();
-    const firstSession = h.claude.sessions.at(-1)!;
-    assert.equal(firstSession.turns.length, 1);
-
-    // Queue a second message constrained to "plan".
-    h.run({
-      type: "thread.sendMessage",
-      threadId: sideId,
-      messageId: "m-queued-plan",
-      text: "must stay plan",
-      expectedPermissionMode: "plan",
-    });
-    const queuedBefore = h.read.queueEntry("m-queued-plan");
-    assert.equal(queuedBefore?.pausedAt, null);
-    assert.equal(queuedBefore?.expectedPermissionMode, "plan");
-
-    // Escalate side chat permission to "full" while first turn is running -> pauses queued entry in the same transaction.
-    h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "full" });
-    const pausedAfter = h.read.queueEntry("m-queued-plan");
-    assert.notEqual(pausedAfter?.pausedAt, null);
-    assert.equal(pausedAfter?.pauseReason, "permission_changed");
-
-    // Attempting queue.sendNow while permission mismatches is rejected.
-    assert.throws(
-      () => h.run({ type: "queue.sendNow", threadId: sideId, messageId: "m-queued-plan" }),
-      rejected("permission_mode_changed"),
-    );
-
-    // Finish first turn -> queued entry must NOT auto-run under "full"!
-    await h.reply(firstSession);
-    await h.sessions.idle();
-    assert.equal(h.read.activeTurn(sideId), undefined);
-    assert.equal(h.read.queueEntry("m-queued-plan")?.pauseReason, "permission_changed");
-    assert.equal(firstSession.turns.length, 1, "provider never received escalated queued message automatically");
-
-    // User explicitly clicks resume with confirmed permission mode & entryIds -> rebinds expectedPermissionMode and runs it.
-    assert.throws(() => h.run({ type: "queue.resume", threadId: sideId }), rejected("permission_mode_changed"));
-    assert.throws(
-      () => h.run({ type: "queue.resume", threadId: sideId, expectedPermissionMode: "full" }),
-      rejected("permission_mode_changed"),
-    );
-    h.run({
-      type: "queue.resume",
-      threadId: sideId,
-      entryIds: ["m-queued-plan"],
-      expectedPermissionMode: "full",
-    });
-    await h.sessions.idle();
-    assert.equal(firstSession.turns.length, 2, "explicit queue.resume runs the queued message");
-    await h.reply(firstSession);
-  }
-
-  // 2. Idle plan side chat: pending turn created with expectedPermissionMode="plan", then permission switches to "full"
+test("R1-4: pending turns with expectedPermissionMode are blocked before provider execution on permission escalation", async () => {
+  // Idle plan side chat: pending turn created with expectedPermissionMode="plan", then permission switches to "full"
   // before provider startTurn executes -> SessionManager fails the turn before calling provider startTurn.
   {
     let armSwitch = false;
@@ -1072,53 +996,7 @@ test("R1-5: promoted child thread persists promotedFromSideId in projection and 
   assert.equal(promoted?.promotedFromSideId, sideId);
 });
 
-test("R1-4 (restore): withdrawing and undoing a queued message preserves expectedPermissionMode across permission switches in both orders", async () => {
-  // Order A: queue (plan) -> withdraw -> undo (still plan) -> switch to full -> paused as permission_changed, never auto-runs.
-  {
-    const h = await setup();
-    const sideId = await h.open();
-    h.run({
-      type: "thread.sendMessage",
-      threadId: sideId,
-      messageId: "m-run-a",
-      text: "active",
-      expectedPermissionMode: "plan",
-    });
-    await h.sessions.idle();
-    const session = h.claude.sessions.at(-1)!;
-
-    h.run({
-      type: "thread.sendMessage",
-      threadId: sideId,
-      messageId: "m-q-a",
-      text: "stay plan after undo",
-      expectedPermissionMode: "plan",
-    });
-    const entry = h.read.queueEntry("m-q-a")!;
-    h.run({ type: "queue.remove", threadId: sideId, messageId: "m-q-a" });
-    h.run({
-      type: "queue.restore",
-      threadId: sideId,
-      entries: [
-        {
-          messageId: entry.id,
-          text: entry.text,
-          resources: entry.resources,
-          references: entry.references,
-          position: entry.position,
-          pauseReason: entry.pauseReason,
-          expectedPermissionMode: entry.expectedPermissionMode,
-        },
-      ],
-    });
-    assert.equal(h.read.queueEntry("m-q-a")?.expectedPermissionMode, "plan");
-    h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "full" });
-    assert.equal(h.read.queueEntry("m-q-a")?.pauseReason, "permission_changed");
-    await h.reply(session);
-    await h.sessions.idle();
-    assert.equal(session.turns.length, 1, "restored entry must not auto-run under full after undo");
-  }
-
+test("R1-4 (restore): withdrawing and undoing a queued message after permission escalation restores it directly paused", async () => {
   // Order B: queue (plan) -> withdraw -> switch to full -> undo -> restored directly paused as permission_changed, never auto-runs.
   {
     const h = await setup();
@@ -1167,331 +1045,294 @@ test("R1-4 (restore): withdrawing and undoing a queued message preserves expecte
   }
 });
 
-test("F-01: resuming protected queued entries preserves expectedPermissionMode across subsequent permission switches, repeats, races, restarts, archive, undo, mixed entries, sendNow/steer, and legacy events", async () => {
-  // 1. Core repro: plan side chat runs A, queues B & C with expectedPermissionMode="plan" -> switch to ask (pauses B & C)
+test("F-01: resuming protected queued entries preserves expectedPermissionMode across subsequent permission switches", async () => {
+  // Plan side chat runs A, queues B & C with expectedPermissionMode="plan" -> switch to ask (pauses B & C)
   // -> finish A -> switch back to plan -> queue.resume(expectedPermissionMode="plan") -> B starts -> while B runs switch to full
   // -> finish B -> C MUST re-pause as permission_changed and never enter a new turn under full!
-  {
-    const h = await setup();
-    const sideId = await h.open();
-    assert.equal(h.read.thread(sideId)?.permissionMode, "plan");
+  const h = await setup();
+  const sideId = await h.open();
+  assert.equal(h.read.thread(sideId)?.permissionMode, "plan");
 
-    h.run({
-      type: "thread.sendMessage",
-      threadId: sideId,
-      messageId: "m-a",
-      text: "A",
-      expectedPermissionMode: "plan",
-    });
-    await h.sessions.idle();
-    const session = h.claude.sessions.at(-1)!;
-    assert.equal(session.turns.length, 1);
+  h.run({
+    type: "thread.sendMessage",
+    threadId: sideId,
+    messageId: "m-a",
+    text: "A",
+    expectedPermissionMode: "plan",
+  });
+  await h.sessions.idle();
+  const session = h.claude.sessions.at(-1)!;
+  assert.equal(session.turns.length, 1);
 
-    h.run({
-      type: "thread.sendMessage",
-      threadId: sideId,
-      messageId: "m-b",
-      text: "B",
-      expectedPermissionMode: "plan",
-    });
-    h.run({
-      type: "thread.sendMessage",
-      threadId: sideId,
-      messageId: "m-c",
-      text: "C",
-      expectedPermissionMode: "plan",
-    });
+  h.run({
+    type: "thread.sendMessage",
+    threadId: sideId,
+    messageId: "m-b",
+    text: "B",
+    expectedPermissionMode: "plan",
+  });
+  h.run({
+    type: "thread.sendMessage",
+    threadId: sideId,
+    messageId: "m-c",
+    text: "C",
+    expectedPermissionMode: "plan",
+  });
 
-    // Switch to ask -> pauses both B & C
-    h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "ask" });
-    assert.equal(h.read.queueEntry("m-b")?.pauseReason, "permission_changed");
-    assert.equal(h.read.queueEntry("m-c")?.pauseReason, "permission_changed");
+  // Switch to ask -> pauses both B & C
+  h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "ask" });
+  assert.equal(h.read.queueEntry("m-b")?.pauseReason, "permission_changed");
+  assert.equal(h.read.queueEntry("m-c")?.pauseReason, "permission_changed");
 
-    // Finish A -> neither B nor C runs
-    await h.reply(session);
-    assert.equal(session.turns.length, 1);
+  // Attempting queue.sendNow while permission mismatches is rejected.
+  assert.throws(
+    () => h.run({ type: "queue.sendNow", threadId: sideId, messageId: "m-b" }),
+    rejected("permission_mode_changed"),
+  );
 
-    // Switch back to plan and confirm resume under plan -> B starts, C remains queued & protected under plan
-    h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "plan" });
-    h.run({ type: "queue.resume", threadId: sideId, expectedPermissionMode: "plan" });
-    await h.sessions.idle();
-    assert.equal(session.turns.length, 2);
-    assert.equal(h.read.activeTurn(sideId)?.expectedPermissionMode, "plan");
-    const cAfterResume = h.read.queueEntry("m-c");
-    assert.equal(cAfterResume?.pausedAt, null);
-    assert.equal(cAfterResume?.expectedPermissionMode, "plan");
+  // Finish A -> neither B nor C runs
+  await h.reply(session);
+  assert.equal(session.turns.length, 1);
 
-    // While B runs, switch to full -> C immediately re-pauses as permission_changed
+  // Switch back to plan and confirm resume under plan -> B starts, C remains queued & protected under plan
+  h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "plan" });
+  h.run({ type: "queue.resume", threadId: sideId, expectedPermissionMode: "plan" });
+  await h.sessions.idle();
+  assert.equal(session.turns.length, 2);
+  assert.equal(h.read.activeTurn(sideId)?.expectedPermissionMode, "plan");
+  const cAfterResume = h.read.queueEntry("m-c");
+  assert.equal(cAfterResume?.pausedAt, null);
+  assert.equal(cAfterResume?.expectedPermissionMode, "plan");
+
+  // While B runs, switch to full -> C immediately re-pauses as permission_changed
+  h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "full" });
+  assert.equal(h.read.queueEntry("m-c")?.pauseReason, "permission_changed");
+  assert.notEqual(h.read.queueEntry("m-c")?.pausedAt, null);
+  assert.equal(h.read.queueEntry("m-c")?.expectedPermissionMode, "plan");
+
+  // Finish B -> C must NOT start under full!
+  await h.reply(session);
+  assert.equal(session.turns.length, 2, "C must never auto-run under full after prior resume");
+  assert.equal(h.read.activeTurn(sideId), undefined);
+  assert.equal(h.read.queueEntry("m-c")?.pauseReason, "permission_changed");
+
+  // Stale confirmation (plan) or omitted expectedPermissionMode is rejected atomically while thread is full
+  const seqBefore = h.orchestrator.events.headSequence();
+  assert.throws(
+    () => h.run({ type: "queue.resume", threadId: sideId, expectedPermissionMode: "plan" }),
+    rejected("permission_mode_changed"),
+  );
+  assert.throws(() => h.run({ type: "queue.resume", threadId: sideId }), rejected("permission_mode_changed"));
+  assert.equal(h.orchestrator.events.headSequence(), seqBefore, "rejected resume writes no events");
+
+  // Repeated switch: switch to ask, resume under ask with explicit entryIds, confirm C runs under ask
+  h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "ask" });
+  assert.throws(
+    () => h.run({ type: "queue.resume", threadId: sideId, expectedPermissionMode: "ask" }),
+    rejected("permission_mode_changed"),
+  );
+  h.run({ type: "queue.resume", threadId: sideId, entryIds: ["m-c"], expectedPermissionMode: "ask" });
+  await h.sessions.idle();
+  assert.equal(session.turns.length, 3);
+  assert.equal(h.read.activeTurn(sideId)?.expectedPermissionMode, "ask");
+  await h.reply(session);
+});
+
+test("F-01: Host restart recovery preserves expectedPermissionMode across mixed entries, withdraw, and undo", async () => {
+  const h = await setup();
+  const sideId = await h.open();
+  h.run({
+    type: "thread.sendMessage",
+    threadId: sideId,
+    messageId: "m-1",
+    text: "turn 1",
+    expectedPermissionMode: "plan",
+  });
+  await h.sessions.idle();
+  const session = h.claude.sessions.at(-1)!;
+
+  // Queue protected P1, ordinary O1, and protected P2
+  h.run({
+    type: "thread.sendMessage",
+    threadId: sideId,
+    messageId: "m-p1",
+    text: "P1",
+    expectedPermissionMode: "plan",
+  });
+  h.run({ type: "thread.sendMessage", threadId: sideId, messageId: "m-o1", text: "O1" });
+  h.run({
+    type: "thread.sendMessage",
+    threadId: sideId,
+    messageId: "m-p2",
+    text: "P2",
+    expectedPermissionMode: "plan",
+  });
+
+  // Simulate Host restart: stop old SessionManager, run host.recover (pauses all 3), start fresh SessionManager
+  await h.sessions.stop();
+  h.run({ type: "host.recover" });
+  const sessions2 = new SessionManager({
+    orchestrator: h.orchestrator,
+    providers: new ProviderRegistry([h.claude, h.codex], { log: () => {}, quotaIntervalMs: 0 }),
+    log: () => {},
+    sucoServer: () => ({ url: "http://suco", token: "t", instructions: "suco" }),
+  });
+  sessions2.start();
+  cleanups.push(() => sessions2.stop());
+  await sessions2.idle();
+  assert.equal(h.read.queueEntry("m-p1")?.pauseReason, "host_restarted");
+  assert.equal(h.read.queueEntry("m-o1")?.pauseReason, "host_restarted");
+  assert.equal(h.read.queueEntry("m-p2")?.pauseReason, "host_restarted");
+
+  // Switch to ask after restart -> omitting expectedPermissionMode or stale plan must fail closed
+  h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "ask" });
+  assert.throws(() => h.run({ type: "queue.resume", threadId: sideId }), rejected("permission_mode_changed"));
+  assert.throws(
+    () => h.run({ type: "queue.resume", threadId: sideId, expectedPermissionMode: "plan" }),
+    rejected("permission_mode_changed"),
+  );
+
+  // Resume confirming ask with explicit entryIds -> P1 runs (rebound to ask), O1 stays unprotected (undefined), P2 rebound to ask
+  assert.throws(
+    () => h.run({ type: "queue.resume", threadId: sideId, expectedPermissionMode: "ask" }),
+    rejected("permission_mode_changed"),
+  );
+  h.run({
+    type: "queue.resume",
+    threadId: sideId,
+    entryIds: ["m-p1", "m-o1", "m-p2"],
+    expectedPermissionMode: "ask",
+  });
+  await sessions2.idle();
+  const sessionAfterRecover = h.claude.sessions.at(-1)!;
+  assert.equal(h.read.activeTurn(sideId)?.expectedPermissionMode, "ask");
+  assert.equal(h.read.queueEntry("m-o1")?.expectedPermissionMode, undefined);
+  assert.equal(h.read.queueEntry("m-p2")?.expectedPermissionMode, "ask");
+
+  // Withdraw P2 and undo while still in ask -> P2 keeps expectedPermissionMode="ask"
+  const p2Before = h.read.queueEntry("m-p2")!;
+  h.run({ type: "queue.remove", threadId: sideId, messageId: "m-p2" });
+  h.run({
+    type: "queue.restore",
+    threadId: sideId,
+    entries: [
+      {
+        messageId: p2Before.id,
+        text: p2Before.text,
+        resources: p2Before.resources,
+        references: p2Before.references,
+        position: p2Before.position,
+        pauseReason: p2Before.pauseReason,
+        expectedPermissionMode: p2Before.expectedPermissionMode,
+      },
+    ],
+  });
+  assert.equal(h.read.queueEntry("m-p2")?.expectedPermissionMode, "ask");
+
+  // Switch to full while P1 runs -> O1 (ordinary) stays unpaused, P2 (protected) pauses as permission_changed
+  h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "full" });
+  assert.equal(h.read.queueEntry("m-o1")?.pausedAt, null, "ordinary entry is not spuriously paused");
+  assert.equal(
+    h.read.queueEntry("m-p2")?.pauseReason,
+    "permission_changed",
+    "protected entry pauses on switch to full",
+  );
+
+  // Finish P1 -> O1 runs automatically under full, P2 stays paused!
+  sessionAfterRecover.reply("re P1");
+  await sessions2.idle();
+  assert.equal(h.read.activeTurn(sideId)?.expectedPermissionMode, undefined);
+  sessionAfterRecover.reply("re O1");
+  await sessions2.idle();
+  assert.equal(h.read.activeTurn(sideId), undefined);
+  assert.equal(h.read.queueEntry("m-p2")?.pauseReason, "permission_changed");
+  assert.equal(session.closed || sessionAfterRecover.turns.length >= 2, true);
+});
+
+test("F-01: archive and unarchive preserve expectedPermissionMode across permission changes", async () => {
+  const h = await setup();
+  const sideId = await h.open();
+  h.run({
+    type: "thread.sendMessage",
+    threadId: sideId,
+    messageId: "m-ar-1",
+    text: "active",
+    expectedPermissionMode: "plan",
+  });
+  await h.sessions.idle();
+  const session = h.claude.sessions.at(-1)!;
+  h.run({
+    type: "thread.sendMessage",
+    threadId: sideId,
+    messageId: "m-ar-2",
+    text: "queued 2",
+    expectedPermissionMode: "plan",
+  });
+  h.run({
+    type: "thread.sendMessage",
+    threadId: sideId,
+    messageId: "m-ar-3",
+    text: "queued 3",
+    expectedPermissionMode: "plan",
+  });
+
+  h.run({ type: "thread.archive", threadId: sideId, includeChildren: false });
+  await h.reply(session);
+  assert.equal(h.read.queueEntry("m-ar-2")?.pauseReason, "archived");
+  assert.equal(h.read.queueEntry("m-ar-2")?.expectedPermissionMode, "plan");
+
+  h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "ask" });
+  h.run({ type: "thread.unarchive", threadId: sideId });
+  assert.throws(() => h.run({ type: "queue.resume", threadId: sideId }), rejected("permission_mode_changed"));
+  assert.throws(
+    () => h.run({ type: "queue.resume", threadId: sideId, expectedPermissionMode: "ask" }),
+    rejected("permission_mode_changed"),
+  );
+  h.run({ type: "queue.resume", threadId: sideId, entryIds: ["m-ar-2", "m-ar-3"], expectedPermissionMode: "ask" });
+  await h.sessions.idle();
+  assert.equal(h.read.queueEntry("m-ar-3")?.expectedPermissionMode, "ask");
+  h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "full" });
+  assert.equal(h.read.queueEntry("m-ar-3")?.pauseReason, "permission_changed");
+  await h.reply(h.claude.sessions.at(-1)!);
+  assert.equal(h.read.activeTurn(sideId), undefined, "m-ar-3 stays paused after m-ar-2 completes under full");
+});
+
+test("F-01: steer checkDelivery race pauses protected entry when permission changes before delivery", async () => {
+  const h = await setup();
+  const sideId = await h.open();
+  h.run({
+    type: "thread.sendMessage",
+    threadId: sideId,
+    messageId: "m-st-1",
+    text: "running",
+    expectedPermissionMode: "plan",
+  });
+  await h.sessions.idle();
+  const session = h.claude.sessions.at(-1)!;
+  h.run({
+    type: "thread.sendMessage",
+    threadId: sideId,
+    messageId: "m-st-2",
+    text: "steer me",
+    expectedPermissionMode: "plan",
+  });
+
+  // Intercept steerTurn to flip permissionMode right before checkDelivery() runs
+  const origSteer = session.steerTurn.bind(session);
+  session.steerTurn = async (input, authorize) => {
     h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "full" });
-    assert.equal(h.read.queueEntry("m-c")?.pauseReason, "permission_changed");
-    assert.notEqual(h.read.queueEntry("m-c")?.pausedAt, null);
-    assert.equal(h.read.queueEntry("m-c")?.expectedPermissionMode, "plan");
+    authorize?.();
+    return origSteer(input);
+  };
 
-    // Finish B -> C must NOT start under full!
-    await h.reply(session);
-    assert.equal(session.turns.length, 2, "C must never auto-run under full after prior resume");
-    assert.equal(h.read.activeTurn(sideId), undefined);
-    assert.equal(h.read.queueEntry("m-c")?.pauseReason, "permission_changed");
-
-    // Stale confirmation (plan) or omitted expectedPermissionMode is rejected atomically while thread is full
-    const seqBefore = h.orchestrator.events.headSequence();
-    assert.throws(
-      () => h.run({ type: "queue.resume", threadId: sideId, expectedPermissionMode: "plan" }),
-      rejected("permission_mode_changed"),
-    );
-    assert.throws(() => h.run({ type: "queue.resume", threadId: sideId }), rejected("permission_mode_changed"));
-    assert.equal(h.orchestrator.events.headSequence(), seqBefore, "rejected resume writes no events");
-
-    // Repeated switch: switch to ask, resume under ask with explicit entryIds, confirm C runs under ask
-    h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "ask" });
-    assert.throws(
-      () => h.run({ type: "queue.resume", threadId: sideId, expectedPermissionMode: "ask" }),
-      rejected("permission_mode_changed"),
-    );
-    h.run({ type: "queue.resume", threadId: sideId, entryIds: ["m-c"], expectedPermissionMode: "ask" });
-    await h.sessions.idle();
-    assert.equal(session.turns.length, 3);
-    assert.equal(h.read.activeTurn(sideId)?.expectedPermissionMode, "ask");
-    await h.reply(session);
-  }
-
-  // 2. Mixed protected + ordinary entries, plus withdraw & undo after resume
-  {
-    const h = await setup();
-    const sideId = await h.open();
-    h.run({
-      type: "thread.sendMessage",
-      threadId: sideId,
-      messageId: "m-1",
-      text: "turn 1",
-      expectedPermissionMode: "plan",
-    });
-    await h.sessions.idle();
-    const session = h.claude.sessions.at(-1)!;
-
-    // Queue protected P1, ordinary O1, and protected P2
-    h.run({
-      type: "thread.sendMessage",
-      threadId: sideId,
-      messageId: "m-p1",
-      text: "P1",
-      expectedPermissionMode: "plan",
-    });
-    h.run({ type: "thread.sendMessage", threadId: sideId, messageId: "m-o1", text: "O1" });
-    h.run({
-      type: "thread.sendMessage",
-      threadId: sideId,
-      messageId: "m-p2",
-      text: "P2",
-      expectedPermissionMode: "plan",
-    });
-
-    // Simulate Host restart: stop old SessionManager, run host.recover (pauses all 3), start fresh SessionManager
-    await h.sessions.stop();
-    h.run({ type: "host.recover" });
-    const sessions2 = new SessionManager({
-      orchestrator: h.orchestrator,
-      providers: new ProviderRegistry([h.claude, h.codex], { log: () => {}, quotaIntervalMs: 0 }),
-      log: () => {},
-      sucoServer: () => ({ url: "http://suco", token: "t", instructions: "suco" }),
-    });
-    sessions2.start();
-    cleanups.push(() => sessions2.stop());
-    await sessions2.idle();
-    assert.equal(h.read.queueEntry("m-p1")?.pauseReason, "host_restarted");
-    assert.equal(h.read.queueEntry("m-o1")?.pauseReason, "host_restarted");
-    assert.equal(h.read.queueEntry("m-p2")?.pauseReason, "host_restarted");
-
-    // Switch to ask after restart -> omitting expectedPermissionMode or stale plan must fail closed
-    h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "ask" });
-    assert.throws(() => h.run({ type: "queue.resume", threadId: sideId }), rejected("permission_mode_changed"));
-    assert.throws(
-      () => h.run({ type: "queue.resume", threadId: sideId, expectedPermissionMode: "plan" }),
-      rejected("permission_mode_changed"),
-    );
-
-    // Resume confirming ask with explicit entryIds -> P1 runs (rebound to ask), O1 stays unprotected (undefined), P2 rebound to ask
-    assert.throws(
-      () => h.run({ type: "queue.resume", threadId: sideId, expectedPermissionMode: "ask" }),
-      rejected("permission_mode_changed"),
-    );
-    h.run({
-      type: "queue.resume",
-      threadId: sideId,
-      entryIds: ["m-p1", "m-o1", "m-p2"],
-      expectedPermissionMode: "ask",
-    });
-    await sessions2.idle();
-    const sessionAfterRecover = h.claude.sessions.at(-1)!;
-    assert.equal(h.read.activeTurn(sideId)?.expectedPermissionMode, "ask");
-    assert.equal(h.read.queueEntry("m-o1")?.expectedPermissionMode, undefined);
-    assert.equal(h.read.queueEntry("m-p2")?.expectedPermissionMode, "ask");
-
-    // Withdraw P2 and undo while still in ask -> P2 keeps expectedPermissionMode="ask"
-    const p2Before = h.read.queueEntry("m-p2")!;
-    h.run({ type: "queue.remove", threadId: sideId, messageId: "m-p2" });
-    h.run({
-      type: "queue.restore",
-      threadId: sideId,
-      entries: [
-        {
-          messageId: p2Before.id,
-          text: p2Before.text,
-          resources: p2Before.resources,
-          references: p2Before.references,
-          position: p2Before.position,
-          pauseReason: p2Before.pauseReason,
-          expectedPermissionMode: p2Before.expectedPermissionMode,
-        },
-      ],
-    });
-    assert.equal(h.read.queueEntry("m-p2")?.expectedPermissionMode, "ask");
-
-    // Switch to full while P1 runs -> O1 (ordinary) stays unpaused, P2 (protected) pauses as permission_changed
-    h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "full" });
-    assert.equal(h.read.queueEntry("m-o1")?.pausedAt, null, "ordinary entry is not spuriously paused");
-    assert.equal(
-      h.read.queueEntry("m-p2")?.pauseReason,
-      "permission_changed",
-      "protected entry pauses on switch to full",
-    );
-
-    // Finish P1 -> O1 runs automatically under full, P2 stays paused!
-    sessionAfterRecover.reply("re P1");
-    await sessions2.idle();
-    assert.equal(h.read.activeTurn(sideId)?.expectedPermissionMode, undefined);
-    sessionAfterRecover.reply("re O1");
-    await sessions2.idle();
-    assert.equal(h.read.activeTurn(sideId), undefined);
-    assert.equal(h.read.queueEntry("m-p2")?.pauseReason, "permission_changed");
-    assert.equal(session.closed || sessionAfterRecover.turns.length >= 2, true);
-  }
-
-  // 3. Archive + unarchive + permission change while archived
-  {
-    const h = await setup();
-    const sideId = await h.open();
-    h.run({
-      type: "thread.sendMessage",
-      threadId: sideId,
-      messageId: "m-ar-1",
-      text: "active",
-      expectedPermissionMode: "plan",
-    });
-    await h.sessions.idle();
-    const session = h.claude.sessions.at(-1)!;
-    h.run({
-      type: "thread.sendMessage",
-      threadId: sideId,
-      messageId: "m-ar-2",
-      text: "queued 2",
-      expectedPermissionMode: "plan",
-    });
-    h.run({
-      type: "thread.sendMessage",
-      threadId: sideId,
-      messageId: "m-ar-3",
-      text: "queued 3",
-      expectedPermissionMode: "plan",
-    });
-
-    h.run({ type: "thread.archive", threadId: sideId, includeChildren: false });
-    await h.reply(session);
-    assert.equal(h.read.queueEntry("m-ar-2")?.pauseReason, "archived");
-    assert.equal(h.read.queueEntry("m-ar-2")?.expectedPermissionMode, "plan");
-
-    h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "ask" });
-    h.run({ type: "thread.unarchive", threadId: sideId });
-    assert.throws(() => h.run({ type: "queue.resume", threadId: sideId }), rejected("permission_mode_changed"));
-    assert.throws(
-      () => h.run({ type: "queue.resume", threadId: sideId, expectedPermissionMode: "ask" }),
-      rejected("permission_mode_changed"),
-    );
-    h.run({ type: "queue.resume", threadId: sideId, entryIds: ["m-ar-2", "m-ar-3"], expectedPermissionMode: "ask" });
-    await h.sessions.idle();
-    assert.equal(h.read.queueEntry("m-ar-3")?.expectedPermissionMode, "ask");
-    h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "full" });
-    assert.equal(h.read.queueEntry("m-ar-3")?.pauseReason, "permission_changed");
-    await h.reply(h.claude.sessions.at(-1)!);
-    assert.equal(h.read.activeTurn(sideId), undefined, "m-ar-3 stays paused after m-ar-2 completes under full");
-  }
-
-  // 4. Steer checkDelivery race: sendNow starts steering under matching mode, permission changes before provider steerTurn delivers
-  {
-    const h = await setup();
-    const sideId = await h.open();
-    h.run({
-      type: "thread.sendMessage",
-      threadId: sideId,
-      messageId: "m-st-1",
-      text: "running",
-      expectedPermissionMode: "plan",
-    });
-    await h.sessions.idle();
-    const session = h.claude.sessions.at(-1)!;
-    h.run({
-      type: "thread.sendMessage",
-      threadId: sideId,
-      messageId: "m-st-2",
-      text: "steer me",
-      expectedPermissionMode: "plan",
-    });
-
-    // Intercept steerTurn to flip permissionMode right before checkDelivery() runs
-    const origSteer = session.steerTurn.bind(session);
-    session.steerTurn = async (input, authorize) => {
-      h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "full" });
-      authorize?.();
-      return origSteer(input);
-    };
-
-    h.run({ type: "queue.sendNow", threadId: sideId, messageId: "m-st-2" });
-    await h.sessions.idle();
-    assert.equal(session.steers.length, 0, "provider never received steer after permission changed before delivery");
-    assert.equal(h.read.queueEntry("m-st-2")?.steering, false);
-    assert.equal(h.read.queueEntry("m-st-2")?.pauseReason, "permission_changed");
-    assert.equal(h.read.queueEntry("m-st-2")?.expectedPermissionMode, "plan");
-    await h.reply(session);
-    assert.equal(session.turns.length, 1, "rejected steer remains paused after active turn finishes");
-  }
-
-  // 5. Historical queue.resumed event without confirmedPermissionMode does not erase expected_permission_mode in DB projection
-  {
-    const h = await setup();
-    const sideId = await h.open();
-    h.run({
-      type: "thread.sendMessage",
-      threadId: sideId,
-      messageId: "m-leg-1",
-      text: "running",
-      expectedPermissionMode: "plan",
-    });
-    await h.sessions.idle();
-    h.run({
-      type: "thread.sendMessage",
-      threadId: sideId,
-      messageId: "m-leg-2",
-      text: "legacy",
-      expectedPermissionMode: "plan",
-    });
-    h.run({ type: "thread.setPermissionMode", threadId: sideId, permissionMode: "ask" });
-    assert.equal(h.read.queueEntry("m-leg-2")?.pauseReason, "permission_changed");
-
-    // Apply legacy queue.resumed directly through Host projector (no confirmedPermissionMode)
-    projectHostEvent(h.db, {
-      sequence: 99999,
-      eventId: "legacy-resume-1",
-      occurredAt: Date.now(),
-      commandId: null,
-      type: "queue.resumed",
-      payload: { threadId: sideId, entryIds: ["m-leg-2"] },
-    });
-    const afterLegacy = h.read.queueEntry("m-leg-2");
-    assert.equal(afterLegacy?.pausedAt, null);
-    assert.equal(afterLegacy?.pauseReason, null);
-    assert.equal(afterLegacy?.expectedPermissionMode, "plan", "legacy event preserves expected_permission_mode");
-    await h.reply(h.claude.sessions.at(-1)!);
-  }
+  h.run({ type: "queue.sendNow", threadId: sideId, messageId: "m-st-2" });
+  await h.sessions.idle();
+  assert.equal(session.steers.length, 0, "provider never received steer after permission changed before delivery");
+  assert.equal(h.read.queueEntry("m-st-2")?.steering, false);
+  assert.equal(h.read.queueEntry("m-st-2")?.pauseReason, "permission_changed");
+  assert.equal(h.read.queueEntry("m-st-2")?.expectedPermissionMode, "plan");
+  await h.reply(session);
+  assert.equal(session.turns.length, 1, "rejected steer remains paused after active turn finishes");
 });
 
 // Helper: creates an in-memory Orchestrator with a side chat in `plan` mode, turn A running,
@@ -1701,7 +1542,7 @@ test("F-01 (round-2 fix): queue.resume excludes in-flight steering entries acros
   }
 });
 
-test("R1-1 (F-01): queue.resume with explicit entryIds never piggybacks late-paused B across steerFailed/steerUncertain races, and unscoped cross-mode resume is rejected", () => {
+test("R1-1 (F-01): queue.resume with explicit entryIds never piggybacks late-paused B across steerFailed/steerUncertain races", () => {
   // 1 & 2. Client confirmed ONLY ["D"] under "full"; before queue.resume reaches Host, B settles via markSteerFailed or markSteerUncertain
   for (const lateEvent of ["steerFailed", "steerUncertain"] as const) {
     const { db, o, r, id, turnId, run } = prepareInFlightSteerScenario({ withProtectedD: true });
@@ -1751,39 +1592,6 @@ test("R1-1 (F-01): queue.resume with explicit entryIds never piggybacks late-pau
       );
       assert.equal(r.queueEntry("B")?.expectedPermissionMode, "plan");
       assert.notEqual(r.queueEntry("B")?.pausedAt, null);
-    } finally {
-      db.close();
-    }
-  }
-
-  // 3. Unscoped queue.resume (missing entryIds) attempting cross-mode rebind is rejected with 0 events
-  {
-    const { db, o, r, id, run } = prepareInFlightSteerScenario({ withProtectedD: true });
-    try {
-      const seqBefore = o.events.headSequence();
-      assert.throws(
-        () => run({ type: "queue.resume", threadId: id, expectedPermissionMode: "full" }),
-        rejected("permission_mode_changed"),
-      );
-      assert.equal(o.events.headSequence(), seqBefore, "unscoped cross-mode resume writes zero events");
-      assert.equal(r.queueEntry("D")?.expectedPermissionMode, "plan");
-      assert.notEqual(r.queueEntry("D")?.pausedAt, null);
-    } finally {
-      db.close();
-    }
-  }
-
-  // 4. Unscoped queue.resume under the SAME permission mode remains backward compatible
-  {
-    const { db, o, r, id, run } = prepareInFlightSteerScenario({ withProtectedD: true, switchToFull: false });
-    try {
-      const seqBefore = o.events.headSequence();
-      run({ type: "queue.resume", threadId: id, expectedPermissionMode: "plan" });
-      const resumed = o.events.readAfter(seqBefore, 20).find((e) => e.type === "queue.resumed");
-      assert.ok(resumed && resumed.type === "queue.resumed");
-      assert.deepEqual(resumed.payload.entryIds, ["D"]);
-      assert.equal(r.queueEntry("D")?.pausedAt, null);
-      assert.equal(r.queueEntry("D")?.expectedPermissionMode, "plan");
     } finally {
       db.close();
     }

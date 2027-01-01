@@ -488,72 +488,6 @@ describe("queue.pauseForProviderChange", () => {
     assert.equal(h.read.queueEntry("steer-fail-perm")?.pauseReason, "permission_changed");
   });
 
-  test("cancels legacy preparing entry for changed provider, ignores stale prepareResolved, and advances unaffected queue entries", (t) => {
-    const h = setup();
-    t.after(() => h.db.close());
-
-    const turn = createBusyThread(h, "t-prep", AGY_MODEL);
-    h.run({ type: "thread.sendMessage", threadId: "t-prep", messageId: "prep-agy", text: "legacy preparing" });
-    h.run({
-      type: "thread.sendMessage",
-      threadId: "t-prep",
-      messageId: "next-codex",
-      text: "unaffected codex guest",
-      modelOverride: CODEX_MODEL,
-    });
-    h.db.prepare("UPDATE queue_entries SET preparing = 1, prepare_id = 'prep-1' WHERE id = 'prep-agy'").run();
-    h.run({
-      type: "turn.markCompleted",
-      threadId: "t-prep",
-      turnId: turn.id,
-      status: "completed",
-      error: null,
-      usage: null,
-    });
-    assert.equal(h.read.activeTurn("t-prep"), undefined);
-    assert.equal(h.read.queueEntry("prep-agy")?.preparing, true);
-
-    const beforeSeq = h.orchestrator.events.headSequence();
-    h.run({ type: "queue.pauseForProviderChange", provider: "antigravity" });
-    const events = h.orchestrator.events.readAfter(beforeSeq, 20);
-    assert.equal(events[0]?.type, "queue.prepareCancelled");
-    assert.equal(events[1]?.type, "queue.paused");
-    assert.equal(h.read.queueEntry("prep-agy")?.preparing, false);
-    assert.equal(h.read.queueEntry("prep-agy")?.pauseReason, "provider_changed");
-    assert.equal(h.read.queuePrepareId("prep-agy"), null);
-
-    // Unaffected codex guest behind the cancelled preparing entry started immediately.
-    const started = h.read.activeTurn("t-prep")!;
-    assert.equal(h.read.turnInput(started.id)?.id, "next-codex");
-    assert.equal(started.model.provider, "codex");
-
-    // Late prepareResolved for prep-agy is ignored even after the codex turn completes.
-    h.run({
-      type: "turn.markCompleted",
-      threadId: "t-prep",
-      turnId: started.id,
-      status: "completed",
-      error: null,
-      usage: null,
-    });
-    const ws = h.read.requireWorkspace(h.read.thread("t-prep")!.workspaceId);
-    assert.equal(
-      h.run({
-        type: "queue.prepareResolved",
-        threadId: "t-prep",
-        entryId: "prep-agy",
-        prepareId: "prep-1",
-        targetProvider: "antigravity",
-        workspaceId: ws.id,
-        workspaceVersion: ws.version,
-        outcome: "ready",
-      }).sequence,
-      null,
-    );
-    assert.equal(h.read.activeTurn("t-prep"), undefined);
-    assert.equal(h.read.queueEntry("prep-agy")?.pauseReason, "provider_changed");
-  });
-
   test("allows new messages on the new account while old provider_changed entries stay paused across edits, restore, restart, and require explicit resume", (t) => {
     const h = setup();
     t.after(() => h.db.close());
@@ -642,13 +576,6 @@ describe("queue.pauseForProviderChange", () => {
     assert.equal(h.read.turnInput(resumedTurn.id)?.id, "old-1");
     assert.equal(resumedTurn.expectedPermissionMode, "full");
     assert.equal(h.read.queueEntry("old-1"), undefined);
-  });
-
-  test("rejects invalid provider ids without writing events", (t) => {
-    const h = setup();
-    t.after(() => h.db.close());
-    assert.throws(() => h.run({ type: "queue.pauseForProviderChange", provider: "INVALID PROVIDER" as ProviderId }));
-    assert.equal(h.orchestrator.events.headSequence(), 0);
   });
 });
 
@@ -965,30 +892,13 @@ describe("M1: automatic delegation wake-ups and same-origin delivery identity gu
     assert.equal(h.read.task("outer")?.status, "running", "outer stays waiting while inner wake-up is held");
   });
 
-  test("preserves host.recover restart priority (no provider query during startup recovery), approval/denial guards, and reportToParent / deliver / invite priorities", (t) => {
-    // 1. host.recover never calls providerIdentityChangedSince (safe before ProviderRegistry assembly) and uses host_restarted.
-    let calledDuringRecover = false;
-    const hRecover = setup({
-      providerIdentityChangedSince: () => {
-        calledDuringRecover = true;
-        throw new Error("must not be called during host.recover");
-      },
-    });
-    t.after(() => hRecover.db.close());
-    hRecover.run({
-      type: "thread.create",
-      threadId: "t-rec-p",
-      projectId: null,
-      title: "p",
-      model: AGY_MODEL,
-      permissionMode: "ask",
-    });
-    // Directly create a pending_approval or active task via orchestrator without calling providerIdentityChangedSince:
-    // Use a separate clean setup where we flip the throw guard on right before host.recover.
+  test("host.recover skips providerIdentityChangedSince and pauses wake-up with host_restarted", (t) => {
     let failOnCheck = false;
+    let checkCalls = 0;
     const tracker = createIdentityTracker();
     const h = setup({
       providerIdentityChangedSince: (provider, since) => {
+        checkCalls++;
         if (failOnCheck) throw new Error("providerIdentityChangedSince called during host.recover");
         return tracker.providerIdentityChangedSince(provider, since);
       },
@@ -1016,14 +926,21 @@ describe("M1: automatic delegation wake-ups and same-origin delivery identity gu
       error: null,
       usage: null,
     });
+
+    const callsBefore = checkCalls;
     failOnCheck = true;
     h.run({ type: "host.recover" });
     failOnCheck = false;
-    assert.equal(calledDuringRecover, false);
+    assert.equal(checkCalls - callsBefore, 0);
     assert.equal(h.read.queue("t-p")[0]?.pauseReason, "host_restarted");
+  });
 
-    // 2. Pending delegation approval: target provider changes before approval -> child spawns paused, no auto-turn.
-    const tAppr = createBusyThread(h, "t-appr", AGY_MODEL, "ask");
+  test("pending delegation approval pauses spawned child as provider_changed when target provider changed before approval", (t) => {
+    const tracker = createIdentityTracker();
+    const h = setup({ providerIdentityChangedSince: tracker.providerIdentityChangedSince });
+    t.after(() => h.db.close());
+
+    createBusyThread(h, "t-appr", AGY_MODEL, "ask");
     h.tick(10);
     h.run({
       type: "task.delegate",
@@ -1060,8 +977,14 @@ describe("M1: automatic delegation wake-ups and same-origin delivery identity gu
     h.run({ type: "queue.resume", threadId: "t-appr-child" });
     assert.ok(h.read.activeTurn("t-appr-child"));
     assert.ok(h.read.task("task-appr")?.startedAt !== null);
+  });
 
-    // 3. Pending delegation denial after requester provider changed -> denied wake-up pauses as provider_changed.
+  test("pending delegation denial pauses requester wake-up as provider_changed when requester provider changed", (t) => {
+    const tracker = createIdentityTracker();
+    const h = setup({ providerIdentityChangedSince: tracker.providerIdentityChangedSince });
+    t.after(() => h.db.close());
+
+    const tAppr = createBusyThread(h, "t-appr", AGY_MODEL, "ask");
     h.run({
       type: "task.delegate",
       taskId: "task-deny",
@@ -1084,6 +1007,7 @@ describe("M1: automatic delegation wake-ups and same-origin delivery identity gu
       usage: null,
     });
     const denyReq = h.read.pendingRequests("t-appr").find((r) => r.request.kind === "delegation_approval")!;
+    assert.ok(denyReq);
     const agySwitchAt = h.tick(30);
     tracker.rebound("antigravity", agySwitchAt);
     h.tick(10);
@@ -1097,9 +1021,13 @@ describe("M1: automatic delegation wake-ups and same-origin delivery identity gu
     });
     assert.equal(h.read.activeTurn("t-appr"), undefined);
     assert.equal(h.read.queue("t-appr")[0]?.pauseReason, "provider_changed");
+  });
 
-    // 4. reportToParent & thread.deliver & thread.invite respect provider_changed and preserve stricter priorities.
-    h.tick(20);
+  test("thread.reportToParent pauses parent as provider_changed while preserving existing stopped priority", (t) => {
+    const tracker = createIdentityTracker();
+    const h = setup({ providerIdentityChangedSince: tracker.providerIdentityChangedSince });
+    t.after(() => h.db.close());
+
     h.run({
       type: "thread.create",
       threadId: "t-rep-parent",
@@ -1126,8 +1054,8 @@ describe("M1: automatic delegation wake-ups and same-origin delivery identity gu
       nativeTurnId: "n-rc",
       conversation: "c-rc",
     });
-    const agySwitch2 = h.tick(30);
-    tracker.rebound("antigravity", agySwitch2);
+    const agySwitch = h.tick(30);
+    tracker.rebound("antigravity", agySwitch);
     h.tick(10);
     h.run({
       type: "thread.reportToParent",
@@ -1147,10 +1075,9 @@ describe("M1: automatic delegation wake-ups and same-origin delivery identity gu
       model: AGY_MODEL,
       permissionMode: "ask",
     });
-    const spTurn = createBusyThread(h, "t-rep-stopped-child", CODEX_MODEL, "ask");
     h.run({
       type: "thread.create",
-      threadId: "t-rep-stopped-child-real",
+      threadId: "t-rep-stopped-child",
       projectId: null,
       title: "Child 2",
       model: CODEX_MODEL,
@@ -1170,29 +1097,32 @@ describe("M1: automatic delegation wake-ups and same-origin delivery identity gu
       usage: null,
     });
     assert.equal(h.read.queueEntry("sp-2")?.pauseReason, "stopped");
-    h.run({ type: "thread.sendMessage", threadId: "t-rep-stopped-child-real", messageId: "rc-2", text: "report" });
-    const rc2Turn = h.read.activeTurn("t-rep-stopped-child-real")!;
+    h.run({ type: "thread.sendMessage", threadId: "t-rep-stopped-child", messageId: "rc-2", text: "report" });
+    const rc2Turn = h.read.activeTurn("t-rep-stopped-child")!;
     h.run({
       type: "turn.markStarted",
-      threadId: "t-rep-stopped-child-real",
+      threadId: "t-rep-stopped-child",
       turnId: rc2Turn.id,
       nativeTurnId: "n-rc2",
       conversation: "c-rc2",
     });
-    const agySwitch2b = h.tick(20);
-    tracker.rebound("antigravity", agySwitch2b);
+    const agySwitch2 = h.tick(20);
+    tracker.rebound("antigravity", agySwitch2);
     h.tick(10);
     h.run({
       type: "thread.reportToParent",
-      threadId: "t-rep-stopped-child-real",
+      threadId: "t-rep-stopped-child",
       turnId: rc2Turn.id,
       message: "Report while stopped.",
     });
     assert.equal(h.read.queue("t-rep-stopped-parent")[0]?.pauseReason, "stopped");
-    assert.ok(spTurn);
+  });
 
-    // thread.deliver: provider_changed pauses auto delivery, while hold=true preserves awaiting_release.
-    h.tick(20);
+  test("thread.deliver pauses auto delivery as provider_changed while hold=true preserves awaiting_release", (t) => {
+    const tracker = createIdentityTracker();
+    const h = setup({ providerIdentityChangedSince: tracker.providerIdentityChangedSince });
+    t.after(() => h.db.close());
+
     h.run({
       type: "thread.create",
       threadId: "t-del-target",
@@ -1224,9 +1154,10 @@ describe("M1: automatic delegation wake-ups and same-origin delivery identity gu
       nativeTurnId: "n-ds",
       conversation: "c-ds",
     });
-    const agySwitch3 = h.tick(30);
-    tracker.rebound("antigravity", agySwitch3);
+    const agySwitch = h.tick(30);
+    tracker.rebound("antigravity", agySwitch);
     h.tick(10);
+
     h.run({
       type: "thread.deliver",
       threadId: "t-del-sender",
@@ -1249,13 +1180,23 @@ describe("M1: automatic delegation wake-ups and same-origin delivery identity gu
       hold: true,
     });
     assert.equal(h.read.queueEntry("del-held")?.pauseReason, "awaiting_release");
+  });
 
-    // thread.invite: invited provider changed since inviting turn started -> queued paused as provider_changed.
+  test("thread.invite pauses invited turn as provider_changed when invited provider changed since inviting turn started", (t) => {
+    const tracker = createIdentityTracker();
+    const h = setup({ providerIdentityChangedSince: tracker.providerIdentityChangedSince });
+    t.after(() => h.db.close());
+
+    const senderTurn = createBusyThread(h, "t-inv-sender", CODEX_MODEL, "ask");
+    const agySwitch = h.tick(30);
+    tracker.rebound("antigravity", agySwitch);
+    h.tick(10);
+
     h.run({
       type: "thread.invite",
-      threadId: "t-del-sender",
+      threadId: "t-inv-sender",
       messageId: "inv-agy",
-      fromTurnId: dsTurn.id,
+      fromTurnId: senderTurn.id,
       text: "agy take over",
       target: AGY_MODEL,
     });

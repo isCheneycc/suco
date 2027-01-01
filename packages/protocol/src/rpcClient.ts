@@ -32,6 +32,8 @@ import {
   ProviderSnapshot,
   ResetOutcome,
   StructuredTextParams,
+  WorkspaceTrustState,
+  WorkspaceTrustStatus,
 } from "./providers.ts";
 import { UiLocale } from "./settings.ts";
 import { utf8ByteLength } from "./runtime.ts";
@@ -473,6 +475,15 @@ export const rpcResultFactories = {
       pendingSession: z.boolean().optional(),
       commands: z.array(NativeCommand),
       error: z.string().nullable(),
+      unsupportedReason: z.string().nullable().optional(),
+      workspaceTrust: WorkspaceTrustState.optional(),
+    }),
+  "providers.workspaceTrust": () => WorkspaceTrustStatus,
+  "providers.trustWorkspace": () =>
+    z.object({
+      trusted: z.boolean(),
+      reopenedSessions: z.number().int().nonnegative(),
+      activeSessionPendingReload: z.boolean(),
     }),
   "providers.list": () => z.array(ProviderSnapshot),
   "providers.refresh": () => ProviderSnapshot,

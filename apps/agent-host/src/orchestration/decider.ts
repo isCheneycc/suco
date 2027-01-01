@@ -5,15 +5,19 @@ import {
   ACTIVE_TASK_STATUSES,
   type ArtifactRef,
   type Command,
+  type FailedAssetBinding,
   FRESH_ENVIRONMENT_SETTINGS,
+  type InlineAssetBinding,
   type PermissionMode,
   type ProviderId,
   Settings,
   type SettingsPatch,
   stashDocHasVisibleContent,
+  TASK_DELIVERABLES_MAX,
   type Thread,
 } from "@suco/protocol";
 import { assertNever } from "@suco/shared";
+import { reference } from "../resources/model.ts";
 import { initialWorkspace, localId } from "../workspaces/binding.ts";
 import { bindWorkspace, removedWorkspaces } from "./workspaceDecider.ts";
 import * as conversation from "./conversationDecider.ts";
@@ -22,6 +26,7 @@ import * as rewind from "./rewindDecider.ts";
 import * as side from "./sideDecider.ts";
 import * as tasks from "./taskDecider.ts";
 import type { LegacyUiUndoLookup } from "./legacyUiUndo.ts";
+import type { QueueAssetUndoSnapshot } from "./queueAssetUndo.ts";
 import type { ReadModel } from "./readModel.ts";
 import { CommandRejected, type EventDraft } from "./types.ts";
 
@@ -63,6 +68,20 @@ export interface DecideContext {
   legacyUiUndo?: LegacyUiUndoLookup;
   /** Derived from the sender's own outputs at dispatch, never supplied by the caller. */
   deliveryArtifacts?: ArtifactRef[];
+  /** Closed inline asset bindings pre-resolved at dispatch for `thread.sendMessage` / `thread.deliver`. */
+  inlineAssets?: {
+    readonly inlineAssets?: readonly InlineAssetBinding[];
+    readonly failedAssets?: readonly FailedAssetBinding[];
+    readonly assetBindingTruncated?: true;
+  };
+  /** Incrementally updated closed inline asset bindings precomputed at dispatch for `queue.edit`. */
+  editedInlineAssets?: {
+    readonly inlineAssets: readonly InlineAssetBinding[];
+    readonly failedAssets: readonly FailedAssetBinding[];
+    readonly assetBindingTruncated: boolean;
+  };
+  /** Trusted Host-held undo snapshots of closed inline asset bindings keyed by `messageId` for `queue.restore`. */
+  restoredInlineAssets?: ReadonlyMap<string, QueueAssetUndoSnapshot>;
   /**
    * Synchronous in-memory Host check: true if `provider` is blocked on an identity/source change or had a
    * confirmed identity change since `since`. Consulted only on automatic delivery boundaries, never persisted.
@@ -109,7 +128,7 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
       return events;
     }
     case "artifact.publish": {
-      const { artifact, revision } = command.publication;
+      const { artifact, revision, manifest } = command.publication;
       const source = revision.sourceTurnId;
       if (
         artifact.environmentId !== ctx.environmentId ||
@@ -118,6 +137,52 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
         (source !== null && readModel.turn(source)?.threadId !== artifact.threadId)
       )
         throw new CommandRejected("resource_invalid", "invalid artifact owner");
+      if (command.intent === "deliver") {
+        if (artifact.role === "capture") {
+          throw new CommandRejected("resource_invalid", "cannot deliver a tool capture artifact");
+        }
+        const turn = source !== null ? readModel.turn(source) : undefined;
+        if (
+          !turn ||
+          turn.threadId !== artifact.threadId ||
+          turn.status !== "running" ||
+          turn.interruptRequestedAt !== null
+        ) {
+          throw new CommandRejected("turn_stale", "Publishing deliverables requires a running turn");
+        }
+        if (turn.taskId !== null && turn.generation !== null) {
+          const deliveredIds = readModel.taskDeliverableArtifactIds(artifact.threadId, turn.taskId, turn.generation);
+          if (!deliveredIds.has(artifact.id) && deliveredIds.size >= TASK_DELIVERABLES_MAX) {
+            throw new CommandRejected(
+              "deliverables_limit_exceeded",
+              `At most ${TASK_DELIVERABLES_MAX} distinct deliverables are allowed per task generation; combine related files into a multi-file bundle or revise an existing deliverable`,
+            );
+          }
+        }
+        const deliveryItemId = command.deliveryItemId ?? ctx.newId();
+        if (readModel.messageIdTaken(deliveryItemId)) {
+          throw new CommandRejected("message_exists", `delivery item ${deliveryItemId} already exists`);
+        }
+        const artifactRef = reference(artifact, revision, manifest);
+        return [
+          { type: "artifact.published", payload: command.publication },
+          {
+            type: "item.recorded",
+            payload: {
+              item: {
+                id: deliveryItemId,
+                threadId: artifact.threadId,
+                turnId: source!,
+                ordinal: conversation.takeOrdinal(ctx, artifact.threadId),
+                kind: "artifact_delivery",
+                resources: [artifactRef],
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+          },
+        ];
+      }
       return [{ type: "artifact.published", payload: command.publication }];
     }
     case "annotation.record":

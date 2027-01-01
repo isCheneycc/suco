@@ -487,9 +487,11 @@ export function project(db: Database, event: OrchestrationEvent): void {
         `INSERT INTO tasks (id, requester_thread_id, child_thread_id, title, task, context, project_id, target,
            context_mode, permission_mode, source, generation, status, summary, error, outer_task_id, outer_generation,
            started_at, work_ms, result_turn_id, ordinal, created_at, updated_at, completed_at, write_scope, scope_check,
-           number, wave_id, wave_title, wave_started_at, worktree_id, resources, followup_model)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (id) DO UPDATE SET followup_model=excluded.followup_model,resources=excluded.resources,title = excluded.title, project_id = excluded.project_id,
+           number, wave_id, wave_title, wave_started_at, worktree_id, resources, total_deliverables, deliverables_truncated, followup_model)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET followup_model=excluded.followup_model,resources=excluded.resources,
+           total_deliverables=excluded.total_deliverables,deliverables_truncated=excluded.deliverables_truncated,
+           title = excluded.title, project_id = excluded.project_id,
            outer_task_id = excluded.outer_task_id, outer_generation = excluded.outer_generation,
            permission_mode = excluded.permission_mode, generation = excluded.generation, status = excluded.status,
            summary = excluded.summary, error = excluded.error, started_at = excluded.started_at,
@@ -528,6 +530,8 @@ export function project(db: Database, event: OrchestrationEvent): void {
         t.waveStartedAt,
         t.workspaceId ?? null,
         t.resources ? JSON.stringify(t.resources) : null,
+        t.totalDeliverables ?? null,
+        t.deliverablesTruncated ? 1 : 0,
         t.followupModel ? JSON.stringify(t.followupModel) : null,
       );
       // The tree's last number moves on with each new task and never back: a deleted task's stays used.
@@ -577,17 +581,22 @@ export function project(db: Database, event: OrchestrationEvent): void {
       return;
     case "queue.added": {
       const e = event.payload.entry;
-      if (e.session?.kind !== "incoming") releaseEditPins(db, e.threadId, e.resources);
+      if (e.session?.kind !== "incoming") {
+        releaseEditPins(db, e.threadId, [...e.resources, ...(e.inlineAssets ? e.inlineAssets.map((b) => b.ref) : [])]);
+      }
       db.prepare(
         `INSERT INTO queue_entries
-           (id, thread_id, text, resources, position, steering, preparing, prepare_id, paused_at, pause_reason, created_at, origin,
+           (id, thread_id, text, resources, inline_assets, failed_assets, asset_binding_truncated, position, steering, preparing, prepare_id, paused_at, pause_reason, created_at, origin,
             task_id, generation, message_references, guest, expected_permission_mode, skill_mentions, ui_action, session_context, question_reply)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         e.id,
         e.threadId,
         e.text,
         JSON.stringify(e.resources),
+        e.inlineAssets ? JSON.stringify(e.inlineAssets) : null,
+        e.failedAssets ? JSON.stringify(e.failedAssets) : null,
+        e.assetBindingTruncated ? 1 : 0,
         e.position,
         e.steering ? 1 : 0,
         e.preparing ? 1 : 0,
@@ -630,14 +639,38 @@ export function project(db: Database, event: OrchestrationEvent): void {
           event.payload.entryId,
         );
       }
+      if (event.payload.inlineAssets !== undefined) {
+        db.prepare("UPDATE queue_entries SET inline_assets = ? WHERE id = ?").run(
+          event.payload.inlineAssets.length > 0 ? JSON.stringify(event.payload.inlineAssets) : null,
+          event.payload.entryId,
+        );
+      }
+      if (event.payload.failedAssets !== undefined) {
+        db.prepare("UPDATE queue_entries SET failed_assets = ? WHERE id = ?").run(
+          event.payload.failedAssets.length > 0 ? JSON.stringify(event.payload.failedAssets) : null,
+          event.payload.entryId,
+        );
+      }
+      if (event.payload.assetBindingTruncated !== undefined) {
+        db.prepare("UPDATE queue_entries SET asset_binding_truncated = ? WHERE id = ?").run(
+          event.payload.assetBindingTruncated ? 1 : 0,
+          event.payload.entryId,
+        );
+      }
       return;
     case "queue.removed":
       pinForEdit(
         db,
         event.payload.threadId,
         db
-          .prepare(`SELECT r.value ref FROM queue_entries q,json_each(q.resources) r WHERE q.id=? AND q.thread_id=?
-            AND json_extract(q.session_context,'$.kind') IS NOT 'incoming'`)
+          .prepare(`
+            SELECT r.value ref FROM queue_entries q, json_each(q.resources) r
+            WHERE q.id=?1 AND q.thread_id=?2 AND json_extract(q.session_context,'$.kind') IS NOT 'incoming'
+            UNION ALL
+            SELECT j.value->'$.ref' ref FROM queue_entries q,
+              json_each(CASE WHEN json_type(q.inline_assets)='array' THEN q.inline_assets ELSE '[]' END) j
+            WHERE q.id=?1 AND q.thread_id=?2 AND json_extract(q.session_context,'$.kind') IS NOT 'incoming'
+          `)
           .all(event.payload.entryId, event.payload.threadId),
         event.occurredAt,
       );
@@ -1008,7 +1041,12 @@ function upsertItem(db: Database, item: Item): void {
     rawContent.kind === "assistant_message" && "openUiSearch" in rawContent
       ? (({ openUiSearch: _transient, ...persisted }) => persisted)(rawContent)
       : rawContent;
-  if (item.kind === "user_message" && item.session?.kind !== "incoming") releaseEditPins(db, threadId, item.resources);
+  if (item.kind === "user_message" && item.session?.kind !== "incoming") {
+    releaseEditPins(db, threadId, [
+      ...item.resources,
+      ...(item.inlineAssets ? item.inlineAssets.map((b) => b.ref) : []),
+    ]);
+  }
   db.prepare(
     `INSERT INTO items (id, thread_id, turn_id, ordinal, kind, content, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -1061,7 +1099,9 @@ function copyRunningTurn(
   );
   const hasCopiedItem = db.prepare("SELECT 1 FROM items WHERE id = ? AND thread_id = ?");
   const messages = db
-    .prepare("SELECT * FROM items WHERE turn_id = ? AND ordinal <= ? AND kind = 'user_message' ORDER BY ordinal")
+    .prepare(
+      "SELECT * FROM items WHERE turn_id = ? AND ordinal <= ? AND kind IN ('user_message', 'artifact_delivery') ORDER BY ordinal",
+    )
     .all(running.turnId, running.throughOrdinal) as Record<string, unknown>[];
   for (const i of messages) {
     insert.run(

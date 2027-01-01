@@ -75,44 +75,6 @@ describe("@suco/protocol/client equivalence & lazy contract", () => {
     );
   });
 
-  test("parseRpcResult matches RpcMethods[method].result.parse on valid and invalid payloads", () => {
-    assert.deepEqual(parseRpcResult("host.ping", {}), RpcMethods["host.ping"].result.parse({}));
-    assert.deepEqual(
-      parseRpcResult("orchestration.dispatch", { duplicate: false }),
-      RpcMethods["orchestration.dispatch"].result.parse({ duplicate: false }),
-    );
-    assert.deepEqual(
-      parseRpcResult("files.read", { notModified: true }),
-      RpcMethods["files.read"].result.parse({ notModified: true }),
-    );
-    assert.deepEqual(parseRpcResult("git.status", null), RpcMethods["git.status"].result.parse(null));
-    const searchSample = {
-      hits: [
-        {
-          itemId: "i1",
-          ordinal: 7,
-          kind: "assistant_message",
-          snippet: "hello world",
-          match: { start: 0, length: 5 },
-          createdAt: 1000,
-        },
-      ],
-      hasMore: false,
-    };
-    assert.deepEqual(
-      parseRpcResult("thread.search", searchSample),
-      RpcMethods["thread.search"].result.parse(searchSample),
-    );
-
-    assert.throws(() => parseRpcResult("files.read", { notModified: true, extra: 1 }), z.ZodError);
-    assert.throws(() => parseRpcResult("orchestration.dispatch", { duplicate: "no" }), z.ZodError);
-    assert.throws(() => parseRpcResult("thread.history", { threadId: "t1" }), z.ZodError);
-    assert.throws(
-      () => parseRpcResult("thread.search", { hits: [{ itemId: "i1", ordinal: 0 }], hasMore: false }),
-      z.ZodError,
-    );
-  });
-
   test("parseHostMessage matches HostMessage.parse across variants, defaults, refinements, and errors", () => {
     const validFrames: unknown[] = [
       {

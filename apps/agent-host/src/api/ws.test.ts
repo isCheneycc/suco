@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { connect } from "node:net";
 import { homedir } from "node:os";
@@ -11,6 +12,7 @@ import {
   type HostMessage,
   MESSAGE_MAX_LENGTH,
   parseRpcResult,
+  PROTOCOL_VERSION,
   SUPPORTED_PROTOCOLS,
   ATTACHMENT_MAX_BYTES,
   MAX_CLIENT_FRAME_BYTES,
@@ -58,7 +60,7 @@ describe("websocket gateway", () => {
     const early = await socket.next();
     assert.equal(early.type === "error" && early.error.code, "not_ready");
 
-    socket.send({ type: "hello", minProtocolVersion: 57, maxProtocolVersion: 57 });
+    socket.send({ type: "hello", minProtocolVersion: PROTOCOL_VERSION + 1, maxProtocolVersion: PROTOCOL_VERSION + 1 });
     const refusal = await socket.next();
     assert.equal(refusal.type === "error" && refusal.error.code, "host_too_old");
     assert.equal((await socket.closed).code, CloseCode.protocolMismatch);
@@ -66,7 +68,11 @@ describe("websocket gateway", () => {
 
   test("a client outside the range or on another environment cannot replay commands", async () => {
     for (const [hello, code, close] of [
-      [{ minProtocolVersion: 52, maxProtocolVersion: 52 }, "client_too_old", CloseCode.protocolMismatch],
+      [
+        { minProtocolVersion: PROTOCOL_VERSION - 1, maxProtocolVersion: PROTOCOL_VERSION - 1 },
+        "client_too_old",
+        CloseCode.protocolMismatch,
+      ],
       [
         { ...SUPPORTED_PROTOCOLS, expectedEnvironmentId: "f6907171-e6df-458e-9c05-7b45d7e7e27b" },
         "environment_mismatch",
@@ -99,14 +105,14 @@ describe("websocket gateway", () => {
     const socket = await TestSocket.connect(host.port, await wsTicket(host.port, await openSession(host.port, secret)));
     socket.send({
       type: "hello",
-      minProtocolVersion: 20,
-      maxProtocolVersion: 56,
+      minProtocolVersion: PROTOCOL_VERSION - 1,
+      maxProtocolVersion: PROTOCOL_VERSION,
       expectedEnvironmentId: host.environmentId,
       clientPlatform: "desktop",
     });
     assert.deepEqual(await socket.next(), {
       type: "welcome",
-      protocolVersion: 56,
+      protocolVersion: PROTOCOL_VERSION,
       mode: "hosted",
       hostPid: process.pid,
       environmentId: host.environmentId,
@@ -382,14 +388,6 @@ describe("websocket gateway", () => {
     assert.equal(lone.type === "responseError" && lone.error.code, "invalid_params");
     socket.close();
   });
-
-  test("snapshot request returns the read model", async () => {
-    const socket = await TestSocket.open(host.port, secret);
-    const res = await socket.request("orchestration.snapshot", {});
-    assert.ok(res.type === "response");
-    assert.ok(!("sequence" in (res.result as object)));
-    socket.close();
-  });
 });
 
 describe("session expiry", () => {
@@ -533,19 +531,16 @@ describe("providers stream", () => {
     assert.equal(refusedCreate.type, "responseError");
     assert.equal(refusedCreate.error.reason, "provider_disabled");
     assert.deepEqual(refusedCreate.error.reasonParams, { name: "Codex" });
-    assert.match(refusedCreate.error.message, /Codex 已在设置中停用/);
 
     const refusedRefresh = await socket.request("providers.refresh", { provider: "codex" });
     assert.equal(refusedRefresh.type, "responseError");
     assert.equal(refusedRefresh.error.reason, "provider_disabled");
     assert.deepEqual(refusedRefresh.error.reasonParams, { name: "Codex" });
-    assert.match(refusedRefresh.error.message, /Codex 已在设置中停用/);
 
     const refusedRefreshQuota = await socket.request("providers.refreshQuota", { provider: "codex" });
     assert.equal(refusedRefreshQuota.type, "responseError");
     assert.equal(refusedRefreshQuota.error.reason, "provider_disabled");
     assert.deepEqual(refusedRefreshQuota.error.reasonParams, { name: "Codex" });
-    assert.match(refusedRefreshQuota.error.message, /Codex 已在设置中停用/);
 
     // Re-enable -> thread.create succeeds.
     await dispatch(socket, { type: "settings.update", patch: { disabledProviders: [] } });
@@ -794,10 +789,10 @@ describe("large state and MCP sign-in over the wire", () => {
     socket.close();
   });
 
-  test("streaming suco-ui emits live.delta without legacy live.ui or precompiledUi while OpenUI keeps openUiSearch", async () => {
+  test("M8: WS broadcasts authoritative transient turnDeliveries on deliverable items & turn.completed without persisting to SQLite events or counting captures", async () => {
     const secret = newSecret();
-    const scratchRoot = makeTempDir("suco-ws-stage5-");
-    const adapter = new FakeAdapter({ provider: "codex" });
+    const scratchRoot = makeTempDir("suco-ws-deliveries-");
+    const adapter = new FakeAdapter();
     const host = await startHost({
       secret,
       databasePath: ":memory:",
@@ -811,83 +806,167 @@ describe("large state and MCP sign-in over the wire", () => {
       await host.close();
       rmSync(scratchRoot, { recursive: true, force: true });
     });
-    await host.providers.refresh("codex");
+    await host.providers.refresh("claude");
 
-    const socket = await TestSocket.open(host.port, secret);
-    await socket.snapshot();
-    socket.send({ type: "subscribe", stream: "live" });
-    assert.deepEqual(await socket.next(), { type: "live", sessions: [], items: [], final: true });
+    const watcher = await TestSocket.open(host.port, secret);
+    await watcher.snapshot();
 
-    const codexThread = { ...THREAD_DEFAULTS, model: { ...THREAD_DEFAULTS.model, provider: "codex" as const } };
-    await dispatch(socket, {
-      type: "thread.create",
-      threadId: "t-stage5",
-      projectId: null,
-      title: "Stage5",
-      ...codexThread,
-    });
-    await dispatch(socket, {
-      type: "thread.sendMessage",
-      threadId: "t-stage5",
-      messageId: "m-1",
-      text: "render legacy and openui",
-    });
+    const png = Buffer.from(
+      "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
+      "hex",
+    );
+    const dispatchInternal = (command: Command) =>
+      host.orchestrator.dispatch({ commandId: `m8-${randomUUID()}`, command });
+    dispatchInternal({ type: "thread.create", threadId: "m8-t", projectId: null, title: "M8", ...THREAD_DEFAULTS });
+    dispatchInternal({ type: "thread.sendMessage", threadId: "m8-t", messageId: "m8-msg", text: "generate" });
     await host.sessions.idle();
-    socket.drain();
+    const turnId = host.orchestrator.readModel.activeTurn("m8-t")!.id;
 
-    const session = adapter.sessions[0]!;
-    const itemId = `${session.turnId}:reply`;
-    const legacyFence =
-      '```suco-ui\n{"version":1,"title":"Legacy","fallbackText":"Legacy summary","root":{"type":"text","content":"old"}}\n```';
-    const openUiFence = '```openui\nroot = Text("Active OpenUI")\n```';
-
-    session.emit({ type: "message.delta", turnId: session.turnId!, itemId, text: legacyFence });
-    let deltaMsg: Extract<HostMessage, { type: "live.delta" }> | undefined;
-    for (let i = 0; i < 10 && !deltaMsg; i++) {
-      const msg = await socket.next();
-      assert.notEqual((msg as { type: string }).type, "live.ui");
-      if (msg.type === "live.delta") deltaMsg = msg;
-    }
-    assert.ok(deltaMsg, "expected live.delta frame");
-    assert.equal("isFirstDelta" in deltaMsg, false, "internal isFirstDelta must never leak onto WS wire");
-
-    // Reconnect a second live subscriber mid-stream: receives `live` snapshot only (no legacy `live.ui`).
-    const lateSocket = await TestSocket.open(host.port, secret);
-    lateSocket.send({ type: "subscribe", stream: "live" });
-    const lateLive = await lateSocket.next();
-    assert.equal(lateLive.type, "live");
-    assert.equal(lateLive.final, true);
-    assert.equal(lateSocket.drain().length, 0);
-
-    session.reply(`${legacyFence}\n\n${openUiFence}`);
-    await host.sessions.idle();
-
-    let recorded: Record<string, unknown> | undefined;
-    for (let i = 0; i < 10 && !recorded; i++) {
-      const msg = await socket.next();
-      assert.notEqual((msg as { type: string }).type, "live.ui");
-      if (msg.type !== "eventBatch") continue;
-      for (const ev of msg.events) {
-        const typed = ev as { type?: string; payload?: { item?: Record<string, unknown> } };
-        if (typed.type === "item.recorded" && typed.payload?.item?.kind === "assistant_message") {
-          recorded = typed.payload.item;
-          break;
+    const collectEvents = async (predicate: (ev: { type: string; payload: Record<string, unknown> }) => boolean) => {
+      const seen: Array<{ type: string; payload: Record<string, unknown> }> = [];
+      for (;;) {
+        const msg = await watcher.next(5000);
+        if (msg.type !== "eventBatch") continue;
+        for (const raw of msg.events) {
+          const ev = raw as { type: string; payload: Record<string, unknown> };
+          seen.push(ev);
+          if (predicate(ev)) return seen;
         }
       }
-    }
-    assert.ok(recorded, "expected finalized assistant item.recorded");
-    assert.equal("precompiledUi" in recorded, false, "retired precompiledUi must not be attached");
-    assert.equal(Array.isArray(recorded.openUiSearch) && recorded.openUiSearch.length === 1, true);
+    };
 
-    const itemRows = host.db.prepare("SELECT content FROM items WHERE thread_id = ?").all("t-stage5") as Array<{
-      content: string;
-    }>;
-    for (const row of itemRows) {
-      assert.equal(row.content.includes("precompiledUi"), false);
-      assert.equal(row.content.includes("openUiSearch"), false);
-    }
+    // 1. Capture tool_call (role='capture') must NOT trigger turnDeliveries.
+    const captureRef = host.orchestrator.resources.saveImageSync(
+      { threadId: "m8-t", turnId },
+      "capture-shot",
+      png,
+      "capture",
+    )!;
+    dispatchInternal({
+      type: "item.record",
+      threadId: "m8-t",
+      turnId,
+      itemId: "tool-capture",
+      content: {
+        kind: "tool_call",
+        tool: { kind: "mcp", server: "cua", tool: "screenshot", input: {} },
+        status: "completed",
+        output: null,
+        resources: [captureRef],
+      },
+    });
+    const captureEvents = await collectEvents(
+      (ev) => ev.type === "item.recorded" && (ev.payload.item as { id?: string }).id === "tool-capture",
+    );
+    const captureEv = captureEvents.find(
+      (ev) => ev.type === "item.recorded" && (ev.payload.item as { id?: string }).id === "tool-capture",
+    )!;
+    assert.equal(captureEv.payload.turnDeliveries, undefined);
 
-    lateSocket.close();
-    socket.close();
+    // 2. Native deliverable tool_call (role='deliverable') triggers authoritative turnDeliveries (total: 1).
+    const nativeGenRef = host.orchestrator.resources.saveImageSync(
+      { threadId: "m8-t", turnId },
+      "native-gen",
+      png,
+      "deliverable",
+    )!;
+    dispatchInternal({
+      type: "item.record",
+      threadId: "m8-t",
+      turnId,
+      itemId: "tool-deliverable",
+      content: {
+        kind: "tool_call",
+        tool: { kind: "other", name: "image_generation", category: "image", input: {} },
+        status: "completed",
+        output: null,
+        resources: [nativeGenRef],
+      },
+    });
+    const genEvents = await collectEvents(
+      (ev) => ev.type === "item.recorded" && (ev.payload.item as { id?: string }).id === "tool-deliverable",
+    );
+    const genEv = genEvents.find(
+      (ev) => ev.type === "item.recorded" && (ev.payload.item as { id?: string }).id === "tool-deliverable",
+    )!;
+    const genDeliveries = genEv.payload.turnDeliveries as { items: Array<{ artifactId: string }>; total: number };
+    assert.equal(genDeliveries.total, 1);
+    assert.deepEqual(
+      genDeliveries.items.map((d) => d.artifactId),
+      [nativeGenRef.artifactId],
+    );
+
+    // 3. Publish 64 more distinct deliverables (total 65) and revise the 65th -> authoritative total stays 65 (capped items: 64).
+    let lastArtId = "";
+    let lastRevId = "";
+    for (let i = 0; i < 64; i++) {
+      const upload = host.orchestrator.resources.stageArtifact(Buffer.from(`v1-${i}`), "agent");
+      const ref = host.orchestrator.resources.publish(
+        {
+          commandId: `pub-${i}-${randomUUID()}`,
+          threadId: "m8-t",
+          turnId,
+          title: `Art-${i}`,
+          kind: "file",
+          draft: { entryPath: "a.txt", entries: [{ path: "a.txt", mime: "text/plain", upload }] },
+        },
+        host.orchestrator.identity("agent", { i }),
+        "agent",
+        undefined,
+        "deliverable",
+        "deliver",
+      );
+      lastArtId = ref.artifactId;
+      lastRevId = ref.revisionId;
+    }
+    const revUpload = host.orchestrator.resources.stageArtifact(Buffer.from("v2-65"), "agent");
+    const revised65 = host.orchestrator.resources.publish(
+      {
+        commandId: `rev-65-${randomUUID()}`,
+        artifactId: lastArtId,
+        expectedHeadRevisionId: lastRevId,
+        sourceTurnId: turnId,
+        draft: { entryPath: "a.txt", entries: [{ path: "a.txt", mime: "text/plain", upload: revUpload }] },
+      },
+      host.orchestrator.identity("agent", { revise: 65 }),
+      "agent",
+      undefined,
+      "deliverable",
+      "deliver",
+    );
+    const revEvents = await collectEvents(
+      (ev) =>
+        ev.type === "item.recorded" &&
+        (ev.payload.item as { kind?: string; resources?: Array<{ revisionId?: string }> }).kind ===
+          "artifact_delivery" &&
+        (ev.payload.item as { resources?: Array<{ revisionId?: string }> }).resources?.[0]?.revisionId ===
+          revised65.revisionId,
+    );
+    const revEv = revEvents.at(-1)!;
+    const revDeliveries = revEv.payload.turnDeliveries as { items: unknown[]; total: number };
+    assert.equal(revDeliveries.items.length, 64);
+    assert.equal(revDeliveries.total, 65);
+
+    // 4. turn.completed also carries authoritative turnDeliveries (64 items, total: 65).
+    adapter.sessions[0]!.reply("all done");
+    const completedEvents = await collectEvents((ev) => ev.type === "turn.completed" && ev.payload.turnId === turnId);
+    const completedEv = completedEvents.find((ev) => ev.type === "turn.completed" && ev.payload.turnId === turnId)!;
+    const completedDeliveries = completedEv.payload.turnDeliveries as { items: unknown[]; total: number };
+    assert.equal(completedDeliveries.items.length, 64);
+    assert.equal(completedDeliveries.total, 65);
+
+    // 5. SQLite events table MUST never persist transient turnDeliveries.
+    const persisted = host.orchestrator.events
+      .readAfter(0, 1000)
+      .filter((ev) => ev.type === "item.recorded" || ev.type === "turn.completed");
+    assert.ok(persisted.length > 0);
+    for (const ev of persisted) {
+      assert.equal(
+        "turnDeliveries" in ev.payload,
+        false,
+        `event ${ev.sequence} (${ev.type}) must not persist turnDeliveries`,
+      );
+    }
+    watcher.close();
   });
 });

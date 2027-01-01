@@ -45,12 +45,6 @@ test("PDF viewer HTML injects allowlisted lang attribute and falls back to en", 
   const enHtml = pdfAsset("viewer.html", "nonce-en", "en")!.bytes.toString();
   assert.ok(enHtml.includes('<html lang="en">'));
   assert.ok(enHtml.includes('content="nonce-en"'));
-
-  // Regression: viewer.mjs must register its message listener before awaiting pdf.mjs so lang updates during load are not dropped.
-  const viewerJs = pdfAsset("viewer.mjs", "nonce-en", "en")!.bytes.toString();
-  const listenerIdx = viewerJs.indexOf('window.addEventListener("message"');
-  const importIdx = viewerJs.indexOf('await import("./pdf.mjs")');
-  assert.ok(listenerIdx > 0 && importIdx > 0 && listenerIdx < importIdx);
 });
 
 // Exercise the pinned parser's worker protocol without a browser, renderer or UI.

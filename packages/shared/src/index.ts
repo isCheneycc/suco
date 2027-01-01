@@ -3,28 +3,13 @@
 export * from "./assert.ts";
 export { utf8ByteLength } from "./boundedJson.ts";
 export * from "./fuzzy.ts";
+export * from "./image.ts";
 export * from "./legacyUiReadOnly.ts";
 export * from "./shell.ts";
 export * from "./staticFlowchart.ts";
 export * from "./subagent.ts";
 export * from "./title.ts";
-export {
-  cssColorToHex,
-  formatHslCss,
-  formatRgbCss,
-  hexWithAlpha,
-  hslToRgb,
-  isUiColorToken,
-  isValidUiBackgroundValue,
-  isValidUiColorValue,
-  normalizeUiBackgroundValue,
-  normalizeUiColorValue,
-  parseCssColorToRgba,
-  toHexByte,
-  UI_COLOR_TOKEN_KEYS,
-  UI_STYLE_MAX_GRADIENT_STOPS,
-  type RgbaColor,
-} from "./ui/color.ts";
+export { cssColorToHex, hexWithAlpha, normalizeUiColorValue, UI_COLOR_TOKEN_KEYS } from "./ui/color.ts";
 export {
   countNativeUiCandidateFences,
   fingerprintOpenUiFenceBody,

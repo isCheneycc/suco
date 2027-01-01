@@ -482,4 +482,58 @@ describe("long records", () => {
     assert.ok(records.some((r) => r.text.startsWith("ext.update_steps")));
     assert.ok(records.some((r) => r.provider === "codex" && r.text.startsWith("update_steps")));
   });
+
+  test("handoffRecords renders artifact_delivery items and rewrites bound refs to short handles when formatRef is provided", () => {
+    ordinal = 0;
+    const ref = {
+      kind: "artifact_revision" as const,
+      environmentId: "11111111-1111-4111-8111-111111111111",
+      artifactId: "22222222-2222-4222-8222-222222222222",
+      revisionId: "33333333-3333-4333-8333-333333333333",
+      manifestId: "44444444-4444-4444-8444-444444444444",
+      entryPath: "preview.html",
+      title: "Preview",
+      artifactKind: "html" as const,
+      mime: "text/html",
+      size: 120,
+    };
+    const longUri = `suco://artifact/${ref.artifactId}/${ref.revisionId}`;
+    const shortHandle = "suco://ref/7-4";
+    const turns = [turn("t1", 1, "codex")];
+    const items: Item[] = [
+      {
+        ...meta("t1"),
+        kind: "user_message",
+        text: `Check [old](${longUri}) and \`${longUri}\``,
+        origin: "user",
+        resources: [],
+        taskId: null,
+        references: [],
+        inlineAssets: [{ target: longUri, ref }],
+      },
+      {
+        ...meta("t1"),
+        kind: "artifact_delivery",
+        resources: [ref],
+      },
+      {
+        ...meta("t1"),
+        kind: "assistant_message",
+        text: `Updated [Preview](${longUri})`,
+        resources: [ref],
+        assetTargets: [longUri],
+      },
+    ];
+    const records = handoffRecords({ items, requests: [], turns }, CWD, {
+      formatRef: () => shortHandle,
+    });
+    assert.equal(records.length, 3);
+    assert.equal(records[0]!.kind, "user");
+    assert.equal(records[0]!.text, `Check [old](${shortHandle}) and \`${longUri}\``);
+    assert.equal(records[1]!.kind, "delivery");
+    assert.ok(records[1]!.text.includes(shortHandle));
+    assert.equal(records[1]!.text.includes(ref.artifactId), false);
+    assert.equal(records[2]!.kind, "reply");
+    assert.equal(records[2]!.text, `Updated [Preview](${shortHandle})`);
+  });
 });

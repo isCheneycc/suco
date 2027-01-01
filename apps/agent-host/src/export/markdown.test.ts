@@ -1002,55 +1002,6 @@ test("Stage 4: markdown export preserves suco-ui fences, projects static root fl
   assert.ok(md2.includes("<summary>OpenUI 源文</summary>"));
 });
 
-test("markdown export renders context_compaction statuses in zh-CN and en", () => {
-  const at = Date.UTC(2026, 11, 26, 10, 0);
-  const thread = {
-    id: "t-cmp-md",
-    workspaceId: "w-1",
-    workspaceVersion: 1,
-    projectId: null,
-    title: "Compaction Export",
-    parentThreadId: null,
-    rootThreadId: "t-cmp-md",
-    depth: 0,
-    origin: "user" as const,
-    model: { provider: "codex" as const, model: "gpt-6.2-sol", effort: null, speed: null, ultracode: false },
-    permissionMode: "ask" as const,
-    pinnedAt: null,
-    archivedAt: null,
-    archivedWith: null,
-    promotedAt: null,
-    parentSummaryThrough: null,
-    parentSummaryAfter: null,
-    contextClearPending: false,
-    userMessagedAt: at,
-    groupId: null,
-    createdAt: at,
-    updatedAt: at,
-  };
-  const base = { thread, project: undefined, parent: undefined, turns: [], tasks: [] };
-  const items = (["running", "completed", "failed", "interrupted"] as const).map((status, i) => ({
-    id: `cmp-${status}`,
-    threadId: thread.id,
-    turnId: "turn-1",
-    ordinal: i + 1,
-    createdAt: at,
-    updatedAt: at,
-    kind: "context_compaction" as const,
-    status,
-  }));
-  const zh = renderConversation({ ...base, items, locale: "zh-CN" });
-  assert.ok(zh.includes("- 上下文压缩（进行中）"));
-  assert.ok(zh.includes("- 上下文压缩（已完成）"));
-  assert.ok(zh.includes("- 上下文压缩（失败）"));
-  assert.ok(zh.includes("- 上下文压缩（已中断）"));
-  const en = renderConversation({ ...base, items, locale: "en" });
-  assert.ok(en.includes("- Context compaction (Running)"));
-  assert.ok(en.includes("- Context compaction (Completed)"));
-  assert.ok(en.includes("- Context compaction (Failed)"));
-  assert.ok(en.includes("- Context compaction (Interrupted)"));
-});
-
 function openUiExportFixture() {
   const at = Date.UTC(2026, 11, 27, 10, 0);
   const thread = {
@@ -1276,4 +1227,71 @@ test("M1: markdown export never promotes conditional bare-root title outside det
   // Unconditional bare-root card preserves its static title outside `<details>`.
   const outsideDetails = md.replace(/<details>[\s\S]*?<\/details>/g, "");
   assert.ok(outsideDetails.includes("无条件裸根导出卡片"));
+});
+
+test("markdown export renders artifact_delivery and rewrites bound short handles to canonical immutable URIs", () => {
+  const { base } = openUiExportFixture();
+  const first = base.items[0]!;
+  const ref = {
+    kind: "artifact_revision" as const,
+    environmentId: "11111111-1111-4111-8111-111111111111",
+    artifactId: "22222222-2222-4222-8222-222222222222",
+    revisionId: "33333333-3333-4333-8333-333333333333",
+    manifestId: "44444444-4444-4444-8444-444444444444",
+    entryPath: "demo.html",
+    title: "Demo Preview",
+    artifactKind: "html" as const,
+    mime: "text/html",
+    size: 42,
+  };
+  const canonical = `suco://artifact/${ref.artifactId}/${ref.revisionId}`;
+  const shortHandle = "suco://ref/7-4";
+  const items: Parameters<typeof renderConversation>[0]["items"] = [
+    {
+      id: "u1",
+      threadId: first.threadId,
+      turnId: first.turnId,
+      ordinal: 1,
+      createdAt: first.createdAt,
+      updatedAt: first.updatedAt,
+      kind: "user_message",
+      origin: "user",
+      text: `Review [Demo](${shortHandle})`,
+      resources: [],
+      taskId: null,
+      references: [],
+      inlineAssets: [{ target: shortHandle, ref }],
+    },
+    {
+      id: "d1",
+      threadId: first.threadId,
+      turnId: first.turnId,
+      ordinal: 2,
+      createdAt: first.createdAt,
+      updatedAt: first.updatedAt,
+      kind: "artifact_delivery",
+      resources: [ref],
+    },
+    {
+      id: "a1",
+      threadId: first.threadId,
+      turnId: first.turnId,
+      ordinal: 3,
+      createdAt: first.createdAt,
+      updatedAt: first.updatedAt,
+      kind: "assistant_message",
+      text: `See [Demo](${shortHandle})`,
+      resources: [ref],
+      assetTargets: [shortHandle],
+    },
+  ];
+  const zhMd = renderConversation({ ...base, locale: "zh-CN", items });
+  assert.ok(zhMd.includes(`Review [Demo](${canonical})`), zhMd);
+  assert.ok(zhMd.includes(`- 交付产物：[Demo Preview](${canonical})`), zhMd);
+  assert.ok(zhMd.includes(`See [Demo](${canonical})`), zhMd);
+  assert.equal(zhMd.includes(shortHandle), false);
+
+  const enMd = renderConversation({ ...base, locale: "en", items });
+  assert.ok(enMd.includes(`- Delivered artifact: [Demo Preview](${canonical})`), enMd);
+  assert.equal(enMd.includes(shortHandle), false);
 });

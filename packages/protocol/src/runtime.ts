@@ -180,12 +180,22 @@ export const RuntimeRequest = z
        */
       references: z.array(z.string()).max(20).optional(),
       /**
+       * Chat-only session links (`session.kind === "links"`) passed to a new task, settled at request time so
+       * approval pauses preserve structured `referencedThreads` without escalating them into `references`.
+       */
+      sessionLinks: z.array(z.string()).max(20).optional(),
+      /**
        * A follow-up to a task whose child runs looser than the requester now: approving queues this message, with the
        * conversations it passes on as counted when it was asked for (at most `MESSAGE_REFERENCES_MAX`, 20; absent in
        * requests from before they were kept).
        */
       followup: z
-        .object({ messageId: z.string(), message: z.string(), references: z.array(z.string()).max(20).optional() })
+        .object({
+          messageId: z.string(),
+          message: z.string(),
+          references: z.array(z.string()).max(20).optional(),
+          sessionLinks: z.array(z.string()).max(20).optional(),
+        })
         .nullable()
         .default(null),
     }),

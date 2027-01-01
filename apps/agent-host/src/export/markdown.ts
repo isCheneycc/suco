@@ -30,6 +30,7 @@ import {
 } from "@suco/shared";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import type { ResourceStore } from "../resources/store.ts";
+import { assistantAssetBindings, rewriteBoundAssetTargets } from "../sessions/recordAssets.ts";
 import { projectOpenUiInitialVisibleText } from "../ui/openuiProjector.ts";
 // "Export all conversations as Markdown": one file per conversation, with its messages, tool calls in
 // brief, and its delegations (what was handed to whom, and what came back). Pure rendering, plus the writer.
@@ -50,6 +51,7 @@ interface ExportStrings {
   userSelf: string;
   headingWithTime: (who: string, stamp: string) => string;
   attachmentLine: (name: string, version: string | undefined) => string;
+  artifactDeliveryLine: (title: string, uri: string) => string;
   fileChangeJoiner: string;
   webSearch: (query: string) => string;
   toolLine: (status: string, what: string) => string;
@@ -93,6 +95,7 @@ const EXPORT_STRINGS: Readonly<Record<ExportLocale, ExportStrings>> = {
     userSelf: "你",
     headingWithTime: (who, stamp) => `## ${who}（${stamp}）`,
     attachmentLine: (name, version) => `- 附件：${name} @${version}`,
+    artifactDeliveryLine: (title, uri) => `- 交付产物：[${title}](${uri})`,
     fileChangeJoiner: "，",
     webSearch: (query) => `搜索：${query}`,
     toolLine: (status, what) => `- 工具（${status}）：${what}`,
@@ -154,6 +157,7 @@ const EXPORT_STRINGS: Readonly<Record<ExportLocale, ExportStrings>> = {
     userSelf: "You",
     headingWithTime: (who, stamp) => `## ${who} (${stamp})`,
     attachmentLine: (name, version) => `- Attachment: ${name} @${version}`,
+    artifactDeliveryLine: (title, uri) => `- Delivered artifact: [${title}](${uri})`,
     fileChangeJoiner: ", ",
     webSearch: (query) => `Search: ${query}`,
     toolLine: (status, what) => `- Tool (${status}): ${what}`,
@@ -348,23 +352,32 @@ export function renderConversation(r: ConversationRecord): string {
                 : item.origin === "system"
                   ? "Suco"
                   : s.userSelf;
+        const bodyText = item.inlineAssets?.length
+          ? rewriteBoundAssetTargets(item.text, item.inlineAssets, formatAssetUri)
+          : item.text;
         const files = item.resources.map((a) => s.attachmentLine(resourceName(a), resourceVersion(a))).join("\n");
         entries.push({
           ordinal: item.ordinal,
-          text: `${s.headingWithTime(who, time(item.createdAt))}\n\n${item.text}${files ? `\n\n${files}` : ""}`,
+          text: `${s.headingWithTime(who, time(item.createdAt))}\n\n${bodyText}${files ? `\n\n${files}` : ""}`,
         });
         break;
       }
       case "assistant_message": {
+        const bindings = assistantAssetBindings(item);
+        const exportSource = bindings.length
+          ? rewriteBoundAssetTargets(item.text, bindings, formatAssetUri)
+          : item.text;
         const scan =
-          item.text.includes("```") || item.text.includes("~~~") ? scanMarkdownWithNativeUiCandidates(item.text) : null;
+          exportSource.includes("```") || exportSource.includes("~~~")
+            ? scanMarkdownWithNativeUiCandidates(exportSource)
+            : null;
         const plannedBlocks = planStructuredContentBlocks(item.blocks, scan?.candidates.length ?? 0);
         const blockFallbacks = plannedBlocks.map((entry) => blockExportText(entry, s)).filter((t) => t !== "");
         const resourceLines = (item.resources ?? []).map(formatAssetUri);
         const hasBlocks = (item.blocks?.length ?? 0) > 0;
-        if (item.text.trim() || blockFallbacks.length > 0 || resourceLines.length > 0 || hasBlocks) {
+        if (exportSource.trim() || blockFallbacks.length > 0 || resourceLines.length > 0 || hasBlocks) {
           const parts: string[] = [];
-          if (item.text.trim()) parts.push(formatAssistantExportText(item.text, s, scan));
+          if (exportSource.trim()) parts.push(formatAssistantExportText(exportSource, s, scan));
           parts.push(...blockFallbacks, ...resourceLines);
           if (parts.length === 0 && hasBlocks) {
             parts.push((item.blocks ?? []).map((b) => `[${b.type} v${b.version}]`).join("\n\n"));
@@ -374,6 +387,14 @@ export function renderConversation(r: ConversationRecord): string {
             text: `## ${model}\n\n${parts.join("\n\n")}`,
           });
         }
+        break;
+      }
+      case "artifact_delivery": {
+        const ref = item.resources[0];
+        entries.push({
+          ordinal: item.ordinal,
+          text: s.artifactDeliveryLine(ref.title, formatAssetUri(ref)),
+        });
         break;
       }
       case "tool_call": {
@@ -576,7 +597,10 @@ export async function exportConversations(
   const byId = new Map(threads.map((t) => [t.id, t]));
   for (const thread of threads) {
     const { items, requests, turns } = allItems(read, thread.id);
-    const refs = items.flatMap((item) => ("resources" in item ? (item.resources ?? []) : []));
+    const refs = items.flatMap((item) => [
+      ...("resources" in item ? (item.resources ?? []) : []),
+      ...(item.kind === "user_message" && item.inlineAssets ? item.inlineAssets.map((b) => b.ref) : []),
+    ]);
     const tasks = read.tasksRequestedBy(thread.id);
     refs.push(...tasks.flatMap((task) => task.resources ?? []));
     if (refs.length && !resources) throw new Error("resource store unavailable for export");

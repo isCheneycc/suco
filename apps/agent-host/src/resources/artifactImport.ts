@@ -7,6 +7,7 @@ import {
   ResourcePath,
   type Artifact,
   type ArtifactUpload,
+  type PublicationIntent,
   type Thread,
 } from "@suco/protocol";
 import {
@@ -741,6 +742,7 @@ export function publishPreparedArtifact(
         actorId: string;
         identity: CommandIdentity;
         payload: PreparedArtifactPayload;
+        intent?: PublicationIntent;
         checkExisting?: boolean;
         onCleanupError?: (error: unknown, uploadIds: string[]) => void;
       }
@@ -753,6 +755,7 @@ export function publishPreparedArtifact(
         actorId: string;
         identity: CommandIdentity;
         payload: PreparedArtifactPayload;
+        intent?: PublicationIntent;
         checkExisting?: boolean;
         onCleanupError?: (error: unknown, uploadIds: string[]) => void;
       },
@@ -782,6 +785,9 @@ export function publishPreparedArtifact(
         },
         params.identity,
         "agent",
+        undefined,
+        "deliverable",
+        params.intent,
       );
     }
     return orchestrator.resources.publish(
@@ -794,6 +800,9 @@ export function publishPreparedArtifact(
       },
       params.identity,
       "agent",
+      undefined,
+      "deliverable",
+      params.intent,
     );
   } finally {
     if (staged.length > 0) {

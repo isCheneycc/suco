@@ -6,13 +6,25 @@ import {
   type ArtifactPublication,
   ArtifactRef,
   type ArtifactRole,
+  formatShortRefHandle,
   type ManifestEntry,
+  type ResourceRef,
+  resourceKey,
   type RpcParams,
   type RpcResult,
+  TURN_DELIVERIES_MAX,
+  type TurnDeliveries,
+  TurnDelivery,
 } from "@suco/protocol";
 import type { Database } from "../storage/db.ts";
 import { CommandRejected } from "../orchestration/types.ts";
 import { digestOf } from "./files.ts";
+import {
+  allocateResourceHandle,
+  lookupHandleSerial,
+  lookupHandleTarget as lookupResourceHandleTarget,
+  type ResourceHandleTarget,
+} from "./handles.ts";
 
 export function invalid(message: string): never {
   throw new CommandRejected("resource_invalid", message);
@@ -112,6 +124,12 @@ export function projectPublication(db: Database, { artifact: a, manifest: m, rev
     r.sourceTurnId,
     r.createdAt,
   );
+  allocateResourceHandle(
+    db,
+    r.environmentId,
+    resourceKey({ environmentId: r.environmentId, kind: "artifact_revision", revisionId: r.id }),
+    r.createdAt,
+  );
 }
 export function projectAnnotation(db: Database, a: Annotation) {
   const result = db
@@ -145,14 +163,34 @@ const fields =
 const revisions =
   "id,artifact_id artifactId,environment_id environmentId,manifest_id manifestId,parent_revision_id parentRevisionId,author_kind authorKind,author_id authorId,source_turn_id sourceTurnId,created_at createdAt";
 
-// A queued incoming message keeps its bytes alive for delivery, but only the
-// resulting item grants read access. Ordinary queued attachments stay readable.
-const readableArtifactPin = `p.owner_kind != 'turn_origin' AND (
-  p.owner_kind != 'queue' OR EXISTS (
-    SELECT 1 FROM queue_entries q WHERE q.id=p.owner_id AND q.thread_id=p.thread_id
-      AND json_extract(q.session_context,'$.kind') IS NOT 'incoming'
-  )
-)`;
+/**
+ * Readable thread-scoped pin predicate (table alias `p` for `resource_pins`):
+ * - Includes `item` and `task` pins, unexpired `edit_pin` rows, and ordinary (non-`incoming`) `queue` entries.
+ * - Explicitly excludes `turn_origin`, undelivered `incoming` queue entries, and threadless `stash`/`stash_grace` pins.
+ */
+export function readableThreadPinSql(nowParam: string): string {
+  return `(
+    p.owner_kind IN ('item', 'task')
+    OR (
+      p.owner_kind = 'edit_pin'
+      AND EXISTS (
+        SELECT 1 FROM resource_edit_pins e
+        WHERE e.thread_id = p.thread_id
+          AND e.resource_key = p.resource_key
+          AND e.expires_at > ${nowParam}
+      )
+    )
+    OR (
+      p.owner_kind = 'queue'
+      AND EXISTS (
+        SELECT 1 FROM queue_entries q
+        WHERE q.id = p.owner_id
+          AND q.thread_id = p.thread_id
+          AND json_extract(q.session_context, '$.kind') IS NOT 'incoming'
+      )
+    )
+  )`;
+}
 
 export class ResourceCatalog {
   protected readonly db: Database;
@@ -160,6 +198,19 @@ export class ResourceCatalog {
   constructor(db: Database, environmentId: string) {
     this.db = db;
     this.environmentId = environmentId;
+  }
+  handleSerialOf(ref: ResourceRef): number | null {
+    if (ref.environmentId !== this.environmentId) return null;
+    if (ref.kind === "workspace_file" && !ref.digest) return null;
+    return lookupHandleSerial(this.db, this.environmentId, resourceKey(ref));
+  }
+  formatShortRef(ref: ResourceRef): string | null {
+    const serial = this.handleSerialOf(ref);
+    if (serial === null) return null;
+    return formatShortRefHandle(serial, ref.kind === "artifact_revision" ? ref.memberPath : undefined);
+  }
+  lookupHandleTarget(serial: number): ResourceHandleTarget | null {
+    return lookupResourceHandleTarget(this.db, this.environmentId, serial);
   }
   list(thread: string) {
     return this.db
@@ -169,11 +220,11 @@ export class ResourceCatalog {
       .all(thread, this.environmentId)
       .map((r) => Artifact.parse(r));
   }
-  /** Only deliverable artifacts (`role = 'deliverable'`) delivered via an assistant message or a
-   * completed tool call count. Tool captures (`role = 'capture'`) stay visible inline and in tool
-   * cards without entering session outputs, and cross-thread outputs remain independent of whether
-   * the originating thread survives. Ownership, tool captures and task results keep resources alive
-   * independently. A member link delivers the same revision as its entry. */
+  /** Only deliverable artifacts (`role = 'deliverable'`) delivered via a first-class `artifact_delivery`
+   * item, an assistant message, or a completed tool call count. Tool captures (`role = 'capture'`) stay
+   * visible inline and in tool cards without entering session outputs, and cross-thread outputs remain
+   * independent of whether the originating thread survives. Ownership, tool captures and task results keep
+   * resources alive independently. A member link delivers the same revision as its entry. */
   outputs(threadId: string): RpcResult<"artifacts.outputs"> {
     // Revision insertion order follows the single revision chain. Re-sharing an older
     // revision moves the artifact up the list without changing which version opens.
@@ -190,7 +241,8 @@ export class ResourceCatalog {
         WHERE p.environment_id=? AND p.thread_id=? AND p.owner_kind='item'
           AND a.role='deliverable'
           AND (
-            i.kind='assistant_message'
+            i.kind='artifact_delivery'
+            OR i.kind='assistant_message'
             OR (i.kind='tool_call' AND json_extract(i.content,'$.status')='completed')
           )
         GROUP BY r.rowid
@@ -221,7 +273,172 @@ export class ResourceCatalog {
       revisionIds: JSON.parse(String(history)),
     }));
   }
-  pinnedRevisionIds(threadId: string, artifactId: string): string[] {
+  /**
+   * Batch read projection of formal per-turn deliverables (`artifact_delivery` items and completed
+   * deliverable `tool_call` items, excluding `capture` artifacts) for `turnIds`. Folds revisions per
+   * `(turn_id, artifact_id)` to the highest revision (`r.rowid DESC, i.ordinal DESC`), orders each
+   * turn by `deliveryOrdinal ASC`, caps `items` at `TURN_DELIVERIES_MAX` while preserving exact `total`,
+   * and omits turns with zero deliveries from the returned map.
+   */
+  turnDeliveries(threadId: string, turnIds: readonly string[]): Map<string, TurnDeliveries> {
+    const result = new Map<string, TurnDeliveries>();
+    if (turnIds.length === 0) return result;
+    const uniqueTurnIds = [...new Set(turnIds)];
+    const chunkSize = 500;
+    type Acc = {
+      turnId: string;
+      artifactId: string;
+      revisionIds: Set<string>;
+      deliveryOrdinal: number;
+      deliveredAt: number;
+      bestRevisionId: string;
+      bestRevRowid: number;
+      bestOrdinal: number;
+      environmentId: string;
+      title: string;
+      artifactKind: string;
+      manifestId: string;
+      entryPath: string;
+      size: number;
+      mime: string;
+      digest: string;
+    };
+    const grouped = new Map<string, Map<string, Acc>>();
+    for (let offset = 0; offset < uniqueTurnIds.length; offset += chunkSize) {
+      const chunk = uniqueTurnIds.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(`
+        SELECT
+          i.turn_id AS turnId,
+          r.artifact_id AS artifactId,
+          r.id AS revisionId,
+          r.rowid AS revRowid,
+          i.ordinal AS ordinal,
+          i.updated_at AS deliveredAt,
+          a.environment_id AS environmentId,
+          a.title,
+          a.kind AS artifactKind,
+          m.id AS manifestId,
+          m.entry_path AS entryPath,
+          e.size,
+          e.mime,
+          e.blob_digest AS digest
+        FROM items i
+        CROSS JOIN resource_pins p
+          ON p.owner_kind = 'item'
+         AND p.owner_id = i.id
+         AND p.thread_id = i.thread_id
+         AND p.environment_id = ?
+        CROSS JOIN artifact_revisions r
+          ON r.id = json_extract(p.ref_json, '$.revisionId')
+         AND r.environment_id = p.environment_id
+         AND r.artifact_id = p.artifact_id
+        CROSS JOIN artifacts a
+          ON a.id = r.artifact_id
+         AND a.environment_id = r.environment_id
+        CROSS JOIN manifests m
+          ON m.id = r.manifest_id AND m.environment_id = a.environment_id
+        CROSS JOIN manifest_entries e
+          ON e.manifest_id = m.id AND e.environment_id = m.environment_id AND e.path = m.entry_path
+        WHERE +i.thread_id = ?
+          AND i.turn_id IN (${placeholders})
+          AND (
+            i.kind = 'artifact_delivery'
+            OR (i.kind = 'tool_call' AND json_extract(i.content, '$.status') = 'completed')
+          )
+          AND a.role = 'deliverable'
+      `)
+        .all(this.environmentId, threadId, ...chunk) as Array<Record<string, unknown>>;
+
+      for (const row of rows) {
+        const turnId = String(row.turnId);
+        const artifactId = String(row.artifactId);
+        const revisionId = String(row.revisionId);
+        const revRowid = Number(row.revRowid);
+        const ordinal = Number(row.ordinal);
+        const deliveredAt = Number(row.deliveredAt);
+        let byArtifact = grouped.get(turnId);
+        if (!byArtifact) {
+          byArtifact = new Map();
+          grouped.set(turnId, byArtifact);
+        }
+        const existing = byArtifact.get(artifactId);
+        if (!existing) {
+          byArtifact.set(artifactId, {
+            turnId,
+            artifactId,
+            revisionIds: new Set([revisionId]),
+            deliveryOrdinal: ordinal,
+            deliveredAt,
+            bestRevisionId: revisionId,
+            bestRevRowid: revRowid,
+            bestOrdinal: ordinal,
+            environmentId: String(row.environmentId),
+            title: String(row.title),
+            artifactKind: String(row.artifactKind),
+            manifestId: String(row.manifestId),
+            entryPath: String(row.entryPath),
+            size: Number(row.size),
+            mime: String(row.mime),
+            digest: String(row.digest),
+          });
+        } else {
+          existing.revisionIds.add(revisionId);
+          if (ordinal > existing.deliveryOrdinal) existing.deliveryOrdinal = ordinal;
+          if (deliveredAt > existing.deliveredAt) existing.deliveredAt = deliveredAt;
+          if (
+            revRowid > existing.bestRevRowid ||
+            (revRowid === existing.bestRevRowid && ordinal > existing.bestOrdinal)
+          ) {
+            existing.bestRevisionId = revisionId;
+            existing.bestRevRowid = revRowid;
+            existing.bestOrdinal = ordinal;
+            existing.manifestId = String(row.manifestId);
+            existing.entryPath = String(row.entryPath);
+            existing.size = Number(row.size);
+            existing.mime = String(row.mime);
+            existing.digest = String(row.digest);
+          }
+        }
+      }
+    }
+
+    for (const [turnId, byArtifact] of grouped) {
+      const sorted = [...byArtifact.values()].toSorted(
+        (a, b) =>
+          a.deliveryOrdinal - b.deliveryOrdinal ||
+          a.bestRevRowid - b.bestRevRowid ||
+          (a.artifactId < b.artifactId ? -1 : a.artifactId > b.artifactId ? 1 : 0),
+      );
+      const items = sorted.slice(0, TURN_DELIVERIES_MAX).map((acc) => {
+        const ref = ArtifactRef.parse({
+          kind: "artifact_revision",
+          environmentId: acc.environmentId,
+          artifactId: acc.artifactId,
+          revisionId: acc.bestRevisionId,
+          manifestId: acc.manifestId,
+          entryPath: acc.entryPath,
+          title: acc.title,
+          artifactKind: acc.artifactKind,
+          size: acc.size,
+          mime: acc.mime,
+          ...(acc.mime.startsWith("image/") ? { blobDigest: acc.digest } : {}),
+        });
+        return TurnDelivery.parse({
+          artifactId: ref.artifactId,
+          revisionId: ref.revisionId,
+          ref,
+          deliveryOrdinal: acc.deliveryOrdinal,
+          deliveredAt: acc.deliveredAt,
+          revisionCount: acc.revisionIds.size,
+        });
+      });
+      result.set(turnId, { items, total: sorted.length });
+    }
+    return result;
+  }
+  pinnedRevisionIds(threadId: string, artifactId: string, now = Date.now()): string[] {
     const rows = this.db
       .prepare(
         `SELECT DISTINCT r.id revisionId, r.created_at, r.rowid
@@ -231,17 +448,17 @@ export class ResourceCatalog {
           AND r.artifact_id = p.artifact_id
           AND r.environment_id = p.environment_id
          WHERE p.environment_id = ?1 AND p.thread_id = ?2 AND p.artifact_id = ?3
-           AND ${readableArtifactPin}
+           AND ${readableThreadPinSql("?4")}
          ORDER BY r.created_at DESC, r.rowid DESC`,
       )
-      .all(this.environmentId, threadId, artifactId) as { revisionId: string }[];
+      .all(this.environmentId, threadId, artifactId, now) as { revisionId: string }[];
     return rows.map((r) => String(r.revisionId));
   }
   listAccessiblePage(
     threadId: string,
     limit: number,
     offset: number,
-    options?: { role?: ArtifactRole },
+    options?: { role?: ArtifactRole; now?: number },
   ): {
     items: Array<{
       artifact: Artifact;
@@ -252,6 +469,7 @@ export class ResourceCatalog {
     hasMore: boolean;
   } {
     const roleFilter = options?.role ?? null;
+    const now = options?.now ?? Date.now();
     const rows = this.db
       .prepare(
         `SELECT ${fields},
@@ -264,7 +482,7 @@ export class ResourceCatalog {
                    AND r.artifact_id = a.id
                    AND r.environment_id = a.environment_id
                   WHERE p.environment_id = ?1 AND p.thread_id = ?2 AND p.artifact_id = a.id
-                    AND ${readableArtifactPin}
+                    AND ${readableThreadPinSql("?6")}
                   ORDER BY r.created_at DESC, r.rowid DESC
                   LIMIT 1
                 ) END AS visibleRevisionId,
@@ -276,7 +494,7 @@ export class ResourceCatalog {
                    AND r.artifact_id = a.id
                    AND r.environment_id = a.environment_id
                   WHERE p.environment_id = ?1 AND p.thread_id = ?2 AND p.artifact_id = a.id
-                    AND ${readableArtifactPin}
+                    AND ${readableThreadPinSql("?6")}
                   ORDER BY r.created_at DESC, r.rowid DESC
                   LIMIT 1
                 ) END AS visibleUpdatedAt
@@ -292,13 +510,13 @@ export class ResourceCatalog {
                 AND r.artifact_id = a.id
                 AND r.environment_id = a.environment_id
                WHERE p.environment_id = ?1 AND p.thread_id = ?2 AND p.artifact_id = a.id
-                 AND ${readableArtifactPin}
+                 AND ${readableThreadPinSql("?6")}
              )
            )
          ORDER BY visibleUpdatedAt DESC, a.id ASC
          LIMIT ?3 OFFSET ?4`,
       )
-      .all(this.environmentId, threadId, limit + 1, offset, roleFilter) as Array<
+      .all(this.environmentId, threadId, limit + 1, offset, roleFilter, now) as Array<
       Record<string, unknown> & { owned: number; visibleRevisionId: string; visibleUpdatedAt: number }
     >;
     const hasMore = rows.length > limit;
@@ -359,30 +577,6 @@ export class ResourceCatalog {
       .prepare("SELECT " + revisions + " FROM artifact_revisions WHERE id=? AND environment_id=?")
       .get(id, this.environmentId);
     return row ? ArtifactRevision.parse(row) : null;
-  }
-  /**
-   * Whether `threadId` owns `artifactId` or holds a readable pin to `revisionId` of `artifactId`.
-   * Mirrors `listAccessiblePage`'s ownership/pin authorization boundary.
-   */
-  isRevisionAccessible(threadId: string, artifactId: string, revisionId: string): boolean {
-    const artifact = this.findArtifact(artifactId);
-    if (!artifact) return false;
-    if (artifact.threadId === threadId) return true;
-    return this.pinnedRevisionIds(threadId, artifactId).includes(revisionId);
-  }
-  /** Revisions of `artifactId` accessible to `threadId` (all revisions if owned, otherwise only pinned revisions). */
-  accessibleRevisionsOf(threadId: string, artifactId: string): ArtifactRevision[] {
-    const artifact = this.findArtifact(artifactId);
-    if (!artifact) return [];
-    const all = this.db
-      .prepare(
-        "SELECT " + revisions + " FROM artifact_revisions WHERE artifact_id=? AND environment_id=? ORDER BY rowid DESC",
-      )
-      .all(artifactId, this.environmentId)
-      .map((r) => ArtifactRevision.parse(r));
-    if (artifact.threadId === threadId) return all;
-    const pinned = new Set(this.pinnedRevisionIds(threadId, artifactId));
-    return all.filter((rev) => pinned.has(rev.id));
   }
   revision(artifactId: string, id: string) {
     return this.findRevision(artifactId, id) ?? invalid("unknown artifact revision");

@@ -16,17 +16,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { ATTACHMENT_MAX_BYTES, type LocalResourceFile, type ManifestEntry } from "@suco/protocol";
-/** Images the providers take as images (both read PNG, JPEG, GIF and WebP). */
-const IMAGE_SIGNATURES: { mime: string; test: (b: Uint8Array) => boolean }[] = [
-  { mime: "image/png", test: (b) => b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 },
-  { mime: "image/jpeg", test: (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
-  { mime: "image/gif", test: (b) => b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38 },
-  {
-    mime: "image/webp",
-    test: (b) =>
-      String.fromCharCode(...b.subarray(0, 4)) === "RIFF" && String.fromCharCode(...b.subarray(8, 12)) === "WEBP",
-  },
-];
+import { isSupportedImageMime, sniffImageMime } from "@suco/shared";
 /** Larger images go as files. */
 export const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
 
@@ -56,10 +46,9 @@ export class AttachmentIsFolder extends Error {}
 export class ResourceIntegrityError extends Error {}
 export class MissingArtifactPath extends Error {}
 export const digestOf = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
-export const imageMime = (bytes: Uint8Array) => IMAGE_SIGNATURES.find((s) => s.test(bytes))?.mime;
+export const imageMime = sniffImageMime;
 export const contentType = (bytes: Uint8Array, claim: string) =>
-  imageMime(bytes) ??
-  (!claim || IMAGE_SIGNATURES.some((s) => s.mime === claim) ? "application/octet-stream" : claim.slice(0, 200));
+  imageMime(bytes) ?? (!claim || isSupportedImageMime(claim) ? "application/octet-stream" : claim.slice(0, 200));
 
 function same(a: BigIntStats, b: BigIntStats) {
   return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.ctimeNs === b.ctimeNs;

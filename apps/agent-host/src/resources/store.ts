@@ -18,6 +18,7 @@ import {
   type ArtifactRevision,
   type ArtifactRole,
   type ArtifactRef,
+  type PublicationIntent,
   type WorkspaceFileRef,
   type Item,
   type RpcParams,
@@ -45,6 +46,7 @@ import {
   verifyTree,
   safeName,
 } from "./files.ts";
+import { allocateResourceHandle } from "./handles.ts";
 import { insertBlob, invalid, manifestDigest, reference, ResourceCatalog } from "./model.ts";
 import {
   assertResourceEnvironment,
@@ -461,7 +463,9 @@ export class ResourceStore extends ResourceCatalog {
           .prepare(`
         SELECT 1 FROM (
           SELECT r.value ref FROM items i,json_each(i.content,'$.resources') r WHERE i.thread_id=?1
+          UNION ALL SELECT j.value->'$.ref' ref FROM items i,json_each(CASE WHEN json_type(i.content,'$.inlineAssets')='array' THEN json_extract(i.content,'$.inlineAssets') ELSE '[]' END) j WHERE i.thread_id=?1
           UNION ALL SELECT r.value FROM queue_entries q,json_each(q.resources) r WHERE q.thread_id=?1
+          UNION ALL SELECT j.value->'$.ref' FROM queue_entries q,json_each(CASE WHEN json_type(q.inline_assets)='array' THEN q.inline_assets ELSE '[]' END) j WHERE q.thread_id=?1
           UNION ALL SELECT ref FROM resource_edit_pins WHERE thread_id=?1 AND expires_at>?2
         ) WHERE json_extract(ref,'$.kind')='workspace_file' AND json_extract(ref,'$.workspaceId')=?3
           AND json_extract(ref,'$.repoPath')=?4 AND json_extract(ref,'$.digest')=?5 LIMIT 1
@@ -480,10 +484,17 @@ export class ResourceStore extends ResourceCatalog {
     if (ref.kind === "user_input") {
       const input = this.#input(ref, actor);
       if (input.staged) {
+        const committedAt = Date.now();
         publish(this.#blob(ref.blobDigest), input.bytes, ref.blobDigest);
         this.db
           .prepare("UPDATE user_inputs SET state='committed',committed_at=?,expires_at=NULL WHERE id=?")
-          .run(Date.now(), ref.inputId);
+          .run(committedAt, ref.inputId);
+        allocateResourceHandle(
+          this.db,
+          this.environmentId,
+          resourceKey({ environmentId: this.environmentId, kind: "user_input", inputId: ref.inputId }),
+          committedAt,
+        );
         // Once committed in this transaction, the staging copy is obsolete and eligible for verified sweep cleanup.
         recordPendingResourceRemovals(this.db, { staging: [ref.inputId] });
       }
@@ -504,13 +515,26 @@ export class ResourceStore extends ResourceCatalog {
     return transaction(this.db, () => this.#pin(ref, bytes));
   }
   #pin(ref: WorkspaceFileRef, bytes: Buffer) {
+    const now = Date.now();
     const digest = digestOf(bytes);
     const mime = contentType(bytes, ref.mime);
     publish(this.#blob(digest), bytes, digest);
-    insertBlob(this.db, this.environmentId, digest, ref.size, Date.now());
+    insertBlob(this.db, this.environmentId, digest, ref.size, now);
     this.db
       .prepare("INSERT OR IGNORE INTO workspace_snapshots VALUES(?,?,?,?,?,?,?,?)")
-      .run(this.environmentId, ref.workspaceId, ref.repoPath, digest, ref.size, mime, ref.mode ?? null, Date.now());
+      .run(this.environmentId, ref.workspaceId, ref.repoPath, digest, ref.size, mime, ref.mode ?? null, now);
+    allocateResourceHandle(
+      this.db,
+      this.environmentId,
+      resourceKey({
+        environmentId: this.environmentId,
+        kind: "workspace_file",
+        workspaceId: ref.workspaceId,
+        repoPath: ref.repoPath,
+        digest,
+      }),
+      now,
+    );
     // The path and digest identify one immutable snapshot. A later sender's hints
     // cannot change the metadata already used by historical messages.
     const stored = this.db
@@ -624,15 +648,23 @@ export class ResourceStore extends ResourceCatalog {
     return this.materialize(ref).path;
   }
   validate(items: readonly Item[]) {
-    for (const item of items) if ("resources" in item) for (const ref of item.resources ?? []) this.read(ref);
+    for (const item of items) {
+      if ("resources" in item) for (const ref of item.resources ?? []) this.read(ref);
+      if (item.kind === "user_message" && item.inlineAssets) {
+        for (const binding of item.inlineAssets) this.read(binding.ref);
+      }
+    }
   }
   // Mirror the running prefix copied by copyRunningTurn, plus everything moved from the side chat.
   validatePromotion(side: string, running: { turnId: string; throughOrdinal: number } | null) {
     const rows = this.db
       .prepare(`
-      SELECT j.value ref FROM items i,json_each(i.content,'$.resources') j WHERE i.thread_id=?1
+      SELECT j.value ref FROM items i,json_each(CASE WHEN json_type(i.content,'$.resources')='array' THEN json_extract(i.content,'$.resources') ELSE '[]' END) j WHERE i.thread_id=?1
+       OR (i.turn_id=?2 AND i.ordinal<=?3 AND i.kind IN ('user_message','artifact_delivery'))
+      UNION ALL SELECT j.value->'$.ref' ref FROM items i,json_each(CASE WHEN json_type(i.content,'$.inlineAssets')='array' THEN json_extract(i.content,'$.inlineAssets') ELSE '[]' END) j WHERE i.thread_id=?1
        OR (i.turn_id=?2 AND i.ordinal<=?3 AND i.kind='user_message')
       UNION ALL SELECT j.value FROM queue_entries q,json_each(q.resources) j WHERE q.thread_id=?1
+      UNION ALL SELECT j.value->'$.ref' FROM queue_entries q,json_each(CASE WHEN json_type(q.inline_assets)='array' THEN q.inline_assets ELSE '[]' END) j WHERE q.thread_id=?1
       UNION ALL SELECT ref FROM resource_edit_pins WHERE thread_id=?1 AND expires_at>?4
     `)
       .all(side, running?.turnId ?? null, running?.throughOrdinal ?? 0, Date.now());
@@ -645,7 +677,8 @@ export class ResourceStore extends ResourceCatalog {
   validateFork(threadId: string, through: number) {
     const rows = this.db
       .prepare(
-        `SELECT j.value ref FROM items i JOIN turns t ON t.id=i.turn_id,json_each(i.content,'$.resources') j WHERE i.thread_id=? AND t.ordinal<=?`,
+        `SELECT j.value ref FROM items i JOIN turns t ON t.id=i.turn_id,json_each(CASE WHEN json_type(i.content,'$.resources')='array' THEN json_extract(i.content,'$.resources') ELSE '[]' END) j WHERE i.thread_id=?1 AND t.ordinal<=?2
+         UNION ALL SELECT j.value->'$.ref' ref FROM items i JOIN turns t ON t.id=i.turn_id,json_each(CASE WHEN json_type(i.content,'$.inlineAssets')='array' THEN json_extract(i.content,'$.inlineAssets') ELSE '[]' END) j WHERE i.thread_id=?1 AND t.ordinal<=?2`,
       )
       .all(threadId, through);
     for (const row of rows) this.read(JSON.parse(String(row.ref)));
@@ -661,6 +694,7 @@ export class ResourceStore extends ResourceCatalog {
     kind: ArtifactRevision["authorKind"] = "user",
     authorize?: () => void,
     role: ArtifactRole = "deliverable",
+    intent?: PublicationIntent,
   ): ArtifactRef {
     this.#open();
     const now = Date.now(),
@@ -752,7 +786,12 @@ export class ResourceStore extends ResourceCatalog {
     this.#host.dispatch({
       commandId: params.commandId,
       identity,
-      command: { type: "artifact.publish", publication: { artifact, manifest, revision } },
+      command: {
+        type: "artifact.publish",
+        publication: { artifact, manifest, revision },
+        ...(intent !== undefined ? { intent } : {}),
+        ...(intent === "deliver" ? { deliveryItemId: randomUUID() } : {}),
+      },
       rpcResult: ref,
     });
     if (

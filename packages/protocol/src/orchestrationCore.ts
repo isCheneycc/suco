@@ -1,4 +1,11 @@
-import { ArtifactPublication, Annotation } from "./resources.ts";
+import {
+  ASSET_BINDINGS_MAX,
+  Annotation,
+  ArtifactPublication,
+  FailedAssetBinding,
+  InlineAssetBinding,
+  TurnDeliveries,
+} from "./resources.ts";
 import { z } from "zod";
 import {
   Item,
@@ -371,7 +378,7 @@ export const eventSchemaFactories = {
   "task.changed": () => event("task.changed", z.object({ task: Task })),
   "settings.changed": () => event("settings.changed", SettingsChangedPayload),
   "queue.added": () => event("queue.added", z.object({ entry: QueueEntry })),
-  /** `references` / `skills`: updated mentions after an edit (invalidated ones dropped). */
+  /** `references` / `skills` / inline asset bindings: updated after an edit (invalidated ones dropped; `[]`/`false` clears prior values). */
   "queue.edited": () =>
     event(
       "queue.edited",
@@ -382,6 +389,9 @@ export const eventSchemaFactories = {
         references: MessageReferences.optional(),
         session: SessionContext.optional(),
         skills: MessageSkillMentions.optional(),
+        inlineAssets: z.array(InlineAssetBinding).max(ASSET_BINDINGS_MAX).optional(),
+        failedAssets: z.array(FailedAssetBinding).max(ASSET_BINDINGS_MAX).optional(),
+        assetBindingTruncated: z.boolean().optional(),
       }),
     ),
   "queue.removed": () =>
@@ -469,6 +479,8 @@ export const eventSchemaFactories = {
         completedAt: Timestamp,
         /** `turn.markCompleted`'s; `null` when the provider gave none (and in events from before it was kept). */
         nativeAnchor: z.string().nullable().default(null),
+        /** Optional transient wire-only authoritative turn deliverable summary attached by Host WS push. */
+        turnDeliveries: TurnDeliveries.optional(),
       }),
     ),
   "files.turnCaptured": () => event("files.turnCaptured", TurnCapture),
@@ -478,7 +490,16 @@ export const eventSchemaFactories = {
   "artifact.published": () => event("artifact.published", ArtifactPublication),
   "annotation.recorded": () => event("annotation.recorded", z.object({ annotation: Annotation })),
   "item.recorded": () =>
-    event("item.recorded", z.object({ item: Item, physicalKeys: ToolPhysicalKeys, fileVersions: ToolPhysicalKeys })),
+    event(
+      "item.recorded",
+      z.object({
+        item: Item,
+        physicalKeys: ToolPhysicalKeys,
+        fileVersions: ToolPhysicalKeys,
+        /** Optional transient wire-only authoritative turn deliverable summary attached by Host WS push. */
+        turnDeliveries: TurnDeliveries.optional(),
+      }),
+    ),
   "request.opened": () => event("request.opened", z.object({ request: RuntimeRequestRecord })),
   "request.answered": () =>
     event("request.answered", z.object({ threadId: Id, requestId: Id, answer: RuntimeAnswer, answeredAt: Timestamp })),

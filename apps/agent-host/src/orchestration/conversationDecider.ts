@@ -2,7 +2,9 @@ import { canSteerInto, canRetryCodex, resourceName, sameEffectiveModel } from "@
 import type {
   ResourceRef,
   Command,
+  FailedAssetBinding,
   GuestTurn,
+  InlineAssetBinding,
   Item,
   ModelSelection,
   MessageOrigin,
@@ -108,6 +110,9 @@ export function retryCodex(command: Of<"thread.retryCodex">, ctx: DecideContext)
       id: ctx.newId(),
       text: input.text,
       resources: input.resources,
+      ...(input.inlineAssets?.length ? { inlineAssets: input.inlineAssets } : {}),
+      ...(input.failedAssets?.length ? { failedAssets: input.failedAssets } : {}),
+      ...(input.assetBindingTruncated ? { assetBindingTruncated: true as const } : {}),
       references: input.references,
       session: input.session,
       skills: input.skills,
@@ -181,6 +186,9 @@ export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContex
     id: command.messageId,
     text: command.text,
     resources,
+    ...(ctx.inlineAssets?.inlineAssets?.length ? { inlineAssets: [...ctx.inlineAssets.inlineAssets] } : {}),
+    ...(ctx.inlineAssets?.failedAssets?.length ? { failedAssets: [...ctx.inlineAssets.failedAssets] } : {}),
+    ...(ctx.inlineAssets?.assetBindingTruncated ? { assetBindingTruncated: true as const } : {}),
     references: command.references ?? [],
     ...links,
     ...(command.skills !== undefined ? { skills: command.skills } : {}),
@@ -423,6 +431,7 @@ export function editQueued(command: Of<"queue.edit">, ctx: DecideContext): Event
       ? { ...entry.session, ids: entry.session.ids.filter((id) => command.text.includes(threadReference(id))) }
       : undefined;
   const references = entry.references.filter((id) => command.text.includes(threadReference(id)));
+  const editedAssets = ctx.editedInlineAssets;
   const events: EventDraft[] = [
     {
       type: "queue.edited",
@@ -433,22 +442,40 @@ export function editQueued(command: Of<"queue.edit">, ctx: DecideContext): Event
         references,
         ...(session ? { session } : {}),
         ...(nextSkills !== undefined ? { skills: nextSkills } : {}),
+        ...(editedAssets
+          ? {
+              inlineAssets: [...editedAssets.inlineAssets],
+              failedAssets: [...editedAssets.failedAssets],
+              assetBindingTruncated: editedAssets.assetBindingTruncated,
+            }
+          : {}),
       },
     },
   ];
   if (entry.preparing) {
-    const nextQueue = readModel.queue(thread.id).map((e) =>
-      e.id === entry.id
-        ? {
-            ...e,
-            text: command.text,
-            references,
-            ...(session ? { session } : {}),
-            ...(nextSkills !== undefined ? { skills: nextSkills } : {}),
-            preparing: false,
-          }
-        : e,
-    );
+    const nextQueue = readModel.queue(thread.id).map((e) => {
+      if (e.id !== entry.id) return e;
+      const {
+        inlineAssets: _prevInline,
+        failedAssets: _prevFailed,
+        assetBindingTruncated: _prevTruncated,
+        ...entryBase
+      } = e;
+      const nextInline = editedAssets ? editedAssets.inlineAssets : e.inlineAssets;
+      const nextFailed = editedAssets ? editedAssets.failedAssets : e.failedAssets;
+      const nextTruncated = editedAssets ? editedAssets.assetBindingTruncated : e.assetBindingTruncated === true;
+      return {
+        ...entryBase,
+        text: command.text,
+        references,
+        ...(session ? { session } : {}),
+        ...(nextSkills !== undefined ? { skills: nextSkills } : {}),
+        ...(nextInline?.length ? { inlineAssets: [...nextInline] } : {}),
+        ...(nextFailed?.length ? { failedAssets: [...nextFailed] } : {}),
+        ...(nextTruncated ? { assetBindingTruncated: true as const } : {}),
+        preparing: false,
+      };
+    });
     events.push(...startNext(ctx, thread, nextQueue));
   }
   return events;
@@ -599,10 +626,10 @@ export function resumeQueue(command: Of<"queue.resume">, ctx: DecideContext): Ev
  */
 function buildRestoredQueue(
   command: Of<"queue.restore">,
-  readModel: DecideContext["readModel"],
+  ctx: DecideContext,
   thread: Thread,
-  now: number,
 ): { entries: QueueEntry[]; ordered: QueueEntry[]; selected: Of<"queue.restore">["entries"] } {
+  const { readModel, now } = ctx;
   const queue = readModel.queue(thread.id);
   // Back already (an undo sent twice), or one id given twice: left as it is.
   const seen = new Set<string>();
@@ -627,11 +654,15 @@ function buildRestoredQueue(
     const expected = e.expectedPermissionMode ?? null;
     const permissionMismatch = expected !== null && expected !== thread.permissionMode;
     const pauseReason = e.pauseReason ?? (permissionMismatch ? "permission_changed" : null);
+    const restoredAssets = ctx.restoredInlineAssets?.get(e.messageId);
     return {
       id: e.messageId,
       threadId: thread.id,
       text: e.text,
       resources: e.resources,
+      ...(restoredAssets?.inlineAssets?.length ? { inlineAssets: [...restoredAssets.inlineAssets] } : {}),
+      ...(restoredAssets?.failedAssets?.length ? { failedAssets: [...restoredAssets.failedAssets] } : {}),
+      ...(restoredAssets?.assetBindingTruncated ? { assetBindingTruncated: true as const } : {}),
       references: e.references,
       ...links,
       ...(e.skills !== undefined ? { skills: e.skills } : {}),
@@ -654,9 +685,9 @@ function buildRestoredQueue(
 }
 
 export function restoreQueued(command: Of<"queue.restore">, ctx: DecideContext): EventDraft[] {
-  const { readModel, now } = ctx;
+  const { readModel } = ctx;
   const thread = requireLiveThread(readModel, command.threadId);
-  const { entries, ordered, selected } = buildRestoredQueue(command, readModel, thread, now);
+  const { entries, ordered, selected } = buildRestoredQueue(command, ctx, thread);
   if (entries.length === 0) return [];
   const seenUiActions = new Set<string>();
   for (let i = 0; i < entries.length; i++) {
@@ -1764,6 +1795,9 @@ export interface TurnMessage {
   id: string;
   text: string;
   resources: ResourceRef[];
+  inlineAssets?: readonly InlineAssetBinding[];
+  failedAssets?: readonly FailedAssetBinding[];
+  assetBindingTruncated?: true;
   origin?: MessageOrigin;
   taskId?: string | null;
   /** The work this turn resumes. On a wake-up taskId identifies the reporting child instead. */
@@ -1831,6 +1865,9 @@ export function requestTurn(
     kind: "user_message",
     text: message.text,
     resources: message.resources,
+    ...(message.inlineAssets?.length ? { inlineAssets: [...message.inlineAssets] } : {}),
+    ...(message.failedAssets?.length ? { failedAssets: [...message.failedAssets] } : {}),
+    ...(message.assetBindingTruncated ? { assetBindingTruncated: true as const } : {}),
     origin,
     taskId: message.taskId ?? null,
     ...(task ? { delegationGrant: task.permissionMode } : {}),
@@ -1866,6 +1903,9 @@ function steered(entry: QueueEntry, turnId: string, ordinal: number, now: number
     kind: "user_message",
     text: entry.text,
     resources: entry.resources,
+    ...(entry.inlineAssets?.length ? { inlineAssets: [...entry.inlineAssets] } : {}),
+    ...(entry.failedAssets?.length ? { failedAssets: [...entry.failedAssets] } : {}),
+    ...(entry.assetBindingTruncated ? { assetBindingTruncated: true as const } : {}),
     origin: entry.origin,
     taskId: entry.taskId,
     references: entry.references,

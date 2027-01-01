@@ -157,6 +157,22 @@ test("checkout metadata refuses links, oversized markers and non-regular files b
   assert.throws(run, /regular/);
 });
 
+test("resolveCheckout reports incomplete git directory when HEAD or objects is missing", (t) => {
+  const path = makeTempDir("suco-incomplete-git-");
+  t.after(() => rmSync(path, { recursive: true, force: true }));
+  const marker = join(path, ".git");
+  const run = () => resolveCheckout({ environmentId: randomUUID(), kind: "local", path });
+
+  mkdirSync(join(marker, "objects"), { recursive: true });
+  assert.throws(run, /incomplete git directory/);
+
+  writeFileSync(join(marker, "HEAD"), "ref: refs/heads/main");
+  assert.equal(run().kind, "git");
+
+  rmSync(join(marker, "objects"), { recursive: true, force: true });
+  assert.throws(run, /incomplete git directory/);
+});
+
 function runGit(cwd: string, ...args: string[]) {
   return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false", ...args], {
     cwd,

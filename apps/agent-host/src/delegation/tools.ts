@@ -2,12 +2,19 @@ import {
   assetIdentityOf,
   ArtifactRef,
   deliverableOf,
+  type DeliverableDescriptor,
   formatAssetUri,
+  formatShortRefHandle,
+  Id,
+  isImmutableAssetLocator,
   parseAssetLocator,
   type DelegationInputs,
   MESSAGE_MAX_ATTACHMENTS,
+  MESSAGE_REFERENCES_MAX,
   ResourcePath,
   type Artifact,
+  type ArtifactRevision,
+  type ResourceRef,
 } from "@suco/protocol";
 import { VisualDelivery } from "../harnesses/visualDelivery.ts";
 import { decodePreview } from "../files/workspaceFileAccess.ts";
@@ -121,7 +128,16 @@ const attachmentSchema = {
   minItems: 1,
   maxItems: MESSAGE_MAX_ATTACHMENTS,
   description:
-    "Selected immutable suco:// URIs from turn_assets (inputs or deliverables), or absolute file paths in this conversation's draft folder. Sends selected files in order. Files not inlined as images may still need provider approval to read.",
+    "Selected short handles (suco://ref/...) or immutable suco:// URIs from turn_assets / publish_artifact, or absolute file paths in this conversation's draft folder. Sends selected files in order. Files not inlined as images may still need provider approval to read.",
+};
+const ReferencedThreads = z.array(Id).min(1).max(MESSAGE_REFERENCES_MAX).optional();
+const referencedThreadsSchema = {
+  type: "array",
+  items: { type: "string" },
+  minItems: 1,
+  maxItems: MESSAGE_REFERENCES_MAX,
+  description:
+    "Session IDs the user linked in this request that the child may read with thread_read (read-only). Preferred over repeating [suco-thread:<id>] in task prose.",
 };
 const DelegateArgs = z.strictObject({
   workspaceMode: WorkspaceMode.optional(),
@@ -132,6 +148,7 @@ const DelegateArgs = z.strictObject({
   summary: z.string().trim().min(1).max(TASK_MAX_LENGTH).optional(),
   permissionMode: SelectablePermissionMode.optional(),
   attachments: Attachments,
+  referencedThreads: ReferencedThreads,
   projectId: z.string().min(1).optional(),
   writeScope: z.array(z.string().max(500)).min(1).max(WRITE_SCOPE_MAX).optional(),
   clientRequestId: z.string().min(1).max(200).optional(),
@@ -140,6 +157,7 @@ const TaskArgs = z.strictObject({ taskId: z.string().min(1) });
 const StatusArgs = z.strictObject({ taskId: z.string().min(1), replyId: z.string().min(1).optional() });
 const FollowupArgs = z.strictObject({
   attachments: Attachments,
+  referencedThreads: ReferencedThreads,
   speed: SpeedArg,
   taskId: z.string().min(1),
   message: z.string().trim().min(1).max(TASK_MAX_LENGTH),
@@ -179,7 +197,8 @@ const PublishArtifactArgs = z.strictObject({
   clientRequestId: z.string().min(1).max(200).optional(),
 });
 const ReviseArtifactArgs = z.strictObject({
-  artifactId: z.uuid(),
+  base: z.string().trim().min(1).max(8192).optional(),
+  artifactId: z.uuid().optional(),
   expectedHeadRevisionId: z.uuid().optional(),
   entryPath: z.string().min(1).max(512).optional(),
   mime: z.string().min(1).max(200).optional(),
@@ -190,6 +209,7 @@ const ReviseArtifactArgs = z.strictObject({
   clientRequestId: z.string().min(1).max(200).optional(),
 });
 const ReadArtifactArgs = z.strictObject({
+  ref: z.string().trim().min(1).max(8192).optional(),
   artifactId: z.uuid().optional(),
   revisionId: z.uuid().optional(),
   filePath: z.string().min(1).max(512).optional(),
@@ -210,8 +230,8 @@ const STATIC_EXAMPLES: Record<string, string> = {
   thread_read_chunk: `{"ids": ["r161"], "chunk": 3}`,
   report_to_parent: `{"message": "Findings: the login bug comes from the expired token check in src/auth.ts; fixed and tested.", "summary": "Login bug found and fixed"}`,
   publish_artifact: `{"title": "Preview", "entryPath": "preview.html", "content": "<!doctype html><h1>Hello</h1>"}`,
-  revise_artifact: `{"artifactId": "<artifactId>", "content": "<!doctype html><h1>Updated</h1>"}`,
-  read_artifact: `{"artifactId": "<artifactId>"}`,
+  revise_artifact: `{"base": "suco://ref/42-7", "content": "<!doctype html><h1>Updated</h1>"}`,
+  read_artifact: `{"ref": "suco://ref/42-7"}`,
   suco_ui_reference: `{"topic": "examples"}`,
   capabilities: "{}",
 };
@@ -302,6 +322,7 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
           },
           summary: { type: "string", description: "A summary of the discussion so far, given before the task." },
           attachments: attachmentSchema,
+          referencedThreads: referencedThreadsSchema,
           permissionMode: {
             type: "string",
             enum: SelectablePermissionMode.options,
@@ -334,6 +355,7 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
         required: ["taskId", "message"],
         properties: {
           attachments: attachmentSchema,
+          referencedThreads: referencedThreadsSchema,
           taskId: { type: "string" },
           message: { type: "string" },
           speed: {
@@ -347,13 +369,13 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
     {
       name: "turn_assets",
       description:
-        "List this turn's inputs and deliverables, including screenshots from tools. Pass selected URIs in attachments when delegating. Embed an image using ![alt](suco://...) or link a file using [label](suco://...).",
+        "List this turn's inputs and deliverables (including screenshots from tools) with their short handles (suco://ref/...). Pass selected handles in attachments when delegating, or cite ![alt](suco://ref/...) / [label](suco://ref/...) when inline layout is needed.",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
     },
     {
       name: "view_resource",
       description:
-        "See an immutable Suco image only when you need its pixels. Use the URI directly to show it to the user.",
+        "See an immutable Suco image by its short handle (suco://ref/...) or URI only when you need its pixels. Published artifacts are already delivered to the user automatically.",
       inputSchema: {
         type: "object",
         properties: { uri: { type: "string" } },
@@ -364,7 +386,7 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
     {
       name: "publish_artifact",
       description:
-        "Publish a Suco-managed conversation artifact (HTML preview/prototype, generated image/chart, standalone report, or multi-file bundle) and get an immutable suco://artifact/... URI to link in your reply. Provide exactly one of content (inline text), files (inline multi-file bundle), path (single file in this conversation's draft folder or workspace), or dir (directory in this conversation's draft folder or a workspace subdirectory). " +
+        "Publish and automatically deliver a Suco-managed conversation artifact (HTML preview/prototype, generated image/chart, standalone report, or multi-file bundle) to the user for the current turn, returning a short handle (suco://ref/...). Provide exactly one of content (inline text), files (inline multi-file bundle), path (single file in this conversation's draft folder or workspace), or dir (directory in this conversation's draft folder or a workspace subdirectory). " +
         `Example: ${STATIC_EXAMPLES.publish_artifact}`,
       inputSchema: {
         type: "object",
@@ -416,17 +438,24 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
     {
       name: "revise_artifact",
       description:
-        "Publish a new revision of a deliverable artifact owned by this conversation (tool captures cannot be revised; use publish_artifact to publish a new deliverable). Provide exactly one of content, files, path, or dir. Returns the new revisionId and suco://artifact/... URI. " +
+        "Publish and automatically deliver a new revision of a deliverable artifact owned by this conversation (tool captures cannot be revised; use publish_artifact to publish a new deliverable). Pass base (the ref returned by publish_artifact / revise_artifact, or headRef returned by read_artifact) as both target and optimistic-concurrency guard. Provide exactly one of content, files, path, or dir. Returns the new ref, previousRef, and files[].ref. " +
         `Example: ${STATIC_EXAMPLES.revise_artifact}`,
       inputSchema: {
         type: "object",
         additionalProperties: false,
-        required: ["artifactId"],
         properties: {
-          artifactId: { type: "string", description: "Artifact id from publish_artifact or read_artifact." },
+          base: {
+            type: "string",
+            description:
+              "Preferred target & optimistic-concurrency guard: the ref returned by publish_artifact / revise_artifact, or headRef returned by read_artifact (e.g. suco://ref/42-7).",
+          },
+          artifactId: {
+            type: "string",
+            description: "Legacy artifact id (requires expectedHeadRevisionId; prefer passing base instead).",
+          },
           expectedHeadRevisionId: {
             type: "string",
-            description: "Optional optimistic-concurrency guard: must match the current headRevisionId when provided.",
+            description: "Required when using legacy artifactId: must match the current head revision.",
           },
           entryPath: { type: "string", description: "Relative entry path inside the revised artifact." },
           mime: { type: "string", description: "Optional MIME type override for single-file revisions." },
@@ -457,19 +486,24 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
     {
       name: "read_artifact",
       description:
-        "List deliverable artifacts owned by or pinned to this conversation (omit artifactId, paginated with limit/offset; tool captures are omitted from the list), or inspect one authorized artifact's manifest and text content by artifactId (including tool captures). Pass extractToDraft: true to copy all files of an artifact into a new unique subfolder of this conversation's draft folder for editing before calling revise_artifact. Returns headRevisionId as the latest revision visible to this conversation. " +
+        "List deliverable artifacts owned by or pinned to this conversation (omit ref/artifactId, paginated with limit/offset; tool captures are omitted from the list), or inspect one authorized artifact's manifest and text content by ref (short handle suco://ref/... with optional member path; includes tool captures). Pass extractToDraft: true to copy all files of an artifact into a new unique subfolder of this conversation's draft folder for editing before calling revise_artifact. Returns headRef as the latest revision handle visible to this conversation. " +
         `Example: ${STATIC_EXAMPLES.read_artifact}`,
       inputSchema: {
         type: "object",
         additionalProperties: false,
         properties: {
+          ref: {
+            type: "string",
+            description:
+              "Short handle (e.g. suco://ref/42-7 or suco://ref/42-7/app.js) of the artifact to inspect. Omit to list deliverable artifacts owned by or pinned to this conversation.",
+          },
           artifactId: {
             type: "string",
-            description: "Omit to list deliverable artifacts owned by or pinned to this conversation.",
+            description: "Legacy artifact id (prefer ref).",
           },
           revisionId: {
             type: "string",
-            description: "Specific revision id (defaults to the latest visible revision).",
+            description: "Legacy specific revision id (prefer ref).",
           },
           filePath: { type: "string", description: "Member path to read (defaults to entryPath)." },
           extractToDraft: {
@@ -487,13 +521,13 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
             type: "integer",
             minimum: 1,
             maximum: 100,
-            description: `List mode only (no artifactId): max items to return (default ${DEFAULT_READ_ARTIFACT_LIST_LIMIT}).`,
+            description: `List mode only (no ref/artifactId): max items to return (default ${DEFAULT_READ_ARTIFACT_LIST_LIMIT}).`,
           },
           offset: {
             type: "integer",
             minimum: 0,
             maximum: 1000000,
-            description: "List mode only (no artifactId): zero-based offset for pagination (default 0).",
+            description: "List mode only (no ref/artifactId): zero-based offset for pagination (default 0).",
           },
         },
       },
@@ -582,7 +616,7 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
       name: "thread_send",
       description:
         "Send a message to an existing session selected in the current user request (threadId), or answer the incoming message once (replyTo = its message id). Give exactly one. Auto runs when free; hold only when the user asks to wait. One send per target per turn. " +
-        `Share up to ${MESSAGE_MAX_ATTACHMENTS} of this session’s artifact revisions read-only via [file](suco://artifact/<id>/<revision>) or ![image](...) in the message. Use exact deliverable URIs and separate links for different targets. Share a multi-file artifact as a whole or publish the file separately.`,
+        `Share up to ${MESSAGE_MAX_ATTACHMENTS} of this session’s artifact revisions read-only via attachments (preferred, passing exact suco://ref/... handles) or explicit links in the message. Share a multi-file artifact as a whole or publish the file separately.`,
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -592,6 +626,13 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
           replyTo: { type: "string" },
           message: { type: "string", maxLength: 20000 },
           mode: { type: "string", enum: ["auto", "hold"] },
+          attachments: {
+            type: "array",
+            items: { type: "string" },
+            minItems: 1,
+            maxItems: MESSAGE_MAX_ATTACHMENTS,
+            description: `Up to ${MESSAGE_MAX_ATTACHMENTS} short handles (suco://ref/...) or immutable artifact URIs owned by this session to share read-only with the target session.`,
+          },
         },
       },
     },
@@ -747,10 +788,10 @@ export class SucoTools {
     const lines = [
       "You are running inside Suco, a desktop app that runs multiple coding agent conversations side by side.",
       'Suco gives you MCP tools (server "suco").',
-      "Use turn_assets to get URIs for screenshots and other tool images. Show images with ![description](suco://...) and files with [name](suco://...) on their own lines, using the exact URIs in deliverables. Use view_resource only to inspect pixels.",
-      `- For conversation deliverables that do not belong in the project repository (HTML previews/prototypes, generated images/charts, design demos, standalone reports or multi-file bundles): publish them with publish_artifact (or revise_artifact to update an existing one) and link the returned suco://... URI in your reply. Do not write them to the project repo, /tmp, or provider-private scratch directories unless the user explicitly asks for a specific path.`,
+      "Use turn_assets to get short handles (suco://ref/...) for this turn's inputs, deliverables, and tool screenshots. Use view_resource only to inspect an image's pixels.",
+      `- For conversation deliverables that do not belong in the project repository (HTML previews/prototypes, generated images/charts, design demos, standalone reports or multi-file bundles): call publish_artifact (or revise_artifact with base set to the ref from publish_artifact / revise_artifact or headRef from read_artifact to update an existing one). Successfully published or revised artifacts are automatically delivered and shown to the user — do not paste their handles into your reply just to deliver them. Only cite an exact tool-returned suco://ref/... handle in prose when you want inline image layout (![alt](suco://ref/...)), version comparisons, or a link to a specific member file. Do not write deliverables to the project repo, /tmp, or provider-private scratch directories unless the user explicitly asks for a specific path.`,
       `- For small text/HTML/multi-file deliverables, pass content or files directly to publish_artifact / revise_artifact. When generating binary files, charts, screenshots, or large multi-file outputs on disk, stage temporary drafts under this conversation's draft folder (${draftDir}) and publish with publish_artifact (path or dir); Suco deletes this draft folder automatically when the conversation is deleted.`,
-      "- Use read_artifact to list this conversation's deliverable artifacts or inspect any authorized artifact by ID (including tool captures), or pass extractToDraft: true to copy one into the draft folder for editing before revise_artifact (tool captures cannot be revised directly; use publish_artifact instead).",
+      "- Use read_artifact to list this conversation's deliverable artifacts or inspect any authorized artifact by ref (including tool captures), or pass extractToDraft: true to copy one into the draft folder for editing before calling revise_artifact with base set to its headRef (tool captures cannot be revised directly; use publish_artifact instead).",
       buildGenUiInstructions(),
     ];
     if ((guest ?? thread.model).provider === "codex") {
@@ -779,8 +820,8 @@ export class SucoTools {
         '- A user message may name a model as @<name>{suco-model:<provider>/<model id>}. The message is still addressed to you: the user wants you to involve that model, with exactly that provider and model id, in the order and the roles the message gives. Default to delegate_task — for work (implement, research, review) as well as asking its opinion or discussing a plan with it so you can converge and report back. Use invite_reply only when the user explicitly asks that model to reply or speak directly here in this conversation (e.g. "让它直接回复", "我想听它自己说", "have it reply here directly"), and in that case do not answer for it. One message may ask for both: call both tools in the same turn (for example: delegate the implementation to one model and invite another to reply directly here). Any marker can specify effort before the colon, e.g. {suco-model-delegate;effort=high:codex/example}. Use that exact target.effort, else the effort the user writes for it, otherwise leave effort out. Do not involve a model in other work just because it was mentioned.',
         "- The marker may be named suco-model-reply or suco-model-delegate (@<name>{suco-model-reply:<provider>/<model id>}): the user locked how to involve that model. suco-model-reply: invite_reply only, never delegate_task, whatever the wording; when that model is you, answer yourself instead. suco-model-delegate: delegate_task only, never invite_reply. Plain suco-model: decide from the wording as above.",
         '- When the user asks you to discuss something with or get opinions from another model ("和 XX 讨论一下", "去问问 XX 的意见", "discuss with X", "ask X what it thinks"): use delegate_task by default — send the question, the relevant context (via contextMode with_summary when needed), and your own view; then exchange views with task_followup until you agree or 5 rounds pass (unless the user says otherwise), and finally present the converged conclusion or plan and any remaining disagreement to the user. Use invite_reply for in-thread discussion only when the user explicitly asks for the models to speak directly here in this conversation (or locked suco-model-reply).',
-        "- To share selected files or images with a child, pass attachments to delegate_task or task_followup. Use turn_assets input or deliverable URIs, or absolute paths in your draft folder. Local paths in text do not attach files.",
-        "- To let a child read a conversation the user named as [suco-thread:<id>], keep that marker in the task text.",
+        "- To share selected files or images with a child, pass attachments to delegate_task or task_followup. Use turn_assets / publish_artifact short handles (suco://ref/...), immutable suco:// URIs, or absolute paths in your draft folder. Local paths in text do not attach files.",
+        "- To let a child read a conversation the user named as [suco-thread:<id>], pass its id in referencedThreads (preferred) or keep that marker in the task text.",
         '- When the project\'s rules or the user limit where a child may write, pass writeScope. Users say this in plain words ("只改文档", "don\'t touch the tests"): turn it into the project\'s paths yourself, looking at the project if needed; never ask the user for paths. When it is done, tell the user about any files task_status lists in outsideWriteScope without being asked.',
       );
     } else {
@@ -820,15 +861,15 @@ export class SucoTools {
           parse(NoArgs, args ?? {}, name, snapshots);
           const turn = read.activeTurn(threadId) ?? read.latestTurn(threadId);
           if (!turn) return { inputs: [], deliverables: [] };
-          const inputs = read.inputResources(turn.id).map(deliverableOf);
-          const combined = new Map<string, ReturnType<typeof deliverableOf>>();
+          const inputs = read.inputResources(turn.id).map((ref) => this.#deliverable(ref));
+          const combined = new Map<string, DeliverableDescriptor>();
           for (const ref of read.outputResources(threadId, { turnId: turn.id }, 32)) {
-            combined.set(assetIdentityOf(ref), deliverableOf(ref));
+            combined.set(assetIdentityOf(ref), this.#deliverable(ref));
           }
           for (const ref of this.#orchestrator.resources.turnArtifactRefs(threadId, turn.id, 32)) {
             if (combined.size >= 32) break;
             const key = assetIdentityOf(ref);
-            if (!combined.has(key)) combined.set(key, deliverableOf(ref));
+            if (!combined.has(key)) combined.set(key, this.#deliverable(ref));
           }
           return { inputs, deliverables: [...combined.values()] };
         }
@@ -841,13 +882,8 @@ export class SucoTools {
         case "view_resource": {
           const { uri } = parse(z.strictObject({ uri: z.string().max(8192) }), args, name, snapshots);
           const loc = parseAssetLocator(uri);
-          if (
-            loc.kind !== "suco_artifact" &&
-            loc.kind !== "suco_input" &&
-            !(loc.kind === "suco_workspace" && loc.digest)
-          )
-            throw new ToolError("Expected immutable Suco URI");
-          const asset = this.#orchestrator.resources.assets.resolve(uri, { threadId });
+          if (!isImmutableAssetLocator(loc)) throw new ToolError("Expected immutable Suco handle or URI");
+          const asset = this.#orchestrator.resources.assets.resolve(uri, { threadId, purpose: "inspect" });
           if (asset.kind !== "resolved") throw new ToolError("Image unavailable");
           const turn = read.activeTurn(threadId);
           const model = turn?.model ?? thread.model;
@@ -899,6 +935,67 @@ export class SucoTools {
     }
   }
 
+  #shortRefForRef(ref: ResourceRef): string {
+    return this.#orchestrator.resources.formatShortRef(ref) ?? formatAssetUri(ref);
+  }
+
+  #shortRefForMember(rootRef: ArtifactRef, memberPath: string): string {
+    const serial = this.#orchestrator.resources.handleSerialOf(rootRef);
+    return serial !== null ? formatShortRefHandle(serial, memberPath) : `${formatAssetUri(rootRef)}/${memberPath}`;
+  }
+
+  #deliverable(ref: ResourceRef): DeliverableDescriptor {
+    return deliverableOf(ref, this.#orchestrator.resources.formatShortRef(ref));
+  }
+
+  #requireRunningTurn(thread: Thread): Turn {
+    const turn = this.#orchestrator.readModel.activeTurn(thread.id);
+    if (!turn || turn.status !== "running" || turn.interruptRequestedAt !== null) {
+      throw new ToolError("turn_stale: Publishing deliverables requires a running turn");
+    }
+    return turn;
+  }
+
+  #resolveArtifactHandle(
+    raw: string,
+    allowMemberPath: boolean,
+  ): { artifact: Artifact; revision: ArtifactRevision; memberPath?: string } {
+    const resources = this.#orchestrator.resources;
+    const loc = parseAssetLocator(raw);
+    if (loc.kind === "suco_ref") {
+      if (!allowMemberPath && loc.path !== undefined) {
+        throw new ToolError("invalid_reference: expected an artifact handle without a member file path");
+      }
+      const target = resources.lookupHandleTarget(loc.serial);
+      if (!target) throw new ToolError("invalid_reference: artifact handle not found or no longer exists");
+      if (target.kind !== "artifact_revision") {
+        throw new ToolError("invalid_reference: handle does not refer to an artifact");
+      }
+      const revision = resources.findRevisionById(target.revisionId);
+      if (!revision) throw new ToolError("invalid_reference: artifact revision not found");
+      const artifact = resources.findArtifact(revision.artifactId);
+      if (!artifact) throw new ToolError("invalid_reference: artifact not found");
+      return { artifact, revision, ...(loc.path !== undefined ? { memberPath: loc.path } : {}) };
+    }
+    if (loc.kind === "suco_artifact") {
+      if (!allowMemberPath && loc.path !== undefined) {
+        throw new ToolError("invalid_reference: expected an artifact URI without a member file path");
+      }
+      const artifact = resources.findArtifact(loc.artifactId);
+      const revision = artifact ? resources.findRevision(artifact.id, loc.revisionId) : null;
+      if (!artifact || !revision) throw new ToolError("invalid_reference: artifact revision not found");
+      return { artifact, revision, ...(loc.path !== undefined ? { memberPath: loc.path } : {}) };
+    }
+    throw new ToolError("invalid_reference: expected an artifact handle such as suco://ref/42-7");
+  }
+
+  #isDeliveredInCurrentRunningTurn(threadId: string, revisionId: string): boolean {
+    const read = this.#orchestrator.readModel;
+    const turn = read.activeTurn(threadId);
+    if (!turn || turn.status !== "running" || turn.interruptRequestedAt !== null) return false;
+    return read.hasTurnArtifactDelivery(threadId, turn.id, revisionId);
+  }
+
   #publishArtifact(thread: Thread, args: z.infer<typeof PublishArtifactArgs>) {
     if (thread.archivedAt !== null) throw new ToolError("this conversation is archived");
     const actorId = `agent:${thread.id}`;
@@ -913,8 +1010,15 @@ export class SucoTools {
     });
     if (clientRequestId !== undefined) {
       const previous = this.#orchestrator.rpcResult(commandId, identity);
-      if (previous !== undefined) return this.#artifactResult(ArtifactRef.parse(previous));
+      if (previous !== undefined) {
+        const prevRef = ArtifactRef.parse(previous);
+        return this.#artifactResult(prevRef, {
+          delivered: this.#isDeliveredInCurrentRunningTurn(thread.id, prevRef.revisionId),
+          replayed: true,
+        });
+      }
     }
+    const turn = this.#requireRunningTurn(thread);
     let payload;
     try {
       payload = prepareArtifactPayload(this.#orchestrator, thread, args);
@@ -922,11 +1026,11 @@ export class SucoTools {
       if (error instanceof ArtifactImportError) throw new ToolError(error.message);
       throw error;
     }
-    const turn = this.#orchestrator.readModel.activeTurn(thread.id);
     const ref = publishPreparedArtifact(this.#orchestrator, {
       mode: "create",
       threadId: thread.id,
-      turnId: turn?.id ?? null,
+      turnId: turn.id,
+      intent: "deliver",
       commandId,
       actorId,
       identity,
@@ -939,37 +1043,76 @@ export class SucoTools {
 
   #reviseArtifact(thread: Thread, args: z.infer<typeof ReviseArtifactArgs>) {
     if (thread.archivedAt !== null) throw new ToolError("this conversation is archived");
+    const resources = this.#orchestrator.resources;
+    if (args.base === undefined && args.artifactId === undefined) {
+      throw new ToolError(
+        `base is required (pass the ref returned by publish_artifact / revise_artifact, or headRef from read_artifact). Example: ${STATIC_EXAMPLES.revise_artifact}`,
+      );
+    }
     let current: Artifact;
-    try {
-      current = this.#orchestrator.resources.artifact(args.artifactId);
-    } catch {
-      throw new ToolError(`artifact ${args.artifactId} not found or owned by another conversation`);
+    let expectedHeadRevisionId: string;
+    if (args.base !== undefined) {
+      const resolved = this.#resolveArtifactHandle(args.base, false);
+      if (args.artifactId !== undefined && args.artifactId !== resolved.artifact.id) {
+        throw new ToolError("base and artifactId refer to different artifacts");
+      }
+      if (args.expectedHeadRevisionId !== undefined && args.expectedHeadRevisionId !== resolved.revision.id) {
+        throw new ToolError("base and expectedHeadRevisionId refer to different revisions");
+      }
+      current = resolved.artifact;
+      expectedHeadRevisionId = resolved.revision.id;
+    } else {
+      if (args.expectedHeadRevisionId === undefined) {
+        throw new ToolError(
+          "expectedHeadRevisionId is required when revising by legacy artifactId; prefer passing base (the ref from publish_artifact / revise_artifact, or headRef from read_artifact)",
+        );
+      }
+      const found = resources.findArtifact(args.artifactId!);
+      if (!found) {
+        throw new ToolError("invalid_reference: artifact not found or owned by another conversation");
+      }
+      current = found;
+      expectedHeadRevisionId = args.expectedHeadRevisionId;
     }
     if (current.threadId !== thread.id) {
       throw new ToolError(
-        `artifact ${args.artifactId} is owned by another conversation; use publish_artifact to create a new artifact in this conversation`,
+        "artifact is owned by another conversation; use publish_artifact to create a new artifact in this conversation",
       );
     }
     if (current.role === "capture") {
-      throw new ToolError(
-        `artifact ${args.artifactId} is a tool capture and cannot be revised; use publish_artifact to publish a new deliverable`,
-      );
+      throw new ToolError("tool captures cannot be revised; use publish_artifact to publish a new deliverable");
     }
     const actorId = `agent:${thread.id}`;
     const { clientRequestId, ...requestParams } = args;
     const commandId = clientRequestId
-      ? `suco:mcp:artifact:revise:${createHash("sha256").update(`${thread.id}\n${args.artifactId}\n${clientRequestId}`).digest("hex").slice(0, 32)}`
+      ? `suco:mcp:artifact:revise:${createHash("sha256").update(`${thread.id}\n${current.id}\n${clientRequestId}`).digest("hex").slice(0, 32)}`
       : `suco:mcp:artifact:revise:${this.#newId()}`;
     const identity = this.#orchestrator.identity(actorId, {
       tool: "revise_artifact",
       threadId: thread.id,
       artifactId: current.id,
-      expectedHeadRevisionId: args.expectedHeadRevisionId ?? null,
+      expectedHeadRevisionId,
       params: requestParams,
     });
     if (clientRequestId !== undefined) {
       const previous = this.#orchestrator.rpcResult(commandId, identity);
-      if (previous !== undefined) return this.#artifactResult(ArtifactRef.parse(previous), true);
+      if (previous !== undefined) {
+        const prevRef = ArtifactRef.parse(previous);
+        return this.#artifactResult(prevRef, {
+          includePrevious: true,
+          delivered: this.#isDeliveredInCurrentRunningTurn(thread.id, prevRef.revisionId),
+          replayed: true,
+        });
+      }
+    }
+    const turn = this.#requireRunningTurn(thread);
+    if (current.headRevisionId !== expectedHeadRevisionId) {
+      const headRev = resources.revision(current.id, current.headRevisionId);
+      const headManifest = resources.manifest(headRev.manifestId);
+      const headHandle = this.#shortRefForRef(reference(current, headRev, headManifest));
+      throw new ToolError(
+        `revision_conflict: artifact head has moved to ${headHandle}; inspect it with read_artifact and retry with base: "${headHandle}"`,
+      );
     }
     let payload;
     try {
@@ -982,12 +1125,12 @@ export class SucoTools {
       if (error instanceof ArtifactImportError) throw new ToolError(error.message);
       throw error;
     }
-    const turn = this.#orchestrator.readModel.activeTurn(thread.id);
     const ref = publishPreparedArtifact(this.#orchestrator, {
       mode: "revise",
       artifactId: current.id,
-      expectedHeadRevisionId: args.expectedHeadRevisionId ?? current.headRevisionId,
-      sourceTurnId: turn?.id ?? null,
+      expectedHeadRevisionId,
+      sourceTurnId: turn.id,
+      intent: "deliver",
       commandId,
       actorId,
       identity,
@@ -995,29 +1138,42 @@ export class SucoTools {
       checkExisting: clientRequestId !== undefined,
       onCleanupError: (error, uploadIds) => this.log("discarding staged artifact uploads failed", { uploadIds, error }),
     });
-    return this.#artifactResult(ref, true);
+    return this.#artifactResult(ref, { includePrevious: true });
   }
 
-  #artifactResult(ref: ArtifactRef, includeParent = false) {
+  #artifactResult(
+    ref: ArtifactRef,
+    options: { includePrevious?: boolean; delivered?: boolean; replayed?: boolean } = {},
+  ) {
+    const { includePrevious = false, delivered = true, replayed = false } = options;
     const resources = this.#orchestrator.resources;
     const artifact = resources.artifact(ref.artifactId);
     const revision = resources.revision(artifact.id, ref.revisionId);
     const manifest = resources.manifest(revision.manifestId);
+    const rootRef = reference(artifact, revision, manifest);
+    let previousRef: string | undefined;
+    if (includePrevious && revision.parentRevisionId) {
+      const parentRev = resources.findRevision(artifact.id, revision.parentRevisionId);
+      if (parentRev) {
+        const parentManifest = resources.manifest(parentRev.manifestId);
+        previousRef = this.#shortRefForRef(reference(artifact, parentRev, parentManifest));
+      }
+    }
     return {
-      artifactId: artifact.id,
-      revisionId: revision.id,
-      ...(includeParent ? { parentRevisionId: revision.parentRevisionId } : {}),
+      ref: this.#shortRefForRef(rootRef),
+      ...(previousRef ? { previousRef } : {}),
+      delivered,
+      ...(replayed ? { replayed: true } : {}),
       kind: artifact.kind,
       title: artifact.title,
       entryPath: manifest.entryPath,
       mime: ref.mime,
       size: manifest.totalSize,
-      uri: formatAssetUri(ref),
       files: manifest.entries.map((entry) => ({
         path: entry.path,
         mime: entry.mime,
         size: entry.size,
-        uri: formatAssetUri(reference(artifact, revision, manifest, entry.path)),
+        ref: this.#shortRefForMember(rootRef, entry.path),
       })),
     };
   }
@@ -1029,7 +1185,7 @@ export class SucoTools {
   #readArtifact(thread: Thread, args: z.infer<typeof ReadArtifactArgs>) {
     const resources = this.#orchestrator.resources;
     const drafts = this.#orchestrator.drafts;
-    if (!args.artifactId) {
+    if (!args.ref && !args.artifactId) {
       if (
         args.revisionId !== undefined ||
         args.filePath !== undefined ||
@@ -1037,7 +1193,7 @@ export class SucoTools {
         args.maxChars !== undefined
       ) {
         throw new ToolError(
-          `artifactId is required when passing revisionId, filePath, extractToDraft, or maxChars. Example: ${STATIC_EXAMPLES.read_artifact}`,
+          `ref is required when passing revisionId, filePath, extractToDraft, or maxChars. Example: ${STATIC_EXAMPLES.read_artifact}`,
         );
       }
       const limit = args.limit ?? DEFAULT_READ_ARTIFACT_LIST_LIMIT;
@@ -1052,19 +1208,18 @@ export class SucoTools {
           const rev = resources.revision(artifact.id, visibleRevisionId);
           const manifest = resources.manifest(rev.manifestId);
           const ref = reference(artifact, rev, manifest);
+          const handle = this.#shortRefForRef(ref);
           return {
-            artifactId: artifact.id,
+            ref: handle,
+            headRef: handle,
             title: artifact.title,
             kind: artifact.kind,
             role: artifact.role,
-            ownerThreadId: artifact.threadId,
             canRevise: owned && artifact.role === "deliverable",
-            headRevisionId: visibleRevisionId,
             entryPath: manifest.entryPath,
             mime: ref.mime,
             size: manifest.totalSize,
             filesCount: manifest.entries.length,
-            uri: formatAssetUri(ref),
             updatedAt: visibleUpdatedAt,
           };
         }),
@@ -1072,28 +1227,53 @@ export class SucoTools {
     }
 
     if (args.limit !== undefined || args.offset !== undefined) {
-      throw new ToolError("limit and offset are only valid when listing artifacts (omit artifactId)");
+      throw new ToolError("limit and offset are only valid when listing artifacts (omit ref/artifactId)");
     }
 
     let artifact: Artifact;
-    try {
-      artifact = resources.artifact(args.artifactId);
-    } catch {
-      throw new ToolError(`artifact ${args.artifactId} not found or not accessible from this conversation`);
+    let requestedRevisionId: string | undefined;
+    let requestedFilePath: string | undefined;
+    if (args.ref !== undefined) {
+      const resolved = this.#resolveArtifactHandle(args.ref, true);
+      if (args.artifactId !== undefined && args.artifactId !== resolved.artifact.id) {
+        throw new ToolError("ref and artifactId refer to different artifacts");
+      }
+      if (args.revisionId !== undefined && args.revisionId !== resolved.revision.id) {
+        throw new ToolError("ref and revisionId refer to different revisions");
+      }
+      if (args.filePath !== undefined && resolved.memberPath !== undefined) {
+        const normalizedArg = args.filePath
+          .trim()
+          .replace(/^(?:\.\/)+/, "")
+          .normalize("NFC");
+        if (normalizedArg !== resolved.memberPath) {
+          throw new ToolError("ref already includes a member path that differs from filePath");
+        }
+      }
+      artifact = resolved.artifact;
+      requestedRevisionId = resolved.revision.id;
+      requestedFilePath = args.filePath ?? resolved.memberPath;
+    } else {
+      const found = resources.findArtifact(args.artifactId!);
+      if (!found) {
+        throw new ToolError("invalid_reference: artifact not found or not accessible from this conversation");
+      }
+      artifact = found;
+      requestedRevisionId = args.revisionId;
+      requestedFilePath = args.filePath;
     }
+
     const access = this.#authorizeArtifactAccess(thread, artifact);
     if (!access) {
-      throw new ToolError(`artifact ${args.artifactId} not found or not accessible from this conversation`);
+      throw new ToolError("outside_scope: artifact not found or not accessible from this conversation");
     }
-    const revisionId = args.revisionId ?? access.visibleHeadRevisionId;
+    const revisionId = requestedRevisionId ?? access.visibleHeadRevisionId;
     if (access.mode === "pinned" && !access.allowedRevisionIds.has(revisionId)) {
-      throw new ToolError(`revision ${revisionId} not found or not accessible from this conversation`);
+      throw new ToolError("outside_scope: artifact revision is not accessible from this conversation");
     }
-    let revision;
-    try {
-      revision = resources.revision(artifact.id, revisionId);
-    } catch {
-      throw new ToolError(`revision ${revisionId} not found for artifact ${artifact.id}`);
+    const revision = resources.findRevision(artifact.id, revisionId);
+    if (!revision) {
+      throw new ToolError("invalid_reference: artifact revision not found");
     }
     const manifest = resources.manifest(revision.manifestId);
     const entryRef = reference(artifact, revision, manifest);
@@ -1101,21 +1281,24 @@ export class SucoTools {
     resources.read(entryRef);
 
     let targetPath = manifest.entryPath;
-    if (args.filePath !== undefined) {
+    if (requestedFilePath !== undefined) {
       const parsed = ResourcePath.safeParse(
-        args.filePath
+        requestedFilePath
           .trim()
           .replace(/^(?:\.\/)+/, "")
           .normalize("NFC"),
       );
       if (!parsed.success || !manifest.entries.some((e) => e.path === parsed.data)) {
-        throw new ToolError(`file ${JSON.stringify(args.filePath)} is not in artifact ${artifact.id}`);
+        throw new ToolError(`file ${JSON.stringify(requestedFilePath)} is not in this artifact`);
       }
       targetPath = parsed.data;
     }
 
     const targetRef = reference(artifact, revision, manifest, targetPath);
     const targetFile = resources.revisionFile(artifact.id, revision.id, targetPath);
+    const headRev = resources.revision(artifact.id, access.visibleHeadRevisionId);
+    const headManifest = resources.manifest(headRev.manifestId);
+    const headRef = this.#shortRefForRef(reference(artifact, headRev, headManifest));
 
     let extractedDir: string | undefined;
     let extractedEntryPath: string | undefined;
@@ -1125,12 +1308,13 @@ export class SucoTools {
         path: entry.path,
         bytes: resources.revisionFile(artifact.id, revision.id, entry.path).bytes,
       }));
+      const serial = resources.handleSerialOf(entryRef);
+      const prefix =
+        serial !== null
+          ? `artifact-ref-${serial}`
+          : `artifact-${createHash("sha256").update(revision.id).digest("hex").slice(0, 8)}`;
       try {
-        extractedDir = drafts.extractDraftTree(
-          thread.id,
-          `artifact-${artifact.id.slice(0, 8)}-${revision.id.slice(0, 8)}`,
-          filesToExtract,
-        );
+        extractedDir = drafts.extractDraftTree(thread.id, prefix, filesToExtract);
       } catch (error) {
         if (error instanceof ResourceIntegrityError) throw new ToolError(error.message);
         throw error;
@@ -1142,12 +1326,11 @@ export class SucoTools {
       path: entry.path,
       mime: entry.mime,
       size: entry.size,
-      uri: formatAssetUri(reference(artifact, revision, manifest, entry.path)),
+      ref: this.#shortRefForMember(entryRef, entry.path),
     }));
     const base = {
-      artifactId: artifact.id,
-      revisionId: revision.id,
-      headRevisionId: access.visibleHeadRevisionId,
+      ref: this.#shortRefForRef(targetRef),
+      headRef,
       title: artifact.title,
       kind: artifact.kind,
       role: artifact.role,
@@ -1156,7 +1339,6 @@ export class SucoTools {
       filePath: targetPath,
       mime: targetRef.mime,
       size: targetFile.bytes.length,
-      uri: formatAssetUri(targetRef),
       files,
       ...(extractedDir ? { extractedDir, extractedEntryPath } : {}),
     };
@@ -1166,7 +1348,7 @@ export class SucoTools {
         ...base,
         isBinary: true,
         isImage: true,
-        note: "Image file; call view_resource with uri only if you need to inspect its pixels.",
+        note: "Image file; call view_resource with ref only if you need to inspect its pixels.",
       };
     }
     const decoded = decodePreview(targetFile.bytes, targetFile.bytes.length);
@@ -1295,6 +1477,7 @@ export class SucoTools {
           target,
           permissionMode: args.permissionMode,
           inputResources,
+          ...(args.referencedThreads ? { referencedThreads: args.referencedThreads } : {}),
           projectId,
           writeScope,
           ...(tier?.extraBilling ? { extraBillingSpeed: tier.label.trim() || tier.id } : {}),
@@ -1548,6 +1731,7 @@ export class SucoTools {
     this.#dispatch({
       type: "task.followup",
       inputResources,
+      ...(args.referencedThreads ? { referencedThreads: args.referencedThreads } : {}),
       speed: requested.speed,
       ...(billing ? { extraBillingSpeed: billing } : {}),
       taskId: task.id,
@@ -1574,6 +1758,13 @@ export class SucoTools {
       replyTurnId = item.turnId;
     }
     const { model, effort, effortSource, speed } = this.#taskExecution(task, replyTurnId);
+    const deliverablesSummary = replyTurnId
+      ? read.deliverablesSummary(task.childThreadId, { turnId: replyTurnId })
+      : {
+          resources: task.resources ?? [],
+          totalDeliverables: task.totalDeliverables ?? task.resources?.length ?? 0,
+          deliverablesTruncated: task.deliverablesTruncated ?? false,
+        };
     return {
       taskId: task.id,
       title: task.title,
@@ -1585,10 +1776,13 @@ export class SucoTools {
       effortSource,
       speed,
       childThreadId: task.childThreadId,
-      deliverables: (replyTurnId
-        ? read.outputResources(task.childThreadId, { turnId: replyTurnId })
-        : (task.resources ?? [])
-      ).map(deliverableOf),
+      deliverables: deliverablesSummary.resources.map((ref) => this.#deliverable(ref)),
+      ...(deliverablesSummary.deliverablesTruncated
+        ? {
+            totalDeliverables: deliverablesSummary.totalDeliverables,
+            deliverablesTruncated: true,
+          }
+        : {}),
       result: reply === null ? null : cutText(reply, RESULT_MAX_CHARS, "…"),
       error: task.error,
       ...(task.writeScope ? { writeScope: task.writeScope } : {}),

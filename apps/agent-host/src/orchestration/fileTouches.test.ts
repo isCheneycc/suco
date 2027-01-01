@@ -317,4 +317,237 @@ describe("file touches and parallel edits (PRD §4.9)", () => {
     assert.equal(o.read.snapshot(o.now()).fileConflicts.length, 2);
     assert.equal(o.read.snapshot(o.now() + FILE_CONFLICT_SHOW_MS + 1).fileConflicts.length, 0);
   });
+
+  test("capturedEdits queries use indexed item PK lookup without items_turn x turn_file_changes Cartesian join", () => {
+    const o = setup();
+    const envId = o.orchestrator.environmentId;
+    const threadA = o.read.thread("a")!;
+    const threadB = o.read.thread("b")!;
+    const sideThread: Thread = {
+      ...threadB,
+      id: "side-1",
+      title: "side",
+      parentThreadId: threadB.id,
+      rootThreadId: threadB.rootThreadId,
+      depth: threadB.depth + 1,
+      origin: "side",
+    };
+    transaction(o.db, () =>
+      project(
+        o.db,
+        o.orchestrator.events.append({ type: "thread.created", payload: { thread: sideThread } }, o.now(), null),
+      ),
+    );
+
+    const modelJson = JSON.stringify(THREAD_DEFAULTS.model);
+    const insTurn = o.db.prepare(
+      "INSERT INTO turns(id,thread_id,ordinal,status,requested_by,model,created_at,started_at,completed_at,fresh_context,conversation,workspace_id,workspace_version) VALUES(?,?,?,'completed','user',?,?,?,?,0,'main',?,1)",
+    );
+    const insItem = o.db.prepare(
+      "INSERT INTO items(id,thread_id,turn_id,ordinal,kind,content,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+    );
+    const insSet = o.db.prepare(
+      "INSERT INTO turn_change_sets(id,environment_id,turn_id,capture_version,workspace_id,workspace_version,checkout_id,scope_prefix,status,complete,created_at,updated_at) VALUES(?,?,?,?,?,1,'ck',?,'captured',1,?,?)",
+    );
+    const insChange = o.db.prepare(
+      "INSERT INTO turn_file_changes(change_set_id,repo_path,old_repo_path,change_type,before_present,after_present,attribution,peer_touched,tool_evidence,runtime_evidence) VALUES(?,?,?,?,?,?,?,?,?,?)",
+    );
+
+    const tEdit = 11 * MINUTE;
+    const tEnd = 15 * MINUTE;
+    transaction(o.db, () => {
+      // Turn in thread a with scope_prefix "pkg/", rename (old -> new), unknown row, and superseded capture_version=1.
+      insTurn.run("turn-a1", "a", 1, modelJson, 10 * MINUTE, 10 * MINUTE, tEnd, threadA.workspaceId);
+      insItem.run(
+        "item-a-edit",
+        "a",
+        "turn-a1",
+        1,
+        "tool_call",
+        JSON.stringify({ id: "item-a-edit", kind: "tool_call" }),
+        tEdit,
+        tEdit,
+      );
+      insItem.run(
+        "item-a-other",
+        "a",
+        "turn-a1",
+        2,
+        "tool_call",
+        JSON.stringify({ id: "item-a-other", kind: "tool_call" }),
+        tEnd - 1,
+        tEnd - 1,
+      );
+      // Superseded capture version 1 pointing to stale-pk (must be ignored because version 2 exists).
+      insSet.run("set-a1-v1", envId, "turn-a1", 1, threadA.workspaceId, "pkg/", tEnd, tEnd);
+      insChange.run(
+        "set-a1-v1",
+        "pkg/stale.ts",
+        null,
+        "modify",
+        1,
+        1,
+        "confirmed",
+        0,
+        JSON.stringify([{ itemId: "item-a-edit", repoPath: "pkg/stale.ts", physicalKey: "pk-stale" }]),
+        JSON.stringify({ physicalKey: "pk-stale" }),
+      );
+      // Latest capture version 2: rename old.ts -> new.ts, plus an unknown attribution row.
+      insSet.run("set-a1-v2", envId, "turn-a1", 2, threadA.workspaceId, "pkg/", tEnd, tEnd);
+      insChange.run(
+        "set-a1-v2",
+        "pkg/new.ts",
+        "pkg/old.ts",
+        "rename",
+        1,
+        1,
+        "confirmed",
+        0,
+        JSON.stringify([
+          { itemId: "item-a-edit", repoPath: "pkg/old.ts", physicalKey: "pk-old" },
+          { itemId: "item-a-edit", repoPath: "pkg/new.ts", physicalKey: "pk-new" },
+        ]),
+        JSON.stringify({ physicalKey: "pk-new", oldPhysicalKey: "pk-old" }),
+      );
+      insChange.run(
+        "set-a1-v2",
+        "pkg/unknown.ts",
+        null,
+        "modify",
+        1,
+        1,
+        "unknown",
+        0,
+        JSON.stringify([{ itemId: "item-a-edit", repoPath: "pkg/unknown.ts", physicalKey: "pk-unknown" }]),
+        JSON.stringify({ physicalKey: "pk-unknown" }),
+      );
+
+      // Side-chat turn touching pk-side (must be excluded because origin = 'side').
+      insTurn.run("turn-side", "side-1", 1, modelJson, 10 * MINUTE, 10 * MINUTE, tEnd, sideThread.workspaceId);
+      insItem.run(
+        "item-side",
+        "side-1",
+        "turn-side",
+        1,
+        "tool_call",
+        JSON.stringify({ id: "item-side", kind: "tool_call" }),
+        tEdit,
+        tEdit,
+      );
+      insSet.run("set-side", envId, "turn-side", 1, sideThread.workspaceId, "", tEnd, tEnd);
+      insChange.run(
+        "set-side",
+        "side.ts",
+        null,
+        "modify",
+        1,
+        1,
+        "confirmed",
+        0,
+        JSON.stringify([{ itemId: "item-side", repoPath: "side.ts", physicalKey: "pk-side" }]),
+        JSON.stringify({ physicalKey: "pk-side" }),
+      );
+    });
+
+    // Capture the real SQL queries executed by changeOwners and fileTouchesWithin to assert production query plans.
+    const origPrepare = o.db.prepare.bind(o.db);
+    const captureSql = <T>(fn: () => T): { result: T; sqls: string[] } => {
+      const sqls: string[] = [];
+      o.db.prepare = ((sql: string) => {
+        sqls.push(sql);
+        return origPrepare(sql);
+      }) as typeof o.db.prepare;
+      try {
+        return { result: fn(), sqls };
+      } finally {
+        o.db.prepare = origPrepare;
+      }
+    };
+
+    const { result: owners, sqls: ownersSqls } = captureSql(() =>
+      o.read.changeOwners(
+        "a",
+        ["new.ts", "old.ts", "stale.ts", "unknown.ts", "side.ts"],
+        [
+          { fileKey: "fk-new", physicalKey: "pk-new" },
+          { fileKey: "fk-old", physicalKey: "pk-old" },
+          { fileKey: "fk-stale", physicalKey: "pk-stale" },
+          { fileKey: "fk-unknown", physicalKey: "pk-unknown" },
+          { fileKey: "fk-side", physicalKey: "pk-side" },
+        ],
+      ),
+    );
+    const { result: touchesOld, sqls: withinSqls } = captureSql(() =>
+      o.read.fileTouchesWithin("p1", "old.ts", tEdit, tEdit, "b", {
+        fileKey: "fk-old",
+        physicalKey: "pk-old",
+      }),
+    );
+    const touchesNew = o.read.fileTouchesWithin("p1", "new.ts", tEdit, tEdit, "b", {
+      fileKey: "fk-new",
+      physicalKey: "pk-new",
+    });
+
+    // Semantic assertions: both endpoints of rename resolve with exact item updated_at; stale/unknown/side excluded.
+    assert.deepEqual([...owners.mine].toSorted(), ["new.ts", "old.ts"]);
+    assert.deepEqual(owners.touchedBy.get("new.ts"), [{ threadId: "a", touchedAt: tEdit }]);
+    assert.deepEqual(owners.touchedBy.get("old.ts"), [{ threadId: "a", touchedAt: tEdit }]);
+    assert.equal(owners.touchedBy.has("stale.ts"), false);
+    assert.equal(owners.touchedBy.has("unknown.ts"), false);
+    assert.equal(owners.touchedBy.has("side.ts"), false);
+    assert.equal(touchesOld.length, 1);
+    assert.equal(touchesOld[0]?.path, "old.ts");
+    assert.equal(touchesOld[0]?.touchedAt, tEdit);
+    assert.equal(touchesNew.length, 1);
+    assert.equal(touchesNew[0]?.path, "new.ts");
+    assert.equal(touchesNew[0]?.touchedAt, tEdit);
+
+    // Query plan assertions: both callers must push physical_key into file_changes_dest/source and look up items by PK.
+    const ownersSql = ownersSqls.find((sql) => sql.includes("turn_file_changes"));
+    const withinSql = withinSqls.find((sql) => sql.includes("turn_file_changes"));
+    assert.ok(ownersSql, "changeOwners should query turn_file_changes");
+    assert.ok(withinSql, "fileTouchesWithin should query turn_file_changes");
+    const planDetails = (sql: string, params: unknown[]) =>
+      (origPrepare(`EXPLAIN QUERY PLAN ${sql}`).all(...(params as never[])) as Array<{ detail: string }>).map(
+        (row) => row.detail,
+      );
+    const ownersPlan = planDetails(ownersSql, [JSON.stringify([{ path: "new.ts", physicalKey: "pk-new" }])]);
+    const withinPlan = planDetails(withinSql, ["fk-new", "pk-new", "p1", "new.ts", tEdit, tEdit, "b"]);
+
+    for (const [label, details] of [
+      ["changeOwners", ownersPlan],
+      ["fileTouchesWithin", withinPlan],
+    ] as const) {
+      assert.equal(
+        details.some((d) => d.includes("items_turn")),
+        false,
+        `${label} must not scan items via items_turn:\n${details.join("\n")}`,
+      );
+      assert.equal(
+        details.some((d) => d.includes("sqlite_autoindex_turn_file_changes_1")),
+        false,
+        `${label} must not re-join turn_file_changes by change_set_id:\n${details.join("\n")}`,
+      );
+      assert.equal(
+        details.some((d) => d.includes("SCAN turn_file_changes")),
+        false,
+        `${label} must not full-scan turn_file_changes:\n${details.join("\n")}`,
+      );
+      assert.equal(
+        details.some((d) => d.includes("SEARCH turn_file_changes USING INDEX file_changes_dest")),
+        true,
+        `${label} must look up destination endpoint via file_changes_dest:\n${details.join("\n")}`,
+      );
+      assert.equal(
+        details.some((d) => d.includes("SEARCH turn_file_changes USING INDEX file_changes_source")),
+        true,
+        `${label} must look up source endpoint via file_changes_source:\n${details.join("\n")}`,
+      );
+      assert.equal(
+        details.some((d) => d.includes("sqlite_autoindex_items_1")),
+        true,
+        `${label} must look up items by primary key:\n${details.join("\n")}`,
+      );
+    }
+  });
 });

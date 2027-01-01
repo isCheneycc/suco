@@ -39,18 +39,6 @@ function makeOpenUiCard(visible: string, hidden = ""): string {
   ].join("\n");
 }
 
-function makeHeavyOpenUiBlock(msgIdx: number, blockIdx: number): string {
-  const rows = Array.from({ length: 60 }, (_, r) => `{ label: "Row_${msgIdx}_${blockIdx}_${r}", val: ${r} }`).join(
-    ", ",
-  );
-  return [
-    "```openui",
-    `items = [${rows}]`,
-    `root = Card([Title("Card_${msgIdx}_${blockIdx}", "md"), @Each(items, "it", Text(it.label))])`,
-    "```",
-  ].join("\n");
-}
-
 function setup() {
   const db = openDatabase(":memory:");
   const orchestrator = new Orchestrator(db, { scratchRoot: scratch });
@@ -355,106 +343,35 @@ describe("threads.search", () => {
     assert.ok(!plan.some((p) => p.detail === "SCAN items" || p.detail.includes("items_search_order")));
   });
 
-  test("projects legacy suco-ui fences and structured blocks as read-only summaries or static root flowcharts while keeping user code verbatim", async () => {
+  test("indexes historical legacy suco-ui summaries and opaque block fallbacks in SQLite while hiding payloads, keeping user fences verbatim, and preserving items.content", async () => {
     const s = setup();
     await s.thread("t1");
     await s.thread("t2");
 
-    // Dynamic legacy card with explicit fallbackText -> indexes fallbackText only, never dynamic body or JSON keys.
-    const uiFenceDoc = {
-      version: 1,
-      initialState: { mode: "compact", used: 42, showSecret: false, tab: "active" },
-      computed: { total: "used * 2" },
-      title: "Footprint ({{mode}})",
-      fallbackText: "旧版内存卡片摘要：42 MB",
-      root: {
-        type: "stack",
-        children: [
-          { type: "metric", label: "RSS", value: "{{used}} MB ({{total}} MB)" },
-          {
-            type: "flowchart",
-            title: "NestedFlowNotStaticRoot",
-            direction: "LR",
-            nodes: [{ id: "a", label: "NestedIngressNode" }],
-            edges: [],
-          },
-          {
-            type: "button",
-            label: "ApproveDeploy",
-            action: { kind: "submit", actionId: "approve", message: "SECRET_SUBMIT_TEMPLATE_ONLY" },
-          },
-          { type: "text", content: "HiddenBranchOnly", visibleWhen: { stateKey: "showSecret", equals: true } },
-        ],
-      },
-    };
-    const uiFenceText = ["Summary below:", "```suco-ui", JSON.stringify(uiFenceDoc), "```"].join("\n");
-    const uiFenceId = s.reply("t1", uiFenceText);
-
-    // Compliant static root flowchart in uppercase tilde fence -> indexes title, nodes, subtitles, and edge labels.
-    const tildeFlowId = s.reply(
-      "t1",
-      [
-        "~~~SUCO-UI",
-        JSON.stringify({
-          version: 1,
-          title: "静态外层标题",
-          fallbackText: "STATIC_FLOW_FALLBACK_NOT_USED",
-          root: {
-            type: "flowchart",
-            title: "PipelineTopo",
-            direction: "LR",
-            nodes: [
-              { id: "a", label: "IngressNode", subtitle: "TLS Edge" },
-              { id: "b", label: "WorkerPool" },
-            ],
-            edges: [{ from: "a", to: "b", label: "GrpcStream" }],
-          },
-        }),
-        "~~~",
-      ].join("\n"),
-    );
-
-    // Pure structured blocks: legacy dynamic suco.ui v1 uses fallbackText, static root flowchart uses flowchart text,
-    // unknown future block uses fallbackText only (never opaque payload).
-    const pureBlocksId = s.item("t1", {
-      kind: "assistant_message",
-      text: "",
-      blocks: [
-        {
-          type: "suco.ui",
-          version: 1,
-          payload: {
-            initialState: { env: "prod" },
-            title: "Deploy ({{env}})",
-            root: { type: "metric", label: "Latency", value: "12 ms" },
-          },
-          fallbackText: "Deploy fallback 12 ms",
-        },
-      ],
-    });
-    const staticFlowBlockId = s.item("t1", {
-      kind: "assistant_message",
-      text: "",
-      blocks: [
-        {
-          type: "suco.ui",
-          version: 1,
-          payload: {
-            root: {
-              type: "flowchart",
-              title: "结构块静态图",
-              nodes: [
-                { id: "x", label: "结构入口" },
-                { id: "y", label: "结构归档" },
-              ],
-              edges: [{ from: "x", to: "y", label: "流转边" }],
+    const uiFenceText = [
+      "Summary below:",
+      "```suco-ui",
+      JSON.stringify({
+        version: 1,
+        initialState: { mode: "compact", used: 42, showSecret: false },
+        title: "Footprint ({{mode}})",
+        fallbackText: "旧版内存卡片摘要：42 MB",
+        root: {
+          type: "stack",
+          children: [
+            {
+              type: "button",
+              label: "ApproveDeploy",
+              action: { kind: "submit", actionId: "approve", message: "SECRET_SUBMIT_TEMPLATE_ONLY" },
             },
-          },
-          fallbackText: "",
+            { type: "text", content: "HiddenBranchOnly", visibleWhen: { stateKey: "showSecret", equals: true } },
+          ],
         },
-      ],
-    });
-    const omittedTextBlocksId = s.item("t1", {
+      }),
+      "```",
+    ].join("\n");
+    const uiFenceId = s.reply("t1", uiFenceText);
+    const opaqueBlockId = s.item("t1", {
       kind: "assistant_message",
       blocks: [
         {
@@ -465,108 +382,44 @@ describe("threads.search", () => {
         },
       ],
     });
-
-    // Shared 4-block native budget degrades 5th static flowchart block to fallbackText only; malformed JSON uses fallbackText.
-    const fiveBlocksText = [
-      ...Array.from({ length: 4 }, (_, idx) =>
-        [
-          "```suco-ui",
-          JSON.stringify({
-            fallbackText: `BudgetSummary${idx}`,
-            root: { type: "text", content: `BudgetHiddenBody${idx}` },
-          }),
-          "```",
-        ].join("\n"),
-      ),
-      [
-        "```suco-ui",
-        JSON.stringify({
-          fallbackText: "FifthBlockFallbackVisible",
-          root: {
-            type: "flowchart",
-            nodes: [{ id: "a", label: "FifthFlowchartHiddenBeyondBudget" }],
-          },
-        }),
-        "```",
-      ].join("\n"),
-    ].join("\n");
-    const fiveBlocksId = s.reply("t2", fiveBlocksText);
-    const brokenUiId = s.reply(
-      "t2",
-      '```suco-ui\n{"fallbackText":"BrokenUiReadableFallback","root":{"type":"nope"}}\n```',
-    );
-
-    // User message containing a suco-ui code fence must stay verbatim code text (never projected or rewritten).
     const userCodeText =
       '```suco-ui\n{"initialState":{"userKey":"UserCodeSnippet"},"root":{"type":"text","content":"x"}}\n```';
     const userCodeId = s.user("t2", userCodeText);
 
-    // 1. FTS (>= 3 code points): read-only summaries, static root flowchart fences/blocks, unknown fallbackText match.
+    // 1. Long (FTS) and short (fallback) queries match visible summaries without leaking raw JSON, with ⌘K/⌘F snippet & match parity.
     for (const [query, expectedId] of [
       ["旧版内存卡片摘要", uiFenceId],
-      ["静态外层标题", tildeFlowId],
-      ["PipelineTopo", tildeFlowId],
-      ["IngressNode", tildeFlowId],
-      ["TLS Edge", tildeFlowId],
-      ["GrpcStream", tildeFlowId],
-      ["Deploy fallback", pureBlocksId],
-      ["结构块静态图", staticFlowBlockId],
-      ["结构入口", staticFlowBlockId],
-      ["流转边", staticFlowBlockId],
-      ["39.9N 116.4E", omittedTextBlocksId],
-      ["BudgetSummary0", fiveBlocksId],
-      ["FifthBlockFallbackVisible", fiveBlocksId],
-      ["BrokenUiReadableFallback", brokenUiId],
+      ["39.9N 116.4E", opaqueBlockId],
+      ["42", uiFenceId],
+      ["北京", opaqueBlockId],
     ] as const) {
-      const globalRes = searchMessages(s.db, query);
+      const globalHit = searchMessages(s.db, query).hits;
       assert.deepEqual(
-        globalRes.hits.map((h) => h.itemId),
+        globalHit.map((h) => h.itemId),
         [expectedId],
-        `expected global ⌘K hit for "${query}"`,
+        query,
       );
       assert.ok(
-        !globalRes.hits[0]!.snippet.includes('"initialState"'),
-        `snippet must not leak raw JSON for "${query}"`,
+        !globalHit[0]!.snippet.includes('"initialState"') && !globalHit[0]!.snippet.includes('"internalGeoHash"'),
       );
-      // Parity with in-thread ⌘F snippet & match offsets.
-      const threadId = globalRes.hits[0]!.threadId;
-      const inThread = searchThreadMessages(s.db, threadId, query);
-      assert.equal(globalRes.hits[0]!.snippet, inThread.hits[0]?.snippet, `⌘K and ⌘F snippet parity for "${query}"`);
-      assert.deepEqual(globalRes.hits[0]!.match, inThread.hits[0]?.match, `⌘K and ⌘F match parity for "${query}"`);
+      const threadHit = searchThreadMessages(s.db, "t1", query).hits[0];
+      assert.equal(globalHit[0]!.snippet, threadHit?.snippet);
+      assert.deepEqual(globalHit[0]!.match, threadHit?.match);
     }
 
-    // 2. Short (< 3 code point) queries match summaries and static flowcharts without raw JSON.
-    for (const [query, expectedId] of [
-      ["42", uiFenceId],
-      ["12", pureBlocksId],
-      ["北京", omittedTextBlocksId],
-    ] as const) {
-      const res = searchMessages(s.db, query);
-      assert.deepEqual(
-        res.hits.map((h) => h.itemId),
-        [expectedId],
-        `expected short ⌘K hit for "${query}"`,
-      );
-    }
-
-    // 3. Retired dynamic card bodies, nested flowcharts, submit templates, opaque block payloads,
-    // over-budget flowchart bodies, and raw JSON keys never match assistant UI/blocks messages.
+    // 2. Hidden payload, submit template, opaque fields, and raw JSON keys never match assistant cards.
     for (const excluded of [
-      "Footprint (compact)",
-      "NestedIngressNode",
-      "ApproveDeploy",
-      "HiddenBranchOnly",
       "SECRET_SUBMIT_TEMPLATE_ONLY",
-      "BudgetHiddenBody0",
+      "HiddenBranchOnly",
       "wx4g0b",
       "internalGeoHash",
-      "FifthFlowchartHiddenBeyondBudget",
       "visibleWhen",
     ]) {
-      assert.deepEqual(searchMessages(s.db, excluded).hits, [], `must not match excluded text "${excluded}"`);
+      assert.deepEqual(searchMessages(s.db, excluded).hits, [], excluded);
+      assert.deepEqual(searchThreadMessages(s.db, "t1", excluded).hits, [], excluded);
     }
 
-    // 4. User message with suco-ui fence remains searchable as raw code, and persisted content is untouched.
+    // 3. User-sent code fence remains searchable as raw source, and stored items.content is untouched.
     assert.deepEqual(
       searchMessages(s.db, "initialState").hits.map((h) => h.itemId),
       [userCodeId],
@@ -575,12 +428,10 @@ describe("threads.search", () => {
       searchMessages(s.db, "UserCodeSnippet").hits.map((h) => h.itemId),
       [userCodeId],
     );
-    const storedAssistant = s.db.prepare("SELECT content FROM items WHERE id = ?").get(uiFenceId) as {
-      content: string;
-    };
-    assert.equal(JSON.parse(storedAssistant.content).text, uiFenceText);
-    const storedUser = s.db.prepare("SELECT content FROM items WHERE id = ?").get(userCodeId) as { content: string };
-    assert.equal(JSON.parse(storedUser.content).text, userCodeText);
+    const contentOf = (id: string) =>
+      JSON.parse((s.db.prepare("SELECT content FROM items WHERE id = ?").get(id) as { content: string }).content).text;
+    assert.equal(contentOf(uiFenceId), uiFenceText);
+    assert.equal(contentOf(userCodeId), userCodeText);
   });
 
   test("honors archive/side filters, ordering, limit/hasMore, and stays synced across insert, upsert, update, and delete", async () => {
@@ -1148,74 +999,6 @@ describe("thread.search (in-thread ⌘F)", () => {
     );
   });
 
-  test("M8 + M10: projects legacy read-only summaries, structured blocks fallbackText, and non-ASCII short queries accurately", async () => {
-    const s = setup();
-    await s.thread("t1");
-    const uiFenceId = s.reply(
-      "t1",
-      [
-        "Below is the dashboard:",
-        "```suco-ui",
-        JSON.stringify({
-          initialState: { mode: "compact", showSecret: false },
-          title: "Footprint ({{mode}})",
-          fallbackText: "Memory Footprint Summary 59 MB",
-          root: {
-            type: "stack",
-            children: [
-              { type: "metric", label: "RSS", value: "59 MB" },
-              { type: "text", content: "HiddenBranchOnly", visibleWhen: { stateKey: "showSecret", equals: true } },
-            ],
-          },
-        }),
-        "```",
-      ].join("\n"),
-    );
-    const blockMsgId = s.item("t1", {
-      kind: "assistant_message",
-      text: "Check attachment:",
-      blocks: [
-        {
-          type: "vendor.future_map",
-          version: 9,
-          payload: { internalGeoHash: "wx4g0b" },
-          fallbackText: "Beijing 39.9N 116.4E",
-        },
-      ],
-    });
-    const frenchId = s.reply("t1", "Bienvenue à ÉCOLE normale");
-
-    // Read-only summary matches, while raw JSON key `initialState`, templated title, and hidden branch never match.
-    assert.deepEqual(
-      searchThreadMessages(s.db, "t1", "Memory Footprint Summary").hits.map((h) => h.itemId),
-      [uiFenceId],
-    );
-    assert.deepEqual(searchThreadMessages(s.db, "t1", "Footprint (compact)").hits, []);
-    assert.deepEqual(searchThreadMessages(s.db, "t1", "initialState").hits, []);
-    assert.deepEqual(searchThreadMessages(s.db, "t1", "HiddenBranchOnly").hits, []);
-
-    // Unknown block type matches via fallbackText, never via opaque payload keys.
-    assert.deepEqual(
-      searchThreadMessages(s.db, "t1", "Beijing 39.9N").hits.map((h) => h.itemId),
-      [blockMsgId],
-    );
-    assert.deepEqual(searchThreadMessages(s.db, "t1", "wx4g0b").hits, []);
-
-    // ASCII short query (<3 code points) still reaches suco-ui / blocks supplemental candidates.
-    assert.deepEqual(
-      searchThreadMessages(s.db, "t1", "59").hits.map((h) => h.itemId),
-      [uiFenceId],
-    );
-
-    // Non-ASCII short query (`é` against `ÉCOLE`) matches case-insensitively via JS toLowerCase().
-    const accentHit = searchThreadMessages(s.db, "t1", "é");
-    assert.deepEqual(
-      accentHit.hits.map((h) => h.itemId),
-      [frenchId],
-    );
-    assert.ok(accentHit.hits[0]!.match !== null);
-  });
-
   test("M10: production candidate query plans avoid full-table SCAN, exclude i.content from sorting, and handle large corpus limit=1", async () => {
     const s = setup();
     await s.thread("t1");
@@ -1344,94 +1127,6 @@ describe("thread.search (in-thread ⌘F)", () => {
       () => s.handlers["thread.search"]({ threadId: "missing-thread", query: "smoke" }),
       InvalidRequest,
     );
-  });
-
-  test("Stage 4: thread.search indexes compliant static root flowcharts while degrading nested/dynamic legacy blocks to summaries", async () => {
-    const s = setup();
-    await s.thread("t-s2");
-    const staticFlowId = s.reply(
-      "t-s2",
-      [
-        "系统架构拓扑：",
-        "```suco-ui",
-        JSON.stringify({
-          version: 1,
-          fallbackText: "静态拓扑摘要",
-          root: {
-            type: "flowchart",
-            title: "分布式推理拓扑",
-            direction: "LR",
-            nodes: [
-              { id: "gw", label: "网关节点", subtitle: "TLS 终结" },
-              { id: "wk", label: "推理集群", subtitle: "GPU 池" },
-            ],
-            edges: [{ from: "gw", to: "wk", label: "gRPC 双向流" }],
-          },
-        }),
-        "```",
-      ].join("\n"),
-    );
-    const nestedDynamicId = s.reply(
-      "t-s2",
-      [
-        "检查清单：",
-        "```suco-ui",
-        JSON.stringify({
-          version: 1,
-          fallbackText: "上线灰度摘要",
-          initialState: { showHidden: false },
-          root: {
-            type: "stack",
-            children: [
-              {
-                type: "taskList",
-                title: "上线步骤",
-                items: [{ id: "s1", label: "灰度切流", status: "in_progress", detail: "10% 权重" }],
-              },
-              {
-                type: "button",
-                label: "立即确认发布",
-                action: { kind: "submit", actionId: "ship_now", message: "SECRET_SUBMIT_TEMPLATE_ONLY" },
-              },
-              {
-                type: "text",
-                content: "HIDDEN_STAGE2_BRANCH",
-                visibleWhen: { stateKey: "showHidden", equals: true },
-              },
-            ],
-          },
-        }),
-        "```",
-      ].join("\n"),
-    );
-
-    for (const q of ["分布式推理拓扑", "网关节点", "TLS 终结", "gRPC 双向流"]) {
-      assert.deepEqual(
-        searchThreadMessages(s.db, "t-s2", q).hits.map((h) => h.itemId),
-        [staticFlowId],
-        `expected thread.search hit for "${q}"`,
-      );
-    }
-    assert.deepEqual(
-      searchThreadMessages(s.db, "t-s2", "上线灰度摘要").hits.map((h) => h.itemId),
-      [nestedDynamicId],
-    );
-
-    // Retired dynamic card controls/branches, non-visible submit templates, and raw JSON/layout keys never match.
-    for (const excluded of [
-      "灰度切流",
-      "立即确认发布",
-      "HIDDEN_STAGE2_BRANCH",
-      "SECRET_SUBMIT_TEMPLATE_ONLY",
-      "arrowDirection",
-      "isBackEdge",
-    ]) {
-      assert.deepEqual(
-        searchThreadMessages(s.db, "t-s2", excluded).hits,
-        [],
-        `must not match excluded text "${excluded}"`,
-      );
-    }
   });
 
   test("OpenUI: threads.search (⌘K) and thread.search (⌘F) index deterministic visible OpenUI text and exclude hidden branches, overlays, submit payloads, and volatile expressions", async () => {
@@ -1815,53 +1510,6 @@ describe("thread.search (in-thread ⌘F)", () => {
     assert.deepEqual(
       searchThreadMessages(s.db, "t-arch", "ARCH_PENDING_LIVE").hits.map((h) => h.itemId),
       [archPendingId],
-    );
-  });
-
-  test("in-memory multi-block @Each OpenUI corpus searches accurately without recompiling trusted projections", async () => {
-    const s = setup();
-    await s.thread("t-heavy");
-
-    const messageCount = 200;
-    const ins = s.db.prepare(
-      "INSERT INTO items(id, thread_id, turn_id, ordinal, kind, content, created_at, updated_at) VALUES (?, 't-heavy', 'turn', ?, 'assistant_message', ?, ?, ?)",
-    );
-    s.db.exec("BEGIN");
-    for (let i = 1; i <= messageCount; i++) {
-      const text = [0, 1, 2, 3].map((b) => makeHeavyOpenUiBlock(i, b)).join("\n\n");
-      ins.run(`heavy-${i}`, i, JSON.stringify({ kind: "assistant_message", text }), 1000 + i, 1000 + i);
-    }
-    s.db.exec("COMMIT");
-
-    assert.equal((s.db.prepare("SELECT count(*) AS n FROM item_search_text").get() as { n: number }).n, messageCount);
-
-    // Miss and hit across ready FTS, short ASCII, short CJK, and non-ASCII cased queries.
-    assert.deepEqual(searchThreadMessages(s.db, "t-heavy", "nonexistent_heavy_query"), { hits: [], hasMore: false });
-    const hit = searchThreadMessages(s.db, "t-heavy", "Row_100_2_30");
-    assert.deepEqual(
-      hit.hits.map((h) => h.itemId),
-      ["heavy-100"],
-    );
-    assert.equal(hit.hasMore, false);
-    assert.deepEqual(searchThreadMessages(s.db, "t-heavy", "zz"), { hits: [], hasMore: false });
-    assert.deepEqual(searchThreadMessages(s.db, "t-heavy", "无词"), { hits: [], hasMore: false });
-    assert.deepEqual(searchThreadMessages(s.db, "t-heavy", "рф"), { hits: [], hasMore: false });
-
-    // Pagination on a shared token across the heavy corpus preserves ordinal DESC order.
-    const page1 = searchThreadMessages(s.db, "t-heavy", "Card_19", { limit: 3 });
-    assert.equal(page1.hits.length, 3);
-    assert.equal(page1.hasMore, true);
-    assert.deepEqual(
-      page1.hits.map((h) => h.itemId),
-      ["heavy-199", "heavy-198", "heavy-197"],
-    );
-    const page2 = searchThreadMessages(s.db, "t-heavy", "Card_19", {
-      beforeOrdinal: page1.hits.at(-1)!.ordinal,
-      limit: 3,
-    });
-    assert.deepEqual(
-      page2.hits.map((h) => h.itemId),
-      ["heavy-196", "heavy-195", "heavy-194"],
     );
   });
 

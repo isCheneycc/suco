@@ -1417,6 +1417,133 @@ export const MIGRATIONS: readonly Migration[] = [
       }
     }
   },
+  // 55: Add `resource_handles` monotonic short-handle table with deterministic backfill for existing
+  // immutable resources (artifact revisions, committed user inputs, workspace snapshots — no historical
+  // delivery backfill), add persistence columns for queue inline/failed asset bindings and task deliverable
+  // overflow metadata, and extend item/queue pin triggers to cover closed `inlineAssets` bindings.
+  `
+  CREATE TABLE resource_handles (
+    serial INTEGER PRIMARY KEY AUTOINCREMENT,
+    environment_id TEXT NOT NULL,
+    resource_key TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(environment_id, resource_key)
+  ) STRICT;
+
+  INSERT OR IGNORE INTO resource_handles (environment_id, resource_key, created_at)
+  SELECT environment_id, resource_key, created_at
+  FROM (
+    SELECT
+      environment_id,
+      json_array(environment_id, 'artifact_revision', id) AS resource_key,
+      created_at,
+      1 AS kind_rank
+    FROM artifact_revisions
+    UNION ALL
+    SELECT
+      environment_id,
+      json_array(environment_id, 'user_input', id) AS resource_key,
+      created_at,
+      2 AS kind_rank
+    FROM user_inputs
+    WHERE state = 'committed'
+    UNION ALL
+    SELECT
+      environment_id,
+      json_array(environment_id, 'workspace_file', json_array(workspace_id, repo_path, digest)) AS resource_key,
+      created_at,
+      3 AS kind_rank
+    FROM workspace_snapshots
+  )
+  ORDER BY created_at ASC, kind_rank ASC, resource_key ASC;
+
+  ALTER TABLE queue_entries ADD COLUMN inline_assets TEXT;
+  ALTER TABLE queue_entries ADD COLUMN failed_assets TEXT;
+  ALTER TABLE queue_entries ADD COLUMN asset_binding_truncated INTEGER NOT NULL DEFAULT 0 CHECK(asset_binding_truncated IN (0, 1));
+  ALTER TABLE tasks ADD COLUMN total_deliverables INTEGER;
+  ALTER TABLE tasks ADD COLUMN deliverables_truncated INTEGER NOT NULL DEFAULT 0 CHECK(deliverables_truncated IN (0, 1));
+
+  DROP TRIGGER IF EXISTS pin_item;
+  DROP TRIGGER IF EXISTS repin_item;
+  CREATE TRIGGER pin_item AFTER INSERT ON items BEGIN
+    INSERT INTO resource_pins
+      SELECT DISTINCT j.value->>'environmentId','item',s.id,s.thread_id,
+        json_array(j.value->>'environmentId',j.value->>'kind',coalesce(j.value->>'revisionId',j.value->>'inputId',
+        json_array(j.value->>'workspaceId',j.value->>'repoPath',j.value->>'digest'))),
+        j.value->>'artifactId', j.value
+      FROM items s, json_each(CASE WHEN json_type(s.content,'$.resources')='array' THEN json_extract(s.content,'$.resources') ELSE '[]' END) j
+      WHERE s.id=NEW.id AND s.thread_id=NEW.thread_id ON CONFLICT DO NOTHING;
+    INSERT INTO resource_pins
+      SELECT DISTINCT j.value->>'$.ref.environmentId','item',s.id,s.thread_id,
+        json_array(j.value->>'$.ref.environmentId',j.value->>'$.ref.kind',coalesce(j.value->>'$.ref.revisionId',j.value->>'$.ref.inputId',
+        json_array(j.value->>'$.ref.workspaceId',j.value->>'$.ref.repoPath',j.value->>'$.ref.digest'))),
+        j.value->>'$.ref.artifactId', j.value->'$.ref'
+      FROM items s, json_each(CASE WHEN json_type(s.content,'$.inlineAssets')='array' THEN json_extract(s.content,'$.inlineAssets') ELSE '[]' END) j
+      WHERE s.id=NEW.id AND s.thread_id=NEW.thread_id ON CONFLICT DO NOTHING;
+  END;
+  CREATE TRIGGER repin_item AFTER UPDATE OF content, thread_id ON items BEGIN
+    DELETE FROM resource_pins WHERE owner_kind='item' AND owner_id=OLD.id AND thread_id=OLD.thread_id;
+    INSERT INTO resource_pins
+      SELECT DISTINCT j.value->>'environmentId','item',s.id,s.thread_id,
+        json_array(j.value->>'environmentId',j.value->>'kind',coalesce(j.value->>'revisionId',j.value->>'inputId',
+        json_array(j.value->>'workspaceId',j.value->>'repoPath',j.value->>'digest'))),
+        j.value->>'artifactId', j.value
+      FROM items s, json_each(CASE WHEN json_type(s.content,'$.resources')='array' THEN json_extract(s.content,'$.resources') ELSE '[]' END) j
+      WHERE s.id=NEW.id AND s.thread_id=NEW.thread_id ON CONFLICT DO NOTHING;
+    INSERT INTO resource_pins
+      SELECT DISTINCT j.value->>'$.ref.environmentId','item',s.id,s.thread_id,
+        json_array(j.value->>'$.ref.environmentId',j.value->>'$.ref.kind',coalesce(j.value->>'$.ref.revisionId',j.value->>'$.ref.inputId',
+        json_array(j.value->>'$.ref.workspaceId',j.value->>'$.ref.repoPath',j.value->>'$.ref.digest'))),
+        j.value->>'$.ref.artifactId', j.value->'$.ref'
+      FROM items s, json_each(CASE WHEN json_type(s.content,'$.inlineAssets')='array' THEN json_extract(s.content,'$.inlineAssets') ELSE '[]' END) j
+      WHERE s.id=NEW.id AND s.thread_id=NEW.thread_id ON CONFLICT DO NOTHING;
+  END;
+
+  DROP TRIGGER IF EXISTS pin_queue;
+  DROP TRIGGER IF EXISTS repin_queue;
+  CREATE TRIGGER pin_queue AFTER INSERT ON queue_entries BEGIN
+    INSERT INTO resource_pins
+      SELECT DISTINCT j.value->>'environmentId','queue',s.id,s.thread_id,
+        json_array(j.value->>'environmentId',j.value->>'kind',coalesce(j.value->>'revisionId',j.value->>'inputId',
+        json_array(j.value->>'workspaceId',j.value->>'repoPath',j.value->>'digest'))),
+        j.value->>'artifactId', j.value
+      FROM queue_entries s, json_each(CASE WHEN json_type(s.resources)='array' THEN s.resources ELSE '[]' END) j
+      WHERE s.id=NEW.id AND s.thread_id=NEW.thread_id ON CONFLICT DO NOTHING;
+    INSERT INTO resource_pins
+      SELECT DISTINCT j.value->>'$.ref.environmentId','queue',s.id,s.thread_id,
+        json_array(j.value->>'$.ref.environmentId',j.value->>'$.ref.kind',coalesce(j.value->>'$.ref.revisionId',j.value->>'$.ref.inputId',
+        json_array(j.value->>'$.ref.workspaceId',j.value->>'$.ref.repoPath',j.value->>'$.ref.digest'))),
+        j.value->>'$.ref.artifactId', j.value->'$.ref'
+      FROM queue_entries s, json_each(CASE WHEN json_type(s.inline_assets)='array' THEN s.inline_assets ELSE '[]' END) j
+      WHERE s.id=NEW.id AND s.thread_id=NEW.thread_id ON CONFLICT DO NOTHING;
+  END;
+  CREATE TRIGGER repin_queue AFTER UPDATE OF resources, inline_assets, thread_id ON queue_entries BEGIN
+    DELETE FROM resource_pins WHERE owner_kind='queue' AND owner_id=OLD.id AND thread_id=OLD.thread_id;
+    INSERT INTO resource_pins
+      SELECT DISTINCT j.value->>'environmentId','queue',s.id,s.thread_id,
+        json_array(j.value->>'environmentId',j.value->>'kind',coalesce(j.value->>'revisionId',j.value->>'inputId',
+        json_array(j.value->>'workspaceId',j.value->>'repoPath',j.value->>'digest'))),
+        j.value->>'artifactId', j.value
+      FROM queue_entries s, json_each(CASE WHEN json_type(s.resources)='array' THEN s.resources ELSE '[]' END) j
+      WHERE s.id=NEW.id AND s.thread_id=NEW.thread_id ON CONFLICT DO NOTHING;
+    INSERT INTO resource_pins
+      SELECT DISTINCT j.value->>'$.ref.environmentId','queue',s.id,s.thread_id,
+        json_array(j.value->>'$.ref.environmentId',j.value->>'$.ref.kind',coalesce(j.value->>'$.ref.revisionId',j.value->>'$.ref.inputId',
+        json_array(j.value->>'$.ref.workspaceId',j.value->>'$.ref.repoPath',j.value->>'$.ref.digest'))),
+        j.value->>'$.ref.artifactId', j.value->'$.ref'
+      FROM queue_entries s, json_each(CASE WHEN json_type(s.inline_assets)='array' THEN s.inline_assets ELSE '[]' END) j
+      WHERE s.id=NEW.id AND s.thread_id=NEW.thread_id ON CONFLICT DO NOTHING;
+  END;
+  `,
+  // 56: Reconcile pre-final v55 databases (ensure `queue_entries.failed_assets` exists and remove the redundant
+  // explicit `resource_handles_env_key` index already covered by `UNIQUE(environment_id, resource_key)`).
+  (db) => {
+    db.exec("DROP INDEX IF EXISTS resource_handles_env_key;");
+    const cols = db.prepare("PRAGMA table_info(queue_entries)").all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "failed_assets")) {
+      db.exec("ALTER TABLE queue_entries ADD COLUMN failed_assets TEXT;");
+    }
+  },
 ];
 
 import { migrateWorkspaces } from "./workspaces.ts";

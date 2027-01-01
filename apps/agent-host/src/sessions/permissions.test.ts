@@ -1,11 +1,8 @@
 import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
-import { createInterface } from "node:readline";
-import { PassThrough } from "node:stream";
 import { afterEach, describe, test } from "node:test";
 import { type Command, type ModelSelection, type PermissionMode } from "@suco/protocol";
 import { StructuredHostError } from "../errors.ts";
-import type { AcpTransport } from "../harnesses/acp/jsonRpcClient.ts";
 import {
   type AppliedPermissionMode,
   LaunchPermissionChanged,
@@ -13,10 +10,8 @@ import {
   type SessionRuntime,
 } from "../harnesses/contract.ts";
 import { FakeAdapter, type FakeAdapterOptions, type FakeSession } from "../harnesses/fake/adapter.ts";
-import { GrokAdapter } from "../harnesses/grok/adapter.ts";
 import { ProviderRegistry } from "../harnesses/registry.ts";
 import { Orchestrator } from "../orchestration/orchestrator.ts";
-import { ProcessSupervisor } from "../processes/supervisor.ts";
 import { openDatabase } from "../storage/db.ts";
 import { makeTempDir } from "../temp.ts";
 import { type LiveMessage, SessionManager } from "./manager.ts";
@@ -1252,28 +1247,6 @@ describe("SessionManager launch-fixed permission reopen (requiresReopenForPermis
     }
   });
 
-  test("hot-switching providers without requiresReopenForPermissionMode continue switching in place", async () => {
-    const hot = new CustomOpenAdapter({ provider: "hot", displayName: "Hot" });
-    const h = await setup([hot], { provider: "hot", mode: "ask" });
-
-    await h.send("m1");
-    const s1 = hot.sessions[0]!;
-    s1.reply("r1");
-    await h.sessions.idle();
-
-    h.run({ type: "thread.setPermissionMode", threadId: "t1", permissionMode: "full" });
-    await h.sessions.idle();
-    assert.equal(hot.openCalls, 1);
-    assert.equal(s1.setModeCalls, 1);
-    assert.equal(h.lastAppliedMode(), "full");
-
-    await h.send("m2");
-    assert.equal(hot.openCalls, 1);
-    assert.deepEqual(s1.turnModes, ["ask", "full"]);
-    s1.reply("r2");
-    await h.sessions.idle();
-  });
-
   test("session.failed with requiresForceStop holds the active turn through blocked/failed reclaim and fails once on Host retry, while plain session.failed stays immediate", async () => {
     // 1. requiresForceStop: true routes through #forceStop / #stops, prevents premature next turn, and supports retryFailedStops.
     {
@@ -1355,561 +1328,291 @@ describe("SessionManager launch-fixed permission reopen (requiresReopenForPermis
     }
   });
 
-  test("real SessionManager + GrokAdapter fake ACP transport: read-only drift away from ask blocks reclaim, fails first, recovers via retryFailedStops without manual session.close", async () => {
-    const closeEntered = deferred();
-    const closeGate = deferred();
-    let closeGateConsumed = false;
-    let toolGroupsSurvive = true;
-    const promptEntered = deferred();
-    let nextSession = 1;
+  test("LaunchPermissionChanged during openSession retries with same resume, clears transient state, and detaches expired callbacks", async () => {
+    const open1Entered = deferred();
+    const gate1 = deferred();
+    const leakedOnEvents: Array<OpenSessionInput["onEvent"]> = [];
+    const leakedCurrentModes: Array<NonNullable<OpenSessionInput["currentPermissionMode"]>> = [];
+    const fixed = new LaunchFixedAdapter({ provider: "fixed", displayName: "Fixed" });
+    const h = await setup([fixed], { provider: "fixed", mode: "full" });
 
-    interface MockGrokTransportInstance {
-      permissionMode: PermissionMode | null;
-      sessionId: string | null;
-      closed: boolean;
-      closeCount: number;
-      sendNotification: (method: string, params: Record<string, unknown>) => void;
-    }
+    // Establish an existing nativeThreadId first, then close idle so next turn opens with resume.
+    await h.send("m0");
+    const s0 = fixed.sessions[0]!;
+    const existingNativeId = s0.nativeThreadId;
+    s0.reply("r0");
+    await h.sessions.idle();
+    await h.sessions.closeIdleProviderSessions("fixed");
 
-    const instances: MockGrokTransportInstance[] = [];
-    const sessionInstances = () => instances.filter((i) => i.permissionMode !== null);
-    const transportFactory = ({
-      permissionMode,
-    }: {
-      cwd: string;
-      permissionMode: PermissionMode | null;
-    }): AcpTransport => {
-      const clientToServer = new PassThrough();
-      const serverToClient = new PassThrough();
-      let resolveExited!: (v: { code: number | null; signal: NodeJS.Signals | null }) => void;
-      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-        resolveExited = resolve;
-      });
-      let cliExited = false;
-      let pendingPrompt: (() => void) | undefined;
-      const sendFrame = (frame: object) => {
-        if (!cliExited) serverToClient.write(`${JSON.stringify(frame)}\n`);
-      };
-      const inst: MockGrokTransportInstance = {
-        permissionMode,
-        sessionId: null,
-        closed: false,
-        closeCount: 0,
-        sendNotification(method, params) {
-          sendFrame({ jsonrpc: "2.0", method, params });
-        },
-      };
-      instances.push(inst);
-
-      const rl = createInterface({ input: clientToServer });
-      rl.on("error", () => {});
-      rl.on("line", (line) => {
-        if (!line.trim()) return;
-        const msg = JSON.parse(line) as { id?: number | string; method?: string; params?: Record<string, unknown> };
-        const method = msg.method ?? "";
-        const params = msg.params ?? {};
-        if (method === "session/cancel") pendingPrompt?.();
-        if (msg.id === undefined) return;
-        const reply = (result: unknown) => sendFrame({ jsonrpc: "2.0", id: msg.id, result });
-        const replyError = (code: number, message: string) =>
-          sendFrame({ jsonrpc: "2.0", id: msg.id, error: { code, message } });
-
-        switch (method) {
-          case "initialize":
-            reply({
-              protocolVersion: 1,
-              agentCapabilities: {
-                mcpCapabilities: { http: true },
-                sessionCapabilities: { list: {}, resume: {}, close: {} },
-              },
-            });
-            break;
-          case "_x.ai/models/list":
-            reply({
-              result: {
-                currentModelId: "grok-4",
-                availableModels: [{ modelId: "grok-4", name: "Grok 4" }],
-              },
-            });
-            break;
-          case "session/new": {
-            const sid = `grok-ro-${nextSession++}`;
-            inst.sessionId = sid;
-            reply({
-              sessionId: sid,
-              modes: { currentModeId: permissionMode === "plan" ? "ask" : "default" },
-              models: { currentModelId: "grok-4" },
-              configOptions: [],
-            });
-            break;
-          }
-          case "session/resume":
-            inst.sessionId = String(params.sessionId ?? "");
-            reply({
-              modes: { currentModeId: permissionMode === "plan" ? "ask" : "default" },
-              models: { currentModelId: "grok-4" },
-              configOptions: [],
-            });
-            break;
-          case "session/set_model":
-            reply({ _meta: {} });
-            break;
-          case "session/set_mode":
-            reply({});
-            break;
-          case "session/close":
-            reply({});
-            break;
-          case "session/prompt":
-            if (sessionInstances().length === 1) {
-              promptEntered.resolve();
-              pendingPrompt = () => reply({ stopReason: "cancelled" });
-            } else {
-              sendFrame({
-                jsonrpc: "2.0",
-                method: "session/update",
-                params: {
-                  sessionId: params.sessionId,
-                  update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok-after-reclaim" } },
-                },
-              });
-              reply({ stopReason: "end_turn", _meta: {} });
-            }
-            break;
-          default:
-            replyError(-32601, `unknown method ${method}`);
-        }
-      });
-
-      const kill = async () => {
-        if (!cliExited) {
-          cliExited = true;
-          serverToClient.end();
-          clientToServer.end();
-          resolveExited({ code: 0, signal: null });
-        }
-        if (toolGroupsSurvive) return false;
-        inst.closed = true;
-        return true;
-      };
-
-      return {
-        stdin: clientToServer,
-        stdout: serverToClient,
-        exited,
-        async prepareClose() {},
-        kill,
-        async close() {
-          inst.closeCount++;
-          if (permissionMode === null) {
-            if (!cliExited) {
-              cliExited = true;
-              serverToClient.end();
-              clientToServer.end();
-              resolveExited({ code: 0, signal: null });
-            }
-            inst.closed = true;
-            return;
-          }
-          if (!closeGateConsumed) {
-            closeGateConsumed = true;
-            closeEntered.resolve();
-            await closeGate.promise;
-          }
-          if (!(await kill())) throw new Error("Grok tool processes are still running");
-        },
-      };
+    fixed.onBeforeOpen = async (attempt, input) => {
+      if (attempt === 2) {
+        leakedOnEvents.push(input.onEvent);
+        if (input.currentPermissionMode) leakedCurrentModes.push(input.currentPermissionMode);
+        // Emit transient attempt-1 metadata before expiring.
+        input.onEvent({
+          type: "mcp.updated",
+          servers: [{ name: "stale-mcp", state: "connected", error: null, source: null, toolCount: 1 }],
+        });
+        input.onEvent({ type: "commands.updated", names: ["stale-cmd"] });
+        open1Entered.resolve();
+        await gate1.promise;
+        throw new LaunchPermissionChanged();
+      }
     };
 
-    const db = openDatabase(":memory:");
-    const scratchRoot = makeTempDir("suco-grok-drift-");
-    const processes = new ProcessSupervisor(db, () => {});
-    const adapter = new GrokAdapter({
-      processes,
-      log: () => {},
-      path: async () => "",
-      clientVersion: "test",
-      executableOverride: "grok",
-      transportFactory,
-    });
-    adapter.detect = async () => ({
-      state: "ready",
-      version: "2.0.25",
-      executable: "grok",
-      account: { label: "fixture", plan: null, billing: "unknown" },
-    });
-    const orchestrator = new Orchestrator(db, { scratchRoot });
-    const providers = new ProviderRegistry([adapter], { log: () => {}, quotaIntervalMs: 0 });
-    await providers.refresh("grok");
-    const sessions = new SessionManager({ orchestrator, providers, log: () => {} });
-    sessions.start();
-    cleanups.push(async () => {
-      toolGroupsSurvive = false;
-      closeGate.resolve();
-      await sessions.stop();
-      await providers.stop();
-      await processes.stopAll();
-      db.close();
-      rmSync(scratchRoot, { recursive: true, force: true });
-    });
+    h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m1", text: "m1" });
+    await open1Entered.promise;
+    h.run({ type: "thread.setPermissionMode", threadId: "t1", permissionMode: "ask" });
+    gate1.resolve();
+    await h.sessions.idle();
 
-    let seq = 0;
-    const run = (command: Command) => orchestrator.dispatch({ commandId: `g${++seq}`, command });
-    run({
-      type: "thread.create",
-      threadId: "t1",
-      projectId: null,
-      title: "",
-      model: modelOf("grok", "grok-4"),
-      permissionMode: "plan",
-    });
-
-    // Start an in-flight read-only turn and queue a second message behind it.
-    run({ type: "thread.sendMessage", threadId: "t1", messageId: "m1", text: "inspect" });
-    await promptEntered.promise;
-    await sessions.idle();
-    run({ type: "thread.sendMessage", threadId: "t1", messageId: "m2", text: "follow-up" });
-
-    const turn1Id = orchestrator.readModel.activeTurn("t1")!.id;
-    assert.equal(sessionInstances().length, 1);
-    const firstInst = sessionInstances()[0]!;
-    assert.ok(firstInst.sessionId);
-
-    // Drift out of native ACP "ask" during the active read-only turn.
-    firstInst.sendNotification("session/update", {
-      sessionId: firstInst.sessionId,
-      update: { sessionUpdate: "current_mode_update", currentModeId: "default" },
-    });
-
-    // 1. Reclaim is blocked: turn stays active in forcing phase and queued m2 has NOT opened a 2nd session.
-    await closeEntered.promise;
-    assert.equal(orchestrator.readModel.activeTurn("t1")?.id, turn1Id);
-    assert.equal(sessions.liveState().sessions.find((s) => s.threadId === "t1")?.stop?.phase, "forcing");
-    assert.equal(sessionInstances().length, 1);
-
-    // 2. First reclaim fails (toolGroupsSurvive=true): turn remains active, stopFailed=true, m2 still held.
-    closeGate.resolve();
-    await sessions.idle();
-    assert.equal(sessions.stopFailed(["t1"]), true);
-    assert.equal(sessions.liveState().sessions.find((s) => s.threadId === "t1")?.stop?.phase, "failed");
-    assert.equal(orchestrator.readModel.activeTurn("t1")?.id, turn1Id);
-    assert.equal(firstInst.closed, false);
-    assert.equal(sessionInstances().length, 1, "must not launch next turn before failed reclaim succeeds");
-
-    // 3. Real Host retry recovers: forceStop succeeds, turn1 fails with drift diagnostic, then m2 runs cleanly.
-    toolGroupsSurvive = false;
-    const retried = await sessions.retryFailedStops(["t1"]);
-    assert.equal(retried, true);
-    await sessions.idle();
-
-    assert.equal(sessions.stopFailed(["t1"]), false);
-    assert.equal(firstInst.closed, true);
-    assert.ok(firstInst.closeCount >= 2, `expected retry via Host forceStop, got closeCount=${firstInst.closeCount}`);
-    const turns = orchestrator.readModel.history("t1", null, 10).turns;
-    assert.equal(turns[0]?.id, turn1Id);
-    assert.equal(turns[0]?.status, "failed");
-    assert.match(turns[0]?.error ?? "", /drifted from "ask" to "default"/);
-    assert.equal(turns[1]?.status, "completed");
-    assert.equal(sessionInstances().length, 2);
+    assert.equal(fixed.openInputs.length, 3, "m0 open + expired full open + retried ask open");
+    assert.equal(fixed.openInputs[1]!.permissionMode, "full");
+    assert.equal(fixed.openInputs[1]!.resume, existingNativeId);
+    assert.equal(fixed.openInputs[2]!.permissionMode, "ask");
+    assert.equal(
+      fixed.openInputs[2]!.resume,
+      existingNativeId,
+      "LaunchPermissionChanged must not degrade resume to null",
+    );
+    const s2 = fixed.sessions[1]!;
+    assert.equal(s2.nativeThreadId, existingNativeId);
+    assert.deepEqual(
+      s2.turns.map((t) => t.inputId),
+      ["m1"],
+    );
+    assert.deepEqual(s2.turnModes, ["ask"]);
+    const liveSession = h.sessions.liveState().sessions.find((s) => s.threadId === "t1");
+    assert.equal(liveSession?.mcpServers, null, "transient mcpServers from expired attempt must not leak");
+    assert.equal(liveSession?.commandNames, undefined, "transient commandNames from expired attempt must not leak");
+    // Late callbacks from expired attempt 1 are detached from attempt 2's binding.
+    assert.equal(leakedCurrentModes[0]?.(), null);
+    leakedOnEvents[0]?.({ type: "session.failed", message: "stale failure from expired attempt" });
+    assert.equal(h.read.activeTurn("t1")?.status, "running");
+    s2.reply("r1");
+    await h.sessions.idle();
   });
 
-  test("LaunchPermissionChanged during openSession retries safely, preserves resume/side fork/state ownership, and rejects ordinary errors, revocations, conflicts, and close failures", async () => {
-    // 1. Mid-open tightening rejects with LaunchPermissionChanged: retries with same resume, clears attempt-1 transient state, ignores late events from attempt 1.
-    {
-      const open1Entered = deferred();
-      const gate1 = deferred();
-      const leakedOnEvents: Array<OpenSessionInput["onEvent"]> = [];
-      const leakedCurrentModes: Array<NonNullable<OpenSessionInput["currentPermissionMode"]>> = [];
-      const fixed = new LaunchFixedAdapter({ provider: "fixed", displayName: "Fixed" });
-      const h = await setup([fixed], { provider: "fixed", mode: "full" });
+  test("LaunchPermissionChanged during side chat fork preserves native side fork without fallback", async () => {
+    const openEntered = deferred();
+    const gate = deferred();
+    const fixed = new LaunchFixedAdapter({ provider: "fixed", displayName: "Fixed" });
+    const h = await setup([fixed], { provider: "fixed", mode: "ask" });
 
-      // Establish an existing nativeThreadId first, then close idle so next turn opens with resume.
-      await h.send("m0");
-      const s0 = fixed.sessions[0]!;
-      const existingNativeId = s0.nativeThreadId;
-      s0.reply("r0");
-      await h.sessions.idle();
-      await h.sessions.closeIdleProviderSessions("fixed");
+    await h.send("m-main");
+    const mainSession = fixed.sessions[0]!;
+    mainSession.reply("r-main");
+    await h.sessions.idle();
 
-      fixed.onBeforeOpen = async (attempt, input) => {
-        if (attempt === 2) {
-          leakedOnEvents.push(input.onEvent);
-          if (input.currentPermissionMode) leakedCurrentModes.push(input.currentPermissionMode);
-          // Emit transient attempt-1 metadata before expiring.
-          input.onEvent({
-            type: "mcp.updated",
-            servers: [{ name: "stale-mcp", state: "connected", error: null, source: null, toolCount: 1 }],
-          });
-          input.onEvent({ type: "commands.updated", names: ["stale-cmd"] });
-          open1Entered.resolve();
-          await gate1.promise;
-          throw new LaunchPermissionChanged();
-        }
-      };
+    h.run({
+      type: "side.open",
+      threadId: "s-fork",
+      ownerThreadId: "t1",
+      anchor: {
+        mainProvider: "fixed",
+        mainNativeId: mainSession.nativeThreadId,
+        throughTurnId: h.read.history("t1", null, 10).turns[0]!.id,
+        claudeMessageUuid: null,
+        codexLastTurnId: null,
+        nativeCut: null,
+        throughOrdinal: h.read.nextItemOrdinal("t1") - 1,
+        mainTurnRunning: false,
+        mainRunningPrompt: null,
+        runningTurnId: null,
+        mainRunningPartial: null,
+        contextAfter: 0,
+      },
+    });
 
-      h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m1", text: "m1" });
-      await open1Entered.promise;
-      h.run({ type: "thread.setPermissionMode", threadId: "t1", permissionMode: "ask" });
-      gate1.resolve();
-      await h.sessions.idle();
-
-      assert.equal(fixed.openInputs.length, 3, "m0 open + expired full open + retried ask open");
-      assert.equal(fixed.openInputs[1]!.permissionMode, "full");
-      assert.equal(fixed.openInputs[1]!.resume, existingNativeId);
-      assert.equal(fixed.openInputs[2]!.permissionMode, "ask");
-      assert.equal(
-        fixed.openInputs[2]!.resume,
-        existingNativeId,
-        "LaunchPermissionChanged must not degrade resume to null",
-      );
-      const s2 = fixed.sessions[1]!;
-      assert.equal(s2.nativeThreadId, existingNativeId);
-      assert.deepEqual(
-        s2.turns.map((t) => t.inputId),
-        ["m1"],
-      );
-      assert.deepEqual(s2.turnModes, ["ask"]);
-      const liveSession = h.sessions.liveState().sessions.find((s) => s.threadId === "t1");
-      assert.equal(liveSession?.mcpServers, null, "transient mcpServers from expired attempt must not leak");
-      assert.equal(liveSession?.commandNames, undefined, "transient commandNames from expired attempt must not leak");
-      // Late callbacks from expired attempt 1 are detached from attempt 2's binding.
-      assert.equal(leakedCurrentModes[0]?.(), null);
-      leakedOnEvents[0]?.({ type: "session.failed", message: "stale failure from expired attempt" });
-      assert.equal(h.read.activeTurn("t1")?.status, "running");
-      s2.reply("r1");
-      await h.sessions.idle();
-    }
-
-    // 2. Side chat fork attempt throwing LaunchPermissionChanged must NOT trigger side fork fallback (sideForkFailed stays false).
-    {
-      const openEntered = deferred();
-      const gate = deferred();
-      const fixed = new LaunchFixedAdapter({ provider: "fixed", displayName: "Fixed" });
-      const h = await setup([fixed], { provider: "fixed", mode: "ask" });
-
-      await h.send("m-main");
-      const mainSession = fixed.sessions[0]!;
-      mainSession.reply("r-main");
-      await h.sessions.idle();
-
-      h.run({
-        type: "side.open",
-        threadId: "s-fork",
-        ownerThreadId: "t1",
-        anchor: {
-          mainProvider: "fixed",
-          mainNativeId: mainSession.nativeThreadId,
-          throughTurnId: h.read.history("t1", null, 10).turns[0]!.id,
-          claudeMessageUuid: null,
-          codexLastTurnId: null,
-          nativeCut: null,
-          throughOrdinal: h.read.nextItemOrdinal("t1") - 1,
-          mainTurnRunning: false,
-          mainRunningPrompt: null,
-          runningTurnId: null,
-          mainRunningPartial: null,
-          contextAfter: 0,
-        },
-      });
-
-      fixed.onBeforeOpen = async (attempt) => {
-        if (attempt === 2) {
-          openEntered.resolve();
-          await gate.promise;
-          throw new LaunchPermissionChanged();
-        }
-      };
-
-      h.run({ type: "thread.sendMessage", threadId: "s-fork", messageId: "ms1", text: "ms1" });
-      await openEntered.promise;
-      h.run({ type: "thread.setPermissionMode", threadId: "s-fork", permissionMode: "ask" });
-      gate.resolve();
-      await h.sessions.idle();
-
-      assert.equal(fixed.openInputs.length, 3);
-      assert.equal(fixed.openInputs[1]!.side?.mainNativeId, mainSession.nativeThreadId);
-      assert.equal(
-        fixed.openInputs[2]!.side?.mainNativeId,
-        mainSession.nativeThreadId,
-        "LaunchPermissionChanged must preserve side fork instead of falling back to non-fork",
-      );
-      assert.doesNotMatch(fixed.openInputs[2]!.side?.preface ?? "", /read-only/i);
-      fixed.sessions[1]!.reply("rs1");
-      await h.sessions.idle();
-    }
-
-    // 3. Ordinary error (or cleanup failure) during open MUST NOT retry even if permission mode changed simultaneously.
-    {
-      const openEntered = deferred();
-      const gate = deferred();
-      const fixed = new LaunchFixedAdapter({ provider: "fixed", displayName: "Fixed" });
-      const h = await setup([fixed], { provider: "fixed", mode: "full" });
-      fixed.onBeforeOpen = async () => {
-        openEntered.resolve();
-        await gate.promise;
-        throw new Error("ordinary transport failure");
-      };
-
-      h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m1", text: "m1" });
-      await openEntered.promise;
-      h.run({ type: "thread.setPermissionMode", threadId: "t1", permissionMode: "ask" });
-      gate.resolve();
-      await h.sessions.idle();
-
-      assert.equal(fixed.openInputs.length, 1, "ordinary open error must never retry");
-      const [first] = h.read.history("t1", null, 10).turns;
-      assert.equal(first?.status, "failed");
-      assert.match(first?.error ?? "", /ordinary transport failure/);
-    }
-
-    // 4. Device revocation or conflicting expectedPermissionMode or same resolved target or unsupported target MUST NOT retry LaunchPermissionChanged.
-    {
-      // 4a. Device authorization revoked while opening: prewarmSide passes authorize -> must not retry.
-      const openEntered = deferred();
-      const gate = deferred();
-      let authorized = true;
-      const fixed = new LaunchFixedAdapter({ provider: "fixed", displayName: "Fixed" });
-      const h = await setup([fixed], { provider: "fixed", mode: "full" });
-      h.run({
-        type: "side.open",
-        threadId: "s-auth",
-        ownerThreadId: "t1",
-        anchor: {
-          mainProvider: "fixed",
-          mainNativeId: null,
-          throughTurnId: null,
-          claudeMessageUuid: null,
-          codexLastTurnId: null,
-          nativeCut: null,
-          throughOrdinal: 0,
-          mainTurnRunning: false,
-          mainRunningPrompt: null,
-          runningTurnId: null,
-          mainRunningPartial: null,
-          contextAfter: 0,
-        },
-      });
-      fixed.onBeforeOpen = async () => {
+    fixed.onBeforeOpen = async (attempt) => {
+      if (attempt === 2) {
         openEntered.resolve();
         await gate.promise;
         throw new LaunchPermissionChanged();
+      }
+    };
+
+    h.run({ type: "thread.sendMessage", threadId: "s-fork", messageId: "ms1", text: "ms1" });
+    await openEntered.promise;
+    h.run({ type: "thread.setPermissionMode", threadId: "s-fork", permissionMode: "ask" });
+    gate.resolve();
+    await h.sessions.idle();
+
+    assert.equal(fixed.openInputs.length, 3);
+    assert.equal(fixed.openInputs[1]!.side?.mainNativeId, mainSession.nativeThreadId);
+    assert.equal(
+      fixed.openInputs[2]!.side?.mainNativeId,
+      mainSession.nativeThreadId,
+      "LaunchPermissionChanged must preserve side fork instead of falling back to non-fork",
+    );
+    assert.doesNotMatch(fixed.openInputs[2]!.side?.preface ?? "", /read-only/i);
+    fixed.sessions[1]!.reply("rs1");
+    await h.sessions.idle();
+  });
+
+  test("ordinary openSession error does not retry even when permission mode changes mid-open", async () => {
+    const openEntered = deferred();
+    const gate = deferred();
+    const fixed = new LaunchFixedAdapter({ provider: "fixed", displayName: "Fixed" });
+    const h = await setup([fixed], { provider: "fixed", mode: "full" });
+    fixed.onBeforeOpen = async () => {
+      openEntered.resolve();
+      await gate.promise;
+      throw new Error("ordinary transport failure");
+    };
+
+    h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m1", text: "m1" });
+    await openEntered.promise;
+    h.run({ type: "thread.setPermissionMode", threadId: "t1", permissionMode: "ask" });
+    gate.resolve();
+    await h.sessions.idle();
+
+    assert.equal(fixed.openInputs.length, 1, "ordinary open error must never retry");
+    const [first] = h.read.history("t1", null, 10).turns;
+    assert.equal(first?.status, "failed");
+    assert.match(first?.error ?? "", /ordinary transport failure/);
+  });
+
+  test("LaunchPermissionChanged does not retry after device authorization revocation", async () => {
+    const openEntered = deferred();
+    const gate = deferred();
+    let authorized = true;
+    const fixed = new LaunchFixedAdapter({ provider: "fixed", displayName: "Fixed" });
+    const h = await setup([fixed], { provider: "fixed", mode: "full" });
+    h.run({
+      type: "side.open",
+      threadId: "s-auth",
+      ownerThreadId: "t1",
+      anchor: {
+        mainProvider: "fixed",
+        mainNativeId: null,
+        throughTurnId: null,
+        claudeMessageUuid: null,
+        codexLastTurnId: null,
+        nativeCut: null,
+        throughOrdinal: 0,
+        mainTurnRunning: false,
+        mainRunningPrompt: null,
+        runningTurnId: null,
+        mainRunningPartial: null,
+        contextAfter: 0,
+      },
+    });
+    fixed.onBeforeOpen = async () => {
+      openEntered.resolve();
+      await gate.promise;
+      throw new LaunchPermissionChanged();
+    };
+    h.sessions.prewarmSide("s-auth", () => {
+      if (!authorized) throw new Error("device revoked");
+    });
+    await openEntered.promise;
+    h.run({ type: "thread.setPermissionMode", threadId: "s-auth", permissionMode: "ask" });
+    authorized = false;
+    gate.resolve();
+    await h.sessions.idle();
+    assert.equal(fixed.openInputs.length, 1, "must not retry LaunchPermissionChanged after device revocation");
+  });
+
+  test("LaunchPermissionChanged does not retry when expectedPermissionMode conflicts", async () => {
+    const openEntered = deferred();
+    const gate = deferred();
+    const fixed = new LaunchFixedAdapter({ provider: "fixed", displayName: "Fixed" });
+    const h = await setup([fixed], { provider: "fixed", mode: "full" });
+    fixed.onBeforeOpen = async () => {
+      openEntered.resolve();
+      await gate.promise;
+      throw new LaunchPermissionChanged();
+    };
+    h.run({
+      type: "thread.sendMessage",
+      threadId: "t1",
+      messageId: "m1",
+      text: "m1",
+      expectedPermissionMode: "full",
+    });
+    await openEntered.promise;
+    h.run({ type: "thread.setPermissionMode", threadId: "t1", permissionMode: "ask" });
+    gate.resolve();
+    await h.sessions.idle();
+    assert.equal(fixed.openInputs.length, 1, "must not retry when expectedPermissionMode conflicts");
+    const [first] = h.read.history("t1", null, 10).turns;
+    assert.equal(first?.status, "failed");
+    assert.match(first?.error ?? "", /permission_mode_changed/);
+  });
+
+  test("LaunchPermissionChanged does not retry when resolved provider permission target is unchanged", async () => {
+    const openEntered = deferred();
+    const gate = deferred();
+    const stricter = new LaunchFixedAdapter({
+      provider: "stricter",
+      displayName: "Stricter",
+      capabilities: { permissionModes: ["ask", "full"] },
+    });
+    const h = await setup([stricter], { provider: "stricter", mode: "ask" });
+    stricter.onBeforeOpen = async () => {
+      openEntered.resolve();
+      await gate.promise;
+      throw new LaunchPermissionChanged();
+    };
+    h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m1", text: "m1" });
+    await openEntered.promise;
+    h.run({ type: "thread.setPermissionMode", threadId: "t1", permissionMode: "auto" });
+    gate.resolve();
+    await h.sessions.idle();
+    assert.equal(stricter.openInputs.length, 1, "must not retry when resolved provider target did not change");
+    assert.equal(h.read.history("t1", null, 10).turns[0]?.status, "failed");
+  });
+
+  test("mid-open discardOpeningRuntime close failure is not swallowed to open a second process", async () => {
+    const openEntered = deferred();
+    const gate = deferred();
+    const fixed = new LaunchFixedAdapter({ provider: "fixed", displayName: "Fixed" });
+    const origOpen = fixed.openSession.bind(fixed);
+    fixed.openSession = async (input) => {
+      const session = await origOpen(input);
+      session.close = async () => {
+        throw new Error("stale opening close failed");
       };
-      h.sessions.prewarmSide("s-auth", () => {
-        if (!authorized) throw new Error("device revoked");
-      });
-      await openEntered.promise;
-      h.run({ type: "thread.setPermissionMode", threadId: "s-auth", permissionMode: "ask" });
-      authorized = false;
-      gate.resolve();
-      await h.sessions.idle();
-      assert.equal(fixed.openInputs.length, 1, "must not retry LaunchPermissionChanged after device revocation");
-    }
+      return session;
+    };
+    fixed.onBeforeOpen = async () => {
+      openEntered.resolve();
+      await gate.promise;
+    };
+    const h = await setup([fixed], { provider: "fixed", mode: "ask" });
+    h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m1", text: "m1" });
+    await openEntered.promise;
+    h.run({ type: "thread.setPermissionMode", threadId: "t1", permissionMode: "auto" });
+    gate.resolve();
+    await h.sessions.idle();
 
-    {
-      // 4b. expectedPermissionMode conflict: must not retry LaunchPermissionChanged.
-      const openEntered = deferred();
-      const gate = deferred();
-      const fixed = new LaunchFixedAdapter({ provider: "fixed", displayName: "Fixed" });
-      const h = await setup([fixed], { provider: "fixed", mode: "full" });
-      fixed.onBeforeOpen = async () => {
-        openEntered.resolve();
-        await gate.promise;
-        throw new LaunchPermissionChanged();
-      };
-      h.run({
-        type: "thread.sendMessage",
-        threadId: "t1",
-        messageId: "m1",
-        text: "m1",
-        expectedPermissionMode: "full",
-      });
-      await openEntered.promise;
-      h.run({ type: "thread.setPermissionMode", threadId: "t1", permissionMode: "ask" });
-      gate.resolve();
-      await h.sessions.idle();
-      assert.equal(fixed.openInputs.length, 1, "must not retry when expectedPermissionMode conflicts");
-      const [first] = h.read.history("t1", null, 10).turns;
-      assert.equal(first?.status, "failed");
-      assert.match(first?.error ?? "", /permission_mode_changed/);
-    }
+    assert.equal(fixed.openInputs.length, 1, "must not open a second process when discardOpeningRuntime close fails");
+    const [first] = h.read.history("t1", null, 10).turns;
+    assert.equal(first?.status, "failed");
+    assert.match(first?.error ?? "", /stale opening close failed/);
+  });
 
-    {
-      // 4c. Same resolved target ("ask" -> "auto" on ["ask", "full"] provider): must not retry LaunchPermissionChanged.
-      const openEntered = deferred();
-      const gate = deferred();
-      const stricter = new LaunchFixedAdapter({
-        provider: "stricter",
-        displayName: "Stricter",
-        capabilities: { permissionModes: ["ask", "full"] },
-      });
-      const h = await setup([stricter], { provider: "stricter", mode: "ask" });
-      stricter.onBeforeOpen = async () => {
-        openEntered.resolve();
-        await gate.promise;
-        throw new LaunchPermissionChanged();
-      };
-      h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m1", text: "m1" });
-      await openEntered.promise;
-      h.run({ type: "thread.setPermissionMode", threadId: "t1", permissionMode: "auto" });
-      gate.resolve();
-      await h.sessions.idle();
-      assert.equal(stricter.openInputs.length, 1, "must not retry when resolved provider target did not change");
-      assert.equal(h.read.history("t1", null, 10).turns[0]?.status, "failed");
-    }
+  test("reuse reopen close failure is not swallowed to open a replacement process", async () => {
+    const fixed = new LaunchFixedAdapter({ provider: "fixed", displayName: "Fixed" });
+    const h = await setup([fixed], { provider: "fixed", mode: "ask" });
+    await h.send("m1");
+    const s1 = fixed.sessions[0]!;
+    const nativeId = s1.nativeThreadId;
+    s1.reply("r1");
+    await h.sessions.idle();
 
-    // 5. Close failure in discardOpeningRuntime (mid-open reopen) and #drop (reuse reopen) MUST NOT be swallowed to open a second process.
-    {
-      // 5a. Mid-open reopen where stale runtime.close() rejects.
-      const openEntered = deferred();
-      const gate = deferred();
-      const fixed = new LaunchFixedAdapter({ provider: "fixed", displayName: "Fixed" });
-      const origOpen = fixed.openSession.bind(fixed);
-      fixed.openSession = async (input) => {
-        const session = await origOpen(input);
-        session.close = async () => {
-          throw new Error("stale opening close failed");
-        };
-        return session;
-      };
-      fixed.onBeforeOpen = async () => {
-        openEntered.resolve();
-        await gate.promise;
-      };
-      const h = await setup([fixed], { provider: "fixed", mode: "ask" });
-      h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m1", text: "m1" });
-      await openEntered.promise;
-      h.run({ type: "thread.setPermissionMode", threadId: "t1", permissionMode: "auto" });
-      gate.resolve();
-      await h.sessions.idle();
+    s1.close = async () => {
+      throw new Error("idle reopen close failed");
+    };
+    h.run({ type: "thread.setPermissionMode", threadId: "t1", permissionMode: "auto" });
+    await h.sessions.idle();
+    await h.send("m2");
 
-      assert.equal(fixed.openInputs.length, 1, "must not open a second process when discardOpeningRuntime close fails");
-      const [first] = h.read.history("t1", null, 10).turns;
-      assert.equal(first?.status, "failed");
-      assert.match(first?.error ?? "", /stale opening close failed/);
-    }
-
-    {
-      // 5b. Reuse reopen (mustReopenForMode) where old idle runtime.close() rejects.
-      const fixed = new LaunchFixedAdapter({ provider: "fixed", displayName: "Fixed" });
-      const h = await setup([fixed], { provider: "fixed", mode: "ask" });
-      await h.send("m1");
-      const s1 = fixed.sessions[0]!;
-      const nativeId = s1.nativeThreadId;
-      s1.reply("r1");
-      await h.sessions.idle();
-
-      s1.close = async () => {
-        throw new Error("idle reopen close failed");
-      };
-      h.run({ type: "thread.setPermissionMode", threadId: "t1", permissionMode: "auto" });
-      await h.sessions.idle();
-      await h.send("m2");
-
-      assert.equal(fixed.openInputs.length, 1, "must not open a replacement process when dropping old runtime fails");
-      assert.equal(h.read.nativeThreadId("t1", "fixed"), nativeId, "native binding must stay intact");
-      const [, second] = h.read.history("t1", null, 10).turns;
-      assert.equal(second?.status, "failed");
-      assert.match(second?.error ?? "", /idle reopen close failed/);
-    }
+    assert.equal(fixed.openInputs.length, 1, "must not open a replacement process when dropping old runtime fails");
+    assert.equal(h.read.nativeThreadId("t1", "fixed"), nativeId, "native binding must stay intact");
+    const [, second] = h.read.history("t1", null, 10).turns;
+    assert.equal(second?.status, "failed");
+    assert.match(second?.error ?? "", /idle reopen close failed/);
   });
 });

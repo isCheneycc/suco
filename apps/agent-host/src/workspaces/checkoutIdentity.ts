@@ -145,8 +145,8 @@ export function resolveCheckout(workspace: Location): CheckoutIdentity {
       if (workspace.kind === "scratch" && (!contains(top, gitDir.realpath) || !contains(top, gitCommonDir.realpath)))
         break;
       if (
-        !statSync(join(gitDir.realpath, "HEAD")).isFile() ||
-        !statSync(join(gitCommonDir.realpath, "objects")).isDirectory()
+        !statSync(join(gitDir.realpath, "HEAD"), { throwIfNoEntry: false })?.isFile() ||
+        !statSync(join(gitCommonDir.realpath, "objects"), { throwIfNoEntry: false })?.isDirectory()
       )
         throw new Error(`incomplete git directory: ${marker}`);
       const root = directory(top);

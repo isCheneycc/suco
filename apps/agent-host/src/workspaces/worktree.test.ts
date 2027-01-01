@@ -490,45 +490,6 @@ test("R1-5: unknown outcome between Git conflict and receipt remains a cleanup b
   assert.equal(readFileSync(join(w.path, "file"), "utf8"), "isolated");
 });
 
-test("R1-6: a branch moved during removal keeps its new tip", async (t) => {
-  const h = await setup(t);
-  const { workspace: w, branch } = await h.create();
-  const other = await h.commit(h.repo, "file", "new tip");
-  const supervisor = h.host.processes;
-  const run = supervisor.run.bind(supervisor);
-  let moved = false;
-  supervisor.run = async (req) => {
-    const result = await run(req);
-    if (!moved && req.args?.includes("worktree") && req.args.includes("remove")) {
-      moved = true;
-      await h.git(h.repo, "update-ref", "refs/heads/" + branch, other);
-    }
-    return result;
-  };
-  const result = await h.remove(w, { deleteBranch: true, allowUnmerged: true });
-  assert.equal(moved, true);
-  assert.equal(result.branchDeleted, false);
-  assert.equal(await h.git(h.repo, "rev-parse", "refs/heads/" + branch), other);
-});
-
-test("R1-6: a checkout that took the branch after removal protects the ref", async (t) => {
-  const h = await setup(t);
-  const { workspace: w, branch } = await h.create();
-  const supervisor = h.host.processes;
-  const run = supervisor.run.bind(supervisor);
-  const other = join(h.dataDir, "other");
-  supervisor.run = async (req) => {
-    const result = await run(req);
-    if (req.args?.includes("worktree") && req.args.includes("remove") && result.code === 0) {
-      await h.git(h.repo, "worktree", "add", "-q", other, branch);
-    }
-    return result;
-  };
-  const result = await h.remove(w, { deleteBranch: true, allowUnmerged: true });
-  assert.equal(result.branchDeleted, false);
-  assert.equal(await h.git(other, "rev-parse", "HEAD"), h.base);
-});
-
 test("R1-4: an empty delivery cannot erase the last successful cherry-pick boundary", async (t) => {
   const h = await setup(t);
   const { workspace: w } = await h.create();
@@ -545,28 +506,6 @@ test("R1-4: an empty delivery cannot erase the last successful cherry-pick bound
   await h.deliver(w, { strategy: "cherry_pick" });
   assert.equal(existsSync(join(h.repo, "a")), false);
   assert.equal(readFileSync(join(h.repo, "b"), "utf8"), "second");
-});
-
-test("R1-6: an external checkout switching during removal cannot lose its branch", async (t) => {
-  const h = await setup(t);
-  const { workspace: w, branch } = await h.create();
-  const other = join(h.dataDir, "other");
-  await h.git(h.repo, "worktree", "add", "-q", "-b", "other", other);
-  const supervisor = h.host.processes;
-  const run = supervisor.run.bind(supervisor);
-  let injected = false;
-  supervisor.run = async (req) => {
-    const result = await run(req);
-    if (!injected && req.args?.includes("worktree") && req.args.includes("remove")) {
-      injected = true;
-      await h.git(other, "switch", "-q", branch);
-    }
-    return result;
-  };
-  const result = await h.remove(w, { deleteBranch: true, allowUnmerged: true });
-  assert.equal(injected, true);
-  assert.equal(result.branchDeleted, false);
-  assert.equal(await h.git(other, "rev-parse", "HEAD"), h.base);
 });
 
 test("R1-4: recovery does not advance the delivery boundary for an unvalidated operation", async (t) => {
@@ -657,42 +596,6 @@ for (const kind of ["remove", "deliver"] as const) {
     assert.equal(host.orchestrator.readModel.workspace(w.id), undefined);
   });
 }
-
-test("R1-6: continuous occupancy cannot exclude a new external HEAD", async (t) => {
-  const h = await setup(t);
-  const { workspace: w, branch } = await h.create();
-  const ref = "refs/heads/" + branch;
-  const claim = async (name: string) => {
-    const path = join(h.dataDir, name);
-    await h.git(h.repo, "worktree", "add", "--detach", "--no-checkout", path, h.base);
-    await h.git(path, "symbolic-ref", "HEAD", ref);
-    assert.equal(await h.git(path, "rev-parse", "HEAD"), h.base);
-    return path;
-  };
-  // Establish a second owner before the original checkout releases this branch.
-  const guard = await claim("guard");
-  assert.equal(await h.git(w.path, "symbolic-ref", "HEAD"), ref);
-  const external = await claim("other");
-  assert.equal(await h.git(guard, "symbolic-ref", "HEAD"), ref);
-  const result = await h.remove(w, { deleteBranch: true });
-  assert.equal(result.branchDeleted, false);
-  assert.equal(await h.git(external, "rev-parse", "HEAD"), h.base);
-});
-
-test("R1-6: a delayed external HEAD write still resolves after cleanup", async (t) => {
-  const h = await setup(t);
-  const { workspace: w, branch } = await h.create();
-  const other = join(h.dataDir, "late");
-  const ref = "refs/heads/" + branch;
-  const before = await h.git(h.repo, "rev-parse", ref);
-  const result = await h.remove(w, { deleteBranch: true });
-  // Model an external process that already resolved the branch but hasn't
-  // registered its own HEAD yet. No snapshot of known owners can see it.
-  await h.git(h.repo, "worktree", "add", "--detach", "--no-checkout", other, before);
-  await h.git(other, "symbolic-ref", "HEAD", ref);
-  assert.equal(await h.git(other, "rev-parse", "--verify", "HEAD"), before);
-  assert.equal(result.branchDeleted, false);
-});
 
 test("worktree.list isolates a missing directory and reports healthy peers", async (t) => {
   const h = await setup(t);

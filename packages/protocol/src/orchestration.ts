@@ -1,4 +1,11 @@
-import { ArtifactPublication, Annotation, DelegationInputs } from "./resources.ts";
+import {
+  Annotation,
+  ArtifactPublication,
+  ArtifactRef,
+  DelegationInputs,
+  MESSAGE_MAX_ATTACHMENTS,
+  PublicationIntent,
+} from "./resources.ts";
 import { z } from "zod";
 import { UiSubmittedActionRef } from "./contentBlocks.ts";
 import {
@@ -429,6 +436,8 @@ const internalCommandSchemas = [
     replyTo: Id.optional(),
     text: MessageBody,
     hold: z.boolean(),
+    /** Explicit sender-owned artifact revisions attached via `thread_send({ attachments })`. */
+    attachments: z.array(ArtifactRef).max(MESSAGE_MAX_ATTACHMENTS).optional(),
   }),
   z.object({
     type: z.literal("worktree.commit"),
@@ -436,7 +445,14 @@ const internalCommandSchemas = [
     workspace: Workspace,
     remove: z.boolean(),
   }),
-  z.object({ type: z.literal("artifact.publish"), publication: ArtifactPublication }),
+  z.object({
+    type: z.literal("artifact.publish"),
+    publication: ArtifactPublication,
+    /** Whether publishing also emits a first-class `artifact_delivery` item in the same transaction (decider defaults to `"store_only"`). */
+    intent: PublicationIntent.optional(),
+    /** Deterministic item ID for the `artifact_delivery` item emitted when `intent === "deliver"`. */
+    deliveryItemId: Id.optional(),
+  }),
   z.object({ type: z.literal("annotation.record"), annotation: Annotation }),
   /**
    * A small model's title for the conversation; applied only while the title is still `replaces`
@@ -521,6 +537,8 @@ const internalCommandSchemas = [
     /** Omission inherits at the time the command is decided, including after an async checkout. */
     permissionMode: PermissionMode.optional(),
     inputResources: DelegationInputs.optional(),
+    /** Structured read-only session links explicitly passed from requester (`P4b`). */
+    referencedThreads: MessageReferences.optional(),
     projectId: Id.nullable(),
     /** Normalized by the tool (`delegation/writeScope.ts`). */
     writeScope: WriteScope.nullable().optional(),
@@ -549,6 +567,8 @@ const internalCommandSchemas = [
   z.object({
     type: z.literal("task.followup"),
     inputResources: DelegationInputs.optional(),
+    /** Structured read-only session links explicitly passed from requester (`P4b`). */
+    referencedThreads: MessageReferences.optional(),
     speed: ModelSelection.shape.speed.optional(),
     extraBillingSpeed: z.string().min(1).optional(),
     taskId: Id,
@@ -791,6 +811,8 @@ export const CommandRejectionCode = z.enum([
   "thread_busy",
   /** An attachment the Host does not keep, or whose details do not match what it keeps. */
   "resource_invalid",
+  /** A delegated task generation exceeded `TASK_DELIVERABLES_MAX` distinct deliverable artifacts. */
+  "deliverables_limit_exceeded",
   /** Skill mentions are out of bounds, overlapping, or inconsistent with the message text. */
   "invalid_skill_mentions",
   "revision_conflict",

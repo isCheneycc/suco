@@ -775,6 +775,32 @@ export const RpcMethods = {
     ]),
     result: getRpcResultSchema("providers.workspaceCommands"),
   },
+  /** Read whether the provider trusts an existing bound workspace directory. Never accept a client path. */
+  "providers.workspaceTrust": {
+    scope: "read",
+    params: z.union([
+      z.strictObject({ provider: ProviderId, fresh: z.boolean().optional(), threadId: Id }),
+      z.strictObject({ provider: ProviderId, fresh: z.boolean().optional(), projectId: Id }),
+    ]),
+    result: getRpcResultSchema("providers.workspaceTrust"),
+  },
+  /** Local desktop only: explicitly grant folder trust for a bound workspace in the target provider. */
+  "providers.trustWorkspace": {
+    scope: ["read", "write"],
+    params: z.union([
+      z.strictObject({
+        provider: ProviderId,
+        threadId: Id,
+        confirmationToken: z.string().regex(/^[a-f0-9]{64}$/),
+      }),
+      z.strictObject({
+        provider: ProviderId,
+        projectId: Id,
+        confirmationToken: z.string().regex(/^[a-f0-9]{64}$/),
+      }),
+    ]),
+    result: getRpcResultSchema("providers.trustWorkspace"),
+  },
   "providers.list": { scope: "read", params: z.object({}), result: getRpcResultSchema("providers.list") },
   /** Re-detects the provider (install, version, login), then rediscovers models and commands and re-reads quota. */
   "providers.refresh": {

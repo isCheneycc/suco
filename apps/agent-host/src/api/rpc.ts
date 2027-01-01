@@ -1,8 +1,7 @@
 import { historyPosition } from "../orchestration/historyWindow.ts";
-import { imageTarget } from "../resources/assets.ts";
+import { classifyAssetResolveError, imageTarget } from "../resources/assets.ts";
 import { HISTORY_PAGE_BYTES } from "./historyPage.ts";
 import { fitHistoryPageWithOpenUiSearch } from "../ui/openuiSearch.ts";
-import { ResourceIntegrityError } from "../resources/files.ts";
 import { resolveWorkspaceFile } from "../files/resolveFile.ts";
 import type { WorkspaceFileAccess } from "../files/workspaceFileAccess.ts";
 import { createAnnotation, listAnnotations } from "../resources/annotations.ts";
@@ -22,10 +21,14 @@ import {
   ACTIVE_TURN_STATUSES,
   ATTACHMENT_FOLDER_REASON,
   type CommandAck,
+  type FailedAssetReason,
   INTERNAL_COMMAND_ID_PREFIX,
   type CommandEnvelope,
+  isImmutableAssetLocator,
+  parseAssetLocator,
   type PermissionMode,
   type ProviderId,
+  type ResourceRef,
   RpcMethods,
   type RpcMethod,
   type Scope,
@@ -36,6 +39,7 @@ import {
   type Thread,
 } from "@suco/protocol";
 import { StructuredHostError } from "../errors.ts";
+import { WorkspaceTrustVerificationError } from "../harnesses/contract.ts";
 import type { LocalAuth } from "./auth.ts";
 import { Forbidden, viewTurn, type ViewAuthorizer } from "./view.ts";
 import { RequestDeliveryError } from "../harnesses/contract.ts";
@@ -89,6 +93,7 @@ import {
 } from "../orchestration/sideDecider.ts";
 import type { SessionManager } from "../sessions/manager.ts";
 import { cutConversations } from "../sessions/nativeCuts.ts";
+import { assistantAssetBindings } from "../sessions/recordAssets.ts";
 
 /** A request that is invalid for a reason the schema cannot express (e.g. a provider this Host lacks). */
 export class InvalidRequest extends Error {
@@ -282,6 +287,15 @@ export function createRpcHandlers(
     if (thread && verifyManagedBranch) sessions.workingPath(thread);
     return workspace;
   }
+  function resolveTrustTargetWorkspace(target: { threadId: string } | { projectId: string }) {
+    return "threadId" in target ? composerWorkspace(target.threadId, null) : composerWorkspace(null, target.projectId);
+  }
+  function assertReadyTrustProvider(provider: ProviderId) {
+    assertProviderAvailable(providers, provider);
+    if (providers.snapshot(provider)?.status.state !== "ready") {
+      throw new InvalidRequest(`${provider} is not ready`);
+    }
+  }
   async function withSkillTarget<T>(
     target: RpcParams<"providers.workspaceCommands">,
     ctx: RpcCallContext | undefined,
@@ -342,7 +356,7 @@ export function createRpcHandlers(
     workspace: ReturnType<typeof composerWorkspace>,
     get: () => ReturnType<typeof composerWorkspace>,
     ctx: RpcCallContext | undefined,
-    operation: "file search" | "skill discovery",
+    operation: "file search" | "skill discovery" | "workspace trust",
     read: (before: ReturnType<WorkspaceFileAccess["bind"]>, validateListing: () => void) => Promise<T>,
     invalidate: () => void,
   ) {
@@ -1191,25 +1205,78 @@ export function createRpcHandlers(
       const { view } = ctx;
       const { auth } = extras;
       auth.authorize(view, ["read"]);
+      const read = orchestrator.readModel;
+      const thread = read.thread(threadId);
+      const turn = turnId ? read.turn(turnId) : undefined;
+      const closedTurn =
+        thread !== undefined &&
+        turn !== undefined &&
+        turn.threadId === threadId &&
+        turn.status !== "running" &&
+        turn.status !== "pending";
+      let closedBindings:
+        | {
+            bound: Map<string, ResourceRef>;
+            failed: Map<string, FailedAssetReason>;
+            truncated: boolean;
+          }
+        | undefined;
+      const getClosedBindings = () => {
+        if (closedBindings) return closedBindings;
+        const bound = new Map<string, ResourceRef>();
+        const failed = new Map<string, FailedAssetReason>();
+        let truncated = false;
+        for (const item of read.turnMessageItems(turnId!)) {
+          if (item.kind === "assistant_message") {
+            for (const entry of assistantAssetBindings(item)) {
+              if (!bound.has(entry.target)) bound.set(entry.target, entry.ref);
+            }
+            for (const entry of item.failedAssets ?? []) {
+              if (!failed.has(entry.target)) failed.set(entry.target, entry.reason);
+            }
+            if (item.assetBindingTruncated) truncated = true;
+          } else if (item.kind === "user_message") {
+            for (const entry of item.inlineAssets ?? []) {
+              if (!bound.has(entry.target)) bound.set(entry.target, entry.ref);
+            }
+            for (const entry of item.failedAssets ?? []) {
+              if (!failed.has(entry.target)) failed.set(entry.target, entry.reason);
+            }
+            if (item.assetBindingTruncated) truncated = true;
+          }
+        }
+        closedBindings = { bound, failed, truncated };
+        return closedBindings;
+      };
       return targets.map((raw) => {
-        const result = resources.assets.resolve(raw, {
-          threadId,
-          turnId,
-          onError: (error) => log("assets.resolve", error),
-        });
+        let result: ReturnType<typeof resources.assets.resolve>;
+        if (closedTurn && isImmutableAssetLocator(parseAssetLocator(raw))) {
+          const { bound, failed, truncated } = getClosedBindings();
+          const boundRef = bound.get(raw);
+          if (boundRef) {
+            result = resources.assets.resolveBound(boundRef, (error) => log("assets.resolve", error));
+          } else {
+            const failedReason = failed.get(raw);
+            result = {
+              kind: "error" as const,
+              reason: failedReason ?? (truncated ? "binding_truncated" : "invalid_reference"),
+            };
+          }
+        } else {
+          result = resources.assets.resolve(raw, {
+            threadId,
+            turnId,
+            purpose: "render",
+            onError: (error) => log("assets.resolve", error),
+          });
+        }
         if (result.kind !== "resolved" || !includeImageTicket || !result.mime.startsWith("image/")) return result;
         const target = imageTarget(result);
         try {
           resources.content(target);
         } catch (error) {
           log("assets.resolve content", error);
-          if (
-            error instanceof ResourceIntegrityError ||
-            (error instanceof CommandRejected && error.code === "resource_invalid")
-          ) {
-            return { kind: "error" as const, reason: "outside_scope" as const };
-          }
-          return { kind: "error" as const, reason: "resource_io_error" as const };
+          return classifyAssetResolveError(error);
         }
         return { ...result, grant: auth.grantRead(view, target) };
       });
@@ -1368,16 +1435,169 @@ export function createRpcHandlers(
       const list = () =>
         withSkillTarget(target, ctx, async (context, validateListing) => {
           const { provider } = target;
+          const skillSupport = providers.skillSupport(provider);
+          const readTrust = async () => {
+            const trustSupport = providers.workspaceTrustSupport(provider);
+            if (!trustSupport?.supported || context.cwd === null || context.scratch) return undefined;
+            try {
+              const checked = await trustSupport.check(context.cwd, { fresh: false });
+              return checked.state;
+            } catch (error) {
+              log(`workspace trust check during workspaceCommands failed for ${provider}`, error);
+              return undefined;
+            }
+          };
           if (!providers.skills.has(provider)) {
-            const snap = providers.snapshot(provider);
-            return { commands: snap?.commands ?? [], error: snap?.discoveryError ?? null };
+            const workspaceTrust = await readTrust();
+            return {
+              commands: [],
+              error: null,
+              unsupportedReason:
+                skillSupport && !skillSupport.supported
+                  ? skillSupport.reason
+                  : `${provider} does not support skill discovery`,
+              ...(workspaceTrust !== undefined ? { workspaceTrust } : {}),
+            };
           }
           const { commands, error, pendingSession } = await providers.skills.list(provider, context, validateListing);
-          return { commands, error, ...(pendingSession ? { pendingSession } : {}) };
+          const workspaceTrust = await readTrust();
+          return {
+            commands,
+            error,
+            ...(pendingSession ? { pendingSession } : {}),
+            ...(workspaceTrust !== undefined ? { workspaceTrust } : {}),
+          };
         });
       // Rendering a restored message may read legacy skill names. Only an explicit refresh
       // (opening the command menu or retrying) should expedite the provider's startup probes.
       return providers.withOperation(target.provider, list, undefined, target.fresh ? "interactive" : "background");
+    },
+    "providers.workspaceTrust": async (target, ctx) => {
+      const adapter = providers.adapter(target.provider);
+      if (!adapter) throw new InvalidRequest(`provider ${target.provider} is not configured on this Host`);
+      const getWorkspace = () => resolveTrustTargetWorkspace(target);
+      const ws = getWorkspace();
+      if (ws.kind === "scratch" || !adapter.workspaceTrust.supported) {
+        ctx?.authorize?.();
+        return { state: "not_applicable", canGrant: false, targetPath: null, confirmationToken: null };
+      }
+      const trust = adapter.workspaceTrust;
+      const checkProvider = () => assertReadyTrustProvider(target.provider);
+      checkProvider();
+      return providers.withOperation(
+        target.provider,
+        async () => {
+          const { result, after } = await searchWorkspace(
+            ws,
+            () => {
+              checkProvider();
+              return getWorkspace();
+            },
+            ctx,
+            "workspace trust",
+            (_before, validateListing) =>
+              trust.check(ws.path, { fresh: target.fresh }).then((checked) => {
+                validateListing();
+                return checked;
+              }),
+            () => {},
+          );
+          const confirmationToken =
+            result.state === "untrusted" && result.canGrant && result.targetPath
+              ? workspaceTrustConfirmationToken({
+                  provider: target.provider,
+                  workspaceId: ws.id,
+                  workspaceVersion: ws.version,
+                  checkoutId: after.checkout.checkoutId,
+                  targetPath: result.targetPath,
+                })
+              : null;
+          return { ...result, confirmationToken };
+        },
+        undefined,
+        target.fresh ? "interactive" : "background",
+      );
+    },
+    "providers.trustWorkspace": async (target, ctx) => {
+      const local = requireLocalDesktop(ctx, ["read", "write"]);
+      const adapter = providers.adapter(target.provider);
+      if (!adapter) throw new InvalidRequest(`provider ${target.provider} is not configured on this Host`);
+      if (!adapter.workspaceTrust.supported) {
+        throw new InvalidRequest(`${target.provider} does not support workspace folder trust`);
+      }
+      const trust = adapter.workspaceTrust;
+      const checkProvider = () => {
+        local.authorize?.(["read", "write"]);
+        assertReadyTrustProvider(target.provider);
+      };
+      checkProvider();
+      const getWorkspace = () => resolveTrustTargetWorkspace(target);
+      const ws = getWorkspace();
+      if (ws.kind === "scratch") {
+        throw new InvalidRequest("scratch workspaces cannot be trusted");
+      }
+      const before = workspaceFiles.bind(ws);
+      const guard = before.guardRoot();
+      const assertUnchangedWorkspace = () => {
+        const current = getWorkspace();
+        const after = workspaceFiles.bind(current);
+        if (
+          current.id !== ws.id ||
+          current.version !== ws.version ||
+          current.path !== ws.path ||
+          before.checkout.checkoutId !== after.checkout.checkoutId ||
+          !guard.unchanged()
+        ) {
+          throw new InvalidRequest("workspace checkout changed during workspace trust");
+        }
+      };
+      const finalizeCommittedTrust = async (committedTargetPath: string) => {
+        if (providers.skills.has(target.provider)) {
+          providers.skills.invalidate(target.provider);
+        }
+        const reloadScopes = committedTargetPath === ws.path ? [ws.path] : [committedTargetPath, ws.path];
+        return sessions.closeIdleSessionsForWorkspace(target.provider, reloadScopes);
+      };
+      let grantedTargetPath = ws.path;
+      try {
+        const granted = await providers.withOperation(
+          target.provider,
+          async () => {
+            checkProvider();
+            assertUnchangedWorkspace();
+            return trust.grant(ws.path, {
+              beforeWrite: (resolvedTargetPath) => {
+                checkProvider();
+                assertUnchangedWorkspace();
+                const expectedToken = workspaceTrustConfirmationToken({
+                  provider: target.provider,
+                  workspaceId: ws.id,
+                  workspaceVersion: ws.version,
+                  checkoutId: before.checkout.checkoutId,
+                  targetPath: resolvedTargetPath,
+                });
+                if (expectedToken !== target.confirmationToken) {
+                  throw new InvalidRequest("workspace trust target changed; please reconfirm");
+                }
+              },
+            });
+          },
+          undefined,
+          "interactive",
+        );
+        grantedTargetPath = granted.targetPath;
+      } catch (error) {
+        if (error instanceof WorkspaceTrustVerificationError) {
+          // Trust write already committed on disk/config; always invalidate skills and schedule session reload
+          // before surfacing the post-write verification error.
+          await finalizeCommittedTrust(error.committedTargetPath).catch(() => {});
+          throw new InvalidRequest(error.message);
+        }
+        if (error instanceof Forbidden || error instanceof InvalidRequest) throw error;
+        throw new InvalidRequest(error instanceof Error ? error.message : String(error));
+      }
+      const { reopenedSessions, activeSessionPendingReload } = await finalizeCommittedTrust(grantedTargetPath);
+      return { trusted: true, reopenedSessions, activeSessionPendingReload };
     },
     "providers.list": async () => providers.snapshots(),
     "providers.refresh": async ({ provider }) => {
@@ -2022,6 +2242,27 @@ async function forceStop(
     budget.stopRounds--;
     await sessions.stopTurns([threadId], budget.deadline - Date.now());
   }
+}
+
+function workspaceTrustConfirmationToken(input: {
+  provider: ProviderId;
+  workspaceId: string;
+  workspaceVersion: number;
+  checkoutId: string;
+  targetPath: string;
+}): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        "workspace-trust-v1",
+        input.provider,
+        input.workspaceId,
+        input.workspaceVersion,
+        input.checkoutId,
+        input.targetPath,
+      ]),
+    )
+    .digest("hex");
 }
 
 /** The real path of an existing directory; symlinks resolve so one directory cannot become two projects. */

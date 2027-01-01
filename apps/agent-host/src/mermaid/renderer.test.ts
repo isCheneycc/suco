@@ -45,7 +45,6 @@ class FakeWorker extends EventEmitter implements MermaidWorkerLike {
 }
 
 const VALID_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"></svg>';
-const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 describe("mermaid bootstrap", () => {
   test("detects worker role marker strictly and never claims worker role on main thread", () => {
@@ -394,7 +393,8 @@ describe("MermaidRenderer", () => {
     }
   });
 
-  test("reclaims idle worker after idleTimeoutMs and lazily respawns on next render", async () => {
+  test("reclaims idle worker after idleTimeoutMs and lazily respawns on next render", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const workers: FakeWorker[] = [];
     const renderer = new MermaidRenderer({
       idleTimeoutMs: 40,
@@ -418,7 +418,9 @@ describe("MermaidRenderer", () => {
       assert.equal(workers[0]!.refCount, 1);
       assert.equal(workers[0]!.unrefCount, 1);
 
-      await delay(80);
+      t.mock.timers.tick(39);
+      assert.equal(workers[0]!.terminated, 0);
+      t.mock.timers.tick(1);
       assert.equal(workers[0]!.terminated, 1);
 
       const r2 = await renderer.render({ source: "graph TD\nB-->C", theme: "dark" });
@@ -458,7 +460,7 @@ describe("MermaidRenderer", () => {
 
     assert.deepEqual(await p1, { ok: false, reason: "failed" });
     assert.deepEqual(await p2, { ok: false, reason: "failed" });
-    await delay(10);
+    await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(closeSettled, false, "close waits for worker termination");
 
     assert.ok(releaseTerminate);

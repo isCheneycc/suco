@@ -6,6 +6,11 @@ import { text } from "./text.ts";
 
 export const ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
 export const MESSAGE_MAX_ATTACHMENTS = 10;
+export const TASK_DELIVERABLES_MAX = 16;
+export const TURN_DELIVERIES_MAX = 64;
+export const ASSET_BINDINGS_MAX = 32;
+export const PublicationIntent = z.enum(["deliver", "store_only"]);
+export type PublicationIntent = z.infer<typeof PublicationIntent>;
 export const ResourcePath = RelativeFilePath.refine(
   (path) =>
     !path.includes("\\") &&
@@ -161,6 +166,38 @@ export const WorkspaceFileRef = z.strictObject({
 export type WorkspaceFileRef = z.infer<typeof WorkspaceFileRef>;
 export const ResourceRef = z.discriminatedUnion("kind", [WorkspaceFileRef, UserInputRef, ArtifactRef]);
 export type ResourceRef = z.infer<typeof ResourceRef>;
+export const TurnDelivery = z.strictObject({
+  artifactId: z.uuid(),
+  revisionId: z.uuid(),
+  ref: ArtifactRef,
+  deliveryOrdinal: z.number().int().positive(),
+  deliveredAt: Timestamp,
+  revisionCount: z.number().int().positive(),
+});
+export type TurnDelivery = z.infer<typeof TurnDelivery>;
+export const TurnDeliveries = z.strictObject({
+  items: z.array(TurnDelivery).max(TURN_DELIVERIES_MAX),
+  total: z.number().int().nonnegative(),
+});
+export type TurnDeliveries = z.infer<typeof TurnDeliveries>;
+export const FailedAssetReason = z.enum([
+  "outside_scope",
+  "invalid_reference",
+  "resource_missing",
+  "resource_io_error",
+]);
+export type FailedAssetReason = z.infer<typeof FailedAssetReason>;
+export const FailedAssetBinding = z.strictObject({
+  target: text().max(8192),
+  reason: FailedAssetReason,
+});
+export type FailedAssetBinding = z.infer<typeof FailedAssetBinding>;
+export const InlineAssetBinding = z.strictObject({
+  target: text().max(8192),
+  ref: ResourceRef,
+  interactive: z.boolean().optional(),
+});
+export type InlineAssetBinding = z.infer<typeof InlineAssetBinding>;
 // Presentation identifiers are shared by adapters. Only an intent and a reference cross the local RPC boundary.
 export type ResourceActionId =
   | "reveal_in_finder"

@@ -1,22 +1,32 @@
 import { contains, assertManagedCheckout } from "../workspaces/checkoutIdentity.ts";
 import { join } from "node:path";
 import { assertDisjointManagedRoots, SessionDrafts } from "../resources/sessionDrafts.ts";
+import {
+  isArtifactRevisionAuthorized,
+  isUserInputAuthorized,
+  isWorkspaceSnapshotAuthorized,
+} from "../resources/access.ts";
+import { classifyAssetResolveError } from "../resources/assets.ts";
 import { deliveryArtifacts } from "../resources/delivery.ts";
 import { ResourceStore } from "../resources/store.ts";
 import { RestorePlans } from "../checkpoints/restorePlans.ts";
 import { randomUUID } from "node:crypto";
 import {
   ACTIVE_TASK_STATUSES,
+  type ArtifactRef,
   Command,
   type CommandAck,
+  type FailedAssetBinding,
   formatAssetUri,
   Id,
+  type InlineAssetBinding,
   type OrchestrationEvent,
   type ProviderId,
   type RequestDeliveryStatus,
   type ResourceRef,
   type Workspace,
 } from "@suco/protocol";
+import { createFailedAssetCollector, recordInlineAssets, updateInlineAssetsForEdit } from "../sessions/recordAssets.ts";
 import { type Database, environmentId, transaction } from "../storage/db.ts";
 import { defaultScratchRoot } from "../storage/workspaces.ts";
 import { archiveSnapshot, archiveReactor, CODEX_ARCHIVE, CodexArchives } from "./codexArchives.ts";
@@ -27,6 +37,12 @@ import { intentDigest } from "./intentDigest.ts";
 import { LegacyUiUndoStore, type LegacyUiUndoOptions, type LegacyUiUndoTransaction } from "./legacyUiUndo.ts";
 import type { ResolvedMessageQuestionAnswer } from "./messageQuestions.ts";
 import { project } from "./projector.ts";
+import {
+  QueueAssetUndoStore,
+  type QueueAssetUndoOptions,
+  type QueueAssetUndoSnapshot,
+  type QueueAssetUndoTransaction,
+} from "./queueAssetUndo.ts";
 import { ReadModel } from "./readModel.ts";
 import { CommandRejected, type Reactor } from "./types.ts";
 
@@ -41,6 +57,8 @@ export interface OrchestratorOptions {
   newId?: () => string;
   /** Bounds for in-memory undo evidence of actively withdrawn legacy UI queue entries. */
   legacyUiUndo?: LegacyUiUndoOptions;
+  /** Bounds for in-memory undo snapshots of closed inline asset bindings on withdrawn queue entries. */
+  queueAssetUndo?: QueueAssetUndoOptions;
   /**
    * Synchronous in-memory Host check: true if `provider` is blocked on an identity/source change or had a
    * confirmed identity change since `since`. Passed through to `DecideContext` for automatic delivery guards.
@@ -105,6 +123,7 @@ export class Orchestrator {
   readonly #listeners = new Set<CommittedListener>();
   readonly #onListenerError: (error: unknown) => void;
   readonly #legacyUiUndo: LegacyUiUndoStore;
+  readonly #queueAssetUndo: QueueAssetUndoStore;
   readonly #providerIdentityChangedSince?: (provider: ProviderId, since: number) => boolean;
   readonly #activeTaskGenerations = new Map<string, ActiveTaskGeneration>();
 
@@ -116,8 +135,12 @@ export class Orchestrator {
     this.#newId = options.newId ?? randomUUID;
     this.#onListenerError = options.onListenerError ?? ((error) => console.error(error));
     this.#legacyUiUndo = new LegacyUiUndoStore(options.legacyUiUndo);
+    this.#queueAssetUndo = new QueueAssetUndoStore(options.queueAssetUndo);
     this.#providerIdentityChangedSince = options.providerIdentityChangedSince;
-    this.readModel = new ReadModel(db, { knownProviders: options.knownProviders });
+    this.readModel = new ReadModel(db, {
+      knownProviders: options.knownProviders,
+      environmentId: this.environmentId,
+    });
     this.codexArchives = new CodexArchives(db, this.readModel, this.#now);
     const resourcesRoot = options.resourcesRoot ?? join(this.#scratchRoot, "resources");
     const draftsRoot = options.draftsRoot ?? join(this.#scratchRoot, "drafts");
@@ -151,15 +174,17 @@ export class Orchestrator {
     const committed: OrchestrationEvent[] = [];
     const questionAnswers = new Map<string, readonly ResolvedMessageQuestionAnswer[]>();
     const legacyUiUndoTx = this.#legacyUiUndo.beginTransaction();
+    const queueAssetUndoTx = this.#queueAssetUndo.beginTransaction();
     const taskGenTx = new ActiveTaskGenerationTx(this.#activeTaskGenerations);
     const acks = transaction(this.#db, () => {
       const results = envelopes.map((envelope) =>
-        this.#apply(envelope, committed, questionAnswers, legacyUiUndoTx, taskGenTx),
+        this.#apply(envelope, committed, questionAnswers, legacyUiUndoTx, queueAssetUndoTx, taskGenTx),
       );
       alsoInTransaction?.();
       return results;
     });
     legacyUiUndoTx.commit();
+    queueAssetUndoTx.commit();
     taskGenTx.commit();
     afterCommit?.(acks);
     if (committed.length > 0) {
@@ -264,6 +289,7 @@ export class Orchestrator {
     committed: OrchestrationEvent[],
     questionAnswers: Map<string, readonly ResolvedMessageQuestionAnswer[]>,
     legacyUiUndoTx: LegacyUiUndoTransaction,
+    queueAssetUndoTx: QueueAssetUndoTransaction,
     taskGenTx: ActiveTaskGenerationTx,
   ): CommandAck {
     // Validated here, the one entry every writer goes through (RPC, effects, later harness events), so no
@@ -318,10 +344,128 @@ export class Orchestrator {
     if (command.type === "stash.restore" && command.stash.resources.length) {
       for (const ref of command.stash.resources) this.resources.read(ref);
     }
-    const deliveryRefs =
-      command.type === "thread.deliver"
-        ? deliveryArtifacts(this.resources, deliveryParties(this.readModel, command).sender.id, command.text)
-        : undefined;
+    let deliveryRefs: ArtifactRef[] | undefined;
+    let inlineAssets:
+      | {
+          readonly inlineAssets?: readonly InlineAssetBinding[];
+          readonly failedAssets?: readonly FailedAssetBinding[];
+          readonly assetBindingTruncated?: true;
+        }
+      | undefined;
+    let editedInlineAssets:
+      | {
+          readonly inlineAssets: readonly InlineAssetBinding[];
+          readonly failedAssets: readonly FailedAssetBinding[];
+          readonly assetBindingTruncated: boolean;
+        }
+      | undefined;
+    let restoredInlineAssets: ReadonlyMap<string, QueueAssetUndoSnapshot> | undefined;
+    if (command.type === "thread.deliver") {
+      const senderId = deliveryParties(this.readModel, command).sender.id;
+      deliveryRefs = deliveryArtifacts(this.resources, senderId, command.text, command.attachments);
+      if (command.text.includes("suco://")) {
+        const allowedRevisionIds = new Set(deliveryRefs.map((ref) => ref.revisionId));
+        inlineAssets = recordInlineAssets(
+          this.resources.assets,
+          senderId,
+          command.turnId,
+          command.text,
+          undefined,
+          (ref) => ref.kind === "artifact_revision" && allowedRevisionIds.has(ref.revisionId),
+        );
+      }
+    } else if (
+      command.type === "thread.sendMessage" &&
+      command.text.includes("suco://") &&
+      this.readModel.thread(command.threadId)
+    ) {
+      inlineAssets = recordInlineAssets(this.resources.assets, command.threadId, undefined, command.text);
+    } else if (command.type === "queue.edit") {
+      const entry = this.readModel.queueEntry(command.messageId);
+      if (
+        entry &&
+        entry.threadId === command.threadId &&
+        entry.text !== command.text &&
+        this.readModel.thread(command.threadId)
+      ) {
+        editedInlineAssets = updateInlineAssetsForEdit(this.resources.assets, command.threadId, entry, command.text);
+      }
+    } else if (command.type === "queue.restore") {
+      const thread = this.readModel.thread(command.threadId);
+      if (thread) {
+        const restored = new Map<string, QueueAssetUndoSnapshot>();
+        const existingQueued = new Set(this.readModel.queue(command.threadId).map((e) => e.id));
+        const seenIds = new Set<string>();
+        for (const entry of command.entries) {
+          // Match `buildRestoredQueue` first-entry deduplication so duplicate messageIds in one restore batch
+          // can never bind a later entry's snapshot onto an earlier entry's altered text (R2-M2).
+          if (seenIds.has(entry.messageId)) continue;
+          seenIds.add(entry.messageId);
+          if (existingQueued.has(entry.messageId) || this.readModel.messageIdTaken(entry.messageId)) continue;
+          const snapshot = queueAssetUndoTx.lookup(command.threadId, entry.messageId, entry.text);
+          if (!snapshot) continue;
+          const keptInline: InlineAssetBinding[] = [];
+          const failures = createFailedAssetCollector(snapshot.failedAssets);
+          for (const binding of snapshot.inlineAssets ?? []) {
+            // Re-verify live thread-level authorization at restore time so expired `edit_pin`s or lost grants
+            // cannot be re-granted by `queue.restore` (R2-M1).
+            let authorized = true;
+            if (binding.ref.kind === "artifact_revision") {
+              const artifact = this.resources.findArtifact(binding.ref.artifactId);
+              authorized =
+                artifact !== null &&
+                isArtifactRevisionAuthorized(
+                  this.readModel,
+                  this.resources,
+                  thread,
+                  artifact,
+                  binding.ref.revisionId,
+                  now,
+                );
+            } else if (binding.ref.kind === "user_input") {
+              authorized = isUserInputAuthorized(
+                this.readModel,
+                this.#db,
+                this.environmentId,
+                thread,
+                binding.ref.inputId,
+                { now },
+              );
+            } else if (binding.ref.kind === "workspace_file" && binding.ref.digest) {
+              authorized = isWorkspaceSnapshotAuthorized(
+                this.readModel,
+                this.#db,
+                this.environmentId,
+                thread,
+                binding.ref.workspaceId,
+                binding.ref.repoPath,
+                binding.ref.digest,
+                { now },
+              );
+            }
+            if (!authorized) {
+              failures.add(binding.target, "outside_scope");
+              continue;
+            }
+            try {
+              this.resources.readPinned(binding.ref, thread.workspaceId, thread.id);
+              keptInline.push(binding);
+            } catch (error) {
+              failures.add(binding.target, classifyAssetResolveError(error).reason);
+            }
+          }
+          const truncated = snapshot.assetBindingTruncated === true || failures.truncated;
+          if (keptInline.length || failures.items.length || truncated) {
+            restored.set(entry.messageId, {
+              ...(keptInline.length ? { inlineAssets: keptInline } : {}),
+              ...(failures.items.length ? { failedAssets: failures.items } : {}),
+              ...(truncated ? { assetBindingTruncated: true as const } : {}),
+            });
+          }
+        }
+        if (restored.size > 0) restoredInlineAssets = restored;
+      }
+    }
     const drafts = decide(command, {
       environmentId: this.environmentId,
       scratchRoot: this.#scratchRoot,
@@ -330,6 +474,9 @@ export class Orchestrator {
       newId: this.#newId,
       legacyUiUndo: legacyUiUndoTx,
       deliveryArtifacts: deliveryRefs,
+      ...(inlineAssets ? { inlineAssets } : {}),
+      ...(editedInlineAssets ? { editedInlineAssets } : {}),
+      ...(restoredInlineAssets ? { restoredInlineAssets } : {}),
       providerIdentityChangedSince: this.#providerIdentityChangedSince,
       taskGenerationStart: (taskId, generation) => taskGenTx.generationStart(taskId, generation),
       ...(envelope.admission ? { admission: envelope.admission } : {}),
@@ -427,9 +574,11 @@ export class Orchestrator {
       const event = this.events.append(draft, now, commandId);
       const snapshot = command.type === "data.clear" ? undefined : archiveSnapshot(this.readModel, event);
       legacyUiUndoTx.beforeProject(command, event, this.readModel);
+      queueAssetUndoTx.beforeProject(command, event, this.readModel);
       project(this.#db, event);
       taskGenTx.observe(event, this.readModel);
       legacyUiUndoTx.afterProject(command, event, this.readModel);
+      queueAssetUndoTx.afterProject(command, event);
       const archives = archiveReactor(event, snapshot);
       for (const effect of archives) this.codexArchives.supersede(effect.payload);
       for (const effect of [...this.#reactor(event), ...archives]) {
@@ -448,6 +597,7 @@ export class Orchestrator {
     }
     if (command.type === "data.clear") {
       legacyUiUndoTx.stageClear();
+      queueAssetUndoTx.stageClear();
       taskGenTx.stageClear();
     }
     if (command.type === "host.recover") {

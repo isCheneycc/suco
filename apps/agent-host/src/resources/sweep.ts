@@ -3,6 +3,7 @@ import { dirname, join, relative, sep } from "node:path";
 import { EnvironmentId, type Manifest, ResourceRef, resourceKey } from "@suco/protocol";
 import { type Database, assertEnvironmentConsistent, RESOURCE_SCOPED_TABLES } from "../storage/db.ts";
 import { digestOf, inside } from "./files.ts";
+import { deleteResourceHandles } from "./handles.ts";
 import { verifyManifest } from "./model.ts";
 
 export const PENDING_RESOURCE_REMOVALS_META_KEY = "pending_resource_removals";
@@ -201,7 +202,7 @@ export function clearPendingResourceRemovals(db: Database, delta: PendingResourc
 }
 
 export function resetResources(db: Database) {
-  db.exec(`DELETE FROM resource_edit_pins; DELETE FROM stash_resource_pins; DELETE FROM artifact_uploads; DELETE FROM preview_sessions; DELETE FROM annotations; DELETE FROM artifacts;
+  db.exec(`DELETE FROM resource_edit_pins; DELETE FROM stash_resource_pins; DELETE FROM resource_handles; DELETE FROM artifact_uploads; DELETE FROM preview_sessions; DELETE FROM annotations; DELETE FROM artifacts;
   DELETE FROM manifests; DELETE FROM workspace_snapshots; DELETE FROM user_inputs; DELETE FROM blobs;`);
 }
 
@@ -464,6 +465,7 @@ export function collectDetails(
   // Track digests of actually materialized resources deleted in this pass; staged-only drafts never materialized
   // `blobs/<env>/<digest>` on disk and must never register blob disk removals on expiry.
   const materializedDeletedBlobs = new Set<string>();
+  const deletedHandleKeys: string[] = [];
 
   let deleted = 0;
   let deletedCommitted = 0;
@@ -480,11 +482,14 @@ export function collectDetails(
   }
   deleted += Number(db.prepare("DELETE FROM artifact_uploads WHERE expires_at<=?").run(now).changes);
   deleted += Number(db.prepare("DELETE FROM preview_sessions WHERE expires_at<=?").run(now).changes);
-  for (const row of db.prepare("SELECT id,blob_digest,committed_at FROM user_inputs WHERE state='deleted'").all()) {
+  for (const row of db
+    .prepare("SELECT id,environment_id,blob_digest,committed_at FROM user_inputs WHERE state='deleted'")
+    .all()) {
     const id = String(row.id);
     addPending("inputs", id);
     addPending("staging", id);
     if (row.committed_at !== null) materializedDeletedBlobs.add(String(row.blob_digest));
+    deletedHandleKeys.push(resourceKey({ environmentId: String(row.environment_id), kind: "user_input", inputId: id }));
   }
   const deletedInputs = Number(db.prepare("DELETE FROM user_inputs WHERE state='deleted'").run().changes);
   deleted += deletedInputs;
@@ -496,24 +501,32 @@ export function collectDetails(
   for (const row of db
     .prepare("SELECT id,environment_id,blob_digest FROM user_inputs WHERE state='committed' AND committed_at<=?")
     .all(cutoff)) {
-    if (!ids.has(JSON.stringify([row.environment_id, "user_input", row.id]))) {
+    const key = resourceKey({
+      environmentId: String(row.environment_id),
+      kind: "user_input",
+      inputId: String(row.id),
+    });
+    if (!ids.has(key)) {
       const id = String(row.id);
       const n = Number(db.prepare("DELETE FROM user_inputs WHERE id=?").run(id).changes);
       if (n > 0) {
         addPending("inputs", id);
         addPending("staging", id);
         materializedDeletedBlobs.add(String(row.blob_digest));
+        deletedHandleKeys.push(key);
       }
       deleted += n;
       deletedCommitted += n;
     }
   }
   for (const row of db.prepare("SELECT rowid,* FROM workspace_snapshots WHERE created_at<=?").all(cutoff)) {
-    if (!ids.has(snapshotKey(row))) {
+    const key = snapshotKey(row);
+    if (!ids.has(key)) {
       const n = Number(db.prepare("DELETE FROM workspace_snapshots WHERE rowid=?").run(row.rowid!).changes);
       if (n > 0) {
-        addPending("snapshots", digestOf(snapshotKey(row)));
+        addPending("snapshots", digestOf(key));
         materializedDeletedBlobs.add(String(row.digest));
+        deletedHandleKeys.push(key);
       }
       deleted += n;
       deletedCommitted += n;
@@ -524,22 +537,35 @@ export function collectDetails(
   AND NOT EXISTS(SELECT 1 FROM annotations WHERE artifact_id=a.id)
   AND NOT EXISTS(SELECT 1 FROM preview_sessions WHERE artifact_id=a.id AND revoked_at IS NULL)`)
     .all();
-  const artifactRevisionsStmt = db.prepare("SELECT id FROM artifact_revisions WHERE artifact_id=?");
+  const artifactRevisionsStmt = db.prepare("SELECT id, environment_id FROM artifact_revisions WHERE artifact_id=?");
   for (const row of orphaned)
     if (!artifacts.has(String(row.id))) {
       const id = String(row.id);
-      const revIds = artifactRevisionsStmt.all(id).map((r) => String(r.id));
+      const revRows = artifactRevisionsStmt.all(id);
       // Keep revocation evidence until expiry, without letting a revoked lease pin an orphan.
       deleted += Number(
         db.prepare("DELETE FROM preview_sessions WHERE artifact_id=? AND revoked_at IS NOT NULL").run(id).changes,
       );
       const n = Number(db.prepare("DELETE FROM artifacts WHERE id=?").run(id).changes);
       if (n > 0) {
-        for (const revId of revIds) addPending("artifactRevisions", `${id}/${revId}`);
+        for (const rev of revRows) {
+          const revId = String(rev.id);
+          addPending("artifactRevisions", `${id}/${revId}`);
+          deletedHandleKeys.push(
+            resourceKey({
+              environmentId: String(rev.environment_id),
+              kind: "artifact_revision",
+              revisionId: revId,
+            }),
+          );
+        }
       }
       deleted += n;
       deletedCommitted += n;
     }
+  if (deletedHandleKeys.length > 0) {
+    deleteResourceHandles(db, envId, deletedHandleKeys);
+  }
   for (const row of db
     .prepare(
       `SELECT DISTINCT e.blob_digest FROM manifest_entries e

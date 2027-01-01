@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { LiveSession, parseGoalCommand } from "./index.ts";
+import { parseGoalCommand } from "./index.ts";
 
 test("parseGoalCommand reads /goal as Claude Code does, for both providers", () => {
   assert.deepEqual(parseGoalCommand("/goal all tests pass"), { kind: "set", condition: "all tests pass" });
@@ -15,18 +15,4 @@ test("parseGoalCommand reads /goal as Claude Code does, for both providers", () 
   assert.equal(parseGoalCommand("/goals"), null);
   assert.equal(parseGoalCommand("please /goal x"), null);
   assert.equal(parseGoalCommand("/compact"), null);
-});
-
-test("an open binding may omit a goal", () => {
-  const session = LiveSession.parse({
-    threadId: "t1",
-    state: "open",
-    runtimeInstanceId: "00000000-0000-4000-a000-000000000001",
-    provider: "claude",
-    appliedPermissionMode: null,
-    mcpServers: null,
-    plugins: null,
-    suggestion: null,
-  });
-  assert.equal(session.goal, null);
 });

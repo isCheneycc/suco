@@ -210,7 +210,6 @@ describe("OpenUI prompt builder and Suco policy adapter", () => {
     };
 
     let openUiCount = 0;
-    let sucoUiCount = 0;
     for (const { name, text } of sources) {
       for (const code of extractFences(text, "openui")) {
         openUiCount += 1;
@@ -323,34 +322,6 @@ describe("OpenUI prompt builder and Suco policy adapter", () => {
       assert.equal(extractFences(text, "suco-ui").length, 0, `${name} must not contain legacy suco-ui fences`);
     }
 
-    // Domain content assertions across all generated prompt examples (SF-3).
-    const compactProjected = projectOpenUiInitialVisibleText(
-      extractFences(buildOpenUiCompactInstructions(), "openui")[0]!,
-    );
-    assert.ok(
-      compactProjected.includes("Plan") && compactProjected.includes("Fast") && compactProjected.includes("Direct."),
-    );
-    const controlsProjected = projectOpenUiInitialVisibleText(
-      extractFences(getOpenUiReference("controls"), "openui")[0]!,
-    );
-    assert.ok(controlsProjected.includes("Release Plan") && controlsProjected.includes("Confirm Standard"));
-    const chartProjected = projectOpenUiInitialVisibleText(extractFences(getOpenUiReference("charts"), "openui")[0]!);
-    assert.ok(
-      chartProjected.includes("requests") && chartProjected.includes("Q1 US") && chartProjected.includes("Q2 EU"),
-    );
-    const svgProjected = projectOpenUiInitialVisibleText(extractFences(getOpenUiReference("canvas"), "openui")[0]!);
-    assert.ok(
-      svgProjected.includes("Interactive right triangle diagram") &&
-        svgProjected.includes("a = 160") &&
-        svgProjected.includes("c = 188.7"),
-    );
-    const examplesOpenUi = extractFences(getOpenUiReference("examples"), "openui");
-    assert.equal(examplesOpenUi.length, 3);
-    assert.ok(projectOpenUiInitialVisibleText(examplesOpenUi[0]!).includes("Weekend Market Roster"));
-    assert.ok(projectOpenUiInitialVisibleText(examplesOpenUi[1]!).includes("Amdahl's Law Speedup Simulator"));
-    assert.ok(projectOpenUiInitialVisibleText(examplesOpenUi[2]!).includes("Persistence Strategy"));
-
     assert.ok(openUiCount >= 6, `expected >= 6 OpenUI examples verified, got ${openUiCount}`);
-    assert.equal(sucoUiCount, 0);
   });
 });

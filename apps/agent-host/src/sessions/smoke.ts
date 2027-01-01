@@ -67,7 +67,9 @@ function show(threadId: string, turn: Turn) {
         ? `tool(${i.tool.kind}:${i.status})`
         : i.kind === "context_compaction"
           ? `compaction(${i.status})`
-          : `${i.kind}(${JSON.stringify(i.text.slice(0, 60))})`,
+          : i.kind === "artifact_delivery"
+            ? `delivery(${JSON.stringify(i.resources[0].title)})`
+            : `${i.kind}(${JSON.stringify(i.text.slice(0, 60))})`,
     );
   console.log(`  turn ${turn.ordinal}: ${turn.status}${turn.error ? ` [${turn.error}]` : ""} → ${items.join(", ")}`);
 }

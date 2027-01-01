@@ -23,6 +23,7 @@ import { captureHandler } from "./capture.ts";
 import { Checkpoints } from "./checkpoints.ts";
 
 const CODEX: ModelSelection = { ...TEST_MODEL, provider: "codex", model: "gpt" };
+const quiet = () => {};
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -56,7 +57,6 @@ async function setup(
     subfolder?: string;
     nonGit?: boolean;
     onWriting?: () => Promise<void>;
-    forkGate?: () => Promise<void>;
   } = {},
 ) {
   const base = realpathSync(makeTempDir("suco-rb-preview-"));
@@ -79,28 +79,26 @@ async function setup(
   const orchestrator = new Orchestrator(db, { scratchRoot: base, reactor: touchesReactor, now: () => ++now });
   const run = (command: Command) => orchestrator.dispatch({ commandId: randomUUID(), command });
   const read = orchestrator.readModel;
-  const logs: string[] = [];
-  const log = (...parts: unknown[]) => logs.push(parts.map(String).join(" "));
-  const claude = new FakeAdapter({ fork: { gate: options.forkGate } });
-  const codex = new FakeAdapter({ provider: "codex", fork: { gate: options.forkGate } });
-  const providers = new ProviderRegistry([claude, codex], { log: () => {}, quotaIntervalMs: 0 });
+  const claude = new FakeAdapter();
+  const codex = new FakeAdapter({ provider: "codex" });
+  const providers = new ProviderRegistry([claude, codex], { log: quiet, quotaIntervalMs: 0 });
   await providers.refresh("claude");
   await providers.refresh("codex");
-  const supervisor = new ProcessSupervisor(db, log);
+  const supervisor = new ProcessSupervisor(db, quiet);
   let gitCalls = 0;
   const rawRun = supervisor.run.bind(supervisor);
   supervisor.run = (req) => {
     if (req.command === "git") gitCalls++;
     return rawRun(req);
   };
-  const checkpoints = new Checkpoints({ supervisor, log, environmentId: orchestrator.environmentId });
+  const checkpoints = new Checkpoints({ supervisor, log: quiet, environmentId: orchestrator.environmentId });
   let restoreChainCalls = 0;
   const rawRestoreChain = checkpoints.restoreChain.bind(checkpoints);
   checkpoints.restoreChain = (cwd, turnIds) => {
     restoreChainCalls++;
     return rawRestoreChain(cwd, turnIds);
   };
-  const sessions = new SessionManager({ orchestrator, providers, log, checkpoints });
+  const sessions = new SessionManager({ orchestrator, providers, log: quiet, checkpoints });
   const effects = new EffectWorker(db, orchestrator, {
     now: () => ++now,
     handlers: {
@@ -118,7 +116,7 @@ async function setup(
   });
   const rpc = createRpcHandlers(orchestrator, providers, sessions, {
     checkpoints,
-    log,
+    log: quiet,
     restoreHook: async (phase) => {
       if (phase === "writing") await options.onWriting?.();
     },
@@ -169,7 +167,6 @@ async function setup(
     orchestrator,
     read,
     run,
-    logs,
     claude,
     codex,
     supervisor,
@@ -766,102 +763,4 @@ test("frozen workspace (partial and orphaned writing without owner) returns imme
   assert.equal(orphanFull.filesUnavailableReason, "restore_frozen");
   assert.equal(orphanFull.frozenRestore, null);
   assert.equal(h.gitCalls, 0);
-});
-
-test("slow rollback preview and confirm log only safe phase timings (>=150ms) without paths, IDs, or user text", async (t) => {
-  let fakeNow = 1000;
-  let stepOnFork = false;
-  const h = await setup({
-    forkGate: async () => {
-      if (stepOnFork) fakeNow += 220;
-    },
-  });
-  const secretPrompt = "TOP_SECRET_USER_PROMPT_XYZ";
-  const s1 = await h.start("t1", h.claude, secretPrompt);
-  await h.finish(s1);
-  const s2 = await h.start("t1", h.claude, "second-secret");
-  const t2 = await h.finish(s2);
-
-  t.mock.method(performance, "now", () => fakeNow);
-
-  // Fast preview (<150ms) logs nothing.
-  h.logs.length = 0;
-  const fastPreview = parsePreview(
-    await h.rpc["thread.rollbackPreview"]({ threadId: "t1", fromTurnId: t2, fileCheck: "defer" }),
-  );
-  assert.equal(
-    h.logs.some((line) => line.includes("slow rollback")),
-    false,
-  );
-
-  // Slow preview (>=150ms) logs mode/outcome/timings without sensitive data.
-  const rawEndSaved = h.sessions.endSaved.bind(h.sessions);
-  h.sessions.endSaved = async (turnId) => {
-    fakeNow += 180;
-    return rawEndSaved(turnId);
-  };
-  h.logs.length = 0;
-  const slowPreview = parsePreview(
-    await h.rpc["thread.rollbackPreview"]({
-      threadId: "t1",
-      fromTurnId: t2,
-      fileCheck: { expectedScope: fastPreview.scope },
-    }),
-  );
-  const previewLog = h.logs.find((line) => line.startsWith("slow rollback preview "));
-  assert.ok(previewLog, `expected slow preview log, got: ${h.logs.join("\n")}`);
-  assert.match(previewLog, /mode=file_check outcome=zero_files totalMs=\d+ filesMs=\d+/);
-  for (const forbidden of ["t1", t2, h.root, h.repo, secretPrompt, slowPreview.scope]) {
-    assert.equal(previewLog.includes(forbidden), false, `preview log must not contain ${forbidden}`);
-  }
-
-  // Slow confirm (>=150ms, without files) logs queue/native/commit phase timings without sensitive data.
-  h.logs.length = 0;
-  stepOnFork = true;
-  const opId = randomUUID();
-  await h.rpc["thread.rollback"]({
-    threadId: "t1",
-    fromTurnId: t2,
-    scope: slowPreview.scope,
-    operationId: opId,
-    planId: null,
-  });
-  const confirmLog = h.logs.find((line) => line.startsWith("slow rollback confirm "));
-  assert.ok(confirmLog, `expected slow confirm log, got: ${h.logs.join("\n")}`);
-  assert.match(confirmLog, /outcome=ok withFiles=false totalMs=\d+ queueMs=\d+ nativeMs=\d+ commitMs=\d+/);
-  for (const forbidden of ["t1", t2, opId, h.root, h.repo, secretPrompt, slowPreview.scope]) {
-    assert.equal(confirmLog.includes(forbidden), false, `confirm log must not contain ${forbidden}`);
-  }
-
-  // Slow confirm (>=150ms, with files) logs restoreMs without sensitive data.
-  stepOnFork = false;
-  h.sessions.endSaved = rawEndSaved;
-  const t3 = await h.editTurn("edited-for-log");
-  const editPreview = parsePreview(await h.rpc["thread.rollbackPreview"]({ threadId: "t1", fromTurnId: t3 }));
-  assert.ok(editPreview.files?.planId);
-  h.logs.length = 0;
-  stepOnFork = true;
-  const opId2 = randomUUID();
-  await h.rpc["thread.rollback"]({
-    threadId: "t1",
-    fromTurnId: t3,
-    scope: editPreview.scope,
-    operationId: opId2,
-    planId: editPreview.files.planId,
-  });
-  const restoreLog = h.logs.find((line) => line.startsWith("slow rollback confirm "));
-  assert.ok(restoreLog, `expected slow restore confirm log, got: ${h.logs.join("\n")}`);
-  assert.match(restoreLog, /outcome=ok withFiles=true totalMs=\d+ queueMs=\d+ nativeMs=\d+ restoreMs=\d+/);
-  for (const forbidden of [
-    "t1",
-    t3,
-    opId2,
-    editPreview.files.planId,
-    h.root,
-    h.repo,
-    secretPrompt,
-    editPreview.scope,
-  ]) {
-    assert.equal(restoreLog.includes(forbidden), false, `restore confirm log must not contain ${forbidden}`);
-  }
 });

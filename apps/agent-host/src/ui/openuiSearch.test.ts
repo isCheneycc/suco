@@ -16,7 +16,6 @@ import { makeTempDir } from "../temp.ts";
 import { THREAD_DEFAULTS } from "../testing/fixtures.ts";
 import { newSecret, TestSocket } from "../testing/hostClient.ts";
 import {
-  attachHistoryOpenUiSearch,
   boundOpenUiSearchWireBudget,
   createOpenUiSearchCache,
   enrichAssistantItemWithOpenUiSearch,
@@ -219,7 +218,11 @@ describe("Standalone Host OpenUI search projection, cache, and transport paginat
       requests: [],
       hasMore: false,
     };
-    assert.equal(attachHistoryOpenUiSearch(history, { cache }), history);
+    const fitted = fitHistoryPageWithOpenUiSearch(history, HISTORY_PAGE_BYTES, { cache });
+    assert.equal(fitted.items.length, history.items.length);
+    for (let i = 0; i < history.items.length; i++) {
+      assert.equal(fitted.items[i], history.items[i]);
+    }
     assert.equal(cache.size(), 0);
   });
 

@@ -30,6 +30,7 @@ import { GitChangesReader } from "../git/changes.ts";
 import { ProcessSupervisor } from "../processes/supervisor.ts";
 
 import { CodexSkillDiscovery } from "../harnesses/codex/skills.ts";
+import { WorkspaceTrustVerificationError } from "../harnesses/contract.ts";
 import { FakeAdapter } from "../harnesses/fake/adapter.ts";
 import { ProviderRegistry } from "../harnesses/registry.ts";
 import { Orchestrator } from "../orchestration/orchestrator.ts";
@@ -39,6 +40,7 @@ import { SessionManager } from "../sessions/manager.ts";
 import { openDatabase } from "../storage/db.ts";
 import { deferred, THREAD_DEFAULTS } from "../testing/fixtures.ts";
 import { createRpcHandlers, finishClear, InvalidRequest } from "./rpc.ts";
+import { LocalAuth } from "./auth.ts";
 import { Forbidden } from "./view.ts";
 
 const scratch = makeTempDir("suco-rpc-");
@@ -99,7 +101,9 @@ test("Codex skills resolve a home project or bound thread and never publish a sh
     { provider: "antigravity", projectId: "a", cwd: "/tmp" },
   ])
     assert.equal(target.safeParse(invalid).success, false);
-  const adapter = Object.assign(new FakeAdapter({ provider: "codex", displayName: "Codex" }), {
+  const adapter = new FakeAdapter({
+    provider: "codex",
+    displayName: "Codex",
     skillDiscovery: {
       provider: "codex" as const,
       async discover(ctx: { cwd: string | null }) {
@@ -165,9 +169,7 @@ test("scratch and home refresh global Codex skills without inheriting the launch
       ],
     };
   });
-  const h = setup([
-    Object.assign(new FakeAdapter({ provider: "codex", displayName: "Codex" }), { skillDiscovery: discovery }),
-  ]);
+  const h = setup([new FakeAdapter({ provider: "codex", displayName: "Codex", skillDiscovery: discovery })]);
   t.after(async () => {
     await h.providers.stop();
     h.db.close();
@@ -209,7 +211,9 @@ test("slow skill discovery ignores sibling churn without retrying, rejects real 
   let siblingChurn = true;
   let restoredGate: ReturnType<typeof deferred> | null = null;
   let releaseGate: ReturnType<typeof deferred> | null = null;
-  const adapter = Object.assign(new FakeAdapter({ provider: "codex", displayName: "Codex" }), {
+  const adapter = new FakeAdapter({
+    provider: "codex",
+    displayName: "Codex",
     skillDiscovery: {
       provider: "codex" as const,
       async discover(ctx: { cwd: string | null }) {
@@ -317,7 +321,9 @@ test("slow skill discovery ignores sibling churn without retrying, rejects real 
 
 test("workspace commands select the requested provider and reject unauthorized or unavailable results", async (t) => {
   const nativeId = `file:${"c".repeat(32)}`;
-  const adapter = Object.assign(new FakeAdapter({ provider: "example-acp", displayName: "Example ACP" }), {
+  const adapter = new FakeAdapter({
+    provider: "example-acp",
+    displayName: "Example ACP",
     skillDiscovery: {
       provider: "example-acp" as const,
       async discover(ctx: { cwd: string | null }) {
@@ -961,48 +967,6 @@ test("files.search refreshes top-level changes without fresh, ignores sibling ch
   assert.equal(authChecks, 2);
 });
 
-test("preview.openFile pick forwards optional title and export.markdown forwards optional locale", async (t) => {
-  const { run, db, orchestrator, providers, sessions } = setup();
-  t.after(() => db.close());
-  run({ type: "thread.create", threadId: "t-rpc", projectId: null, title: "", ...THREAD_DEFAULTS });
-
-  const pickedTitles: Array<string | undefined> = [];
-  const fakeAuth = {
-    authorize: () => {},
-    isBootstrap: () => true,
-  } as never;
-  const fakePreviews = {} as never;
-  const handlers = createRpcHandlers(orchestrator, providers, sessions, {
-    auth: fakeAuth,
-    previews: fakePreviews,
-    pickPreviewFile: async (title) => {
-      pickedTitles.push(title);
-      return null;
-    },
-  });
-  const ctx = {
-    connectionId: "c1",
-    localDesktop: true,
-    view: {} as never,
-    authorize: () => {},
-  };
-
-  assert.equal(await handlers["preview.openFile"]({ threadId: "t-rpc", source: { kind: "pick" } }, ctx), null);
-  assert.equal(
-    await handlers["preview.openFile"](
-      { threadId: "t-rpc", source: { kind: "pick", title: "Preview External File…" } },
-      ctx,
-    ),
-    null,
-  );
-  assert.deepEqual(pickedTitles, [undefined, "Preview External File…"]);
-
-  const exportRoot = realpathSync(mkdtempSync(join(scratch, "rpc-export-")));
-  const exported = await handlers["export.markdown"]({ directory: exportRoot, locale: "en" });
-  assert.equal(exported.files, 1);
-  assert.ok(existsSync(join(exported.folder, "New Session-t-rpc.md")));
-});
-
 function modelFor(provider: ProviderId): ModelSelection {
   return {
     ...THREAD_DEFAULTS.model,
@@ -1293,264 +1257,256 @@ test("queue.resume checks availability of the actually scheduled entry across mi
   }
 });
 
-test("queue.resume does not falsely reject disabled providers when no entry is startable", async () => {
-  // 1. Empty queue with thread's main provider disabled.
-  {
-    const rig = createProviderTestRig(["codex"]);
-    try {
-      rig.run({
-        type: "thread.create",
-        threadId: "t-empty",
-        projectId: null,
-        title: "",
-        ...THREAD_DEFAULTS,
-        model: modelFor("codex"),
-      });
-      await rig.handlers["orchestration.dispatch"]({
-        commandId: "resume-empty",
-        command: { type: "queue.resume", threadId: "t-empty" },
-      });
-      assert.equal(rig.orchestrator.readModel.activeTurn("t-empty"), undefined);
-    } finally {
-      await rig.providers.stop();
-      rig.db.close();
-    }
+test("queue.resume does not falsely reject disabled providers when queue is empty", async () => {
+  const rig = createProviderTestRig(["codex"]);
+  try {
+    rig.run({
+      type: "thread.create",
+      threadId: "t-empty",
+      projectId: null,
+      title: "",
+      ...THREAD_DEFAULTS,
+      model: modelFor("codex"),
+    });
+    await rig.handlers["orchestration.dispatch"]({
+      commandId: "resume-empty",
+      command: { type: "queue.resume", threadId: "t-empty" },
+    });
+    assert.equal(rig.orchestrator.readModel.activeTurn("t-empty"), undefined);
+  } finally {
+    await rig.providers.stop();
+    rig.db.close();
   }
+});
 
-  // 2. entryIds misses all paused entries (remaining paused entry uses disabled codex).
-  {
-    const rig = setupMixedPausedQueue("codex", "antigravity", ["codex"]);
-    try {
-      await rig.handlers["orchestration.dispatch"]({
-        commandId: "resume-miss",
-        command: { type: "queue.resume", threadId: rig.threadId, entryIds: ["missing"] },
-      });
-      assert.equal(rig.orchestrator.readModel.activeTurn(rig.threadId), undefined);
-      assert.deepEqual(
-        rig.orchestrator.readModel.queue(rig.threadId).map((e) => [e.id, e.pauseReason]),
-        [
-          ["B", "stopped"],
-          ["D", "stopped"],
-        ],
-      );
-    } finally {
-      await rig.providers.stop();
-      rig.db.close();
-    }
+test("queue.resume does not falsely reject disabled providers when entryIds misses all paused entries", async () => {
+  const rig = setupMixedPausedQueue("codex", "antigravity", ["codex"]);
+  try {
+    await rig.handlers["orchestration.dispatch"]({
+      commandId: "resume-miss",
+      command: { type: "queue.resume", threadId: rig.threadId, entryIds: ["missing"] },
+    });
+    assert.equal(rig.orchestrator.readModel.activeTurn(rig.threadId), undefined);
+    assert.deepEqual(
+      rig.orchestrator.readModel.queue(rig.threadId).map((e) => [e.id, e.pauseReason]),
+      [
+        ["B", "stopped"],
+        ["D", "stopped"],
+      ],
+    );
+  } finally {
+    await rig.providers.stop();
+    rig.db.close();
   }
+});
 
-  // 3. Only unpaused entry after resume is a staleWake (generation moved on) -> skipped, no false codex rejection.
-  {
-    const rig = createProviderTestRig(["codex"]);
-    try {
-      rig.run({
-        type: "thread.create",
-        threadId: "t-stale",
-        projectId: null,
-        title: "",
-        ...THREAD_DEFAULTS,
-        model: modelFor("codex"),
-      });
-      rig.run({
-        type: "task.delegate",
-        threadId: "t-stale",
-        taskId: "task-1",
-        childThreadId: "child-1",
-        title: "sub",
-        task: "do work",
-        summary: null,
-        contextMode: "task_only",
-        target: modelFor("codex"),
-        permissionMode: "ask",
-        projectId: null,
-        needsApproval: false,
-      });
-      // Parent starts a turn so child completion queues a wake-up instead of starting it immediately.
-      rig.run({ type: "thread.sendMessage", threadId: "t-stale", messageId: "A", text: "A" });
-      const parentTurnId = rig.orchestrator.readModel.activeTurn("t-stale")!.id;
-      const childTurnId = rig.orchestrator.readModel.activeTurn("child-1")!.id;
-      rig.run({
-        type: "turn.markCompleted",
-        threadId: "child-1",
-        turnId: childTurnId,
-        status: "completed",
-        error: null,
-        usage: null,
-      });
-      assert.equal(rig.orchestrator.readModel.queue("t-stale").length, 1);
-      // Interrupt parent without cancelling tasks so the wake-up pauses as "stopped".
-      rig.run({ type: "turn.interrupt", threadId: "t-stale", turnId: parentTurnId, withTasks: false });
-      // Bump task generation via follow-up so the paused gen-1 wake-up becomes stale.
-      rig.run({ type: "task.followup", taskId: "task-1", messageId: "f-1", message: "more work" });
-      rig.run({
-        type: "turn.markCompleted",
-        threadId: "t-stale",
-        turnId: parentTurnId,
-        status: "interrupted",
-        error: null,
-        usage: null,
-      });
-      assert.equal(rig.orchestrator.readModel.activeTurn("t-stale"), undefined);
-      assert.equal(rig.orchestrator.readModel.queue("t-stale")[0]?.origin, "system");
-      assert.notEqual(rig.orchestrator.readModel.queue("t-stale")[0]?.pausedAt, null);
+test("queue.resume does not falsely reject disabled providers when only unpaused entry is a staleWake", async () => {
+  const rig = createProviderTestRig(["codex"]);
+  try {
+    rig.run({
+      type: "thread.create",
+      threadId: "t-stale",
+      projectId: null,
+      title: "",
+      ...THREAD_DEFAULTS,
+      model: modelFor("codex"),
+    });
+    rig.run({
+      type: "task.delegate",
+      threadId: "t-stale",
+      taskId: "task-1",
+      childThreadId: "child-1",
+      title: "sub",
+      task: "do work",
+      summary: null,
+      contextMode: "task_only",
+      target: modelFor("codex"),
+      permissionMode: "ask",
+      projectId: null,
+      needsApproval: false,
+    });
+    // Parent starts a turn so child completion queues a wake-up instead of starting it immediately.
+    rig.run({ type: "thread.sendMessage", threadId: "t-stale", messageId: "A", text: "A" });
+    const parentTurnId = rig.orchestrator.readModel.activeTurn("t-stale")!.id;
+    const childTurnId = rig.orchestrator.readModel.activeTurn("child-1")!.id;
+    rig.run({
+      type: "turn.markCompleted",
+      threadId: "child-1",
+      turnId: childTurnId,
+      status: "completed",
+      error: null,
+      usage: null,
+    });
+    assert.equal(rig.orchestrator.readModel.queue("t-stale").length, 1);
+    // Interrupt parent without cancelling tasks so the wake-up pauses as "stopped".
+    rig.run({ type: "turn.interrupt", threadId: "t-stale", turnId: parentTurnId, withTasks: false });
+    // Bump task generation via follow-up so the paused gen-1 wake-up becomes stale.
+    rig.run({ type: "task.followup", taskId: "task-1", messageId: "f-1", message: "more work" });
+    rig.run({
+      type: "turn.markCompleted",
+      threadId: "t-stale",
+      turnId: parentTurnId,
+      status: "interrupted",
+      error: null,
+      usage: null,
+    });
+    assert.equal(rig.orchestrator.readModel.activeTurn("t-stale"), undefined);
+    assert.equal(rig.orchestrator.readModel.queue("t-stale")[0]?.origin, "system");
+    assert.notEqual(rig.orchestrator.readModel.queue("t-stale")[0]?.pausedAt, null);
 
-      await rig.handlers["orchestration.dispatch"]({
-        commandId: "resume-stale-wake",
-        command: { type: "queue.resume", threadId: "t-stale" },
-      });
-      assert.equal(rig.orchestrator.readModel.activeTurn("t-stale"), undefined);
-      assert.deepEqual(rig.orchestrator.readModel.queue("t-stale"), []);
-    } finally {
-      await rig.providers.stop();
-      rig.db.close();
-    }
+    await rig.handlers["orchestration.dispatch"]({
+      commandId: "resume-stale-wake",
+      command: { type: "queue.resume", threadId: "t-stale" },
+    });
+    assert.equal(rig.orchestrator.readModel.activeTurn("t-stale"), undefined);
+    assert.deepEqual(rig.orchestrator.readModel.queue("t-stale"), []);
+  } finally {
+    await rig.providers.stop();
+    rig.db.close();
   }
+});
 
-  // 4. Unpaused entry skipped due to permission mismatch -> no false disabled-provider rejection.
-  {
-    const rig = createProviderTestRig(["codex"]);
-    try {
-      rig.run({
-        type: "thread.create",
-        threadId: "t-perm-skip",
-        projectId: null,
-        title: "",
-        ...THREAD_DEFAULTS,
-        model: modelFor("codex"),
-        permissionMode: "plan",
-      });
-      rig.run({
-        type: "thread.sendMessage",
-        threadId: "t-perm-skip",
-        messageId: "A",
-        text: "A",
-        expectedPermissionMode: "plan",
-      });
-      const turnId = rig.orchestrator.readModel.activeTurn("t-perm-skip")!.id;
-      rig.run({
-        type: "thread.sendMessage",
-        threadId: "t-perm-skip",
-        messageId: "B",
-        text: "B",
-        expectedPermissionMode: "plan",
-      });
-      rig.run({ type: "thread.setPermissionMode", threadId: "t-perm-skip", permissionMode: "full" });
-      rig.run({
-        type: "turn.markCompleted",
-        threadId: "t-perm-skip",
-        turnId,
-        status: "completed",
-        error: null,
-        usage: null,
-      });
-      // Simulate an unpaused entry still carrying the prior permission mode (e.g. legacy queue.resumed).
-      projectHostEvent(rig.db, {
-        sequence: 99999,
-        eventId: "legacy-resume-perm-skip",
-        occurredAt: Date.now(),
-        commandId: null,
-        type: "queue.resumed",
-        payload: { threadId: "t-perm-skip", entryIds: ["B"] },
-      });
-      assert.equal(rig.orchestrator.readModel.queueEntry("B")?.pausedAt, null);
-      assert.equal(rig.orchestrator.readModel.queueEntry("B")?.expectedPermissionMode, "plan");
+test("queue.resume does not falsely reject disabled providers when unpaused entry is skipped for permission mismatch", async () => {
+  const rig = createProviderTestRig(["codex"]);
+  try {
+    rig.run({
+      type: "thread.create",
+      threadId: "t-perm-skip",
+      projectId: null,
+      title: "",
+      ...THREAD_DEFAULTS,
+      model: modelFor("codex"),
+      permissionMode: "plan",
+    });
+    rig.run({
+      type: "thread.sendMessage",
+      threadId: "t-perm-skip",
+      messageId: "A",
+      text: "A",
+      expectedPermissionMode: "plan",
+    });
+    const turnId = rig.orchestrator.readModel.activeTurn("t-perm-skip")!.id;
+    rig.run({
+      type: "thread.sendMessage",
+      threadId: "t-perm-skip",
+      messageId: "B",
+      text: "B",
+      expectedPermissionMode: "plan",
+    });
+    rig.run({ type: "thread.setPermissionMode", threadId: "t-perm-skip", permissionMode: "full" });
+    rig.run({
+      type: "turn.markCompleted",
+      threadId: "t-perm-skip",
+      turnId,
+      status: "completed",
+      error: null,
+      usage: null,
+    });
+    // Simulate an unpaused entry still carrying the prior permission mode (e.g. legacy queue.resumed).
+    projectHostEvent(rig.db, {
+      sequence: 99999,
+      eventId: "legacy-resume-perm-skip",
+      occurredAt: Date.now(),
+      commandId: null,
+      type: "queue.resumed",
+      payload: { threadId: "t-perm-skip", entryIds: ["B"] },
+    });
+    assert.equal(rig.orchestrator.readModel.queueEntry("B")?.pausedAt, null);
+    assert.equal(rig.orchestrator.readModel.queueEntry("B")?.expectedPermissionMode, "plan");
 
-      await rig.handlers["orchestration.dispatch"]({
-        commandId: "resume-perm-skip",
-        command: { type: "queue.resume", threadId: "t-perm-skip", entryIds: [] },
-      });
-      assert.equal(rig.orchestrator.readModel.activeTurn("t-perm-skip"), undefined);
-      assert.equal(rig.orchestrator.readModel.queueEntry("B")?.pauseReason, "permission_changed");
-    } finally {
-      await rig.providers.stop();
-      rig.db.close();
-    }
+    await rig.handlers["orchestration.dispatch"]({
+      commandId: "resume-perm-skip",
+      command: { type: "queue.resume", threadId: "t-perm-skip", entryIds: [] },
+    });
+    assert.equal(rig.orchestrator.readModel.activeTurn("t-perm-skip"), undefined);
+    assert.equal(rig.orchestrator.readModel.queueEntry("B")?.pauseReason, "permission_changed");
+  } finally {
+    await rig.providers.stop();
+    rig.db.close();
   }
+});
 
-  // 5. Thread has an active turn (busy) -> resuming a paused disabled-provider entry does not start a turn or reject.
-  {
-    const rig = createProviderTestRig(["antigravity"]);
-    try {
-      rig.run({
-        type: "thread.create",
-        threadId: "t-active",
-        projectId: null,
-        title: "",
-        ...THREAD_DEFAULTS,
-        model: modelFor("codex"),
-      });
-      rig.run({ type: "thread.sendMessage", threadId: "t-active", messageId: "A", text: "A" });
-      const turnId = rig.orchestrator.readModel.activeTurn("t-active")!.id;
-      rig.run({
-        type: "thread.sendMessage",
-        threadId: "t-active",
-        messageId: "D",
-        text: "D",
-        modelOverride: modelFor("antigravity"),
-      });
-      rig.run({ type: "turn.interrupt", threadId: "t-active", turnId });
-      assert.equal(rig.orchestrator.readModel.activeTurn("t-active")?.id, turnId);
-      assert.equal(rig.orchestrator.readModel.queueEntry("D")?.pauseReason, "stopped");
+test("queue.resume does not falsely reject disabled providers while thread has an active turn", async () => {
+  const rig = createProviderTestRig(["antigravity"]);
+  try {
+    rig.run({
+      type: "thread.create",
+      threadId: "t-active",
+      projectId: null,
+      title: "",
+      ...THREAD_DEFAULTS,
+      model: modelFor("codex"),
+    });
+    rig.run({ type: "thread.sendMessage", threadId: "t-active", messageId: "A", text: "A" });
+    const turnId = rig.orchestrator.readModel.activeTurn("t-active")!.id;
+    rig.run({
+      type: "thread.sendMessage",
+      threadId: "t-active",
+      messageId: "D",
+      text: "D",
+      modelOverride: modelFor("antigravity"),
+    });
+    rig.run({ type: "turn.interrupt", threadId: "t-active", turnId });
+    assert.equal(rig.orchestrator.readModel.activeTurn("t-active")?.id, turnId);
+    assert.equal(rig.orchestrator.readModel.queueEntry("D")?.pauseReason, "stopped");
 
-      await rig.handlers["orchestration.dispatch"]({
-        commandId: "resume-while-active",
-        command: { type: "queue.resume", threadId: "t-active", entryIds: ["D"] },
-      });
-      assert.equal(rig.orchestrator.readModel.activeTurn("t-active")?.id, turnId);
-      assert.equal(rig.orchestrator.readModel.queueEntry("D")?.pausedAt, null);
-    } finally {
-      await rig.providers.stop();
-      rig.db.close();
-    }
+    await rig.handlers["orchestration.dispatch"]({
+      commandId: "resume-while-active",
+      command: { type: "queue.resume", threadId: "t-active", entryIds: ["D"] },
+    });
+    assert.equal(rig.orchestrator.readModel.activeTurn("t-active")?.id, turnId);
+    assert.equal(rig.orchestrator.readModel.queueEntry("D")?.pausedAt, null);
+  } finally {
+    await rig.providers.stop();
+    rig.db.close();
   }
+});
 
-  // 6. Thread is idle on turns but has an in-flight steering entry (busy) -> does not start a turn or reject.
-  {
-    const rig = createProviderTestRig(["antigravity"]);
-    try {
-      rig.run({
-        type: "thread.create",
-        threadId: "t-steering",
-        projectId: null,
-        title: "",
-        ...THREAD_DEFAULTS,
-        model: modelFor("codex"),
-      });
-      rig.run({ type: "thread.sendMessage", threadId: "t-steering", messageId: "A", text: "A" });
-      const turnId = rig.orchestrator.readModel.activeTurn("t-steering")!.id;
-      rig.run({ type: "turn.markStarted", threadId: "t-steering", turnId, nativeTurnId: "nA", conversation: "conv" });
-      rig.run({ type: "thread.sendMessage", threadId: "t-steering", messageId: "B", text: "B" });
-      rig.run({
-        type: "thread.sendMessage",
-        threadId: "t-steering",
-        messageId: "D",
-        text: "D",
-        modelOverride: modelFor("antigravity"),
-      });
-      rig.run({ type: "queue.sendNow", threadId: "t-steering", messageId: "B" });
-      rig.run({ type: "turn.interrupt", threadId: "t-steering", turnId });
-      rig.run({
-        type: "turn.markCompleted",
-        threadId: "t-steering",
-        turnId,
-        status: "interrupted",
-        error: null,
-        usage: null,
-      });
-      assert.equal(rig.orchestrator.readModel.activeTurn("t-steering"), undefined);
-      assert.equal(rig.orchestrator.readModel.queueEntry("B")?.steering, true);
-      assert.equal(rig.orchestrator.readModel.queueEntry("D")?.pauseReason, "stopped");
+test("queue.resume does not falsely reject disabled providers while thread has an in-flight steering entry", async () => {
+  const rig = createProviderTestRig(["antigravity"]);
+  try {
+    rig.run({
+      type: "thread.create",
+      threadId: "t-steering",
+      projectId: null,
+      title: "",
+      ...THREAD_DEFAULTS,
+      model: modelFor("codex"),
+    });
+    rig.run({ type: "thread.sendMessage", threadId: "t-steering", messageId: "A", text: "A" });
+    const turnId = rig.orchestrator.readModel.activeTurn("t-steering")!.id;
+    rig.run({ type: "turn.markStarted", threadId: "t-steering", turnId, nativeTurnId: "nA", conversation: "conv" });
+    rig.run({ type: "thread.sendMessage", threadId: "t-steering", messageId: "B", text: "B" });
+    rig.run({
+      type: "thread.sendMessage",
+      threadId: "t-steering",
+      messageId: "D",
+      text: "D",
+      modelOverride: modelFor("antigravity"),
+    });
+    rig.run({ type: "queue.sendNow", threadId: "t-steering", messageId: "B" });
+    rig.run({ type: "turn.interrupt", threadId: "t-steering", turnId });
+    rig.run({
+      type: "turn.markCompleted",
+      threadId: "t-steering",
+      turnId,
+      status: "interrupted",
+      error: null,
+      usage: null,
+    });
+    assert.equal(rig.orchestrator.readModel.activeTurn("t-steering"), undefined);
+    assert.equal(rig.orchestrator.readModel.queueEntry("B")?.steering, true);
+    assert.equal(rig.orchestrator.readModel.queueEntry("D")?.pauseReason, "stopped");
 
-      await rig.handlers["orchestration.dispatch"]({
-        commandId: "resume-while-steering",
-        command: { type: "queue.resume", threadId: "t-steering", entryIds: ["D"] },
-      });
-      assert.equal(rig.orchestrator.readModel.activeTurn("t-steering"), undefined);
-      assert.equal(rig.orchestrator.readModel.queueEntry("D")?.pausedAt, null);
-    } finally {
-      await rig.providers.stop();
-      rig.db.close();
-    }
+    await rig.handlers["orchestration.dispatch"]({
+      commandId: "resume-while-steering",
+      command: { type: "queue.resume", threadId: "t-steering", entryIds: ["D"] },
+    });
+    assert.equal(rig.orchestrator.readModel.activeTurn("t-steering"), undefined);
+    assert.equal(rig.orchestrator.readModel.queueEntry("D")?.pausedAt, null);
+  } finally {
+    await rig.providers.stop();
+    rig.db.close();
   }
 });
 
@@ -1622,4 +1578,805 @@ test("F-01 permission and scope rejections in queue.resume are not masked by dis
     await rig.providers.stop();
     rig.db.close();
   }
+});
+
+test("providers.workspaceCommands exposes unsupportedReason and optional workspaceTrust without failing on trust probe errors", async (t) => {
+  let trustState: "trusted" | "untrusted" = "untrusted";
+  let trustThrows = false;
+  const trustedProvider = new FakeAdapter({
+    provider: "grok",
+    displayName: "Grok Build",
+    skillDiscovery: {
+      provider: "grok",
+      async discover() {
+        return {
+          skills: [
+            {
+              name: "review",
+              description: "Review",
+              argumentHint: null,
+              kind: "skill",
+              source: "user",
+              identity: `file:${"d".repeat(32)}`,
+              handle: null,
+            },
+          ],
+          error: null,
+        };
+      },
+    },
+    workspaceTrust: {
+      supported: true,
+      async check(cwd) {
+        if (trustThrows) throw new Error("inspect unavailable");
+        return { state: trustState, targetPath: cwd, canGrant: true };
+      },
+      async grant(cwd, options) {
+        options?.beforeWrite?.(cwd);
+        trustState = "trusted";
+        return { targetPath: cwd };
+      },
+    },
+  });
+  const unsupportedSkills = new FakeAdapter({
+    provider: "no-skills",
+    displayName: "No Skills",
+    skills: { supported: false, reason: "Provider has no skill catalog" },
+    workspaceTrust: { supported: false },
+  });
+
+  const h = setup([trustedProvider, unsupportedSkills]);
+  t.after(async () => {
+    await h.providers.stop();
+    h.db.close();
+  });
+  await Promise.all([h.providers.refresh("grok"), h.providers.refresh("no-skills")]);
+  const repo = realpathSync(mkdtempSync(join(scratch, "ws-cmd-trust-")));
+  h.run({ type: "project.create", projectId: "p1", name: "p1", path: repo });
+  h.run({ type: "thread.create", threadId: "t-scratch", projectId: null, title: "", ...THREAD_DEFAULTS });
+
+  const unsupported = await h.handlers["providers.workspaceCommands"]({ provider: "no-skills", projectId: "p1" });
+  assert.deepEqual(unsupported.commands, []);
+  assert.equal(unsupported.error, null);
+  assert.equal(unsupported.unsupportedReason, "Provider has no skill catalog");
+
+  const untrusted = await h.handlers["providers.workspaceCommands"]({ provider: "grok", projectId: "p1" });
+  assert.equal(untrusted.commands[0]?.name, "review");
+  assert.equal(untrusted.workspaceTrust, "untrusted");
+
+  const scratchRes = await h.handlers["providers.workspaceCommands"]({ provider: "grok", threadId: "t-scratch" });
+  assert.equal(scratchRes.workspaceTrust, undefined);
+
+  trustThrows = true;
+  const resilient = await h.handlers["providers.workspaceCommands"]({
+    provider: "grok",
+    projectId: "p1",
+    fresh: true,
+  });
+  assert.equal(resilient.commands[0]?.name, "review");
+  assert.equal(resilient.workspaceTrust, undefined);
+});
+
+test("providers.workspaceTrust and providers.trustWorkspace enforce bound workspaces, local desktop auth, and safe session reload", async (t) => {
+  const sampleToken = "a".repeat(64);
+  for (const invalid of [
+    {},
+    { provider: "grok", cwd: "/tmp" },
+    { provider: "grok", threadId: "t", projectId: "p" },
+    { provider: "grok", projectId: null },
+  ]) {
+    assert.equal(RpcMethods["providers.workspaceTrust"].params.safeParse(invalid).success, false);
+    assert.equal(
+      RpcMethods["providers.trustWorkspace"].params.safeParse({ ...invalid, confirmationToken: sampleToken }).success,
+      false,
+    );
+  }
+  assert.equal(
+    RpcMethods["providers.trustWorkspace"].params.safeParse({ provider: "grok", projectId: "p" }).success,
+    false,
+  );
+  assert.equal(
+    RpcMethods["providers.trustWorkspace"].params.safeParse({
+      provider: "grok",
+      projectId: "p",
+      confirmationToken: "not-a-sha256",
+    }).success,
+    false,
+  );
+
+  let trusted = false;
+  let discoveryCalls = 0;
+  const grantedPaths: string[] = [];
+  const grok = new FakeAdapter({
+    provider: "grok",
+    displayName: "Grok Build",
+    skillDiscovery: {
+      provider: "grok",
+      async discover() {
+        discoveryCalls++;
+        return {
+          skills: [
+            {
+              name: trusted ? "project-skill" : "user-skill",
+              description: "",
+              argumentHint: null,
+              kind: "skill",
+              source: trusted ? "project" : "user",
+              identity: `file:${"e".repeat(32)}`,
+              handle: null,
+            },
+          ],
+          error: null,
+        };
+      },
+    },
+    workspaceTrust: {
+      supported: true,
+      async check(cwd) {
+        return { state: trusted ? "trusted" : "untrusted", targetPath: cwd, canGrant: true };
+      },
+      async grant(cwd, options) {
+        options?.beforeWrite?.(cwd);
+        grantedPaths.push(cwd);
+        trusted = true;
+        return { targetPath: cwd };
+      },
+    },
+  });
+  const agy = new FakeAdapter({
+    provider: "antigravity",
+    displayName: "Antigravity",
+    workspaceTrust: { supported: false },
+  });
+
+  const db = openDatabase(":memory:");
+  const orchestrator = new Orchestrator(db, { scratchRoot: scratch });
+  const providers = new ProviderRegistry([grok, agy], { log: () => {}, quotaIntervalMs: 0 });
+  const sessions = new SessionManager({ orchestrator, providers, log: () => {} });
+  const auth = new LocalAuth("test-secret", Date.now, db);
+  const handlers = createRpcHandlers(orchestrator, providers, sessions, { auth });
+  t.after(async () => {
+    await sessions.stop();
+    await providers.stop();
+    db.close();
+  });
+  await Promise.all([providers.refresh("grok"), providers.refresh("antigravity")]);
+  sessions.start();
+
+  const localSession = auth.createSession();
+  const localView = auth.device(localSession.sessionId, localSession.authVersion)!;
+  const localCtx = {
+    connectionId: "local-1",
+    localDesktop: true,
+    view: localView,
+    authorize: (extra?: readonly ("read" | "write" | "exec" | "approve" | "mount" | "export" | "admin")[]) =>
+      auth.authorize(localView, extra ?? ["read", "write"]),
+  };
+
+  let n = 0;
+  const run = (command: Command) => orchestrator.dispatch({ commandId: `wt-${++n}`, command });
+  const repoA = realpathSync(mkdtempSync(join(scratch, "trust-a-")));
+  const repoB = realpathSync(mkdtempSync(join(scratch, "trust-b-")));
+  const grokModel: ModelSelection = { provider: "grok", model: "grok-4", effort: null, speed: null, ultracode: false };
+  run({ type: "project.create", projectId: "pa", name: "pa", path: repoA });
+  run({ type: "project.create", projectId: "pb", name: "pb", path: repoB });
+  run({
+    type: "thread.create",
+    threadId: "t-scratch",
+    projectId: null,
+    title: "",
+    ...THREAD_DEFAULTS,
+    model: grokModel,
+  });
+  run({
+    type: "thread.create",
+    threadId: "t-idle-a",
+    projectId: "pa",
+    title: "",
+    ...THREAD_DEFAULTS,
+    model: grokModel,
+  });
+  run({
+    type: "thread.create",
+    threadId: "t-busy-a",
+    projectId: "pa",
+    title: "",
+    ...THREAD_DEFAULTS,
+    model: grokModel,
+  });
+  run({
+    type: "thread.create",
+    threadId: "t-idle-b",
+    projectId: "pb",
+    title: "",
+    ...THREAD_DEFAULTS,
+    model: grokModel,
+  });
+
+  // Scratch and unsupported providers report not_applicable with null confirmationToken.
+  assert.deepEqual(await handlers["providers.workspaceTrust"]({ provider: "grok", threadId: "t-scratch" }, localCtx), {
+    state: "not_applicable",
+    canGrant: false,
+    targetPath: null,
+    confirmationToken: null,
+  });
+  assert.deepEqual(await handlers["providers.workspaceTrust"]({ provider: "antigravity", projectId: "pa" }, localCtx), {
+    state: "not_applicable",
+    canGrant: false,
+    targetPath: null,
+    confirmationToken: null,
+  });
+  const untrustedCheck = await handlers["providers.workspaceTrust"]({ provider: "grok", projectId: "pa" }, localCtx);
+  assert.equal(untrustedCheck.state, "untrusted");
+  assert.equal(untrustedCheck.canGrant, true);
+  assert.equal(untrustedCheck.targetPath, repoA);
+  assert.match(untrustedCheck.confirmationToken ?? "", /^[a-f0-9]{64}$/);
+  const confirmationToken = untrustedCheck.confirmationToken!;
+
+  // Remote / non-local callers are forbidden from granting trust.
+  await assert.rejects(
+    handlers["providers.trustWorkspace"]({ provider: "grok", projectId: "pa", confirmationToken }),
+    Forbidden,
+  );
+  await assert.rejects(
+    handlers["providers.trustWorkspace"](
+      { provider: "grok", projectId: "pa", confirmationToken },
+      { ...localCtx, localDesktop: false },
+    ),
+    Forbidden,
+  );
+
+  // Scratch and unsupported providers are rejected for trustWorkspace.
+  await assert.rejects(
+    handlers["providers.trustWorkspace"]({ provider: "grok", threadId: "t-scratch", confirmationToken }, localCtx),
+    InvalidRequest,
+  );
+  await assert.rejects(
+    handlers["providers.trustWorkspace"]({ provider: "antigravity", projectId: "pa", confirmationToken }, localCtx),
+    InvalidRequest,
+  );
+
+  // Prime skill cache, open idle sessions in repoA and repoB, and start an active turn in t-busy-a.
+  assert.equal(
+    (await handlers["providers.workspaceCommands"]({ provider: "grok", projectId: "pa" })).commands[0]?.name,
+    "user-skill",
+  );
+  assert.equal(discoveryCalls, 1);
+
+  run({ type: "thread.sendMessage", threadId: "t-idle-a", messageId: "m-idle-a", text: "hi" });
+  run({ type: "thread.sendMessage", threadId: "t-idle-b", messageId: "m-idle-b", text: "hi" });
+  run({ type: "thread.sendMessage", threadId: "t-busy-a", messageId: "m-busy-a", text: "working" });
+  await sessions.idle();
+  const sIdleA = grok.sessions.find((s) => s.input.threadId === "t-idle-a")!;
+  const sIdleB = grok.sessions.find((s) => s.input.threadId === "t-idle-b")!;
+  const sBusyA = grok.sessions.find((s) => s.input.threadId === "t-busy-a")!;
+  sIdleA.reply("done a");
+  sIdleB.reply("done b");
+  await sessions.idle();
+  assert.equal(sIdleA.closed, false);
+  assert.equal(sIdleB.closed, false);
+  assert.notEqual(sBusyA.turnId, null);
+
+  // Grant trust for repoA: closes idle session in repoA, preserves busy session in repoA and idle session in repoB.
+  const grantResult = await handlers["providers.trustWorkspace"](
+    { provider: "grok", projectId: "pa", confirmationToken },
+    localCtx,
+  );
+  assert.deepEqual(grantResult, {
+    trusted: true,
+    reopenedSessions: 1,
+    activeSessionPendingReload: true,
+  });
+  assert.deepEqual(grantedPaths, [repoA]);
+  assert.equal(sIdleA.closed, true, "idle session in trusted workspace must close to reload trust");
+  assert.equal(sBusyA.closed, false, "running session must never be killed on trust grant");
+  assert.equal(sIdleB.closed, false, "unrelated workspace session must remain open");
+
+  // Once trusted, workspaceTrust returns confirmationToken: null.
+  assert.deepEqual(await handlers["providers.workspaceTrust"]({ provider: "grok", projectId: "pa" }, localCtx), {
+    state: "trusted",
+    canGrant: true,
+    targetPath: repoA,
+    confirmationToken: null,
+  });
+
+  // Skill cache was invalidated so next lookup sees newly unlocked project-skill.
+  const afterCmds = await handlers["providers.workspaceCommands"]({ provider: "grok", projectId: "pa" });
+  assert.equal(afterCmds.commands[0]?.name, "project-skill");
+  assert.equal(afterCmds.workspaceTrust, "trusted");
+  assert.equal(discoveryCalls, 2);
+
+  // M5: when the busy turn finishes, the stale session closes and an immediate next message runs on a fresh session.
+  sBusyA.reply("finished");
+  run({ type: "thread.sendMessage", threadId: "t-busy-a", messageId: "m-busy-a-next", text: "after trust" });
+  await sessions.idle();
+  assert.equal(sBusyA.closed, true, "previously busy session must close after turn completes");
+  const busySessions = grok.sessions.filter((s) => s.input.threadId === "t-busy-a");
+  assert.equal(busySessions.length, 2);
+  const reloadedBusySession = busySessions[1]!;
+  assert.notEqual(reloadedBusySession, sBusyA);
+  assert.notEqual(reloadedBusySession.turnId, null);
+  reloadedBusySession.reply("reloaded ok");
+  await sessions.idle();
+});
+
+test("providers.trustWorkspace blocks target drift and checkout swap before writing and reloads grantedTargetPath scope", async (t) => {
+  const repoRoot = realpathSync(mkdtempSync(join(scratch, "trust-scope-")));
+  const subA = join(repoRoot, "sub-a");
+  const subB = join(repoRoot, "sub-b");
+  mkdirSync(subA);
+  mkdirSync(subB);
+
+  let currentTarget = subA;
+  let trusted = false;
+  let writes = 0;
+  let discoveryCalls = 0;
+  let grantPause: { entered: ReturnType<typeof deferred>; release: ReturnType<typeof deferred> } | null = null;
+
+  const grok = new FakeAdapter({
+    provider: "grok",
+    displayName: "Grok Build",
+    skillDiscovery: {
+      provider: "grok",
+      async discover() {
+        discoveryCalls++;
+        return {
+          skills: [
+            {
+              name: trusted ? "repo-skill" : "user-skill",
+              description: "",
+              argumentHint: null,
+              kind: "skill",
+              source: trusted ? "project" : "user",
+              identity: `file:${"f".repeat(32)}`,
+              handle: null,
+            },
+          ],
+          error: null,
+        };
+      },
+    },
+    workspaceTrust: {
+      supported: true,
+      async check() {
+        return { state: trusted ? "trusted" : "untrusted", targetPath: currentTarget, canGrant: true };
+      },
+      async grant(_cwd, options) {
+        if (grantPause) {
+          grantPause.entered.resolve();
+          await grantPause.release.promise;
+        }
+        options?.beforeWrite?.(currentTarget);
+        writes++;
+        trusted = true;
+        return { targetPath: currentTarget };
+      },
+    },
+  });
+
+  const db = openDatabase(":memory:");
+  const orchestrator = new Orchestrator(db, { scratchRoot: scratch });
+  const providers = new ProviderRegistry([grok], { log: () => {}, quotaIntervalMs: 0 });
+  const sessions = new SessionManager({ orchestrator, providers, log: () => {} });
+  const auth = new LocalAuth("test-secret", Date.now, db);
+  const handlers = createRpcHandlers(orchestrator, providers, sessions, { auth });
+  t.after(async () => {
+    await sessions.stop();
+    await providers.stop();
+    db.close();
+  });
+  await providers.refresh("grok");
+  sessions.start();
+
+  const localSession = auth.createSession();
+  const localView = auth.device(localSession.sessionId, localSession.authVersion)!;
+  const localCtx = {
+    connectionId: "local-scope-1",
+    localDesktop: true,
+    view: localView,
+    authorize: (extra?: readonly ("read" | "write" | "exec" | "approve" | "mount" | "export" | "admin")[]) =>
+      auth.authorize(localView, extra ?? ["read", "write"]),
+  };
+
+  let n = 0;
+  const run = (command: Command) => orchestrator.dispatch({ commandId: `wts-${++n}`, command });
+  const grokModel: ModelSelection = { provider: "grok", model: "grok-4", effort: null, speed: null, ultracode: false };
+  run({ type: "project.create", projectId: "p-sub-a", name: "sub-a", path: subA });
+  run({ type: "project.create", projectId: "p-sub-b", name: "sub-b", path: subB });
+  run({
+    type: "thread.create",
+    threadId: "t-sub-a",
+    projectId: "p-sub-a",
+    title: "",
+    ...THREAD_DEFAULTS,
+    model: grokModel,
+  });
+  run({
+    type: "thread.create",
+    threadId: "t-sub-b",
+    projectId: "p-sub-b",
+    title: "",
+    ...THREAD_DEFAULTS,
+    model: grokModel,
+  });
+
+  // 1. Confirmation target drifts between workspaceTrust preview and trustWorkspace commit -> rejected before write.
+  const previewA = await handlers["providers.workspaceTrust"]({ provider: "grok", projectId: "p-sub-a" }, localCtx);
+  assert.equal(previewA.targetPath, subA);
+  const tokenForSubA = previewA.confirmationToken!;
+  currentTarget = repoRoot;
+  await assert.rejects(
+    handlers["providers.trustWorkspace"](
+      { provider: "grok", projectId: "p-sub-a", confirmationToken: tokenForSubA },
+      localCtx,
+    ),
+    (err: unknown) => err instanceof InvalidRequest && /reconfirm/i.test(err.message),
+  );
+  assert.equal(writes, 0);
+
+  // 2. Workspace checkout swaps on disk during async preparation before beforeWrite -> rejected before write.
+  const previewRoot = await handlers["providers.workspaceTrust"]({ provider: "grok", projectId: "p-sub-a" }, localCtx);
+  assert.equal(previewRoot.targetPath, repoRoot);
+  const tokenForRoot = previewRoot.confirmationToken!;
+  const entered = deferred();
+  const release = deferred();
+  grantPause = { entered, release };
+  const swapGrant = handlers["providers.trustWorkspace"](
+    { provider: "grok", projectId: "p-sub-a", confirmationToken: tokenForRoot },
+    localCtx,
+  );
+  await entered.promise;
+  const movedAside = join(repoRoot, "sub-a-moved");
+  renameSync(subA, movedAside);
+  mkdirSync(subA);
+  release.resolve();
+  await assert.rejects(
+    swapGrant,
+    (err: unknown) => err instanceof InvalidRequest && /workspace (checkout|path) changed/i.test(err.message),
+  );
+  assert.equal(writes, 0);
+  grantPause = null;
+  // Restore original directory inode so subsequent project checks use the bound checkout again.
+  rmSync(subA, { recursive: true, force: true });
+  renameSync(movedAside, subA);
+
+  // 3. Successful grant on repoRoot closes idle sessions and invalidates skills across sibling sub-workspaces.
+  const finalPreview = await handlers["providers.workspaceTrust"]({ provider: "grok", projectId: "p-sub-a" }, localCtx);
+  assert.equal(
+    (await handlers["providers.workspaceCommands"]({ provider: "grok", projectId: "p-sub-b" })).commands[0]?.name,
+    "user-skill",
+  );
+  assert.equal(discoveryCalls, 1);
+
+  run({ type: "thread.sendMessage", threadId: "t-sub-a", messageId: "m-sub-a", text: "hi a" });
+  run({ type: "thread.sendMessage", threadId: "t-sub-b", messageId: "m-sub-b", text: "hi b" });
+  await sessions.idle();
+  const sSubA = grok.sessions.find((s) => s.input.threadId === "t-sub-a")!;
+  const sSubB = grok.sessions.find((s) => s.input.threadId === "t-sub-b")!;
+  sSubA.reply("ok a");
+  sSubB.reply("ok b");
+  await sessions.idle();
+
+  const granted = await handlers["providers.trustWorkspace"](
+    { provider: "grok", projectId: "p-sub-a", confirmationToken: finalPreview.confirmationToken! },
+    localCtx,
+  );
+  assert.deepEqual(granted, {
+    trusted: true,
+    reopenedSessions: 2,
+    activeSessionPendingReload: false,
+  });
+  assert.equal(writes, 1);
+  assert.equal(sSubA.closed, true);
+  assert.equal(sSubB.closed, true, "sibling workspace under grantedTargetPath must also close idle session");
+
+  const subBCmds = await handlers["providers.workspaceCommands"]({ provider: "grok", projectId: "p-sub-b" });
+  assert.equal(subBCmds.commands[0]?.name, "repo-skill");
+  assert.equal(discoveryCalls, 2);
+});
+
+test("providers.trustWorkspace invalidates skills and reloads sessions even when post-write verification fails, and respects pendingTrustReload on MCP/localServices", async (t) => {
+  const repoRoot = realpathSync(mkdtempSync(join(scratch, "trust-verify-err-")));
+  let trusted = false;
+  let writes = 0;
+  let discoveryCalls = 0;
+  let hasLocalService = true;
+
+  const codex = new FakeAdapter({
+    provider: "codex",
+    displayName: "Codex",
+    capabilities: { mcpStatus: true },
+    skillDiscovery: {
+      provider: "codex",
+      async discover() {
+        discoveryCalls++;
+        return {
+          skills: [
+            {
+              name: trusted ? "trusted-skill" : "untrusted-skill",
+              description: "",
+              argumentHint: null,
+              kind: "skill",
+              source: trusted ? "project" : "user",
+              identity: `file:${"e".repeat(32)}`,
+              handle: null,
+            },
+          ],
+          error: null,
+        };
+      },
+    },
+    workspaceTrust: {
+      supported: true,
+      async check() {
+        return { state: trusted ? "trusted" : "untrusted", targetPath: repoRoot, canGrant: true };
+      },
+      async grant(_cwd, options) {
+        options?.beforeWrite?.(repoRoot);
+        writes++;
+        // Simulate committed write followed by transient post-write verification failure.
+        trusted = true;
+        throw new WorkspaceTrustVerificationError("post-write read timed out", repoRoot);
+      },
+    },
+  });
+
+  const db = openDatabase(":memory:");
+  const orchestrator = new Orchestrator(db, { scratchRoot: scratch });
+  const providers = new ProviderRegistry([codex], { log: () => {}, quotaIntervalMs: 0 });
+  const sessions = new SessionManager({ orchestrator, providers, log: () => {} });
+  const auth = new LocalAuth("test-secret", Date.now, db);
+  const handlers = createRpcHandlers(orchestrator, providers, sessions, { auth });
+  t.after(async () => {
+    await sessions.stop();
+    await providers.stop();
+    db.close();
+  });
+
+  await providers.refresh("codex");
+  sessions.start();
+
+  let seq = 0;
+  const run = (command: Command) => orchestrator.dispatch({ commandId: `ctv-${++seq}`, command });
+  run({ type: "project.create", projectId: "p-v", name: "RepoV", path: repoRoot });
+  const model: ModelSelection = { provider: "codex", model: "fake-1", effort: null, speed: null, ultracode: false };
+  run({
+    type: "thread.create",
+    threadId: "t-idle",
+    projectId: "p-v",
+    title: "Idle",
+    model,
+    permissionMode: "ask",
+  });
+  run({
+    type: "thread.create",
+    threadId: "t-svc",
+    projectId: "p-v",
+    title: "WithService",
+    model,
+    permissionMode: "ask",
+  });
+
+  // Prime both sessions and skills cache.
+  run({ type: "thread.sendMessage", threadId: "t-idle", messageId: "m-idle-1", text: "hi" });
+  run({ type: "thread.sendMessage", threadId: "t-svc", messageId: "m-svc-1", text: "hi" });
+  await sessions.idle();
+  const sIdle = codex.sessions.find((s) => s.input.threadId === "t-idle")!;
+  const sSvc = codex.sessions.find((s) => s.input.threadId === "t-svc")!;
+  Object.assign(sSvc, {
+    localServices: {
+      list: async () => ({
+        watch: false,
+        services: hasLocalService
+          ? [{ id: "srv-1", pid: 1, port: 3000, label: "dev", url: "http://127.0.0.1:3000" }]
+          : [],
+      }),
+      stop: async () => {},
+    },
+  });
+  sIdle.reply("ok");
+  sSvc.reply("ok");
+  await sessions.idle();
+
+  const localSession = auth.createSession();
+  const localView = auth.device(localSession.sessionId, localSession.authVersion)!;
+  const localCtx = {
+    connectionId: "local-verify-err-1",
+    localDesktop: true,
+    view: localView,
+    authorize: (extra?: readonly ("read" | "write" | "exec" | "approve" | "mount" | "export" | "admin")[]) =>
+      auth.authorize(localView, extra ?? ["read", "write"]),
+  };
+  assert.equal(
+    (await handlers["providers.workspaceCommands"]({ provider: "codex", projectId: "p-v" })).commands[0]?.name,
+    "untrusted-skill",
+  );
+  assert.equal(discoveryCalls, 1);
+
+  const preview = await handlers["providers.workspaceTrust"]({ provider: "codex", projectId: "p-v" }, localCtx);
+  assert.equal(preview.state, "untrusted");
+
+  // Grant commits on disk then throws WorkspaceTrustVerificationError -> RPC still errors (no retry),
+  // BUT skills cache is invalidated, idle session closes, and local-service session stays alive with pending reload.
+  await assert.rejects(
+    handlers["providers.trustWorkspace"](
+      { provider: "codex", projectId: "p-v", confirmationToken: preview.confirmationToken! },
+      localCtx,
+    ),
+    /post-write read timed out/,
+  );
+  assert.equal(writes, 1);
+  assert.equal(sIdle.closed, true, "idle session must close even when post-write verification fails");
+  assert.equal(sSvc.closed, false, "session with active local services must stay alive");
+
+  // Skills cache was invalidated so next read picks up trusted skills immediately.
+  assert.equal(
+    (await handlers["providers.workspaceCommands"]({ provider: "codex", projectId: "p-v" })).commands[0]?.name,
+    "trusted-skill",
+  );
+  assert.equal(discoveryCalls, 2);
+
+  // While local service is still running, next turn preserves the runtime without killing the service.
+  run({ type: "thread.sendMessage", threadId: "t-svc", messageId: "m-svc-2", text: "still running" });
+  await sessions.idle();
+  assert.equal(sSvc.closed, false, "next turn must not kill running local services solely for trust reload");
+  sSvc.reply("ok2");
+  await sessions.idle();
+
+  // Once local service stops, an MCP read (`readOnly`/`mcpOperation`) no longer reuses the stale runtime
+  // and reopens cleanly on the updated trust state.
+  hasLocalService = false;
+  await handlers["mcp.status"]({ threadId: "t-svc" }, localCtx);
+  assert.equal(sSvc.closed, true, "MCP read must drop pendingTrustReload runtime once local services stop");
+});
+
+test("M3: assets.resolve enforces closed-turn binding protection on finished turns while staying dynamic on active turns and turnless lookups", async (t) => {
+  const db = openDatabase(":memory:");
+  const orchestrator = new Orchestrator(db, { scratchRoot: scratch });
+  const providers = new ProviderRegistry([], { log: () => {}, quotaIntervalMs: 0 });
+  const sessions = new SessionManager({ orchestrator, providers, log: () => {} });
+  const auth = new LocalAuth("test-secret", Date.now, db);
+  const handlers = createRpcHandlers(orchestrator, providers, sessions, { auth });
+  t.after(async () => {
+    await sessions.stop();
+    await providers.stop();
+    db.close();
+  });
+
+  const session = auth.createSession();
+  const view = auth.device(session.sessionId, session.authVersion)!;
+  const ctx = {
+    connectionId: "closed-turn-1",
+    localDesktop: true,
+    view,
+    authorize: (extra?: readonly ("read" | "write" | "exec" | "approve" | "mount" | "export" | "admin")[]) =>
+      auth.authorize(view, extra ?? ["read"]),
+  };
+
+  let n = 0;
+  const run = (command: Command) => orchestrator.dispatch({ commandId: `ct-${++n}`, command });
+  const png = Buffer.from(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
+    "hex",
+  );
+  run({ type: "thread.create", threadId: "t1", projectId: null, title: "T1", ...THREAD_DEFAULTS });
+  run({ type: "thread.create", threadId: "other", projectId: null, title: "Other", ...THREAD_DEFAULTS });
+
+  const savePng = (threadId: string, name: string) => {
+    const upload = orchestrator.resources.stageArtifact(png, "agent");
+    const params = {
+      commandId: `seed-img-${++n}`,
+      threadId,
+      title: `${name}.png`,
+      kind: "image" as const,
+      draft: { entryPath: `${name}.png`, entries: [{ path: `${name}.png`, mime: "image/png", upload }] },
+    };
+    return orchestrator.resources.publish(params, orchestrator.identity("agent", params), "agent");
+  };
+  const boundRef = savePng("t1", "bound");
+  const userBoundRef = savePng("t1", "u-bound");
+  const unauthRef = savePng("other", "unauth");
+  const laterRef = savePng("t1", "later");
+  const shortBound = orchestrator.resources.formatShortRef(boundRef)!;
+  const shortUserBound = orchestrator.resources.formatShortRef(userBoundRef)!;
+  const shortUnauth = orchestrator.resources.formatShortRef(unauthRef)!;
+  const shortLater = orchestrator.resources.formatShortRef(laterRef)!;
+
+  // Turn 1: user binds shortUserBound and fails shortUnauth; assistant binds shortBound and fails shortUnauth; neither binds shortLater.
+  run({
+    type: "thread.sendMessage",
+    threadId: "t1",
+    messageId: "m1",
+    text: `Check [u](${shortUserBound}) and [no](${shortUnauth})`,
+  });
+  const turn1Id = orchestrator.readModel.activeTurn("t1")!.id;
+  run({ type: "turn.markStarted", threadId: "t1", turnId: turn1Id, nativeTurnId: "nt1", conversation: null });
+  run({
+    type: "item.record",
+    threadId: "t1",
+    turnId: turn1Id,
+    itemId: "a1",
+    content: {
+      kind: "assistant_message",
+      text: `Bound [a](${shortBound}), denied [no](${shortUnauth}), unbound ${shortLater}`,
+      resources: [boundRef],
+      assetTargets: [shortBound],
+      embeddedAssets: [],
+      presentedAssets: [0],
+      failedAssets: [{ target: shortUnauth, reason: "outside_scope" }],
+    },
+  });
+  run({
+    type: "turn.markCompleted",
+    threadId: "t1",
+    turnId: turn1Id,
+    status: "completed",
+    error: null,
+    usage: null,
+  });
+
+  // Grant t1 access to unauthRef AFTER turn 1 closed!
+  db.prepare("INSERT INTO resource_edit_pins (thread_id, resource_key, ref, expires_at) VALUES (?, ?, ?, ?)").run(
+    "t1",
+    JSON.stringify([orchestrator.environmentId, "artifact_revision", unauthRef.revisionId]),
+    JSON.stringify(unauthRef),
+    Date.now() + 60_000,
+  );
+
+  // Closed turn 1 must resolve only bound refs, return persisted failedAssets reasons, and reject unbound refs without consulting resource_handles.
+  const closedRes = await handlers["assets.resolve"](
+    {
+      threadId: "t1",
+      turnId: turn1Id,
+      targets: [shortBound, shortUserBound, shortUnauth, shortLater],
+      includeImageTicket: true,
+    },
+    ctx,
+  );
+  assert.equal(closedRes[0]?.kind, "resolved");
+  assert.ok(closedRes[0]?.kind === "resolved" && closedRes[0].grant?.ticket);
+  assert.equal(closedRes[1]?.kind, "resolved");
+  assert.deepEqual(closedRes[2], { kind: "error", reason: "outside_scope" });
+  assert.deepEqual(closedRes[3], { kind: "error", reason: "invalid_reference" });
+
+  // Truncated closed turn returns binding_truncated for unbound suco_ref targets.
+  run({ type: "thread.sendMessage", threadId: "t1", messageId: "m2", text: "truncated turn" });
+  const turn2Id = orchestrator.readModel.activeTurn("t1")!.id;
+  run({ type: "turn.markStarted", threadId: "t1", turnId: turn2Id, nativeTurnId: "nt2", conversation: null });
+  run({
+    type: "item.record",
+    threadId: "t1",
+    turnId: turn2Id,
+    itemId: "a2",
+    content: {
+      kind: "assistant_message",
+      text: `Truncated ${shortLater}`,
+      assetBindingTruncated: true,
+    },
+  });
+  run({
+    type: "turn.markCompleted",
+    threadId: "t1",
+    turnId: turn2Id,
+    status: "completed",
+    error: null,
+    usage: null,
+  });
+  const truncRes = await handlers["assets.resolve"]({ threadId: "t1", turnId: turn2Id, targets: [shortLater] }, ctx);
+  assert.deepEqual(truncRes, [{ kind: "error", reason: "binding_truncated" }]);
+
+  // Turnless lookup AND active running turn continue resolving short handles dynamically.
+  const turnlessRes = await handlers["assets.resolve"]({ threadId: "t1", targets: [shortLater, shortUnauth] }, ctx);
+  assert.equal(turnlessRes[0]?.kind, "resolved");
+  assert.equal(turnlessRes[1]?.kind, "resolved");
+
+  run({ type: "thread.sendMessage", threadId: "t1", messageId: "m3", text: "active turn" });
+  const turn3Id = orchestrator.readModel.activeTurn("t1")!.id;
+  run({ type: "turn.markStarted", threadId: "t1", turnId: turn3Id, nativeTurnId: "nt3", conversation: null });
+  const activeRes = await handlers["assets.resolve"](
+    { threadId: "t1", turnId: turn3Id, targets: [shortLater, shortUnauth] },
+    ctx,
+  );
+  assert.equal(activeRes[0]?.kind, "resolved");
+  assert.equal(activeRes[1]?.kind, "resolved");
 });

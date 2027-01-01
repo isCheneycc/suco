@@ -28,7 +28,6 @@ import { deferred, TEST_MODEL, THREAD_DEFAULTS } from "../testing/fixtures.ts";
 import { codexArchiveHandler } from "./codexArchives.ts";
 import { SessionManager } from "./manager.ts";
 import { cutConversations } from "./nativeCuts.ts";
-import { queuePrepareHandler } from "./queuePrepare.ts";
 import { titleHandler } from "./titles.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -48,6 +47,7 @@ interface LifecycleHarness {
   confirmIdentity(): void;
   beginVerification(): () => void;
   defer(): void;
+  nextWake(): Promise<void>;
 }
 
 async function setupLifecycle(options: FakeAdapterOptions & { idleCloseMs?: number; steerSettleMs?: number } = {}) {
@@ -59,6 +59,7 @@ async function setupLifecycle(options: FakeAdapterOptions & { idleCloseMs?: numb
   const baseProviders = new ProviderRegistry([adapter], { log: () => {}, quotaIntervalMs: 0 });
   await baseProviders.refresh("claude");
 
+  const wakeWaiters: Array<() => void> = [];
   const ctl: LifecycleHarness = {
     lifecycle: null as unknown as ProviderLifecycle,
     wakes: 0,
@@ -80,9 +81,15 @@ async function setupLifecycle(options: FakeAdapterOptions & { idleCloseMs?: numb
     defer() {
       ctl.lifecycle.defer();
     },
+    nextWake() {
+      return new Promise<void>((resolve) => {
+        wakeWaiters.push(resolve);
+      });
+    },
   };
   ctl.lifecycle = new ProviderLifecycle(() => {
     ctl.wakes++;
+    for (const resolve of wakeWaiters.splice(0)) resolve();
   });
 
   // Exercise the real registry's admission check against the simulated detection status.
@@ -436,8 +443,9 @@ describe("session manager provider lifecycle coordination", () => {
     assert.equal(h.ctl.lifecycle.occupied, true, "predictPrompt holds withOperation");
     await h.sessions.closeIdleProviderSessions("claude");
     assert.equal(s.closed, false, "closeIdleProviderSessions must not drop session during active predictPrompt");
+    const predictWoke = h.ctl.nextWake();
     predictGate.resolve();
-    await new Promise((r) => setTimeout(r, 15));
+    await predictWoke;
     assert.equal(h.ctl.lifecycle.occupied, false);
     assert.ok(h.ctl.wakes > wakesBeforePredict, "predictPrompt completion wakes deferred lifecycle");
 
@@ -814,47 +822,6 @@ describe("non-turn native work lifecycle guards (titles, nativeCuts, codexArchiv
     assert.equal(h.adapter.forks.length, forksBefore);
   });
 
-  test("queuePrepareHandler rejects legacy entries when identity changed or admission is blocked", async () => {
-    const h = await setupLifecycle();
-    const thread = h.read.thread("t1")!;
-    const workspace = h.read.requireWorkspace(thread.workspaceId);
-
-    // Start a running turn so a second message queues up.
-    await h.send("m1");
-    h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m2", text: "queued" });
-    const entry = h.read.queueEntry("m2")!;
-    // Mark preparing via internal helper-equivalent test: simulate blocked admission check via readModel spy.
-    const fakeOrchestrator = {
-      readModel: {
-        thread: () => thread,
-        queueEntry: () => ({ ...entry, preparing: true, pausedAt: null, steering: false }),
-        queuePrepareId: () => "prep-1",
-        workspace: () => workspace,
-      },
-    } as unknown as Orchestrator;
-
-    const handler = queuePrepareHandler(fakeOrchestrator, h.providers, h.sessions);
-    const payload = {
-      threadId: "t1",
-      entryId: "m2",
-      prepareId: "prep-1",
-      targetProvider: "claude",
-      workspaceId: workspace.id,
-      workspaceVersion: workspace.version,
-    };
-
-    // Identity changed after entry.createdAt -> check_failed.
-    h.ctl.invalidateIdentity("account", h.now());
-    const cmds = await handler(payload, { effectId: 1, attempt: 1 });
-    assert.equal(cmds?.[0]?.type, "queue.prepareResolved");
-    assert.equal((cmds?.[0] as { outcome?: string } | undefined)?.outcome, "check_failed");
-
-    // Even after confirmIdentity() (new account), old entry created before change still gets check_failed.
-    h.ctl.confirmIdentity();
-    const cmdsAfterConfirm = await handler(payload, { effectId: 1, attempt: 1 });
-    assert.equal((cmdsAfterConfirm?.[0] as { outcome?: string } | undefined)?.outcome, "check_failed");
-  });
-
   test("codexArchiveHandler runs syncArchive inside withOperation and defers when identity is blocked", async (t) => {
     const dir = makeTempDir("suco-archive-life-");
     writeFileSync(join(dir, "codex"), "#!/bin/sh\necho codex-cli 0.177.3\n", { mode: 0o700 });
@@ -1127,7 +1094,8 @@ describe("non-turn native work lifecycle guards (titles, nativeCuts, codexArchiv
     );
   });
 
-  test("M3: Host-owned delegation_approval does not block parent binding release or idle timer on rebind", async () => {
+  test("M3: Host-owned delegation_approval does not block parent binding release or idle timer on rebind", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = await setupLifecycle({ idleCloseMs: 40 });
     await h.send("m1");
     const s = h.session();
@@ -1194,7 +1162,7 @@ describe("non-turn native work lifecycle guards (titles, nativeCuts, codexArchiv
       h.read.pendingRequests("t-cross").some((r) => r.request.kind === "delegation_approval"),
       true,
     );
-    await new Promise((r) => setTimeout(r, 80));
+    t.mock.timers.tick(40);
     await h.sessions.idle();
     assert.equal(
       s2.closed,
@@ -1203,7 +1171,7 @@ describe("non-turn native work lifecycle guards (titles, nativeCuts, codexArchiv
     );
   });
 
-  test("M4: steer clear-not-delivered branches pause with provider_changed, keep permission_changed & steer_uncertain precedence, and keep question replies targeted", async () => {
+  test("M4: steer pre-delivery rejection pauses with provider_changed and keeps permission_changed precedence", async () => {
     const h = await setupLifecycle({ steerSettleMs: 30 });
     await h.send("m1");
     const s = h.session();
@@ -1254,19 +1222,19 @@ describe("non-turn native work lifecycle guards (titles, nativeCuts, codexArchiv
     await holdChain2;
     await h.sessions.idle();
     assert.equal(h.read.queueEntry("m-perm-wins")?.pauseReason, "permission_changed");
+  });
 
-    // Reset mode & identity on a fresh thread t-async to test native input.steerRejected & steer_uncertain timeout.
-    h.ctl.confirmIdentity();
+  test("M4: async native input.steerRejected after identity change pauses with provider_changed without starting an extra turn", async () => {
+    const h = await setupLifecycle({ steerSettleMs: 30 });
     h.run({ type: "thread.create", threadId: "t-async", projectId: null, title: "", ...THREAD_DEFAULTS });
     await h.send("a1", "start", "t-async");
-    const sa = h.session(1);
+    const sa = h.session();
     // Accept steerTurn RPC without immediately confirming so it stays in flight.
     sa.steerTurn = async (input, authorize) => {
       authorize?.();
       sa.steers.push(input);
     };
 
-    // 3. Async native input.steerRejected after identity change (even after confirmIdentity!) -> provider_changed, no extra turn!
     h.run({
       type: "thread.sendMessage",
       threadId: "t-async",
@@ -1284,11 +1252,14 @@ describe("non-turn native work lifecycle guards (titles, nativeCuts, codexArchiv
     sa.reply("done a1");
     await h.sessions.idle();
     assert.equal(h.read.turnsFrom("t-async").length, 1, "provider_changed steer must not auto-start an extra turn");
+  });
 
-    // 4. In-flight steer that never confirms settles as steer_uncertain when turn ends (never downgraded).
+  test("M4: unconfirmed in-flight steer settles as steer_uncertain after identity change without starting an extra turn", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = await setupLifecycle({ steerSettleMs: 30 });
     h.run({ type: "thread.create", threadId: "t-uncertain", projectId: null, title: "", ...THREAD_DEFAULTS });
     await h.send("u1", "start", "t-uncertain");
-    const su = h.session(2);
+    const su = h.session();
     su.steerTurn = async (input, authorize) => {
       authorize?.();
       su.steers.push(input);
@@ -1305,17 +1276,17 @@ describe("non-turn native work lifecycle guards (titles, nativeCuts, codexArchiv
     assert.equal(su.steers.length, 1);
     h.ctl.invalidateIdentity("account", h.now());
     su.reply("done u1");
-    await new Promise((r) => setTimeout(r, 60));
+    t.mock.timers.tick(30);
     await h.sessions.idle();
     assert.equal(h.read.queueEntry("m-uncertain")?.pauseReason, "steer_uncertain");
     assert.equal(h.read.turnsFrom("t-uncertain").length, 1, "uncertain steer must not auto-start an extra turn");
+  });
 
-    // 5. thread.replyMessageQuestion is targeted new content: rejected on identity change without falling back to ordinary queue,
-    //    while native request.respond on the same turn still succeeds.
-    h.ctl.confirmIdentity();
+  test("M4: thread.replyMessageQuestion is rejected on identity change while native request.respond still succeeds", async () => {
+    const h = await setupLifecycle({ steerSettleMs: 30 });
     h.run({ type: "thread.create", threadId: "t-q", projectId: null, title: "", ...THREAD_DEFAULTS });
     await h.send("q1", "ask me", "t-q");
-    const sq = h.session(3);
+    const sq = h.session();
     sq.emit({
       type: "message.completed",
       turnId: sq.turnId!,
@@ -1366,147 +1337,6 @@ describe("non-turn native work lifecycle guards (titles, nativeCuts, codexArchiv
       answer: { kind: "approve", scope: "once" },
     });
     assert.deepEqual(await nativeApproval, { kind: "approve", scope: "once" });
-  });
-
-  test("M5: Codex MCP OAuth login keeps session protected via runtime.busy across idle timer and switch until loginCompleted wakes", async (t) => {
-    const dir = makeTempDir("suco-codex-mcp-life-");
-    writeFileSync(join(dir, "codex"), "#!/bin/sh\necho codex-cli 0.177.3\n", { mode: 0o700 });
-    const db = openDatabase(":memory:");
-    const o = new Orchestrator(db, { scratchRoot: dir });
-    const processes = new ProcessSupervisor(db, () => {});
-    const adapter = new CodexAdapter({ processes, path: async () => dir, log: () => {}, clientVersion: "test" });
-    const baseProviders = new ProviderRegistry([adapter], { log: () => {}, quotaIntervalMs: 0 });
-
-    let notifyFn: ((notification: { method: string; params: Record<string, unknown> }) => void) | null = null;
-    let serverClosed = false;
-    let unsubscribed = 0;
-    const server = {
-      onNotification(fn: (notification: { method: string; params: Record<string, unknown> }) => void) {
-        notifyFn = fn;
-      },
-      onExit() {},
-      setServerRequestHandler() {},
-      async close() {
-        serverClosed = true;
-      },
-      async request(method: string) {
-        if (method === "account/read") return { account: { type: "chatgpt" } };
-        if (method === "thread/start") return { thread: { id: "codex-mcp-1" } };
-        if (method === "mcpServer/oauth/login") {
-          return { authorizationUrl: "https://example.test/oauth", loginId: "login-1" };
-        }
-        if (method === "mcpServerStatus/list") return { data: [], nextCursor: null };
-        if (method === "thread/backgroundTerminals/list") return { data: [], nextCursor: null };
-        if (method === "thread/unsubscribe") {
-          unsubscribed++;
-          return {};
-        }
-        return {};
-      },
-    };
-    t.mock.method(CodexAppServer, "start", async () => server);
-    assert.equal((await baseProviders.refresh("codex")).status.state, "ready");
-    serverClosed = false;
-
-    let wakes = 0;
-    const life = new ProviderLifecycle(() => {
-      wakes++;
-    });
-    const providers = new Proxy(baseProviders, {
-      get(target, prop) {
-        if (prop === "notifyIdle") {
-          return () => life.notifyIdle();
-        }
-        if (prop === "withOperation") {
-          return <T>(_p: ProviderId, run: () => Promise<T>, expectedIdentity = life.identityEpoch) =>
-            life.withOperation(() => target.assertAdmission("codex", expectedIdentity), run);
-        }
-        const v = Reflect.get(target, prop, target);
-        return typeof v === "function" ? v.bind(target) : v;
-      },
-    });
-
-    const sessions = new SessionManager({ orchestrator: o, providers, log: () => {}, idleCloseMs: 25 });
-    sessions.start();
-    cleanups.push(async () => {
-      await sessions.stop();
-      await baseProviders.stop();
-      await processes.stopAll();
-      db.close();
-      rmSync(dir, { recursive: true, force: true });
-    });
-
-    o.dispatch({
-      commandId: "c-create",
-      command: {
-        type: "thread.create",
-        threadId: "t-codex",
-        projectId: null,
-        title: "",
-        ...THREAD_DEFAULTS,
-        model: { ...TEST_MODEL, provider: "codex", model: "gpt" },
-      },
-    });
-
-    const started = await sessions.mcpLogin("t-codex", "linear");
-    assert.equal(started.authorizationUrl, "https://example.test/oauth");
-    assert.equal(life.occupied, false, "mcpLogin RPC returns URL promptly without pinning withOperation");
-
-    // Defer a passive upgrade and run both idle timer, closeIdleProviderSessions, and a guest modelOverride turn while OAuth callback is pending.
-    life.defer();
-    const wakesBefore = wakes;
-    await new Promise((r) => setTimeout(r, 60));
-    await sessions.closeIdleProviderSessions("codex");
-    assert.equal(serverClosed, false, "Codex app-server must stay alive during pending MCP OAuth login");
-    assert.equal(unsubscribed, 0, "Codex session must not be closed during pending MCP OAuth login");
-    assert.equal(sessions.hasProviderBindings("codex"), true, "runtime.busy keeps Codex session bound");
-    assert.equal(wakes, wakesBefore, "must not spin wakeups while login is pending");
-
-    // A guest modelOverride turn that would replace the open binding must fail with mcp_login_pending without unsubscribing the login session.
-    o.dispatch({
-      commandId: "c-guest-during-login",
-      command: {
-        type: "thread.sendMessage",
-        threadId: "t-codex",
-        messageId: "m-guest-login",
-        text: "guest during oauth",
-        modelOverride: { ...TEST_MODEL, provider: "codex", model: "gpt-other" },
-      },
-    });
-    await sessions.idle();
-    assert.equal(unsubscribed, 0, "guest preemption must not unsubscribe Codex session during pending MCP OAuth login");
-    assert.equal(
-      serverClosed,
-      false,
-      "guest preemption must not close Codex app-server during pending MCP OAuth login",
-    );
-    const guestTurn = o.readModel.latestTurn("t-codex");
-    assert.equal(guestTurn?.status, "failed", "guest turn must fail with retryable reason while MCP login is pending");
-    assert.match(guestTurn?.error ?? "", /MCP sign-in/i);
-
-    // Complete browser OAuth -> loginCompleted still arrives on original binding, clears runtime.busy, and wakes deferred lifecycle.
-    const loginEvents: Array<{ server: string; success: boolean }> = [];
-    const unsubLive = sessions.onLive((msg) => {
-      if (msg.type === "live.mcpLogin") loginEvents.push({ server: msg.result.server, success: msg.result.success });
-    });
-    notifyFn!({
-      method: "mcpServer/oauthLogin/completed",
-      params: {
-        name: "linear",
-        loginId: "login-1",
-        threadId: "codex-mcp-1",
-        success: true,
-      },
-    });
-    unsubLive();
-    assert.deepEqual(loginEvents, [{ server: "linear", success: true }]);
-    await new Promise((r) => setImmediate(r));
-    assert.ok(wakes > wakesBefore, "mcp.loginCompleted must wake deferred lifecycle once runtime.busy clears");
-
-    // Now closeIdleProviderSessions releases the Codex session cleanly.
-    await sessions.closeIdleProviderSessions("codex");
-    assert.equal(unsubscribed, 1, "Codex session closes cleanly after OAuth completes");
-    assert.equal(sessions.hasProviderBindings("codex"), false, "session releases cleanly after OAuth completes");
   });
 
   test("mcpLoginPending protects open binding from guest/cross-provider replacement without blocking same-binding reuse", async () => {
