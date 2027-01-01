@@ -9,6 +9,7 @@ import {
 import { classifyAssetResolveError } from "../resources/assets.ts";
 import { deliveryArtifacts } from "../resources/delivery.ts";
 import { ResourceStore } from "../resources/store.ts";
+import { clearFileEvidence, linkFileEffect } from "../checkpoints/fileEvidence.ts";
 import { RestorePlans } from "../checkpoints/restorePlans.ts";
 import { randomUUID } from "node:crypto";
 import {
@@ -19,6 +20,7 @@ import {
   type FailedAssetBinding,
   formatAssetUri,
   Id,
+  INTERNAL_COMMAND_ID_PREFIX,
   type InlineAssetBinding,
   type OrchestrationEvent,
   type ProviderId,
@@ -77,6 +79,12 @@ export interface Envelope {
   /** Synchronous Host-side admission checks for external RPC commands. Never read from the wire. */
   admission?: CommandAdmission;
   rpcResult?: unknown;
+  /**
+   * Internal Host opt-out for ephemeral, randomly-keyed commands (e.g. `SessionManager`'s `item.record`)
+   * with no retry/idempotency semantics so they do not accumulate permanent `command_receipts` rows.
+   * Defaults to `true`. Never accepted from wire envelopes.
+   */
+  recordReceipt?: boolean;
 }
 
 export interface CommandIdentity {
@@ -296,9 +304,24 @@ export class Orchestrator {
     // source can store what the protocol forbids (lone surrogates, untrimmed titles, …). Throws, writing nothing.
     const commandId = Id.parse(envelope.commandId);
     const command = Command.parse(envelope.command);
-    const identity = envelope.identity ?? this.identity("host", command);
-    const existing = this.receipt(commandId, identity);
-    if (existing) return existing;
+    const recordReceipt = envelope.recordReceipt ?? true;
+    if (!recordReceipt) {
+      if (
+        command.type !== "item.record" ||
+        !commandId.startsWith(`${INTERNAL_COMMAND_ID_PREFIX}session:`) ||
+        envelope.rpcResult !== undefined ||
+        envelope.admission !== undefined ||
+        (envelope.identity !== undefined && envelope.identity.actorId !== "host")
+      ) {
+        throw new Error(`recordReceipt: false is not permitted for command ${command.type} (${commandId})`);
+      }
+    }
+    const actorId = envelope.identity?.actorId ?? "host";
+    const identity = recordReceipt ? (envelope.identity ?? this.identity("host", command)) : undefined;
+    if (recordReceipt) {
+      const existing = this.receipt(commandId, identity);
+      if (existing) return existing;
+    }
 
     if (
       (command.type === "project.delete" || command.type === "data.clear") &&
@@ -338,7 +361,7 @@ export class Orchestrator {
     if (command.type === "stash.create" && command.resources?.length) {
       const sourceThread = command.source.threadId ? this.readModel.thread(command.source.threadId) : undefined;
       command.resources = command.resources.map((ref) =>
-        this.resources.commit(ref, identity.actorId, sourceThread?.workspaceId ?? "", sourceThread?.id),
+        this.resources.commit(ref, actorId, sourceThread?.workspaceId ?? "", sourceThread?.id),
       );
     }
     if (command.type === "stash.restore" && command.stash.resources.length) {
@@ -565,13 +588,13 @@ export class Orchestrator {
           if (!sentResources) {
             const thread = this.readModel.thread(command.threadId)!;
             sentResources = command.resources.map((ref) =>
-              this.resources.commit(ref, identity.actorId, thread.workspaceId, thread.id),
+              this.resources.commit(ref, actorId, thread.workspaceId, thread.id),
             );
           }
           message.resources = sentResources;
         }
       }
-      const event = this.events.append(draft, now, commandId);
+      const event = this.events.append(draft, now, recordReceipt ? commandId : null);
       const snapshot = command.type === "data.clear" ? undefined : archiveSnapshot(this.readModel, event);
       legacyUiUndoTx.beforeProject(command, event, this.readModel);
       queueAssetUndoTx.beforeProject(command, event, this.readModel);
@@ -582,12 +605,13 @@ export class Orchestrator {
       const archives = archiveReactor(event, snapshot);
       for (const effect of archives) this.codexArchives.supersede(effect.payload);
       for (const effect of [...this.#reactor(event), ...archives]) {
-        this.#db
+        const info = this.#db
           .prepare(
             `INSERT INTO outbox (kind, payload, source_sequence, status, available_at, created_at, updated_at)
              VALUES (?, ?, ?, 'pending', ?, ?, ?)`,
           )
           .run(effect.kind, JSON.stringify(effect.payload), event.sequence, effect.availableAt ?? now, now, now);
+        linkFileEffect(this.#db, Number(info.lastInsertRowid), effect.kind, effect.payload, event.sequence);
       }
       committed.push(event);
       if (draft.type === "queue.steerRequested" && draft.questionAnswers) {
@@ -596,6 +620,8 @@ export class Orchestrator {
       sequence = event.sequence;
     }
     if (command.type === "data.clear") {
+      clearFileEvidence(this.#db);
+      this.events.advanceReplayFloor(this.events.headSequence());
       legacyUiUndoTx.stageClear();
       queueAssetUndoTx.stageClear();
       taskGenTx.stageClear();
@@ -611,20 +637,22 @@ export class Orchestrator {
         )
         .run(now, now, CODEX_ARCHIVE);
     }
-    this.#db
-      .prepare(
-        "INSERT INTO command_receipts (command_id, command_type, last_sequence, committed_at, delivery_status, actor_id, command_digest, result_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-      )
-      .run(
-        commandId,
-        command.type,
-        sequence,
-        now,
-        initialReceiptDelivery,
-        identity.actorId,
-        identity.digest,
-        envelope.rpcResult === undefined ? null : JSON.stringify(envelope.rpcResult),
-      );
+    if (recordReceipt) {
+      this.#db
+        .prepare(
+          "INSERT INTO command_receipts (command_id, command_type, last_sequence, committed_at, delivery_status, actor_id, command_digest, result_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          commandId,
+          command.type,
+          sequence,
+          now,
+          initialReceiptDelivery,
+          identity!.actorId,
+          identity!.digest,
+          envelope.rpcResult === undefined ? null : JSON.stringify(envelope.rpcResult),
+        );
+    }
     return { sequence, duplicate: false };
   }
 

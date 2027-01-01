@@ -2180,3 +2180,57 @@ test("migration 54: adds artifacts.role and backfills historical image captures 
     db.close();
   }
 });
+
+test("openDatabase enables auto_vacuum = INCREMENTAL (2) on brand-new file DBs and preserves auto_vacuum = 0 on upgraded legacy v56 DBs", (t) => {
+  const dir = makeTempDir("suco-auto-vacuum-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Brand-new file DB gets auto_vacuum = INCREMENTAL (2) before table creation and retains it on reopen.
+  const freshFile = join(dir, "fresh.sqlite");
+  const freshDb = openDatabase(freshFile);
+  try {
+    assert.equal((freshDb.prepare("PRAGMA auto_vacuum").get() as { auto_vacuum: number }).auto_vacuum, 2);
+    assert.equal((freshDb.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode, "wal");
+  } finally {
+    freshDb.close();
+  }
+  const reopenedFresh = openDatabase(freshFile);
+  try {
+    assert.equal((reopenedFresh.prepare("PRAGMA auto_vacuum").get() as { auto_vacuum: number }).auto_vacuum, 2);
+  } finally {
+    reopenedFresh.close();
+  }
+
+  // 2. Existing legacy v56 DB with default auto_vacuum = 0 preserves auto_vacuum = 0 without running VACUUM.
+  const legacyFile = join(dir, "legacy-v56.sqlite");
+  const seed = new DatabaseSync(legacyFile);
+  try {
+    migrate(seed, MIGRATIONS.slice(0, 56));
+    seed
+      .prepare("INSERT INTO host_meta(key, value) VALUES ('environment_id', ?)")
+      .run("55555555-5555-4555-8555-555555555555");
+    // Create a gap in items.rowid that a full VACUUM would collapse; preserving rowids proves no VACUUM ran.
+    seed
+      .prepare(
+        "INSERT INTO items(id,thread_id,turn_id,ordinal,kind,content,created_at,updated_at) VALUES ('i1','t','u',1,'user_message','{\"text\":\"one\"}',1,1)",
+      )
+      .run();
+    seed
+      .prepare(
+        "INSERT INTO items(id,thread_id,turn_id,ordinal,kind,content,created_at,updated_at) VALUES ('i2','t','u',2,'user_message','{\"text\":\"two\"}',2,2)",
+      )
+      .run();
+    seed.prepare("DELETE FROM items WHERE id = 'i1'").run();
+    assert.equal((seed.prepare("PRAGMA auto_vacuum").get() as { auto_vacuum: number }).auto_vacuum, 0);
+  } finally {
+    seed.close();
+  }
+
+  const upgraded = openDatabase(legacyFile);
+  try {
+    assert.equal((upgraded.prepare("PRAGMA auto_vacuum").get() as { auto_vacuum: number }).auto_vacuum, 0);
+    assert.equal((upgraded.prepare("SELECT rowid FROM items WHERE id = 'i2'").get() as { rowid: number }).rowid, 2);
+  } finally {
+    upgraded.close();
+  }
+});

@@ -434,11 +434,10 @@ export class WsGateway {
     const view = connection.view;
     const head = events.headSequence();
     const after = requested === null ? null : cursors.read(view, protocol, requested);
-    const resume =
-      typeof after === "number" &&
-      after <= head &&
-      after >= events.oldestSequence() - 1 &&
-      !events.exceedsReplayLimit(after, this.#replayLimit, view.excludedType);
+    if (after !== null && events.replayFloor() === "corrupt") {
+      this.#options.log("events_replay_floor in host_meta is corrupt; forcing orchestration snapshot");
+    }
+    const resume = typeof after === "number" && events.canReplayFrom(after, this.#replayLimit, view.excludedType);
     // An idle resume must look the same as an entirely filtered replay, even for repeated probes.
     const atHead = resume && after === head;
     const headCursor = atHead && !view.excludedType ? requested! : cursors.issue(view, protocol, head);

@@ -3,6 +3,7 @@ import { reconcileRestorePlans } from "./checkpoints/restoreFiles.ts";
 import type { RestoreHook } from "./checkpoints/restorePlans.ts";
 import { maintainCheckpoints } from "./checkpoints/gc.ts";
 import { repoPaths } from "./checkpoints/delta.ts";
+import { startFileEvidenceBackfill } from "./checkpoints/fileEvidence.ts";
 import { captureHandler } from "./checkpoints/capture.ts";
 import { randomUUID } from "node:crypto";
 import { lstatSync, readdirSync, rmSync } from "node:fs";
@@ -54,6 +55,7 @@ import { SessionManager } from "./sessions/manager.ts";
 import { startItemsFtsBackfill } from "./search/ftsBackfill.ts";
 import { type Database, environmentId, openDatabaseWithInfo } from "./storage/db.ts";
 import { acquireDataDirLock, canonicalFilePath } from "./storage/lock.ts";
+import { startStorageMaintenance } from "./storage/maintenance.ts";
 import { makeTempDir } from "./temp.ts";
 
 const RETENTION_INTERVAL_MS = 60 * 60 * 1000;
@@ -560,6 +562,19 @@ async function wire(
   providers.start();
   sessions.start();
   const stopFtsBackfill = startItemsFtsBackfill(db, log);
+  const storageMaintenance = startStorageMaintenance(db, {
+    isBusy: () => orchestrator.readModel.activeTurns().length > 0 || sessions.restoreGate.restoring,
+    log,
+    now: options.now,
+    intervalMs: RETENTION_INTERVAL_MS,
+  });
+  const stopFileEvidenceBackfill = startFileEvidenceBackfill(db, log, {
+    onComplete: () => {
+      storageMaintenance.schedule(1_000);
+    },
+    isRestoring: () => sessions.restoreGate.restoring,
+    isBusy: () => orchestrator.readModel.activeTurns().length > 0,
+  });
   // Retention: conversations idle past the setting are archived, at start and then hourly.
   const archiveIdle = () => {
     try {
@@ -588,6 +603,8 @@ async function wire(
         clearTimeout(pendingSweep);
         pendingSweep = null;
       }
+      storageMaintenance.stop();
+      stopFileEvidenceBackfill();
       stopFtsBackfill();
       unsubscribeCommitted();
       unsubscribeProviders();

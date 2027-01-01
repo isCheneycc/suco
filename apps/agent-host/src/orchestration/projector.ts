@@ -1,4 +1,11 @@
 import { projectPublication, projectAnnotation } from "../resources/model.ts";
+import {
+  projectFilesTouchedEvidence,
+  projectItemRecordedEvidence,
+  projectTurnCompletedEvidence,
+  projectTurnRequestedEvidence,
+  retireTurnCaptures,
+} from "../checkpoints/fileEvidence.ts";
 import { createHash } from "node:crypto";
 import {
   ResourceRef,
@@ -174,6 +181,10 @@ export function project(db: Database, event: OrchestrationEvent): void {
       const root = (
         db.prepare("SELECT root_thread_id FROM threads WHERE id = ?").get(id) as { root_thread_id: string } | undefined
       )?.root_thread_id;
+      const goneTurns = (db.prepare("SELECT id FROM turns WHERE thread_id = ?").all(id) as { id: string }[]).map(
+        (r) => r.id,
+      );
+      retireTurnCaptures(db, goneTurns);
       for (const table of [
         "items",
         "turns",
@@ -229,6 +240,10 @@ export function project(db: Database, event: OrchestrationEvent): void {
       const gone = db
         .prepare("SELECT id FROM turns WHERE thread_id = ? AND ordinal >= ?")
         .all(p.threadId, p.fromTurnOrdinal) as { id: string }[];
+      retireTurnCaptures(
+        db,
+        gone.map((row) => row.id),
+      );
       for (const { id } of gone) {
         db.prepare("DELETE FROM items WHERE turn_id = ?").run(id);
         db.prepare("DELETE FROM runtime_requests WHERE turn_id = ?").run(id);
@@ -757,6 +772,7 @@ export function project(db: Database, event: OrchestrationEvent): void {
       db.prepare("DELETE FROM queue_entries WHERE id = ?").run(event.payload.message.id);
       upsertItem(db, event.payload.message);
       markUserMessaged(db, event.payload.message);
+      projectTurnRequestedEvidence(db, event.sequence, t);
       // The fresh start `/clear` waited for has come.
       if (t.freshContext) db.prepare("UPDATE threads SET context_clear_pending = 0 WHERE id = ?").run(t.threadId);
       return;
@@ -824,9 +840,11 @@ export function project(db: Database, event: OrchestrationEvent): void {
         event.payload.nativeAnchor,
         event.payload.turnId,
       );
+      projectTurnCompletedEvidence(db, event.sequence, event.payload.threadId, event.payload.turnId);
       return;
     case "item.recorded":
       upsertItem(db, event.payload.item);
+      projectItemRecordedEvidence(db, event.sequence, event.payload);
       return;
     case "request.opened": {
       const r = event.payload.request;
@@ -975,6 +993,7 @@ export function project(db: Database, event: OrchestrationEvent): void {
       for (const c of p.conflicts) {
         conflict.run(c.threadId, c.otherThreadId, c.path, c.projectId, c.touchedAt, c.otherTouchedAt, c.notifiedAt);
       }
+      projectFilesTouchedEvidence(db, event.sequence, p);
       return;
     }
     case "files.conflictsNotified": {

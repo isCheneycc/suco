@@ -1,4 +1,19 @@
 import { fitHistoryRange, historyPosition, type HistoryPosition } from "./historyWindow.ts";
+import {
+  isFileEvidenceReady,
+  legacyRestoreRecordOutboxColumnsSql,
+  type PeerCaptureEvidence,
+  readFormerWorkspace,
+  readRestoreRecords,
+  readRestoreTouchState,
+  readRetiredPeerCapture,
+  readTurnCaptureSummaryFromEvidence,
+  resolveRecordSettlement,
+  type RestoreRecord,
+  type RestoreRecordSource,
+  toPeerCaptureEvidence,
+  turnCaptureSummaryLegacyEffectDoneSql,
+} from "../checkpoints/fileEvidence.ts";
 import { displayReferences, shownText } from "@suco/protocol";
 import { legacyWorkspaceId } from "../workspaces/binding.ts";
 import type {
@@ -19,7 +34,6 @@ import type {
   MessageOrigin,
   ModelSelection,
   OrchestrationSnapshot,
-  OrchestrationEvent,
   PauseReason,
   PermissionMode,
   ProviderId,
@@ -1763,18 +1777,14 @@ export class ReadModel {
    * outbox row is `done`. Avoids loading and parsing `turn_file_changes` rows when checking for zero diff.
    */
   turnCaptureSummary(turnId: string): { set: TurnChangeSet; hasFiles: boolean; effectDone: boolean } | undefined {
+    if (isFileEvidenceReady(this.#db)) {
+      return readTurnCaptureSummaryFromEvidence(this.#db, turnId);
+    }
     const row = this.#db
       .prepare(
         `SELECT ${TURN_CHANGE_SET_COLUMNS},
           EXISTS (SELECT 1 FROM turn_file_changes f WHERE f.change_set_id = s.id) AS hasFiles,
-          EXISTS (
-            SELECT 1 FROM outbox o
-            WHERE o.id = s.capture_version
-              AND o.kind = 'files.turnTouches'
-              AND o.status = 'done'
-              AND json_extract(o.payload, '$.turnId') = s.turn_id
-              AND json_extract(o.payload, '$.capture') = 1
-          ) AS effectDone
+          ${turnCaptureSummaryLegacyEffectDoneSql()} AS effectDone
         FROM turn_change_sets s
         WHERE s.turn_id = ?
         ORDER BY s.capture_version DESC
@@ -1791,13 +1801,19 @@ export class ReadModel {
   }
 
   /** A deleted peer's evidence still matters for restoration. It no longer keeps any refs alive. */
-  peerCapture(turnId: string): TurnCapture | undefined {
-    if (this.turn(turnId)) return this.turnCapture(turnId);
+  peerCapture(turnId: string): PeerCaptureEvidence | undefined {
+    if (this.turn(turnId)) {
+      const live = this.turnCapture(turnId);
+      return live ? toPeerCaptureEvidence(live) : undefined;
+    }
+    if (isFileEvidenceReady(this.#db)) {
+      return readRetiredPeerCapture(this.#db, turnId);
+    }
     const row = this.#db
       .prepare(`SELECT payload FROM events WHERE type='files.turnCaptured'
       AND json_extract(payload,'$.set.turnId')=? ORDER BY sequence DESC LIMIT 1`)
       .get(turnId);
-    return row ? TurnCapture.parse(JSON.parse(String(row.payload))) : undefined;
+    return row ? toPeerCaptureEvidence(TurnCapture.parse(JSON.parse(String(row.payload)))) : undefined;
   }
 
   capturePending(turnId: string): boolean {
@@ -2201,7 +2217,10 @@ export class ReadModel {
    * Unbounded by the conflict UI's time window and row limits. Keep the source events: the latest-touch
    * projection loses repeated edits and drops closed side chats. Missing effects are not evidence of success.
    */
-  restoreRecords(firstTurnId: string, { includeCommands = false } = {}) {
+  restoreRecords(firstTurnId: string, { includeCommands = false } = {}): RestoreRecord[] {
+    if (isFileEvidenceReady(this.#db)) {
+      return readRestoreRecords(this.#db, firstTurnId, { includeCommands });
+    }
     // Wall time can move backwards between two turns. The log position cannot.
     const start = this.#db
       .prepare(`
@@ -2209,34 +2228,52 @@ export class ReadModel {
       ORDER BY sequence DESC LIMIT 1`)
       .get(firstTurnId);
     if (typeof start?.sequence !== "number") throw new Error(`missing turn.requested for ${firstTurnId}`);
-    type Source = Extract<OrchestrationEvent, { type: "turn.completed" | "item.recorded" | "files.touched" }>;
     const rows = this.#db
       .prepare(`
-      SELECT e.sequence, e.type, e.payload, o.status, o.id AS effectId
-      FROM events e LEFT JOIN outbox o ON o.source_sequence = e.sequence AND
-        o.kind = CASE e.type WHEN 'turn.completed' THEN 'files.turnTouches' WHEN 'item.recorded' THEN 'files.toolTouches' END
+      SELECT e.sequence, e.type, e.payload, ${legacyRestoreRecordOutboxColumnsSql()}
+      FROM events e
       WHERE e.sequence >= ? AND (e.type IN ('turn.completed', 'files.touched') OR
-        (e.type = 'item.recorded' AND (
-          (json_extract(e.payload, '$.item.tool.kind') = 'file_change' AND json_extract(e.payload, '$.item.status') = 'completed')
-          OR (? AND json_extract(e.payload, '$.item.tool.kind') = 'command'))))
+        (e.type = 'item.recorded' AND CASE WHEN json_valid(e.payload) THEN (
+          (json_extract(e.payload, '$.item.tool.kind') IS 'file_change' AND json_extract(e.payload, '$.item.status') IS 'completed')
+          OR (? AND json_extract(e.payload, '$.item.tool.kind') IS 'command')) ELSE 0 END))
       ORDER BY e.sequence`)
       .all(start.sequence, Number(includeCommands)) as unknown as {
       sequence: number;
-      type: Source["type"];
+      type: RestoreRecordSource["type"];
       payload: string;
-      status: string | null;
-      effectId: number | null;
+      has_failed: number;
+      pending_seq_id: number | null;
+      pending_target_id: number | null;
+      pending_bound_id: number | null;
+      has_done: number;
     }[];
-    return rows.map((row) => ({
-      sequence: row.sequence,
-      settled: row.type === "files.touched" || row.status === "done",
-      pendingId: row.status === "pending" ? row.effectId : null,
-      source: { type: row.type, payload: JSON.parse(row.payload) } as Source,
-    }));
+    return rows.map((row) => {
+      const source = { type: row.type, payload: JSON.parse(row.payload) } as RestoreRecordSource;
+      if (row.type === "files.touched") {
+        return { sequence: row.sequence, settled: true, pendingId: null, source };
+      }
+      if (source.type === "item.recorded" && source.payload.item.tool.kind === "command") {
+        return { sequence: row.sequence, settled: false, pendingId: null, source };
+      }
+      const { settled, pendingId } = resolveRecordSettlement({
+        settled_flag: 0,
+        effect_id: null,
+        bound_outbox_exists: 0,
+        has_failed: row.has_failed,
+        pending_seq_id: row.pending_seq_id,
+        pending_target_id: row.pending_target_id,
+        pending_bound_id: row.pending_bound_id,
+        has_done: row.has_done,
+      });
+      return { sequence: row.sequence, settled, pendingId, source };
+    });
   }
 
   /** Only poll the outstanding rows. A missing row, like a failed one, cannot prove ownership. */
   restoreTouchState(ids: readonly number[]): "pending" | "failed" | "done" {
+    if (isFileEvidenceReady(this.#db)) {
+      return readRestoreTouchState(this.#db, ids);
+    }
     const outstanding = this.#db
       .prepare(`
         SELECT o.status FROM json_each(?) AS ids LEFT JOIN outbox o ON o.id = ids.value
@@ -2248,6 +2285,9 @@ export class ReadModel {
 
   /** A deleted conversation (including a dismissed side chat) may still have changed files. */
   formerWorkspace(threadId: string, sequence: number): Workspace | undefined {
+    if (isFileEvidenceReady(this.#db)) {
+      return readFormerWorkspace(this.#db, threadId, sequence);
+    }
     const row = this.#db
       .prepare(`
       SELECT json_extract(payload, '$.thread.workspaceId') AS id,

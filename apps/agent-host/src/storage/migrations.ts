@@ -1544,6 +1544,82 @@ export const MIGRATIONS: readonly Migration[] = [
       db.exec("ALTER TABLE queue_entries ADD COLUMN failed_assets TEXT;");
     }
   },
+  // 57: Dedicated file safety evidence projections (`file_turn_evidence` and `file_activity_evidence`)
+  // decoupling restore safety and turn capture attribution from permanent `events` and `done` `outbox` rows.
+  // Empty/fresh databases are ready immediately; existing databases record a resumable backfill cursor in
+  // `host_meta` so startup never scans large `events` histories synchronously.
+  function migrateFileEvidence(db: DatabaseSync) {
+    db.exec(`
+      CREATE TABLE file_turn_evidence (
+        turn_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        start_sequence INTEGER,
+        end_sequence INTEGER,
+        workspace_id TEXT NOT NULL,
+        workspace_version INTEGER NOT NULL CHECK(workspace_version >= 1),
+        workspace_json TEXT CHECK(workspace_json IS NULL OR json_type(workspace_json) = 'object'),
+        end_workspace_json TEXT CHECK(end_workspace_json IS NULL OR json_type(end_workspace_json) = 'object'),
+        capture_effect_id INTEGER,
+        capture_settled INTEGER NOT NULL DEFAULT 0 CHECK(capture_settled IN (0, 1)),
+        settled_capture_version INTEGER,
+        retired_capture_version INTEGER,
+        retired_capture_json TEXT CHECK(retired_capture_json IS NULL OR json_type(retired_capture_json) = 'object')
+      ) STRICT;
+      CREATE INDEX file_turn_evidence_start
+        ON file_turn_evidence(start_sequence)
+        WHERE start_sequence IS NOT NULL;
+      CREATE INDEX file_turn_evidence_end
+        ON file_turn_evidence(end_sequence)
+        WHERE end_sequence IS NOT NULL;
+      CREATE INDEX file_turn_evidence_thread_start
+        ON file_turn_evidence(thread_id, start_sequence)
+        WHERE start_sequence IS NOT NULL;
+      CREATE INDEX file_turn_evidence_thread_end
+        ON file_turn_evidence(thread_id, end_sequence)
+        WHERE end_workspace_json IS NOT NULL AND end_sequence IS NOT NULL;
+      CREATE INDEX file_turn_evidence_capture_effect
+        ON file_turn_evidence(capture_effect_id)
+        WHERE capture_effect_id IS NOT NULL;
+      CREATE INDEX file_turn_evidence_settled_version
+        ON file_turn_evidence(settled_capture_version)
+        WHERE settled_capture_version IS NOT NULL;
+
+      CREATE TABLE file_activity_evidence (
+        sequence INTEGER PRIMARY KEY,
+        kind TEXT NOT NULL CHECK(kind IN ('command', 'file_change', 'files_touched')),
+        thread_id TEXT NOT NULL,
+        turn_id TEXT,
+        item_id TEXT,
+        effect_id INTEGER,
+        settled INTEGER NOT NULL DEFAULT 0 CHECK(settled IN (0, 1)),
+        detail_json TEXT NOT NULL CHECK(json_type(detail_json) = 'object'),
+        workspace_json TEXT CHECK(workspace_json IS NULL OR json_type(workspace_json) = 'object'),
+        CHECK(kind = 'files_touched' OR (turn_id IS NOT NULL AND item_id IS NOT NULL))
+      ) STRICT;
+      CREATE INDEX file_activity_evidence_effect
+        ON file_activity_evidence(effect_id)
+        WHERE effect_id IS NOT NULL;
+      CREATE INDEX file_activity_evidence_item
+        ON file_activity_evidence(item_id)
+        WHERE kind = 'file_change' AND item_id IS NOT NULL;
+      CREATE INDEX file_activity_evidence_thread_ws
+        ON file_activity_evidence(thread_id, sequence)
+        WHERE workspace_json IS NOT NULL;
+
+      CREATE INDEX outbox_turn_touches_turn
+        ON outbox(CASE WHEN json_valid(payload) THEN CASE WHEN json_type(payload, '$.turnId') IS 'text' THEN json_extract(payload, '$.turnId') END END)
+        WHERE kind = 'files.turnTouches';
+      CREATE INDEX outbox_tool_touches_item
+        ON outbox(CASE WHEN json_valid(payload) THEN CASE WHEN json_type(payload, '$.itemId') IS 'text' THEN json_extract(payload, '$.itemId') END END)
+        WHERE kind = 'files.toolTouches';
+    `);
+    const maxRow = db.prepare("SELECT coalesce(max(sequence), 0) AS m FROM events").get() as { m: number };
+    if (maxRow.m <= 0) return;
+    db.prepare(
+      `INSERT INTO host_meta (key, value) VALUES ('file_evidence_backfill', ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    ).run(JSON.stringify({ cursor: 0, target: maxRow.m }));
+  },
 ];
 
 import { migrateWorkspaces } from "./workspaces.ts";

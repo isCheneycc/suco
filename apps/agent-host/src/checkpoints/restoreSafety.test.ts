@@ -411,7 +411,10 @@ test("pending, failed and missing outbox evidence never counts as settled", asyn
   await assert.rejects(h.rollback(id, plan.scope, plan.files!.planId), refused("restore_unknown"));
   assert.equal(h.text("sub/a"), "changed");
   assert.equal(h.read.turnsFrom("a").length, 1);
+  // Under ADR-3, a settled `files.toolTouches` effect persists settlement in `file_activity_evidence.settled`,
+  // allowing `done` outbox rows to be pruned; an unsettled effect with a missing outbox row must still be refused.
   h.db.prepare("DELETE FROM outbox WHERE kind = 'files.toolTouches'").run();
+  h.db.prepare("UPDATE file_activity_evidence SET settled = 0 WHERE kind = 'file_change'").run();
   await assert.rejects(h.undoPreview(id), refused("restore_unknown"));
 });
 

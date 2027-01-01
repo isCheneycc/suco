@@ -13,6 +13,7 @@ import type { ReadModel } from "../orchestration/readModel.ts";
 import { fileKeys, fileVersion, overlap, resolveCheckout } from "../workspaces/checkoutIdentity.ts";
 import { type Checkpoints, CheckpointUnavailable } from "./checkpoints.ts";
 import { repoPaths } from "./delta.ts";
+import type { PeerCaptureFileEvidence } from "./fileEvidence.ts";
 
 type Evidence = TurnFileChange["toolEvidence"];
 type Snapshot = Awaited<ReturnType<Checkpoints["capture"]>>;
@@ -33,7 +34,7 @@ function evidence(read: ReadModel, turn: Turn, identity: CheckoutIdentity) {
   }
   const mine = new Map<string, Evidence>();
   const peers = new Set<string>();
-  const observedAdds = new Map<string, TurnFileChange[]>();
+  const observedAdds = new Map<string, PeerCaptureFileEvidence[]>();
   const settled = new Set<string>();
   for (const { source } of records) {
     if (source.type !== "files.touched" || source.payload.turnId !== turn.id || source.payload.source !== "tool")
@@ -55,21 +56,21 @@ function evidence(read: ReadModel, turn: Turn, identity: CheckoutIdentity) {
       const peer = read.peerCapture(source.payload.turnId);
       if (
         !done ||
-        !peer?.set.beforeTree ||
-        !peer.set.afterTree ||
-        (peer.set.status !== "captured" && peer.set.status !== "incomplete")
+        !peer?.beforeTree ||
+        !peer.afterTree ||
+        (peer.status !== "captured" && peer.status !== "incomplete")
       ) {
         if (mayOverlap(source.payload.threadId, sequence)) missing = true;
         continue;
       }
       for (const file of peer.files) {
-        const { physicalKey, oldPhysicalKey } = file.runtimeEvidence;
+        const { physicalKey, oldPhysicalKey } = file;
         if (!physicalKey || (file.oldRepoPath && !oldPhysicalKey)) missing = true;
         if (oldPhysicalKey) peers.add(oldPhysicalKey);
         if (!physicalKey) continue;
         // Matching snapshots do not rule out a command writing into our new file.
         // Only consider a passive observation if this peer ran no recorded command.
-        if (!ranCommand && file.changeType === "add" && file.peerTouched && !file.toolEvidence.length) {
+        if (!ranCommand && file.changeType === "add" && file.peerTouched && !file.hasToolEvidence) {
           const list = observedAdds.get(physicalKey) ?? [];
           list.push(file);
           observedAdds.set(physicalKey, list);

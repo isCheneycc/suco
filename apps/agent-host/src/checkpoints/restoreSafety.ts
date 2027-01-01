@@ -643,15 +643,14 @@ export class RestoreSafety {
         }
       }
 
-      // A deleted peer releases its refs. Its capture event remains evidence even after GC.
+      // A deleted peer releases its refs. Its retired capture evidence remains even after GC or event pruning.
       for (const [turnId, dir] of peerTurns) {
         const peer = read.peerCapture(turnId);
-        if (!peer?.set.beforeTree || !peer.set.afterTree || peer.set.status === "failed")
+        if (!peer?.beforeTree || !peer.afterTree || peer.status === "failed")
           throw new RestoreRefused("restore_snapshot");
         for (const file of peer.files) {
-          for (const path of repoPaths(file)) others.add(resolve(dir, path.slice(peer.set.scopePrefix.length)));
-          for (const key of [file.runtimeEvidence.physicalKey, file.runtimeEvidence.oldPhysicalKey])
-            if (key) physicalPeers.add(key);
+          for (const path of repoPaths(file)) others.add(resolve(dir, path.slice(peer.scopePrefix.length)));
+          for (const key of [file.physicalKey, file.oldPhysicalKey]) if (key) physicalPeers.add(key);
         }
       }
       const captures = turns.map((turn) => {

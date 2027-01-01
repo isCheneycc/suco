@@ -11,6 +11,18 @@ import type { Database } from "../storage/db.ts";
 import { legacyTaskWorkMsAt } from "../storage/taskWorkMs.ts";
 import type { EventDraft } from "./types.ts";
 
+/** Explicit logical replay floor persisted in `host_meta` (decoupled from physical prefix deletion). */
+export const EVENTS_REPLAY_FLOOR_META_KEY = "events_replay_floor";
+
+const NON_NEGATIVE_INT_PATTERN = /^(0|[1-9]\d*)$/;
+
+function parseReplayFloor(raw: string | null): number | "corrupt" {
+  if (raw === null) return 0;
+  if (!NON_NEGATIVE_INT_PATTERN.test(raw)) return "corrupt";
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 0 ? value : "corrupt";
+}
+
 interface EventRow {
   sequence: number;
   event_id: string;
@@ -539,6 +551,67 @@ export class EventStore {
   meta(key: string): string | null {
     const row = this.#db.prepare("SELECT value FROM host_meta WHERE key = ?").get(key) as { value: string } | undefined;
     return row?.value ?? null;
+  }
+
+  /**
+   * Explicit logical replay boundary persisted in `host_meta.events_replay_floor`.
+   * Returns `0` when absent (new or legacy DB), a non-negative integer when valid,
+   * or `"corrupt"` when malformed (never silently falling back to `0`).
+   */
+  replayFloor(): number | "corrupt" {
+    return parseReplayFloor(this.meta(EVENTS_REPLAY_FLOOR_META_KEY));
+  }
+
+  /**
+   * Monotonically advances `host_meta.events_replay_floor` to at least `nextFloor`.
+   * Never regresses; if the stored value is corrupt, repairs conservatively to `max(nextFloor, headSequence())`.
+   */
+  advanceReplayFloor(nextFloor: number): number {
+    if (!Number.isSafeInteger(nextFloor) || nextFloor < 0) {
+      throw new RangeError(`replay floor must be a non-negative safe integer, got ${String(nextFloor)}`);
+    }
+    const current = this.replayFloor();
+    if (current === "corrupt") {
+      const repaired = Math.max(nextFloor, this.headSequence());
+      this.setMeta(EVENTS_REPLAY_FLOOR_META_KEY, String(repaired));
+      return repaired;
+    }
+    if (current >= nextFloor) return current;
+    this.setMeta(EVENTS_REPLAY_FLOOR_META_KEY, String(nextFloor));
+    return nextFloor;
+  }
+
+  /**
+   * Whether a subscriber at cursor sequence `after` can safely resume incrementally within `replayLimit`.
+   * Fails closed to `false` (snapshot) when `after` is invalid/ahead of head, `events_replay_floor` is corrupt
+   * or ahead of head, `after` predates the physical log prefix (`oldestSequence() - 1`) or the view's effective
+   * logical floor, or visible events exceed `replayLimit`.
+   *
+   * For restricted views (`excludedType !== null`), the logical floor is projected onto the latest non-excluded
+   * event `<= replayFloor` so trailing hidden events at the floor boundary never create observable WS differences
+   * between idle state and hidden-only commits.
+   */
+  canReplayFrom(
+    after: number | null,
+    replayLimit: number,
+    excludedType: OrchestrationEvent["type"] | null = null,
+  ): boolean {
+    if (typeof after !== "number" || !Number.isSafeInteger(after) || after < 0) return false;
+    if (!Number.isSafeInteger(replayLimit) || replayLimit < 0) return false;
+    const head = this.headSequence();
+    if (after > head) return false;
+    const storedFloor = this.replayFloor();
+    if (storedFloor === "corrupt" || storedFloor > head) return false;
+    const physicalFloor = this.oldestSequence() - 1;
+    let logicalFloor = storedFloor;
+    if (excludedType !== null && storedFloor > 0 && physicalFloor < storedFloor) {
+      const row = this.#db
+        .prepare("SELECT coalesce(max(sequence), 0) AS s FROM events WHERE sequence <= ? AND type IS NOT ?")
+        .get(storedFloor, excludedType) as { s: number };
+      logicalFloor = row.s;
+    }
+    const floor = Math.max(physicalFloor, logicalFloor);
+    return after >= floor && !this.exceedsReplayLimit(after, replayLimit, excludedType);
   }
 
   /** Lowest sequence still in the log (0 when empty); older events may have been pruned. */

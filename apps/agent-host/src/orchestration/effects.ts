@@ -1,5 +1,6 @@
 import { type Command, INTERNAL_COMMAND_ID_PREFIX } from "@suco/protocol";
-import type { Database } from "../storage/db.ts";
+import { markFileEffectFailed, markFileEffectSettled } from "../checkpoints/fileEvidence.ts";
+import { type Database, transaction } from "../storage/db.ts";
 import type { Orchestrator } from "./orchestrator.ts";
 
 export interface EffectContext {
@@ -35,6 +36,7 @@ interface OutboxRow {
   id: number;
   kind: string;
   payload: string;
+  source_sequence: number | null;
   attempts: number;
 }
 
@@ -181,7 +183,7 @@ export class EffectWorker {
     while (!this.#stopped) {
       const row = this.#db
         .prepare(
-          `SELECT id, kind, payload, attempts FROM outbox WHERE status = 'pending' AND available_at <= ? ${lane.filter} ORDER BY id LIMIT 1`,
+          `SELECT id, kind, payload, source_sequence, attempts FROM outbox WHERE status = 'pending' AND available_at <= ? ${lane.filter} ORDER BY id LIMIT 1`,
         )
         .get(this.#now(), ...this.#localKinds) as OutboxRow | undefined;
       if (!row) {
@@ -217,11 +219,12 @@ export class EffectWorker {
         command,
       }));
       this.#orchestrator.dispatchAll(envelopes, () => {
-        this.#db
+        const info = this.#db
           .prepare(
             "UPDATE outbox SET status = 'done', attempts = ?, last_error = NULL, updated_at = ? WHERE id = ? AND status = 'pending'",
           )
           .run(attempt, this.#now(), row.id);
+        if (info.changes > 0) markFileEffectSettled(this.#db, row);
       });
       this.#deferred.delete(row.id);
     } catch (error) {
@@ -244,11 +247,14 @@ export class EffectWorker {
       this.#deferred.delete(row.id);
       if (!handler || error instanceof EffectPermanentError || attempt >= this.#maxAttempts) {
         this.#log(`effect ${row.id} (${row.kind}) failed for good after ${attempt} attempt(s): ${message}`);
-        this.#db
-          .prepare(
-            "UPDATE outbox SET status = 'failed', attempts = ?, last_error = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
-          )
-          .run(attempt, message, now, row.id);
+        transaction(this.#db, () => {
+          const info = this.#db
+            .prepare(
+              "UPDATE outbox SET status = 'failed', attempts = ?, last_error = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
+            )
+            .run(attempt, message, now, row.id);
+          if (info.changes > 0) markFileEffectFailed(this.#db, row);
+        });
       } else {
         const delay = this.#retryDelay(attempt);
         this.#log(`effect ${row.id} (${row.kind}) attempt ${attempt} failed, retry in ${delay} ms: ${message}`);

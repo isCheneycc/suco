@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { openDatabase } from "../storage/db.ts";
-import { EventStore } from "./eventStore.ts";
+import { EVENTS_REPLAY_FLOOR_META_KEY, EventStore } from "./eventStore.ts";
 
 test("legacy runtime preferences replay as system in both settings and the event patch", (t) => {
   const db = openDatabase(":memory:");
@@ -225,4 +225,105 @@ test("historical queue.paused reasons and provider_changed replay cleanly", (t) 
   assert.ok(added?.type === "queue.added");
   assert.equal(added.payload.entry.pauseReason, "provider_changed");
   assert.equal(added.payload.entry.preparing, false);
+});
+
+test("events_replay_floor is monotonic, fails closed on corruption, and governs canReplayFrom", (t) => {
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+  const store = new EventStore(db);
+
+  // Empty log: default floor is 0; after=0 can resume, negative or ahead-of-head cannot.
+  assert.equal(store.replayFloor(), 0);
+  assert.equal(store.canReplayFrom(0, 10), true);
+  assert.equal(store.canReplayFrom(-1, 10), false);
+  assert.equal(store.canReplayFrom(1, 10), false);
+  assert.equal(store.canReplayFrom(null, 10), false);
+
+  const insert = db.prepare(
+    "INSERT INTO events (event_id, type, payload, occurred_at, command_id) VALUES (?, ?, ?, ?, NULL)",
+  );
+  for (let i = 1; i <= 10; i++) {
+    insert.run(`e-${i}`, i % 2 === 0 ? "settings.changed" : "project.renamed", "{}", i);
+  }
+  assert.equal(store.headSequence(), 10);
+
+  // Advancing logical floor without physical deletion still forces snapshots for cursors < floor.
+  assert.equal(store.advanceReplayFloor(5), 5);
+  assert.equal(store.replayFloor(), 5);
+  assert.equal(store.canReplayFrom(4, 10), false);
+  assert.equal(store.canReplayFrom(5, 10), true);
+  assert.equal(store.canReplayFrom(10, 10), true);
+  assert.equal(store.canReplayFrom(11, 10), false);
+
+  // Monotonic: attempting to move backwards keeps existing floor.
+  assert.equal(store.advanceReplayFloor(2), 5);
+  assert.equal(store.replayFloor(), 5);
+  assert.equal(store.meta(EVENTS_REPLAY_FLOOR_META_KEY), "5");
+
+  // Physical pruning ahead of floor still respects oldestSequence() - 1.
+  store.pruneBefore(8);
+  assert.equal(store.canReplayFrom(6, 10), false);
+  assert.equal(store.canReplayFrom(7, 10), true);
+
+  // Corrupt values never fall back to 0: canReplayFrom always fails closed to snapshot.
+  for (const bad of ["", "-1", "5.5", "01", " 5 ", "abc", "9007199254740992"]) {
+    store.setMeta(EVENTS_REPLAY_FLOOR_META_KEY, bad);
+    assert.equal(store.replayFloor(), "corrupt", `expected corrupt for ${JSON.stringify(bad)}`);
+    assert.equal(store.canReplayFrom(10, 10), false, `must force snapshot on corrupt floor ${JSON.stringify(bad)}`);
+    assert.equal(store.canReplayFrom(7, 10), false);
+  }
+
+  // Repairing a corrupt floor via advanceReplayFloor moves conservatively to max(nextFloor, head).
+  assert.equal(store.advanceReplayFloor(3), 10);
+  assert.equal(store.replayFloor(), 10);
+  assert.equal(store.canReplayFrom(9, 10), false);
+  assert.equal(store.canReplayFrom(10, 10), true);
+});
+
+test("canReplayFrom projects logical replay floor over excludedType without leaking trailing hidden events or bypassing physical/visible bounds", (t) => {
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+  const store = new EventStore(db);
+
+  const insert = db.prepare(
+    "INSERT INTO events (event_id, type, payload, occurred_at, command_id) VALUES (?, ?, ?, ?, NULL)",
+  );
+  // Sequences 1..3 are visible; sequences 4..6 are hidden `settings.changed`.
+  for (let i = 1; i <= 3; i++) insert.run(`vis-${i}`, "project.renamed", "{}", i);
+  for (let i = 4; i <= 6; i++) insert.run(`hid-${i}`, "settings.changed", "{}", i);
+
+  // T3-like logical floor advances to head = 6 while sequences 1..6 are still physically present.
+  store.advanceReplayFloor(6);
+
+  // Admin view (excludedType = null): floor is strictly 6.
+  assert.equal(store.canReplayFrom(3, 10, null), false);
+  assert.equal(store.canReplayFrom(5, 10, null), false);
+  assert.equal(store.canReplayFrom(6, 10, null), true);
+
+  // Non-admin view (excludedType = "settings.changed"): effective visible floor is 3.
+  // Cursor at 3 (only hidden events in (3, 6]) resumes identically to an idle head=floor=3 state;
+  // cursor at 2 (missed visible event 3 <= floor) must snapshot.
+  assert.equal(store.canReplayFrom(2, 10, "settings.changed"), false);
+  assert.equal(store.canReplayFrom(3, 10, "settings.changed"), true);
+  assert.equal(store.canReplayFrom(6, 10, "settings.changed"), true);
+
+  // Appending a visible event at sequence 7 and advancing floor to 7 forces cursor 3 to snapshot.
+  insert.run("vis-7", "project.renamed", "{}", 7);
+  store.advanceReplayFloor(7);
+  assert.equal(store.canReplayFrom(3, 10, "settings.changed"), false);
+  assert.equal(store.canReplayFrom(6, 10, "settings.changed"), false);
+  assert.equal(store.canReplayFrom(7, 10, "settings.changed"), true);
+
+  // Trailing hidden event at sequence 8 with floor=8 still allows cursor 7, until physical pruning removes <= 7.
+  insert.run("hid-8", "settings.changed", "{}", 8);
+  store.advanceReplayFloor(8);
+  assert.equal(store.canReplayFrom(7, 10, "settings.changed"), true);
+  store.pruneBefore(8); // oldestSequence() = 8 -> physicalFloor = 7
+  assert.equal(store.canReplayFrom(6, 10, "settings.changed"), false);
+  assert.equal(store.canReplayFrom(7, 10, "settings.changed"), true);
+
+  // A floor ahead of head fails closed for all views.
+  store.setMeta(EVENTS_REPLAY_FLOOR_META_KEY, "99");
+  assert.equal(store.canReplayFrom(8, 10, "settings.changed"), false);
+  assert.equal(store.canReplayFrom(8, 10, null), false);
 });

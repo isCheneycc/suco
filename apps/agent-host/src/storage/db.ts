@@ -72,6 +72,8 @@ const PERSISTED_DATA_TABLES = [
   "pairing_codes",
   "turn_change_sets",
   "turn_file_changes",
+  "file_turn_evidence",
+  "file_activity_evidence",
   "restore_plans",
   "restore_plan_files",
   "worktree_operations",
@@ -175,6 +177,9 @@ export function openDatabaseWithInfo(path: string, scratchRoot?: string): { db: 
       if (coreTables.length !== 2) {
         throw new Error(`database at schema v${current} is missing core tables (host_meta/events)`);
       }
+    }
+    if (current === 0) {
+      db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
     }
     db.exec(
       "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;",

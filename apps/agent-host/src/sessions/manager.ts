@@ -4551,6 +4551,7 @@ export class SessionManager {
       this.#orchestrator.dispatch({
         commandId: `${INTERNAL_COMMAND_ID_PREFIX}session:${this.#newId()}`,
         command: wellFormed(command),
+        ...(command.type === "item.record" ? { recordReceipt: false } : {}),
       });
       return true;
     } catch (error) {
