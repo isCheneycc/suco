@@ -19,6 +19,7 @@ export {
   POPUP_MOTION,
   POPUP_STARTING,
   popupOriginFor,
+  useContinuousMotion,
   useSkeletonPulse,
 } from "./motion.ts";
 export {

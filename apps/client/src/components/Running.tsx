@@ -2,8 +2,8 @@
 // with a smoothly orbiting, stretching foreground arc driven natively by shared `AnimatedValue`s (zero JS ticks);
 // `ThinkingOrb` (a model at work: thinking before anything shows, a running delegation) renders dotted tilted orbits
 // and orbiting particles driven natively by a shared `AnimatedValue` (zero JS ticks); `ShimmerText` (a running tool's
-// command) has a light sweep across it. All loops pause when offscreen, when the window is closed or inactive, or with
-// reduced motion.
+// command) has a light sweep across it. All loops pause when offscreen, when the window is closed, hidden, or
+// minimized, or with reduced motion.
 import {
   Animated,
   AnimatedValue,
@@ -23,7 +23,7 @@ import {
 import { contentVisible } from "../platform/visibility.ts";
 import { ACCENTS, resolveThemeColor, type ThemeColorToken } from "../stores/theme.ts";
 import { accent as selectedAccent, customTheme } from "../stores/ui.ts";
-import { createSharedLoop, isAppForeground } from "./motion.ts";
+import { createSharedLoop, useContinuousMotion } from "./motion.ts";
 import {
   RING_DELTA_HALF_SPAN,
   RING_MIN_HALF_SPAN,
@@ -203,8 +203,8 @@ export function ContinuousShimmer(props: {
 
 /**
  * One line of text with a light sweeping across it, left to right, again and again: the text in `class`, the light
- * in `lightClass` (the same text, its color the light's). Shown only with motion allowed (the caller shows a word
- * instead with reduced motion). The light is a band of the lit copy, its edges faded, moving natively.
+ * in `lightClass` (the same text, its color the light's). The lit band is shown only while continuous motion is
+ * allowed and plays natively.
  */
 export function ShimmerText(props: { text: string; class: string; lightClass: string }) {
   // The text's width as laid out, unrounded: the lit copy takes exactly it, so it lines up with the text and is cut
@@ -213,14 +213,14 @@ export function ShimmerText(props: { text: string; class: string; lightClass: st
   // Width used to time the active sweep; updated with hysteresis so tiny layout jitter never restarts the loop,
   // while large headline switches (e.g. short action verb <-> long reasoning summary) re-time and restart off-left.
   const sweepWidth = signal(0);
-  const visible = contentVisible();
+  const playing = useContinuousMotion(() => sweepWidth() > 0);
   // How far the light has crossed (0 to 1), over the text's current width.
   const progress = new AnimatedValue(0);
   const bandX = computed(() => progress.mul(width() + SHIMMER_BAND).sub(SHIMMER_BAND));
   const counterX = computed(() => bandX().mul(-1));
   effect(() => {
+    if (!playing()) return;
     const w = sweepWidth();
-    if (!visible() || !isAppForeground() || w <= 0) return;
     progress.set(0);
     const sweep = Animated.loop(
       Animated.sequence([
@@ -250,7 +250,7 @@ export function ShimmerText(props: { text: string; class: string; lightClass: st
       }}
     >
       <Text class={`line-clamp-1 ${props.class}`}>{props.text}</Text>
-      <If when={sweepWidth() > 0}>
+      <If when={playing()}>
         <View
           class="absolute bottom-0 left-0 top-0 overflow-hidden"
           style={{

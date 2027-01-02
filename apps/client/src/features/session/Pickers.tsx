@@ -45,6 +45,7 @@ import {
   RADIUS,
   SURFACE,
   TooltipText,
+  useContinuousMotion,
   useSkeletonPulse,
 } from "../../components/index.ts";
 import { openSettings } from "../settings/actions.ts";
@@ -480,6 +481,7 @@ export function EffortSlider(props: {
   const fillWidth = signal(0);
   const fillMeasured = signal(false);
   const hasTone = computed(() => tone() !== null);
+  const playing = useContinuousMotion(() => hasTone() && fillMeasured());
 
   // Layer 1: continuous seamless mineral silk ribbon (2x cycle width so translateX(0) == translateX(-cycleW)).
   const silkCycleW = () => Math.max(fillWidth(), 80);
@@ -504,7 +506,7 @@ export function EffortSlider(props: {
   const orb2ScaleY = orb2Phase.interpolate({ inputRange: [0, 0.5, 1], outputRange: [1.05, 0.92, 1.05] });
 
   effect(() => {
-    if (reduceMotion() || !hasTone() || !fillMeasured()) return;
+    if (!playing()) return;
     silkPhase.set(0);
     orb1Phase.set(0);
     orb2Phase.set(0);

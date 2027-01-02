@@ -1,4 +1,5 @@
 import { Animated, AnimatedValue, cleanup, computed, effect, lifecycle, reduceMotion, signal, untracked } from "nsh";
+import { Window } from "nsh/desktop";
 import { contentVisible } from "../platform/visibility.ts";
 import { windowOpen } from "../stores/ui.ts";
 import type { PopupSide } from "./popupLayout.ts";
@@ -78,6 +79,27 @@ export function popupOriginFor(placement: PopupSide, align?: PopupAlign, open?: 
 export const isAppForeground = () => windowOpen() && lifecycle() === "active";
 
 /**
+ * Whether continuous animations may run at the app/window level: the main window is open, visible on
+ * screen, and not minimized, the app is not backgrounded, and reduced motion is off. Converged into a
+ * shared boolean `computed` so focus changes or window moves do not re-trigger downstream effects while
+ * visibility stays unchanged.
+ */
+const continuousMotionAllowed = computed(() => {
+  if (!windowOpen() || lifecycle() === "background" || reduceMotion()) return false;
+  return Window.get("main")?.state()?.visible ?? false;
+});
+
+/**
+ * Reactive boolean gating continuous animations in the current subtree: combines the shared
+ * window-visibility/motion check with `contentVisible()` and an optional `active` predicate,
+ * deduplicated via `computed` so high-frequency caller updates never restart a running loop.
+ */
+export function useContinuousMotion(active?: () => boolean): () => boolean {
+  const visible = contentVisible();
+  return computed(() => visible() && continuousMotionAllowed() && (active ? active() : true));
+}
+
+/**
  * Reference-counted shared native animation loop: starts on the first visible, active, motion-allowed
  * consumer and stops as soon as the last consumer leaves. Returns a hook that registers a consumer
  * (optionally gated by `active`) and yields a reactive `playing` flag.
@@ -86,10 +108,7 @@ export function createSharedLoop(start: () => { stop(): void }): (active?: () =>
   let users = 0;
   let running: { stop(): void } | null = null;
   return (active) => {
-    const visible = contentVisible();
-    // Converge playback conditions into a boolean `computed` so high-frequency caller updates
-    // never re-run the loop effect or reset phase while playback stays active.
-    const playing = computed(() => (active ? active() : true) && visible() && isAppForeground() && !reduceMotion());
+    const playing = useContinuousMotion(active);
     effect(() => {
       if (!playing()) return;
       users++;
@@ -111,12 +130,12 @@ const SKELETON_MIN_OPACITY = 0.45;
 const SKELETON_MAX_OPACITY = 0.85;
 const SKELETON_STATIC_OPACITY = 0.65;
 
-/** Smoothly pulses opacity between 0.45 and 0.85 while visible and active; holds steady when reduced motion or hidden. */
+/** Smoothly pulses opacity between 0.45 and 0.85 while visible; holds steady when reduced motion or hidden. */
 export function useSkeletonPulse(): AnimatedValue {
   const opacity = new AnimatedValue(SKELETON_STATIC_OPACITY);
-  const visible = contentVisible();
+  const playing = useContinuousMotion();
   effect(() => {
-    if (!visible() || !isAppForeground() || reduceMotion()) {
+    if (!playing()) {
       opacity.set(SKELETON_STATIC_OPACITY);
       return;
     }

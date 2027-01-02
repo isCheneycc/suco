@@ -73,6 +73,8 @@ const currentThread = () => {
 };
 
 const sessionShown = computed(() => currentThread() !== undefined);
+// The docked sidebar stays mounted when hidden. The drawer owns its visibility through the exit animation.
+const dockedSidebarShown = computed(() => !narrow() && layout().sidebarOpen);
 const hiddenSessionReleased = signal(false);
 // Keep the last viewed session mounted briefly while on Home or Archived so quick returns reuse the warm
 // message list pool and composer shell. Release after `HOME_HIDDEN_SESSION_IDLE_MS` (unless guarded by a busy
@@ -354,14 +356,12 @@ export function AppShell() {
           minSize={SIDEBAR.min}
           maxSize={SIDEBAR.max}
           fixed
-          visible={!narrow() && layout().sidebarOpen}
+          visible={dockedSidebarShown()}
           onResize={({ size }) => updateLayout({ sidebarWidth: size })}
         >
-          <Sidebar
-            active={!narrow() && layout().sidebarOpen}
-            onCollapse={toggleSidebar}
-            collapseLabel={t("sidebar.collapse")}
-          />
+          <contentVisible.Provider value={dockedSidebarShown}>
+            <Sidebar active={dockedSidebarShown()} onCollapse={toggleSidebar} collapseLabel={t("sidebar.collapse")} />
+          </contentVisible.Provider>
         </ResizablePanel>
         {/* The conversation and, docked, the right panel beside it (their own group, under their top bar). */}
         <ResizablePanel minSize={MAIN_MIN + (rightDocked() && !sideFills() ? WORKBENCH.min : 0)}>
