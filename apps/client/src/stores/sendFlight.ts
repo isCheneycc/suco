@@ -1,13 +1,16 @@
-// V6, video60fps / direct. Pre-sample once per send, including the exact phase boundaries.
+// Pre-sample once per send, including the exact phase boundaries.
 export const SEND_FLIGHT_DURATION_MS = 580;
 const xSpan = 0.31;
 const yDelay = 0.1;
 const yArrivalEnd = 0.74;
-const yOvershootPx = 6; // V6 nominal coefficient. Long flights actually peak about 5pt above the target.
+const yOvershootMaxPx = 4.2; // Distance-scaled nominal bump; long flights peak ~3.1pt above the target.
+const yOvershootRatio = 0.011;
 const minScale = 0.77;
 const squeezePeak = 0.31;
 const bloomEnd = 0.86;
-const bloomOvershoot = 0.005;
+const bloomOvershoot = 0.003;
+// Exact maximum of u^2 * (1 - u)^3 occurs at u = 2/5.
+const smoothBumpPeak = (2 / 5) ** 2 * (3 / 5) ** 3;
 
 const bezierPoint = (t: number, a: number, b: number) => 3 * t * (1 - t) * ((1 - t) * a + t * b) + t * t * t;
 
@@ -31,9 +34,10 @@ const yEase = cubicBezier(0.22, 0.78, 0.24, 1);
 const squeezeEase = cubicBezier(0.36, 0, 0.64, 1);
 const bloomEase = cubicBezier(0.36, 0.12, 0.34, 1);
 
-function overshoot(t: number, rise: number, fall: number) {
+// Smooth cubic-tailed bell (u^2 * (1 - u)^3, normalized to peak 1) so velocity and acceleration taper to 0 at t = 1.
+function smoothOvershoot(t: number) {
   if (t <= 0 || t >= 1) return 0;
-  return Math.sin(Math.PI * t ** rise) * (1 - t) ** fall;
+  return (t * t * (1 - t) ** 3) / smoothBumpPeak;
 }
 
 export interface SendFlightGeometry {
@@ -77,24 +81,26 @@ export function resolveFlightTargetBottom(target: {
   return bubbleBottom;
 }
 
-export function buildSendFlightCurves(g: SendFlightGeometry, steps = 32) {
+export function buildSendFlightCurves(g: SendFlightGeometry, steps = 96) {
   const times = new Set([0, yDelay, xSpan, squeezePeak, 0.34, yArrivalEnd, bloomEnd, 1]);
   for (let i = 1; i < steps; i++) times.add(i / steps);
   const inputRange = [...times].toSorted((a, b) => a - b);
   const curve = (sample: (t: number) => number) => ({ inputRange, outputRange: inputRange.map(sample) });
+  const deltaY = g.startBottom - g.endBottom;
+  const yOvershoot = deltaY > 0 ? Math.min(yOvershootMaxPx, deltaY * yOvershootRatio) : 0;
   return {
     slideX: curve((t) => (g.startW - g.endW) * xEase(t / xSpan)),
     translateY: curve((t) => {
       if (t === 1) return 0;
       const climb = yEase((t - yDelay) / (yArrivalEnd - yDelay));
-      const bounce = overshoot((t - 0.34) / 0.66, 0.85, 0.42);
-      return (g.startBottom - g.endBottom) * (1 - climb) - (bounce / 0.77) * yOvershootPx;
+      const bounce = smoothOvershoot((t - 0.34) / 0.66);
+      return deltaY * (1 - climb) - bounce * yOvershoot;
     }),
     scale: curve((t) => {
       if (t <= squeezePeak) return 1 - (1 - minScale) * squeezeEase(t / squeezePeak);
       const bloom = bloomEase((t - squeezePeak) / (bloomEnd - squeezePeak));
-      const bump = overshoot((t - squeezePeak) / (1 - squeezePeak), 0.82, 0.45);
-      return minScale + (1 - minScale) * bloom + bump * bloomOvershoot * 1.45;
+      const bump = smoothOvershoot((t - squeezePeak) / (1 - squeezePeak));
+      return minScale + (1 - minScale) * bloom + bump * bloomOvershoot;
     }),
   };
 }
@@ -172,10 +178,6 @@ export function createSendFlightCoordinator<Origin, Event extends Target, Flight
     },
     cancelAll() {
       if (current) set(null);
-    },
-    expire,
-    get hiddenMessageId(): string | null {
-      return current && current.phase !== "origin" ? current.messageId : null;
     },
   };
 }

@@ -15,11 +15,13 @@ import { sendFlightScope } from "./SendFlightOverlay.tsx";
 import {
   AlertDialog,
   Button as BaseButton,
+  chain,
   command,
   createRichEditor,
   defineExtension,
   first,
   focus as focusAt,
+  insertContent,
   insertText,
   liftListItem,
   markdown,
@@ -118,7 +120,14 @@ import {
   restoreAttachments,
   tooLarge,
 } from "./ComposerAttachments.tsx";
-import { tagWithRememberedEffort, attachMenus, MenuTriggers, tagClipboard, TagExtension } from "./ComposerMenu.tsx";
+import {
+  attachMenus,
+  MenuTriggers,
+  prepareTagInsertion,
+  tagClipboard,
+  TagExtension,
+  tagWithRememberedEffort,
+} from "./ComposerMenu.tsx";
 import {
   browseHistory,
   type ComposerTag,
@@ -763,10 +772,20 @@ export function insertModelTag(threadId: string | null, tag: ComposerTag): boole
   const shown = editors.get(threadId ?? activeHomeComposerKey());
   if (!shown || !untracked(shown.visible)) return false;
   shown.editor.focus();
-  const inserted = shown.editor.insertContent([
+  const sel = shown.editor.selection;
+  const range =
+    sel.type === "text" && typeof sel.anchor === "number" && typeof sel.head === "number"
+      ? { from: Math.min(sel.anchor, sel.head), to: Math.max(sel.anchor, sel.head) }
+      : null;
+  const { nodes, nextCaret } = prepareTagInsertion(
+    shown.editor,
     tagClipboard.bind(tagNode(tagWithRememberedEffort(tag))),
-    { type: "text", text: " " },
-  ]);
+    range,
+  );
+  const inserted =
+    nextCaret !== null
+      ? shown.editor.run(chain([insertContent(nodes), setTextSelection(nextCaret)]))
+      : shown.editor.insertContent(nodes);
   if (inserted) shown.recordEdit();
   return inserted;
 }

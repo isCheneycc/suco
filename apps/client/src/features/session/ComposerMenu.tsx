@@ -8,12 +8,15 @@ import { composerInline, inlineTextClass, readingFont, uiFont, uiText } from "..
 import { cleanup, effect, signal, Text, untracked, View, windowSize } from "nsh";
 import {
   Button as BaseButton,
+  chain,
   defineExtension,
   exitSuggestion,
   replaceSuggestion,
   type RichEditorSession,
+  type RichNodeJSON,
   type RichNodeViewProps,
   setSuggestionOpen,
+  setTextSelection,
   suggestion,
 } from "nsh/base";
 import {
@@ -60,6 +63,8 @@ import {
   TRIGGER_PREFIXES,
   type SucoAction,
   type ComposerTag,
+  type TagSurrounding,
+  tagInsertionSpaces,
   withMentionEffort,
   TAG_NODE,
   tagNode,
@@ -127,6 +132,98 @@ export function tagWithRememberedEffort(tag: ComposerTag): ComposerTag {
   const options = effortOptions(tag.text);
   if (!options || options.mention.effort) return tag;
   return options.remembered ? { ...tag, text: withMentionEffort(tag.text, options.remembered) } : tag;
+}
+
+const TEXTBLOCK_PARENTS = new Set(["paragraph", "heading", "codeBlock"]);
+
+interface ResolvedTextblockPos {
+  depth: number;
+  parent: string;
+  start: number;
+  end: number;
+}
+
+function resolveTextblock(editor: RichEditorSession, pos: number): ResolvedTextblockPos | null {
+  if (pos < 1) return null;
+  let raw: unknown;
+  try {
+    raw = editor.resolve(pos);
+  } catch {
+    return null;
+  }
+  if (typeof raw !== "object" || raw === null) return null;
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r.depth !== "number" ||
+    typeof r.parent !== "string" ||
+    !TEXTBLOCK_PARENTS.has(r.parent) ||
+    typeof r.start !== "number" ||
+    typeof r.end !== "number"
+  ) {
+    return null;
+  }
+  return { depth: r.depth, parent: r.parent, start: r.start, end: r.end };
+}
+
+/**
+ * Reads the single Unicode character (or inline tag atom) immediately before `pos` inside its textblock,
+ * returning `{ char: "", isTag: false }` at block/line starts and after non-text leaves such as `hardBreak`.
+ */
+function readBeforePos(
+  editor: RichEditorSession,
+  pos: number,
+  resolved = resolveTextblock(editor, pos),
+): { char: string; isTag: boolean } {
+  if (!resolved || pos === resolved.start) return { char: "", isTag: false };
+  const prevNode = editor.nodeAt(pos - 1);
+  if (prevNode?.type === TAG_NODE) return { char: "", isTag: true };
+  if (prevNode && prevNode.type !== "text") return { char: "", isTag: false };
+  return { char: editor.textBetween(pos - 1, pos, "\n"), isTag: false };
+}
+
+function readTagSurrounding(editor: RichEditorSession, from: number, to: number): TagSurrounding {
+  const beforeResolved = resolveTextblock(editor, from);
+  if (!beforeResolved || beforeResolved.parent === "codeBlock") {
+    return { beforeChar: "", beforeTag: false, afterChar: "" };
+  }
+  const before = readBeforePos(editor, from, beforeResolved);
+  let afterChar = "";
+  const afterResolved = to === from ? beforeResolved : resolveTextblock(editor, to);
+  const mergesInline =
+    afterResolved !== null &&
+    (afterResolved.start === beforeResolved.start ||
+      (beforeResolved.depth === 1 &&
+        afterResolved.depth === 1 &&
+        beforeResolved.parent === "paragraph" &&
+        afterResolved.parent === "paragraph"));
+  if (mergesInline && to < afterResolved.end) {
+    const nextNode = editor.nodeAt(to);
+    if (!nextNode || nextNode.type === "text") {
+      afterChar = editor.textBetween(to, to + 1, "\n");
+    }
+  }
+  return { beforeChar: before.char, beforeTag: before.isTag, afterChar };
+}
+
+/**
+ * Builds `[leadingSpace?, boundTag, trailingSpace?]` and an optional post-insert caret position (when reusing an
+ * existing horizontal space immediately after `range.to`) so tag insertion keeps symmetric spacing on both sides.
+ */
+export function prepareTagInsertion(
+  editor: RichEditorSession,
+  boundTag: DocNode,
+  range: { from: number; to: number } | null,
+): { nodes: RichNodeJSON[]; nextCaret: number | null } {
+  const spaces = range
+    ? tagInsertionSpaces(readTagSurrounding(editor, range.from, range.to))
+    : { leading: false, trailing: true };
+  const nodes: DocNode[] = [
+    ...(spaces.leading ? [{ type: "text", text: " " }] : []),
+    boundTag,
+    ...(spaces.trailing ? [{ type: "text", text: " " }] : []),
+  ];
+  const nextCaret = range && !spaces.trailing ? range.from + (spaces.leading ? 2 : 1) + 1 : null;
+  return { nodes: nodes as RichNodeJSON[], nextCaret };
 }
 
 function TagChip(props: RichNodeViewProps) {
@@ -449,12 +546,14 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
         editor.focus();
         return;
       }
-      editor.run(
-        replaceSuggestion(
-          [tagClipboard.bind(tagNode(tag), context.workspaceKey()), { type: "text", text: " " }],
-          state.trigger,
-        ),
+      const activeSuggestion = editor.suggestion(state.trigger);
+      const { nodes, nextCaret } = prepareTagInsertion(
+        editor,
+        tagClipboard.bind(tagNode(tag), context.workspaceKey()),
+        activeSuggestion?.active ? activeSuggestion.range : null,
       );
+      const replace = replaceSuggestion(nodes, state.trigger);
+      editor.run(nextCaret !== null ? chain([replace, setTextSelection(nextCaret)]) : replace);
     }
     menu.set(null);
     editor.focus();
@@ -652,18 +751,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
     const s = editor.suggestion(trigger)!;
     const query = s.query ?? "";
     if (trigger === "at") {
-      // Check the 1-unit slot directly before `@` first so a preceding inline TagChip atom is never skipped
-      // over into earlier text (or read via `renderText` as identifier characters); when non-empty, read 2 units
-      // to keep surrogate pairs intact as one Unicode character.
-      const prevNode = s.range.from > 1 ? editor.nodeAt(s.range.from - 1) : null;
-      const one =
-        prevNode?.type === TAG_NODE
-          ? ""
-          : s.range.from > 1
-            ? editor.textBetween(s.range.from - 1, s.range.from, "\n")
-            : "";
-      const prevChar =
-        one === "" ? "" : ([...editor.textBetween(Math.max(0, s.range.from - 2), s.range.from, "\n")].at(-1) ?? "");
+      const prevChar = readBeforePos(editor, s.range.from).char;
       if (!shouldTriggerAt(prevChar, query)) {
         if (fileTimer) clearTimeout(fileTimer);
         menu.set(null);

@@ -38,6 +38,7 @@ import {
   slashEntries,
   sourceDoc,
   sucoEntries,
+  tagInsertionSpaces,
   tagNode,
   threadTags,
   turnOverrideFor,
@@ -697,6 +698,38 @@ test("shouldTriggerAt rejects queries containing quotes or non-query punctuation
   assert.equal(shouldTriggerAt("让", "Sol"), true);
   for (const query of ['"', '"功能', "a'", "`x", "”", "功能，继续", "Sol）", "a]"]) {
     assert.equal(shouldTriggerAt(" ", query), false, `reject query=${JSON.stringify(query)}`);
+  }
+});
+
+test("tagInsertionSpaces separates tags and reuses only horizontal whitespace", () => {
+  for (const beforeChar of ["和", "a", "）", "😀"]) {
+    assert.deepEqual(tagInsertionSpaces({ beforeChar }), { leading: true, trailing: true }, beforeChar);
+  }
+  assert.deepEqual(tagInsertionSpaces({ beforeChar: "", beforeTag: true }), { leading: true, trailing: true });
+
+  for (const beforeChar of ["", " ", "\n", "，", "（", "「"]) {
+    assert.deepEqual(
+      tagInsertionSpaces({ beforeChar }),
+      { leading: false, trailing: true },
+      JSON.stringify(beforeChar),
+    );
+  }
+
+  for (const afterChar of [" ", "\t", "\u202F", "\u3000"]) {
+    assert.deepEqual(
+      tagInsertionSpaces({ beforeChar: "和", afterChar }),
+      { leading: true, trailing: false },
+      JSON.stringify(afterChar),
+    );
+  }
+  assert.deepEqual(tagInsertionSpaces({ beforeChar: " ", afterChar: " " }), { leading: false, trailing: false });
+
+  for (const afterChar of ["讨", "\n", "\u2028", "，"]) {
+    assert.deepEqual(
+      tagInsertionSpaces({ beforeChar: "和", afterChar }),
+      { leading: true, trailing: true },
+      JSON.stringify(afterChar),
+    );
   }
 });
 

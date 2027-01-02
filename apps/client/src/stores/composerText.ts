@@ -19,6 +19,7 @@ import {
 } from "@suco/protocol/client";
 import { compareNameMatches, matchName, NAME_MATCH_RANK, type NameMatch, scanMarkdownFences } from "@suco/shared";
 import type { FavoriteModel } from "./favoriteModels.ts";
+import { NO_GAP_LEFT_CHARS } from "./fileLinks.ts";
 import { tr } from "./i18n.ts";
 import { sessionSpans, withoutProvider } from "./mentions.ts";
 import { type SearchableModel, searchModels } from "./modelSearch.ts";
@@ -133,6 +134,34 @@ const AT_QUERY_FORBIDDEN = /["'`“”‘’「」『』《》)）\]，。、：
 export function shouldTriggerAt(prevChar: string, query: string): boolean {
   if (prevChar !== "" && !AT_PREFIX.test(prevChar) && !AT_CJK.test(prevChar)) return false;
   return !AT_QUERY_FORBIDDEN.test(query);
+}
+
+/** Inline context directly around a tag insertion range in a composer textblock. */
+export interface TagSurrounding {
+  /** Single Unicode character immediately before the insertion start (`""` at block/line start). */
+  beforeChar: string;
+  /** True when immediately preceded by another inline tag atom. */
+  beforeTag?: boolean;
+  /** Single Unicode character immediately after the insertion end (`""` at block/line end or before a non-text node). */
+  afterChar?: string;
+}
+
+const HORIZONTAL_SPACE = /^[\p{Zs}\t]$/u;
+
+/**
+ * Whether inserting an inline tag needs an automatic leading and/or trailing space.
+ * Leading space is added after plain text (e.g. CJK `和@Gemini`) or another tag, and skipped at line/block starts,
+ * after whitespace, or after opening brackets/quotes and fullwidth CJK punctuation (`NO_GAP_LEFT_CHARS`).
+ * Trailing space is omitted when horizontal whitespace already sits immediately after the insertion range.
+ */
+export function tagInsertionSpaces(surrounding: TagSurrounding): { leading: boolean; trailing: boolean } {
+  const leading =
+    surrounding.beforeTag === true ||
+    (surrounding.beforeChar !== "" &&
+      !/\s/u.test(surrounding.beforeChar) &&
+      !NO_GAP_LEFT_CHARS.has(surrounding.beforeChar));
+  const trailing = !HORIZONTAL_SPACE.test(surrounding.afterChar ?? "");
+  return { leading, trailing };
 }
 
 /**
