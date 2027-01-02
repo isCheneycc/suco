@@ -1070,8 +1070,8 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     if (untracked(settleTimer) === null) armSettleTimer();
   };
 
-  const jumpToEnd = () => {
-    takeViewport("end");
+  const jumpToEnd = (owner: "end" | "resume" = "end") => {
+    takeViewport(owner);
     clearScrollTimers();
     resetAnchorState("following");
     seenFollowEndSeq = followEndStore.followEndSeq(readingThread);
@@ -1521,6 +1521,8 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     active,
     ready: listReady,
     away,
+    finding: () => finding() !== null,
+    trackQuestions: props.pane === "main",
     load,
     rows,
     list: () => list,
@@ -1578,11 +1580,12 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
 
   // A page can still be shared after the originating view changed its mind. Only the latest
   // explicit operation may move this list. Keep the search results when cancelling a landing.
-  function takeViewport(owner: "find" | "locate" | "read" | "end" | "send") {
+  function takeViewport(owner: "find" | "locate" | "read" | "end" | "resume" | "send") {
     if (owner === "read" || owner === "locate" || owner === "find") cancelFlight();
     if (owner !== "read") {
       endHistoryDrag();
-      paging.cancel();
+      // Restoring the live tail on activation must not cancel that same activation’s opening pass.
+      if (owner !== "resume") paging.cancel();
       paging.spacer.set(0);
     }
     if (owner !== "locate") locateReveal.release();
@@ -1693,19 +1696,12 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         dismissFind: () => closeFind(),
         shouldFollowSend: (threadId, options) => {
           if (threadId !== props.threadId) return true;
-          const decision = resolveSendFollowRequest(untracked(turnAnchor), {
-            messageId: options.messageId,
-            steer: options.steer,
-          });
-          return decision !== "ignore_stale_send";
+          return resolveSendFollowRequest(untracked(turnAnchor), options.messageId) !== "ignore_stale_send";
         },
         toEnd: (threadId, options?: ScrollToEndOptions) => {
           if (threadId !== props.threadId) return;
           if (options?.reason === "send") {
-            const decision = resolveSendFollowRequest(untracked(turnAnchor), {
-              messageId: options.messageId,
-              steer: options.steer,
-            });
+            const decision = resolveSendFollowRequest(untracked(turnAnchor), options.messageId);
             if (decision === "ignore_stale_send") return;
             if (decision === "absorb_by_anchor") {
               // Consume follow-end sequence without clobbering the active turn anchor animation.
@@ -1735,7 +1731,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           return;
         }
         if (followEndStore.followEndSeq(readingThread) !== seenFollowEndSeq) {
-          jumpToEnd();
+          jumpToEnd("resume");
           return;
         }
         const curAnchor = turnAnchor();
@@ -1754,7 +1750,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         if (away() || paging.filling()) return;
         // Hidden while following the end: only catch up if new messages arrived or a turn is actively streaming.
         if (!sameEndMark(rowEnd().end, retained?.end) || atWork()) {
-          jumpToEnd();
+          jumpToEnd("resume");
         }
       });
     }
@@ -2165,7 +2161,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                     <Hint text={t("messageList.sideEmptyHint")} class="px-6 py-8 text-center" />
                   </If>
                 }
-                header={<OlderStatus load={load} onRetry={retryOlder} />}
+                header={<OlderStatus load={load} showLoading={paging.showLoading} onRetry={retryOlder} />}
                 footer={
                   <View
                     ref={(node) => {
@@ -2423,7 +2419,11 @@ function BackToEnd(props: { shown: boolean; fresh: boolean; onPress: () => void 
 }
 
 /** Shown above the oldest loaded row (the list's header). No manual load button in normal browsing. */
-function OlderStatus(props: { load: () => ConversationLoad | undefined; onRetry: () => void }) {
+function OlderStatus(props: {
+  load: () => ConversationLoad | undefined;
+  showLoading: () => boolean;
+  onRetry: () => void;
+}) {
   const load = () => {
     const current = props.load();
     return current?.status === "ready" ? current : null;
@@ -2436,7 +2436,7 @@ function OlderStatus(props: { load: () => ConversationLoad | undefined; onRetry:
   return (
     <If when={hadHistory()}>
       <View class="h-10 flex-row items-center justify-center gap-2 px-4">
-        <If when={load()?.loadingOlder}>
+        <If when={props.showLoading() && load()?.loadingOlder}>
           <Text class={`${uiText("xs")} text-faint`}>{t("messageList.loadingOlder")}</Text>
         </If>
         <If when={load()?.olderError != null}>

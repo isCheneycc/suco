@@ -547,6 +547,7 @@ export type ConversationRow =
       ordinal: number;
       innerKeys: readonly string[];
       live: boolean;
+      imageView?: true;
       title: string;
       count: string;
       recent: readonly { key: string; label: string; image: boolean }[];

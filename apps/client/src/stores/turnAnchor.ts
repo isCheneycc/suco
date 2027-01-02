@@ -129,30 +129,11 @@ export function startTurnAnchor(state: TurnAnchorState, input: StartTurnAnchorIn
 
 export type SendFollowDecision = "absorb_by_anchor" | "ignore_stale_send" | "jump_to_end";
 
-/**
- * Coordinates Composer's post-RPC `scrollPaneToEnd` with live `turn.requested` anchoring and user reading takeover:
- * - If this send is actively anchored -> `"absorb_by_anchor"` (do not clobber `scrollToIndex`).
- * - If this send was already anchored/seen AND the user subsequently scrolled away (`phase === "reading"`)
- *   or explicitly invalidated the send (`userCancelledSend`) -> `"ignore_stale_send"` (never yank reader back).
- * - Otherwise -> `"jump_to_end"`.
- */
-export function resolveSendFollowRequest(
-  state: TurnAnchorState,
-  options: { readonly messageId?: string; readonly steer?: boolean; readonly userCancelledSend?: boolean },
-): SendFollowDecision {
-  if (options.userCancelledSend) {
-    return "ignore_stale_send";
-  }
-  if (options.messageId !== undefined && state.userMessageId === options.messageId) {
-    if (anchorSuppressesAway(state)) return "absorb_by_anchor";
-    if (state.phase === "reading") return "ignore_stale_send";
-  }
-  if (options.steer && anchorSuppressesAway(state)) {
-    return "absorb_by_anchor";
-  }
-  if (anchorSuppressesAway(state) && (options.messageId === undefined || state.userMessageId === null)) {
-    return "absorb_by_anchor";
-  }
+// A queued or steered message has its own ID but still uses the current turn's growth space.
+// Only turn.requested moves the anchor. A send acknowledgement must not collapse its footer.
+export function resolveSendFollowRequest(state: TurnAnchorState, messageId?: string): SendFollowDecision {
+  if (anchorSuppressesAway(state)) return "absorb_by_anchor";
+  if (state.phase === "reading" && state.userMessageId === messageId) return "ignore_stale_send";
   return "jump_to_end";
 }
 

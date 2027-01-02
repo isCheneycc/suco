@@ -2,8 +2,13 @@
 import type { ConversationRow, ConversationState } from "./conversation.ts";
 import { estimateConversationBytes } from "./conversationBudget.ts";
 import { findRowAfterWindowChange } from "./historyAnchor.ts";
+import type { MemoryPressureLevel } from "./memoryGovernor.ts";
+import { isMinimapUserRow } from "./turnMinimap.ts";
 
 const MIB = 1024 * 1024;
+
+const OPENING_FILL_LIMIT = 3;
+const OPENING_PREFETCH_STALL_LIMIT = 2;
 
 export function historyIsDeep(state: ConversationState): boolean {
   return state.items.size + state.requests.size >= 1500 || estimateConversationBytes(state) >= 8 * MIB;
@@ -20,48 +25,103 @@ export interface HistoryWindow {
   empty?: boolean;
 }
 
-/**
- * Target total content height (pt) established silently after opening a long conversation so the scrollbar
- * immediately reflects upward history and the user has smooth headroom before hitting the top edge.
- */
-export function historyOpeningTarget(viewport: number, pressure: HistoryPressure): number {
-  if (!Number.isFinite(viewport) || viewport <= 0) return 1;
-  switch (pressure) {
-    case "normal":
-      return 2.5 * viewport;
-    case "high":
-    case "deep":
-      return 1.5 * viewport;
-    case "critical":
-      return viewport + 1;
+// Byte limits apply to the retained suffix before requesting another page.
+const OPENING_TARGETS = {
+  normal: { screens: 3.5, questions: 4, maxPages: 4, maxBytes: 6 * MIB },
+  high: { screens: 2, questions: 2, maxPages: 2, maxBytes: 3 * MIB },
+  critical: { screens: 1.5, questions: 2, maxPages: 1, maxBytes: 2 * MIB },
+};
+
+function countMinimapUserRows(rows: readonly ConversationRow[], limit: number): number {
+  let count = 0;
+  for (const row of rows) {
+    if (isMinimapUserRow(row) && ++count >= limit) break;
   }
+  return count;
+}
+
+/** One budget per retained suffix. Hiding a warm list does not replenish it. */
+export function createOpeningBudget() {
+  let fillPages = 0;
+  let prefetchPages = 0;
+  let lastQuestions = -1;
+  let questionOnlyPages = 0;
+
+  return {
+    recoverEmpty() {
+      fillPages = 0;
+    },
+    // Consume a page only when the caller is ready to issue the serial request.
+    take(
+      window: HistoryWindow,
+      state: ConversationState,
+      level: MemoryPressureLevel,
+      canPrefetch: boolean,
+      mainRows: readonly ConversationRow[] | null,
+    ): "wait" | "stop" | "fill" | "prefetch" {
+      const { viewport, content } = window;
+      if (!window.empty && (viewport <= 0 || content <= 0)) return "wait";
+      if (window.empty || content < viewport) {
+        if (fillPages >= OPENING_FILL_LIMIT) return "stop";
+        fillPages++;
+        return "fill";
+      }
+
+      const target = OPENING_TARGETS[level];
+      if (
+        !canPrefetch ||
+        prefetchPages >= target.maxPages ||
+        historyIsDeep(state) ||
+        estimateConversationBytes(state) >= target.maxBytes
+      ) {
+        return "stop";
+      }
+
+      if (content >= target.screens * viewport) {
+        if (!mainRows) return "stop";
+        // Check progress here, not on response. Hidden warm lists freeze their rows until reactivated.
+        const questions = countMinimapUserRows(mainRows, target.questions);
+        if (questions >= target.questions) return "stop";
+        if (questions !== lastQuestions) {
+          lastQuestions = questions;
+          questionOnlyPages = 0;
+        }
+        if (questionOnlyPages >= OPENING_PREFETCH_STALL_LIMIT) return "stop";
+        questionOnlyPages++;
+      } else {
+        questionOnlyPages = 0;
+      }
+      prefetchPages++;
+      return "prefetch";
+    },
+  };
 }
 
 /**
  * Prefetch trigger distance (pt) from the top edge when browsing older history.
- * Memory pressure only tightens speculative prefetch distance — it never dead-ends scrolling.
+ * Even under pressure, leave room for a scroll sample, the request and a list layout.
+ * Opening a session has a separate, smaller budget until the user actually scrolls up.
  */
 export function historyPrefetchThreshold(viewport: number, pressure: HistoryPressure): number {
   if (!Number.isFinite(viewport) || viewport <= 0) return 1;
   switch (pressure) {
     case "normal":
-      return 2.5 * viewport;
-    case "high":
+      return 4 * viewport;
     case "deep":
-      return viewport;
+      return 3 * viewport;
+    case "high":
+      return 2 * viewport;
     case "critical":
-      return 1;
+      return 1.5 * viewport;
   }
 }
 
 /**
  * Maximum consecutive older pages fetched in a single burst without content moving past the prefetch threshold.
- * - `opening`: fills the first screen across ALL pressure tiers (up to 3 collapsed pages per open).
  * - `explicit`: single-page retry after a fetch failure.
  * - `up`: bounded per continuous gesture so collapsed short pages cannot cause an unbounded loop.
  */
-export function historyBurstLimit(demand: HistoryDemand, pressure: HistoryPressure): number {
-  if (demand === "opening") return 3;
+function historyBurstLimit(demand: Exclude<HistoryDemand, "opening">, pressure: HistoryPressure): number {
   if (demand === "explicit") return 1;
   switch (pressure) {
     case "normal":
@@ -75,22 +135,14 @@ export function historyBurstLimit(demand: HistoryDemand, pressure: HistoryPressu
 }
 
 export function historyStep(
-  demand: HistoryDemand,
+  demand: Exclude<HistoryDemand, "opening">,
   pages: number,
   window: HistoryWindow,
   pressure: HistoryPressure,
-  options?: { readonly openingHeadroom?: boolean },
 ): "load" | "pause" | "stop" | "wait" {
   const { top, viewport, content } = window;
   if (!window.empty && (viewport <= 0 || content <= 0)) return "wait";
   if (demand === "explicit" && pages === 0) return "load";
-  if (!window.empty && demand === "opening") {
-    const target = options?.openingHeadroom === false ? viewport + 1 : historyOpeningTarget(viewport, pressure);
-    if (content >= target) return "stop";
-  }
-  if (demand === "opening") {
-    return pages >= historyBurstLimit("opening", pressure) ? "pause" : "load";
-  }
   const threshold = historyPrefetchThreshold(viewport, pressure);
   // A wheel/key event can arrive before its scroll sample. Only the start of an active approach can wait for it.
   if (!window.empty && top > threshold) {
