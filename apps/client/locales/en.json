@@ -2254,7 +2254,14 @@
     "previousImage": "Previous image",
     "nextImage": "Next image",
     "imageInfo": "Image info",
-    "loading": "Loading…"
+    "loading": "Loading…",
+    "openWithDefaultApp": "Open with Default App",
+    "tooLargeOpenedExternally": "Image exceeds %{maxMb} MB; opening with default app",
+    "tooLargeCannotPreview": "Image exceeds %{maxMb} MB and cannot be previewed",
+    "unsupportedOpenedExternally": "This image format isn't supported for built-in preview; opening with default app",
+    "unsupportedCannotPreview": "This image format isn't supported for built-in preview",
+    "localNotFile": "Target is not a regular file and cannot be previewed",
+    "remoteLocalUnavailable": "Cannot read local images outside the workspace in a remote environment"
   },
   "queued": {
     "withdrawn": "Withdrawn",
@@ -2642,6 +2649,8 @@
     "showFolderTree": "Show File Tree",
     "backToDelegation": "Back to #%{number}",
     "refreshFile": "Refresh File",
+    "version": "Version",
+    "latestVersion": "Latest · %{time}",
     "filterFiles": "Filter files",
     "filterFilesPlaceholder": "Filter files…",
     "noMatchingFiles": "No matching files",

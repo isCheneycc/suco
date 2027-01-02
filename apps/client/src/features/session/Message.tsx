@@ -111,10 +111,13 @@ import {
   type MarkdownDocument,
   transformDocument,
 } from "../../stores/fileLinks.ts";
+import { resolveAssetFileSource } from "../../stores/fileContextMenu.ts";
+import { collectMessageGallery } from "../../stores/messageImages.ts";
 import { untitledSession } from "../../stores/sidebarModel.ts";
 import { toolRowStatus } from "./requests.ts";
 import { SentAttachments } from "./ComposerAttachments.tsx";
-import { isImageUrl, MessageImages, openPreview, previewable, showsAsImage } from "./Images.tsx";
+import { MessageImages, showsAsImage, type PreviewOrigin } from "./Images.tsx";
+import { openMessageLink, openResolvedMessageImage, type OpenMessageImageTarget } from "./localImagePreview.ts";
 import { providerDisplayName } from "../../stores/providerMeta.ts";
 import { codeBlockKey, isToggled, setToggled } from "./expanded.ts";
 import { t } from "../../platform/i18n.ts";
@@ -127,6 +130,7 @@ import {
   markdownClasses,
   type MarkdownContext,
   type MarkdownNodeContext,
+  peekResolvedMarkdownAsset,
   pressLink,
   renderMarkdownCustomNode,
   threadFolder,
@@ -207,6 +211,8 @@ export interface MessageTextProps {
   /** The message (or queue entry) it shows: its code blocks keep their state by it. */
   owner: string;
   document: TextViewDocument;
+  /** Pre-spacing document used for lazy message image gallery collection (defaults to `document`). */
+  sourceDocument?: TextViewDocument;
   commands: ReadonlySet<string>;
   threadId: string;
   context: MarkdownContext;
@@ -218,6 +224,23 @@ export interface MessageTextProps {
 
 export function MessageText(props: MessageTextProps) {
   const folder = () => threadFolder(props.threadId);
+  const collectImageGallery = () => {
+    const ctx = untracked(() => props.context);
+    const { previewThreadId, resolveThreadId } = resolveAssetFileSource(ctx);
+    return collectMessageGallery(
+      untracked(() => (props.sourceDocument ?? props.document) as MarkdownDocument),
+      {
+        ...ctx,
+        previewThreadId,
+        resolveThreadId,
+        pendingDelivery: untracked(() => props.pendingDelivery),
+        peekResolvedAsset: (raw) => peekResolvedMarkdownAsset(ctx, raw),
+      },
+    );
+  };
+  const openMessageImage = (target: OpenMessageImageTarget, origin?: PreviewOrigin) => {
+    openResolvedMessageImage(collectImageGallery, target, origin);
+  };
   const searchMatches = computed<TextViewRange[] | undefined>(() => {
     const query = props.searchQuery?.trim();
     if (!query) return undefined;
@@ -244,6 +267,8 @@ export function MessageText(props: MessageTextProps) {
     assetContext: () => props.context,
     pendingDelivery: () => props.pendingDelivery,
     external,
+    collectImageGallery,
+    openMessageImage,
   };
   // M6: isolate `<TextView>` by document identity only during active search; constant key otherwise.
   const searchRenderKey = () => {
@@ -264,9 +289,14 @@ export function MessageText(props: MessageTextProps) {
           contextMenu={webLinkContextMenu(true)}
           onContextMenuSelect={onLinkMenuSelect}
           onLinkPress={({ url }) =>
-            isImageUrl(url) && previewable(url)
-              ? openPreview([{ src: url, name: fileNameOf(url) }], 0)
-              : pressLink(url, folder(), props.threadId)
+            openMessageLink({
+              url,
+              name: fileNameOf(url),
+              context: { ...untracked(() => props.context), pendingDelivery: untracked(() => props.pendingDelivery) },
+              collectGallery: collectImageGallery,
+              openBoundImage: openMessageImage,
+              fallback: (targetUrl, resolveTid) => pressLink(targetUrl, folder(), resolveTid),
+            })
           }
           renderCodeBlock={(block) => <CodeBlock block={block} owner={props.owner} inCard threadId={props.threadId} />}
           class={`text-foreground ${readingFont()}`}
@@ -592,6 +622,7 @@ export function UserMessage(props: {
               <MessageText
                 owner={props.id}
                 document={displayDoc()}
+                sourceDocument={doc()}
                 commands={commands()}
                 threadId={props.threadId}
                 context={assetContext()}

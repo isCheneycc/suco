@@ -16,7 +16,7 @@ export {
   threadFolder,
   webLinkContextMenu,
 } from "./Markdown.tsx";
-export { MarkdownAsset, type MarkdownContext } from "./MarkdownAsset.tsx";
+export { MarkdownAsset, peekResolvedMarkdownAsset, type MarkdownContext } from "./MarkdownAsset.tsx";
 export {
   BLOCK_OCCURRENCE_ATTR,
   getMarkdownBlockExtensions,

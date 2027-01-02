@@ -2254,7 +2254,14 @@
     "previousImage": "上一张",
     "nextImage": "下一张",
     "imageInfo": "图片信息",
-    "loading": "正在加载…"
+    "loading": "正在加载…",
+    "openWithDefaultApp": "用默认应用打开",
+    "tooLargeOpenedExternally": "图片超过 %{maxMb} MB，正在用系统默认应用打开",
+    "tooLargeCannotPreview": "图片超过 %{maxMb} MB，暂不支持内置预览",
+    "unsupportedOpenedExternally": "暂不支持内置预览此格式，正在用系统默认应用打开",
+    "unsupportedCannotPreview": "暂不支持内置预览此格式",
+    "localNotFile": "目标不是普通文件，无法预览",
+    "remoteLocalUnavailable": "远程环境无法读取本机工作区外的图片"
   },
   "queued": {
     "withdrawn": "已撤回",
@@ -2642,6 +2649,8 @@
     "showFolderTree": "显示文件夹树",
     "backToDelegation": "返回 #%{number}",
     "refreshFile": "刷新文件",
+    "version": "版本",
+    "latestVersion": "最新 · %{time}",
     "filterFiles": "筛选文件",
     "filterFilesPlaceholder": "筛选文件…",
     "noMatchingFiles": "没有匹配的文件",

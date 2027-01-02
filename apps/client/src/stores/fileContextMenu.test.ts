@@ -338,6 +338,66 @@ test("resolveAssetFileSource keeps delegation previewThreadId separate from file
   );
 });
 
+test("buildInlineFileMenu uses open_system for outside_workspace and fallback raster images without line, denies remote open_system, and keeps open_editor for svg/line/non-images", () => {
+  const outsideImg = buildInlineFileMenu({
+    rawPath: "/Users/alice/verify-evidence/01-html-v3.png",
+    folder: "/Users/alice/Documents/ai/suco",
+    sameMachine: true,
+    isMac: true,
+    state: {
+      kind: "outside_workspace",
+      absolutePath: "/Users/alice/verify-evidence/01-html-v3.png",
+    },
+  });
+  assert.equal(outsideImg[1]!.id, "open_system");
+  assert.equal(outsideImg[1]!.disabled, false);
+  assert.deepEqual(outsideImg[1]!.action, {
+    kind: "open_system",
+    absolutePath: "/Users/alice/verify-evidence/01-html-v3.png",
+  });
+
+  const remoteImg = buildInlineFileMenu({
+    rawPath: "/Users/alice/verify-evidence/01-html-v3.png",
+    folder: "/Users/alice/Documents/ai/suco",
+    sameMachine: false,
+    isMac: true,
+    state: {
+      kind: "outside_workspace",
+      absolutePath: "/Users/alice/verify-evidence/01-html-v3.png",
+    },
+  });
+  assert.equal(remoteImg[1]!.id, "open_system");
+  assert.equal(remoteImg[1]!.disabled, true);
+  assert.equal(remoteImg[1]!.action, null);
+
+  const fallbackHeic = buildInlineFileMenu({
+    rawPath: "~/Desktop/photo.HEIC",
+    folder: "/Users/alice/work/suco",
+    sameMachine: true,
+    isMac: true,
+    state: { kind: "fallback" },
+  });
+  assert.equal(fallbackHeic[1]!.id, "open_system");
+  assert.deepEqual(fallbackHeic[1]!.action, { kind: "open_system", absolutePath: "/Users/alice/Desktop/photo.HEIC" });
+
+  // `.svg`, `:line`, and executable `.command` files stay on `open_editor` (never routed to `open_system`).
+  for (const input of [
+    { path: "/Users/alice/verify-evidence/logo.svg" },
+    { path: "/Users/alice/verify-evidence/01.png", line: 5 },
+    { path: "/Users/alice/evil.command" },
+  ]) {
+    const items = buildInlineFileMenu({
+      rawPath: input.path,
+      line: input.line,
+      folder: "/Users/alice/work/suco",
+      sameMachine: true,
+      isMac: true,
+      state: { kind: "outside_workspace", absolutePath: input.path },
+    });
+    assert.equal(items[1]!.id, "open_editor", input.path);
+  }
+});
+
 test("buildInlineFileMenu computes accurate macOS /private/var relative paths for outside_workspace files", () => {
   const items = buildInlineFileMenu({
     rawPath: "/Users/alice/skills.json",

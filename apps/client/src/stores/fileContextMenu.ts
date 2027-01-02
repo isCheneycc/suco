@@ -1,6 +1,7 @@
 import { formatFileTargetPath } from "./fileLinks.ts";
 import { relativePosixPath, resolveEditorPath, workspaceAbsolutePath } from "./filePaths.ts";
 import { tr } from "./i18n.ts";
+import { isLocalImageFilePath } from "./messageImages.ts";
 
 export interface AssetThreadBindingInput {
   /** Authoritative thread owning the message/summary's workspace (never substituted with `previewThreadId`). */
@@ -44,12 +45,13 @@ export type InlineFileMenuAction =
   | { kind: "open_workspace_editor"; repoPath: string; absolutePath: string; line?: number }
   | { kind: "reveal_path"; absolutePath: string }
   | { kind: "open_editor"; absolutePath: string; line?: number }
+  | { kind: "open_system"; absolutePath: string }
   | { kind: "copy_path"; text: string; relative: boolean }
   | { kind: "browse_ambiguous"; query: string }
   | { kind: "report_error"; message: string };
 
 export interface InlineFileMenuItem {
-  id: "reveal_in_finder" | "open_editor" | "copy_path" | "copy_relative_path";
+  id: "reveal_in_finder" | "open_editor" | "open_system" | "copy_path" | "copy_relative_path";
   label: string;
   disabled: boolean;
   action: InlineFileMenuAction | null;
@@ -84,6 +86,7 @@ export function buildInlineFileMenu(input: BuildInlineFileMenuInput): InlineFile
   const relOpts = { darwin: isMac };
   const revealLabel = tr("resources.action.reveal_in_finder");
   const editorLabel = tr("message.openInEditor");
+  const defaultAppLabel = tr("images.openWithDefaultApp");
   const copyPathLabel = tr("message.copyPath");
   const copyRelativeLabel = tr("message.copyRelativePath");
 
@@ -122,6 +125,7 @@ export function buildInlineFileMenu(input: BuildInlineFileMenuInput): InlineFile
 
     case "outside_workspace": {
       const relative = relativePosixPath(folder, state.absolutePath, relOpts);
+      const openImageWithDefaultApp = isLocalImageFilePath(state.absolutePath, line);
       return [
         {
           id: "reveal_in_finder",
@@ -129,12 +133,19 @@ export function buildInlineFileMenu(input: BuildInlineFileMenuInput): InlineFile
           disabled: !canReveal,
           action: canReveal ? { kind: "reveal_path", absolutePath: state.absolutePath } : null,
         },
-        {
-          id: "open_editor",
-          label: editorLabel,
-          disabled: !sameMachine,
-          action: sameMachine ? { kind: "open_editor", absolutePath: state.absolutePath, line } : null,
-        },
+        openImageWithDefaultApp
+          ? {
+              id: "open_system",
+              label: defaultAppLabel,
+              disabled: !sameMachine,
+              action: sameMachine ? { kind: "open_system", absolutePath: state.absolutePath } : null,
+            }
+          : {
+              id: "open_editor",
+              label: editorLabel,
+              disabled: !sameMachine,
+              action: sameMachine ? { kind: "open_editor", absolutePath: state.absolutePath, line } : null,
+            },
         {
           id: "copy_path",
           label: copyPathLabel,
@@ -209,6 +220,7 @@ export function buildInlineFileMenu(input: BuildInlineFileMenuInput): InlineFile
     case "fallback": {
       const abs = resolveEditorPath(rawPath, folder);
       const relative = isRelativeInput(rawPath) ? rawPath : abs ? relativePosixPath(folder, abs, relOpts) : null;
+      const openImageWithDefaultApp = isLocalImageFilePath(abs ?? rawPath, line);
       return [
         {
           id: "reveal_in_finder",
@@ -216,12 +228,19 @@ export function buildInlineFileMenu(input: BuildInlineFileMenuInput): InlineFile
           disabled: !(canReveal && abs !== null),
           action: canReveal && abs !== null ? { kind: "reveal_path", absolutePath: abs } : null,
         },
-        {
-          id: "open_editor",
-          label: editorLabel,
-          disabled: !(sameMachine && abs !== null),
-          action: sameMachine && abs !== null ? { kind: "open_editor", absolutePath: abs, line } : null,
-        },
+        openImageWithDefaultApp
+          ? {
+              id: "open_system",
+              label: defaultAppLabel,
+              disabled: !(sameMachine && abs !== null),
+              action: sameMachine && abs !== null ? { kind: "open_system", absolutePath: abs } : null,
+            }
+          : {
+              id: "open_editor",
+              label: editorLabel,
+              disabled: !(sameMachine && abs !== null),
+              action: sameMachine && abs !== null ? { kind: "open_editor", absolutePath: abs, line } : null,
+            },
         {
           id: "copy_path",
           label: copyPathLabel,

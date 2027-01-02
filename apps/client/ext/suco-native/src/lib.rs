@@ -2,11 +2,14 @@
 //! TypeScript declarations are generated into `.nsh/types/suco-native.d.ts`.
 
 mod clipboard;
+mod local_image;
 mod markdown;
 #[cfg(target_os = "macos")]
 mod openui;
 mod thumbnail;
 mod verified;
+
+pub use local_image::LocalImageRead;
 
 use nsh_core::prelude::*;
 
@@ -66,6 +69,13 @@ impl Files {
     /// Selects an existing file or directory in Finder.
     pub async fn reveal(path: String) -> Result<(), String> {
         open_target(path, true).await
+    }
+
+    /// Reads a local raster image file up to `max_bytes`, sniffing PNG/JPEG/GIF/WebP magic bytes off the UI thread.
+    pub async fn read_image(path: String, max_bytes: u32) -> Result<LocalImageRead, String> {
+        blocking(move || local_image::read_local_image(&path, max_bytes))
+            .await
+            .map_err(|error| format!("read_image task failed: {error}"))?
     }
 
     /// Checks every Host-bound file immediately before launch. Returns a failure code or null on success.

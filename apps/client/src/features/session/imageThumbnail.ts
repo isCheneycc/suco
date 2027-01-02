@@ -1,11 +1,6 @@
 // Feature-facing image thumbnail identity, size tier selection, and eligibility policy (zero NSH imports).
-import {
-  assetIdentityOf,
-  resourceKey,
-  resourceVersion,
-  type ContentTarget,
-  type ResourceRef,
-} from "@suco/protocol/client";
+import { resourceVersion, type ContentTarget, type ResourceRef } from "@suco/protocol/client";
+import { imageAssetKey } from "../../stores/messageImages.ts";
 import {
   SUPPORTED_THUMBNAIL_MIMES,
   THUMBNAIL_SOURCE_MAX_BYTES,
@@ -15,23 +10,13 @@ import {
 } from "../../stores/thumbnailCache.ts";
 
 export {
+  imageAssetKey,
   SUPPORTED_THUMBNAIL_MIMES,
   THUMBNAIL_SOURCE_MAX_BYTES,
   THUMBNAIL_TIER_MAX_PX,
   type ThumbnailDescriptor,
   type ThumbnailTier,
 };
-
-/**
- * Canonical image identity across `user_input`, pinned/unpinned `workspace_file`, and `artifact_revision`.
- * Normalizes `artifact_revision` member selection (`filePath ?? ref.memberPath ?? ref.entryPath`) so distinct
- * members of the same revision never collide while identical members share measurements and thumbnails.
- */
-export function imageAssetKey(ref: ResourceRef, filePath?: string): string {
-  if (ref.kind !== "artifact_revision") return assetIdentityOf(ref);
-  const member = filePath ?? ref.memberPath ?? ref.entryPath;
-  return JSON.stringify([resourceKey(ref), member]);
-}
 
 /** Selects the display size tier for an `ImageThumb` box so thumbnails stay crisp on 2x displays without oversizing. */
 export function selectThumbnailTier(options: { full?: boolean; width?: number; height: number }): ThumbnailTier {

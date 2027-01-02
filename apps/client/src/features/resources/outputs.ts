@@ -1,9 +1,11 @@
 import { cleanup, effect, signal, untracked } from "nsh";
-import type { ResourceRef, RpcResult } from "@suco/protocol/client";
+import type { ArtifactRef, ResourceRef, RpcResult } from "@suco/protocol/client";
 import { contentVisible } from "../../platform/visibility.ts";
 import { connection } from "../../services/host.ts";
 import { LatestRequests } from "../../stores/changes.ts";
 import { deviceCache, onOrchestrationEvent, onOrchestrationReset, orchestration } from "../../stores/host.ts";
+import { followVersions } from "../../stores/workbench.ts";
+import { updateWorkbench, workbench } from "../../stores/workbenchState.ts";
 
 type Outputs = RpcResult<"artifacts.outputs">;
 type Load = { status: "ready"; items: Outputs; versions: Map<string, number> } | { status: "failed"; error: unknown };
@@ -12,12 +14,20 @@ const loads = signal(new Map<string, Load>());
 const users = new Map<string, number>();
 const latest = new LatestRequests();
 export const outputsOf = (id: string) => loads().get(id);
+const deliveredIn = (id: string) => {
+  const load = outputsOf(id);
+  return load?.status === "ready" ? load.items : undefined;
+};
 
 export function outputVersion(id: string, resource: ResourceRef) {
   if (resource.kind !== "artifact_revision") return;
   const load = outputsOf(id);
   return load?.status === "ready" ? load.versions.get(resource.revisionId) : undefined;
 }
+
+/** Every delivered version of an artifact, oldest first. */
+export const outputRevisions = (id: string, resource: ArtifactRef) =>
+  deliveredIn(id)?.find((output) => output.ref.artifactId === resource.artifactId)?.revisions ?? [];
 
 export async function refreshOutputs(threadId: string) {
   if (!users.has(threadId)) return;
@@ -26,8 +36,8 @@ export async function refreshOutputs(threadId: string) {
   try {
     const items = await connection.request("artifacts.outputs", { threadId });
     const versions = new Map<string, number>();
-    for (const { revisionIds } of items) {
-      if (revisionIds.length > 1) revisionIds.forEach((id, index) => versions.set(id, index + 1));
+    for (const { revisions } of items) {
+      if (revisions.length > 1) revisions.forEach(({ ref }, index) => versions.set(ref.revisionId, index + 1));
     }
     load = { status: "ready", items, versions };
   } catch (error) {
@@ -54,6 +64,15 @@ export function watchOutputs(threadId: () => string) {
       next.delete(id);
       loads.set(next);
     });
+  });
+}
+
+/** Moves the open artifact tabs along as versions are delivered or rolled back. */
+export function watchOutputTabs() {
+  effect(() => {
+    const stack = workbench();
+    const next = stack && followVersions(stack, deliveredIn);
+    if (next && next !== stack) untracked(() => updateWorkbench(() => next, next.ownerThreadId));
   });
 }
 

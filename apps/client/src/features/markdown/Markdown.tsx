@@ -67,12 +67,19 @@ import { markdownListFontClasses } from "../../stores/typography.ts";
 import type { UiBlockActionPort } from "../../stores/uiActions.ts";
 import { codeBlockKey, isToggled, setToggled } from "../session/expanded.ts";
 import { copyText } from "../session/messageCopy.ts";
-import { isImageUrl, openPreview, previewable } from "../session/Images.tsx";
+import { type PreviewOrigin } from "../session/Images.tsx";
+import {
+  openMessageLink,
+  openResolvedMessageImage,
+  type OpenMessageImageTarget,
+} from "../session/localImagePreview.ts";
+import { resolveAssetFileSource } from "../../stores/fileContextMenu.ts";
+import { collectMessageGallery } from "../../stores/messageImages.ts";
 import { copyPathWithToast } from "../workbench/fileMenu.ts";
 import { openResolvedFile } from "../workbench/openFile.ts";
 import { cachedReplyDocument, documentIdentity } from "./documentCache.ts";
 import { type DerivedMarkdownImageGroups, deriveMarkdownImageGroups } from "./imageGroups.ts";
-import { MarkdownAsset, type MarkdownContext } from "./MarkdownAsset.tsx";
+import { MarkdownAsset, peekResolvedMarkdownAsset, type MarkdownContext } from "./MarkdownAsset.tsx";
 import {
   type MarkdownFenceSource,
   normalizeMarkdownFences,
@@ -451,7 +458,21 @@ export function Markdown(props: MarkdownProps) {
     };
   });
   const finalizedDisplayDoc = () => finalizedView()?.document;
+  const sourceDocument = () => (live()?.document ?? finalizedDoc()) as MarkdownDocument | undefined;
   const baseDocument = computed(() => live()?.document ?? finalizedDisplayDoc());
+  const collectImageGallery = () => {
+    const ctx = untracked(context);
+    const { previewThreadId, resolveThreadId } = resolveAssetFileSource(ctx);
+    return collectMessageGallery(untracked(sourceDocument), {
+      ...ctx,
+      previewThreadId,
+      resolveThreadId,
+      peekResolvedAsset: (raw) => peekResolvedMarkdownAsset(ctx, raw),
+    });
+  };
+  const openMessageImage = (target: OpenMessageImageTarget, origin?: PreviewOrigin) => {
+    openResolvedMessageImage(collectImageGallery, target, origin);
+  };
 
   // Seed already-present code block keys on cold mount, owner recycle, reconnect snapshot, or retained reactivation
   // so pre-existing streaming code blocks never replay entrance animations while genuinely new blocks animate once.
@@ -546,6 +567,8 @@ export function Markdown(props: MarkdownProps) {
     uiActionPort: () => (sourceStreaming() || props.recordedOnly === true ? undefined : props.uiActionPort),
     fenceSource,
     external,
+    collectImageGallery,
+    openMessageImage,
     claimOccurrenceIndex,
   };
 
@@ -606,13 +629,25 @@ export function Markdown(props: MarkdownProps) {
           contextMenu={webLinkContextMenu(true)}
           onContextMenuSelect={onLinkMenuSelect}
           onLinkPress={({ url }) =>
-            // A linked picture (`[![shot](small.png)](large.png)`) the preview can show opens there, as a picture does.
-            isImageUrl(url) && previewable(url)
-              ? openPreview([{ src: url, name: fileNameOf(url) }], 0)
-              : pressLink(url, folder(), props.threadId)
+            openMessageLink({
+              url,
+              name: fileNameOf(url),
+              context: untracked(context),
+              collectGallery: collectImageGallery,
+              openBoundImage: openMessageImage,
+              fallback: (targetUrl, resolveTid) => pressLink(targetUrl, folder(), resolveTid),
+            })
           }
           renderImage={(image) => (
-            <MarkdownAsset image raw={image.src} label={image.alt} context={context()} external={external} />
+            <MarkdownAsset
+              image
+              raw={image.src}
+              label={image.alt}
+              context={context()}
+              external={external}
+              collectImageGallery={collectImageGallery}
+              openMessageImage={openMessageImage}
+            />
           )}
           renderCustom={(node) => {
             if (node.name === LIVE_CODE) {

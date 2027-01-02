@@ -564,3 +564,33 @@ test("resolveAssetSync enforces closed binding synchronously without falling thr
   assert.equal(resolveAssetSync({ threadId: "t", raw: "suco://workspace/w/live.png" }), null);
   assert.equal(resolveAssetSync({ threadId: "t", raw: "docs/diagram.png" }), null);
 });
+
+test("createClientAssets.peek returns cached streaming resolutions without RPC and preserves closed binding", async () => {
+  const shortHandle = formatShortRefHandle(72);
+  let rpcCount = 0;
+  const port = createClientAssets(async ({ targets }) => {
+    rpcCount++;
+    return targets.map(() => ({ kind: "resolved", ref, mime: ref.mime }));
+  }, 0);
+
+  assert.equal(port.peek({ threadId: "t", raw: shortHandle, streaming: true }), null);
+  assert.equal(rpcCount, 0);
+
+  await port.resolve({ threadId: "t", raw: shortHandle, streaming: true });
+  assert.equal(rpcCount, 1);
+
+  // Streaming peek returns the cached resolution without triggering a new RPC.
+  assert.deepEqual(port.peek({ threadId: "t", raw: shortHandle, streaming: true }), {
+    kind: "resolved",
+    ref,
+    mime: ref.mime,
+  });
+  assert.equal(rpcCount, 1);
+
+  // Once finalized (!streaming), unbound immutable handle stays refused (never resurrects streaming cache).
+  assert.deepEqual(port.peek({ threadId: "t", raw: shortHandle, streaming: false }), {
+    kind: "error",
+    reason: "invalid_reference",
+  });
+  assert.equal(rpcCount, 1);
+});

@@ -41,9 +41,17 @@ import {
 } from "../../stores/fileLinks.ts";
 import { fileCategory, isPathLikeLabel, resourceMetaPath } from "../../stores/filePresentation.ts";
 import { registerManagedCache } from "../../stores/memoryGovernor.ts";
+import { showToast } from "../../stores/toast.ts";
+import {
+  isLocalFileRefImageCandidate,
+  isLocalImageFilePath,
+  isNonImageMediaTarget,
+  isSafeRelativeImageTarget,
+  type MessageGallerySlot,
+} from "../../stores/messageImages.ts";
 import { InlineFileLabel, inlineFileClass } from "./InlineFileLabel.tsx";
 import { openOutputGallery, type PreviewOrigin } from "../session/Images.tsx";
-import { imageAssetKey } from "../session/imageThumbnail.ts";
+import { openLocalImagePreview, type OpenMessageImageTarget } from "../session/localImagePreview.ts";
 
 const assets = createClientAssets((params) => connection.request("assets.resolve", params));
 // Resolver results can carry endpoint-bound tickets, including across a same-port reconnect.
@@ -279,6 +287,21 @@ function resolveSync(
   return resolveAssetSync(buildAssetRequest(context, raw, version), loc);
 }
 
+/**
+ * Synchronously peeks the client asset cache for an already-resolved streaming asset (zero RPC / zero I/O).
+ * Returns `null` when the endpoint changed, no thread is bound, or no cached resolution exists.
+ */
+export function peekResolvedMarkdownAsset(context: MarkdownContext, raw: string): ResolvedAssetItem | null {
+  const endpoint = untracked(connection.contentEndpoint);
+  if (!context.threadId || !endpoint || resolverEndpoint !== endpoint) return null;
+  const loc = parseAssetLocator(raw, { streaming: context.streaming });
+  const version =
+    loc.kind === "suco_artifact" || loc.kind === "suco_ref"
+      ? (untracked(artifactAccess).versions.get(context.threadId) ?? untracked(artifactAccess).baseline)
+      : undefined;
+  return assets.peek(buildAssetRequest(context, raw, version));
+}
+
 export function MarkdownAsset(props: {
   context: MarkdownContext;
   raw: string;
@@ -293,6 +316,10 @@ export function MarkdownAsset(props: {
   /** Reactive width ceiling (pt) for inline chips (`props.chip`). */
   maxWidth?: () => number;
   external: (url: string) => void;
+  /** Lazily collects the owning message's reading-order image gallery (zero render-time work). */
+  collectImageGallery?: () => readonly MessageGallerySlot[];
+  /** Opens a resolved image inside the owning message's unified reading-order gallery. */
+  openMessageImage?: (target: OpenMessageImageTarget, origin?: PreviewOrigin) => void;
 }) {
   const host = (): InlineHost => (props.inBubble ? "message" : "reply");
   const inline = () => inlineMetrics(host(), props.block);
@@ -407,11 +434,22 @@ export function MarkdownAsset(props: {
   };
   const openGallery = (ref: ResourceRef, origin?: PreviewOrigin) => {
     const item = resolved();
-    openOutputGallery(
-      props.context.galleryResources ?? props.context.resources ?? [],
-      { attachment: ref, threadId: previewThread(), live: live(), filePath: item?.filePath, mime: item?.mime },
-      origin,
-    );
+    const target: OpenMessageImageTarget = {
+      attachment: ref,
+      rawUrl: props.raw,
+      threadId: previewThread(),
+      live: live(),
+      filePath: item?.filePath,
+      mime: item?.mime,
+      tool: true,
+      ticketUrl: grantUrl(),
+      ticketExpiresAt: item?.grant?.expiresAt,
+    };
+    if (props.openMessageImage) {
+      props.openMessageImage(target, origin);
+      return;
+    }
+    openOutputGallery(props.context.galleryResources ?? props.context.resources ?? [], target, origin);
   };
   const widthCap = () => props.maxWidth?.() ?? (props.inBubble ? INLINE_REF_BUBBLE_MAX_WIDTH : INLINE_REF_MAX_WIDTH);
   const chipCopy = () => (props.chip ? (props.label ?? "") : undefined);
@@ -421,7 +459,9 @@ export function MarkdownAsset(props: {
     const session = connection.resourceSession();
     if (!session?.sameMachine || !session.scopes.includes("read")) return null;
     const target = fallbackLocalTarget();
-    return target && isHostFilePath(target.path) ? target : null;
+    if (!target) return null;
+    if (isHostFilePath(target.path) || isSafeRelativeImageTarget(props.raw)) return target;
+    return null;
   };
   return (
     <If
@@ -496,7 +536,25 @@ export function MarkdownAsset(props: {
                     const category = () => fileCategory(target().path);
                     const openTarget = () => {
                       const tid = resolveThread();
-                      if (tid) void openResolvedFile(tid, target().path, { line: target().line });
+                      if (!tid) return;
+                      const tgt = target();
+                      if (isNonImageMediaTarget(tgt.path, tgt.line, props.image === true)) {
+                        showToast(t("images.unsupportedCannotPreview"), { tone: "error" });
+                        return;
+                      }
+                      if (isLocalFileRefImageCandidate(tgt.path, tgt.line, props.image === true)) {
+                        void openLocalImagePreview({
+                          threadId: tid,
+                          previewThreadId: previewThread(),
+                          turnId: props.context.turnId,
+                          rawUrl: props.raw,
+                          rawPath: tgt.path,
+                          name: display(),
+                          collectGallery: props.collectImageGallery,
+                        });
+                        return;
+                      }
+                      void openResolvedFile(tid, tgt.path, { line: tgt.line });
                     };
                     const openMenu = (pagePosition: { x: number; y: number }) => {
                       const tid = resolveThread();
@@ -599,14 +657,29 @@ export function MarkdownAsset(props: {
         const title = () => props.label || resourceName(value().ref);
         const metaPath = () => resourceMetaPath(value().ref, value().filePath);
         const category = () => fileCategory(metaPath(), value().mime);
-        const openChipAsImagePreview = () => {
-          if (props.inBubble || props.context.streaming) return false;
+        const openChipAsImagePreview = () => isSupportedImageMime(value().mime);
+        const isUnsupportedWorkspaceImage = () => {
           const item = value();
-          if (item.revision || item.grant || item.filePath || !isSupportedImageMime(item.mime)) return false;
-          const bound = resolveBoundImage(props.context, props.raw);
-          return bound !== null && imageAssetKey(bound) === imageAssetKey(item.ref, item.filePath);
+          if (isSupportedImageMime(item.mime) || item.ref.kind !== "workspace_file" || !resolveThread()) return false;
+          const session = connection.resourceSession();
+          if (!session?.sameMachine || !session.scopes.includes("read")) return false;
+          return isLocalImageFilePath(metaPath());
         };
-        const pinBoundImageChip = () => openAttachment(previewThread(), value().ref, true, true);
+        const openUnsupportedWorkspaceImage = () => {
+          const item = value();
+          const tid = resolveThread();
+          if (!tid || item.ref.kind !== "workspace_file") return;
+          void openLocalImagePreview({
+            threadId: tid,
+            previewThreadId: previewThread(),
+            turnId: props.context.turnId,
+            rawUrl: props.raw,
+            rawPath: item.ref.repoPath,
+            name: title(),
+            collectGallery: props.collectImageGallery,
+          });
+        };
+        const pinImageChip = () => openAttachment(previewThread(), value().ref, true, true, live()?.revision);
         return (
           <If
             when={props.chip}
@@ -622,6 +695,7 @@ export function MarkdownAsset(props: {
                 ticketUrl={grantUrl()}
                 ticketExpiresAt={value().grant?.expiresAt}
                 onImagePress={(flight) => openGallery(value().ref, flight)}
+                onFilePress={isUnsupportedWorkspaceImage() ? openUnsupportedWorkspaceImage : undefined}
               />
             }
           >
@@ -636,7 +710,7 @@ export function MarkdownAsset(props: {
               }}
               onMouseUp={(e) => {
                 if (e.button === "left" && e.modifiers.shift) {
-                  if (openChipAsImagePreview()) pinBoundImageChip();
+                  if (openChipAsImagePreview()) pinImageChip();
                   else openAttachment(previewThread(), value().ref, true, false, live()?.revision);
                 }
               }}
@@ -644,10 +718,14 @@ export function MarkdownAsset(props: {
                 if (e.modifiers.shift && e.clickCount) return;
                 if (openChipAsImagePreview()) {
                   if (e.modifiers.shift) {
-                    pinBoundImageChip();
+                    pinImageChip();
                     return;
                   }
                   openGallery(value().ref);
+                  return;
+                }
+                if (!e.modifiers.shift && isUnsupportedWorkspaceImage()) {
+                  openUnsupportedWorkspaceImage();
                   return;
                 }
                 openAttachment(previewThread(), value().ref, e.modifiers.shift, false, live()?.revision);
@@ -657,8 +735,8 @@ export function MarkdownAsset(props: {
                   invalidateFileMenu();
                   void DesktopMenu.popup(
                     [
-                      { label: t("images.pinToRight"), onSelect: pinBoundImageChip },
-                      ...resourceContextMenuItems({ ref: value().ref, surface: "message_file" }),
+                      { label: t("images.pinToRight"), onSelect: pinImageChip },
+                      ...resourceContextMenuItems({ ref: value().ref, surface: "message_file", live: live() }),
                     ],
                     e.pagePosition,
                   );

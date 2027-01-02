@@ -2,10 +2,25 @@ import { imageCopy } from "../resources/imageCopy.ts";
 import { contentVisible } from "../../platform/visibility.ts";
 import { Menu as DesktopMenu } from "nsh/desktop";
 import { openAttachment } from "../workbench/openFile.ts";
+import { copyPathWithToast } from "../workbench/fileMenu.ts";
+import { openWithSystem, revealInFinder } from "../../platform/editor.ts";
 import { touchMapLru } from "../../stores/boundedCache.ts";
 import { formatFileSize as sizeText } from "../../stores/filePresentation.ts";
 import { deviceCache } from "../../stores/host.ts";
 import { registerManagedCache } from "../../stores/memoryGovernor.ts";
+import { showToast } from "../../stores/toast.ts";
+import {
+  canOpenImageWithSystem,
+  isPreviewableLoopbackUrl,
+  isRasterImageUrl,
+  type LocalImagePreloaded,
+} from "../../stores/messageImages.ts";
+import {
+  hasLocalReadSession,
+  probeLocalImageOpenTarget,
+  resolveAssetLocatorPreviewImage,
+  resolveLocalPreviewImage,
+} from "./resolvePreviewImage.ts";
 // Images in a conversation: thumbnails, and the preview a
 // thumbnail opens, the picture on a dark backdrop with its name under it, its size behind an info button, and the
 // other images of the same message a step away.
@@ -20,6 +35,7 @@ import {
   effect,
   Image,
   keymap,
+  platform,
   reduceMotion,
   signal,
   Text,
@@ -30,6 +46,7 @@ import {
 } from "nsh";
 import { Button as BaseButton, Dialog, Popover } from "nsh/base";
 import {
+  ATTACHMENT_MAX_BYTES,
   type ContentTarget,
   type ResourceRef,
   assetIdentityOf,
@@ -37,6 +54,8 @@ import {
   resourceVersion,
 } from "@suco/protocol/client";
 import {
+  IconMenuButton,
+  MenuRow,
   PressSurface,
   RADIUS,
   ToastHost,
@@ -98,7 +117,7 @@ import {
 import { isSupportedImageMime } from "@suco/shared";
 import { t } from "../../platform/i18n.ts";
 
-/** An image to preview: an attachment the Host keeps, or one a reply shows from a URL of its own. */
+/** An image to preview: a Host-managed attachment, a direct preview URL, or a lazily resolved local/workspace target. */
 export type PreviewImage =
   | {
       attachment: ResourceRef;
@@ -113,13 +132,45 @@ export type PreviewImage =
       /** Takes it out of the composer (an image not sent yet). */
       remove?: () => void;
     }
-  | { src: string; name: string };
+  | { src: string; name: string }
+  | {
+      kind: "local_path";
+      rawUrl: string;
+      rawPath: string;
+      name: string;
+      threadId?: string;
+      previewThreadId?: string;
+      turnId?: string;
+      preloaded?: LocalImagePreloaded;
+    }
+  | {
+      kind: "asset_locator";
+      rawUrl: string;
+      name: string;
+      threadId?: string;
+      previewThreadId?: string;
+      turnId?: string;
+    };
+
+type LazyPreviewImage = Extract<PreviewImage, { kind: "local_path" | "asset_locator" }>;
+type ResolvedPreviewImage = Exclude<PreviewImage, LazyPreviewImage>;
+
+const isLocalPathImage = (image: PreviewImage): image is Extract<PreviewImage, { kind: "local_path" }> =>
+  "kind" in image && image.kind === "local_path";
+const isLazyPreviewImage = (image: PreviewImage): image is LazyPreviewImage =>
+  "kind" in image && (image.kind === "local_path" || image.kind === "asset_locator");
 
 /** Whether an attachment shows as an image: one the models take as an image, or one too large for them. */
 export const showsAsImage = (attachment: ResourceRef) => isSupportedImageMime(attachment.mime);
 
 const keyOf = (image: PreviewImage) =>
-  "attachment" in image ? imageAssetKey(image.attachment, image.filePath) : image.src;
+  "attachment" in image
+    ? imageAssetKey(image.attachment, image.filePath)
+    : isLocalPathImage(image)
+      ? `local:${image.threadId ?? ""}:${image.rawPath}`
+      : "kind" in image
+        ? `asset:${image.threadId ?? ""}:${image.rawUrl}`
+        : image.src;
 const nameOf = (image: PreviewImage) => ("attachment" in image ? resourceName(image.attachment) : image.name);
 
 const MAX_IMAGE_ATTEMPTS = 256;
@@ -224,7 +275,7 @@ function buildImageRequest(
  * - Full previews (`thumbnail` omitted) always authorize original pixels independently via `recentGrants`
  *   (unexpired margin) or a fresh `contentGrant`.
  */
-function imageSource(current: () => PreviewImage | null, thumbnail?: () => ThumbnailSourceTarget) {
+function imageSource(current: () => ResolvedPreviewImage | null, thumbnail?: () => ThumbnailSourceTarget) {
   const visible = contentVisible();
   let activeLease: ThumbnailLease | null = null;
   let activeLeaseKey: string | null = null;
@@ -600,9 +651,9 @@ function imageSource(current: () => PreviewImage | null, thumbnail?: () => Thumb
  * Whether the preview can show the image at `url`: the app reads images from this machine only (`nsh.json`'s
  * `network`), so a picture elsewhere opens where links open instead.
  */
-export const previewable = (url: string) => /^http:\/\/127\.0\.0\.1(:\d+)?\//.test(url);
+export const previewable = isPreviewableLoopbackUrl;
 /** Whether a link leads to an image (a reply's linked picture). */
-export const isImageUrl = (url: string) => /^[a-z]+:\/\/[^?#]+\.(png|jpe?g|gif|webp)([?#]|$)/i.test(url);
+export const isImageUrl = isRasterImageUrl;
 
 /** Painted thumbnail rectangle in window coordinates used as the same-root shared-element anchor inside `<Dialog>`. */
 interface FlightRect {
@@ -677,9 +728,44 @@ function thumbImagePresentation(
 
 let nextPreviewId = 0;
 let nextThumbId = 0;
+let previewIntentEpoch = 0;
 const preview = signal<PreviewSession | null>(null);
 /** Thumbnail currently hidden in place while its preview image is lifted off / flying back. */
 const hiddenThumb = signal<PreviewOrigin | null>(null);
+/** Preloaded `blob:` URLs handed to `openPreview` that have not yet been claimed by a mounted `PreviewBody`. */
+const unclaimedPreloaded = new Map<number, string[]>();
+
+export interface PreviewIntentToken {
+  isCurrent(): boolean;
+}
+
+/** Invalidates all pending async image preview open intents (on open, close, or session/cache clear). */
+function invalidatePreviewIntents(): void {
+  previewIntentEpoch++;
+}
+
+/** Claims a new preview open intent; invalidated if another preview opens, closes, or clears before completion. */
+export function beginPreviewIntent(): PreviewIntentToken {
+  const epoch = ++previewIntentEpoch;
+  return {
+    isCurrent: () => epoch === previewIntentEpoch,
+  };
+}
+
+function collectPreloadedBlobs(images: readonly PreviewImage[]): string[] {
+  const urls: string[] = [];
+  for (const image of images) {
+    if (isLocalPathImage(image) && image.preloaded) urls.push(image.preloaded.blobUrl);
+  }
+  return urls;
+}
+
+function revokeUnclaimedSession(sessionId: number): void {
+  const urls = unclaimedPreloaded.get(sessionId);
+  if (!urls) return;
+  unclaimedPreloaded.delete(sessionId);
+  for (const url of urls) URL.revokeObjectURL(url);
+}
 
 /** Preserve source order and open the clicked image, including live or bundle members absent from the gallery. */
 export function openOutputGallery(
@@ -708,9 +794,14 @@ export function openOutputGallery(
 
 /** Opens the preview on `images[index]`, the others a step away. */
 export function openPreview(images: readonly PreviewImage[], index: number, origin?: PreviewOrigin): void {
+  invalidatePreviewIntents();
   if (images.length === 0) return;
+  const preloaded = collectPreloadedBlobs(images);
+  const previous = untracked(preview);
+  if (previous) revokeUnclaimedSession(previous.id);
   const clamped = Math.min(Math.max(index, 0), images.length - 1);
   const id = ++nextPreviewId;
+  if (preloaded.length > 0) unclaimedPreloaded.set(id, preloaded);
   batch(() => {
     hiddenThumb.set(null);
     preview.set({ id, images, index: clamped, origin: origin?.key === keyOf(images[clamped]!) ? origin : null });
@@ -813,7 +904,7 @@ const sizeOf = (key: string) => sizes().get(key) ?? null;
 const failureOf = (url: string | null) => (url === null ? null : (failures().get(url) ?? null));
 
 /** Loads an image again: an attachment from a URL of its own; another image as it was. */
-function retry(image: PreviewImage, failedUrl: string | null) {
+function retry(image: ResolvedPreviewImage, failedUrl: string | null) {
   failures.set(clearImageFailure(failures(), failedUrl));
   if ("attachment" in image) {
     const asset = imageAssetKey(image.attachment, image.filePath);
@@ -856,7 +947,7 @@ export function ImageThumb(props: {
 }) {
   const valid = deviceCache.capture();
   const key = () => (props.attachment ? imageAssetKey(props.attachment, props.filePath) : (props.localUrl ?? null));
-  const source = (): PreviewImage | null => {
+  const source = (): ResolvedPreviewImage | null => {
     const attachment = props.attachment;
     if (attachment) {
       return {
@@ -1242,6 +1333,39 @@ type PreviewPhase =
   | { kind: "closing-fly"; target: FlightRect; src: string; placeholder?: string }
   | { kind: "closing-fade" };
 
+type LocalSlideState =
+  | { kind: "loading" }
+  | {
+      kind: "ready_external";
+      blobUrl: string;
+      absolutePath: string;
+      resolvedPath: string | null;
+      size: number;
+    }
+  | {
+      kind: "upgraded_workspace";
+      image: Extract<PreviewImage, { attachment: ResourceRef }>;
+    }
+  | {
+      kind: "error";
+      reason: string;
+      canRetry?: boolean;
+      openWithSystemPath?: string;
+      menuPath?: string;
+    };
+
+function readyExternalFromPreloaded(
+  preloaded: LocalImagePreloaded,
+): Extract<LocalSlideState, { kind: "ready_external" }> {
+  return {
+    kind: "ready_external",
+    blobUrl: preloaded.blobUrl,
+    absolutePath: preloaded.absolutePath,
+    resolvedPath: preloaded.resolvedPath ?? null,
+    size: preloaded.size,
+  };
+}
+
 function PreviewBody(props: {
   session: () => PreviewSession;
   dialogOpened: boolean;
@@ -1254,10 +1378,167 @@ function PreviewBody(props: {
   const images = () => props.session().images;
   const index = () => props.session().index;
   const current = () => images()[index()]!;
-  const { url, reusableUrl, failure, onImageError, mountImage } = imageSource(current);
   const key = () => keyOf(current());
   const pictureKey = () => `${index()}:${key()}`;
-  const clipboard = imageCopy(pictureKey, current, "button");
+
+  // Manage `blob:` URLs for `local_path` slides across slide transitions, lightbox dismissal, and `deviceCache.onClear`.
+  const ownedBlobUrls = new Set<string>();
+  const registerBlobUrl = (blobUrl: string) => {
+    ownedBlobUrls.add(blobUrl);
+  };
+  const revokeBlobUrl = (blobUrl: string) => {
+    if (!ownedBlobUrls.delete(blobUrl)) return;
+    URL.revokeObjectURL(blobUrl);
+  };
+  const revokeAllOwnedBlobs = () => {
+    for (const blobUrl of ownedBlobUrls) revokeBlobUrl(blobUrl);
+  };
+  unclaimedPreloaded.delete(sessionId);
+  for (const blobUrl of collectPreloadedBlobs(untracked(() => props.session().images))) {
+    registerBlobUrl(blobUrl);
+  }
+  cleanup(revokeAllOwnedBlobs);
+  cleanup(deviceCache.onClear(revokeAllOwnedBlobs));
+
+  const initialImage = untracked(current);
+  const initialLocalSlide: LocalSlideState | null =
+    isLocalPathImage(initialImage) && initialImage.preloaded
+      ? readyExternalFromPreloaded(initialImage.preloaded)
+      : isLazyPreviewImage(initialImage)
+        ? { kind: "loading" }
+        : null;
+  const localSlide = signal<LocalSlideState | null>(initialLocalSlide);
+  const localRetry = signal<{ key: string; count: number }>({ key: "", count: 0 });
+
+  effect(() => {
+    const slideKey = pictureKey();
+    const retryState = localRetry();
+    const isRetry = retryState.key === slideKey && retryState.count > 0;
+    const image = current();
+    if (!isLazyPreviewImage(image)) {
+      localSlide.set(null);
+      return;
+    }
+    if (!isRetry && isLocalPathImage(image) && image.preloaded && ownedBlobUrls.has(image.preloaded.blobUrl)) {
+      const preloaded = image.preloaded;
+      localSlide.set(readyExternalFromPreloaded(preloaded));
+      cleanup(() => revokeBlobUrl(preloaded.blobUrl));
+      return;
+    }
+    localSlide.set({ kind: "loading" });
+    let active = true;
+    let slideBlobUrl: string | null = null;
+    cleanup(() => {
+      active = false;
+      if (slideBlobUrl) {
+        revokeBlobUrl(slideBlobUrl);
+        slideBlobUrl = null;
+      }
+    });
+    const session = connection.resourceSession();
+    if (!session) {
+      localSlide.set({ kind: "error", reason: t("resources.disabledOffline"), canRetry: true });
+      return;
+    }
+    const sessionIdentity = session.identity;
+    const valid = deviceCache.capture();
+    const stillCurrent = () => active && valid() && connection.resourceSession()?.identity === sessionIdentity;
+    const maxMb = ATTACHMENT_MAX_BYTES / 1048576;
+
+    void (async () => {
+      const resolved =
+        image.kind === "asset_locator"
+          ? await resolveAssetLocatorPreviewImage(
+              {
+                threadId: image.threadId,
+                previewThreadId: image.previewThreadId,
+                turnId: image.turnId,
+                rawUrl: image.rawUrl,
+              },
+              stillCurrent,
+            )
+          : await resolveLocalPreviewImage(
+              {
+                threadId: image.threadId,
+                previewThreadId: image.previewThreadId,
+                turnId: image.turnId,
+                rawPath: image.rawPath,
+              },
+              stillCurrent,
+            );
+      if (!resolved || !stillCurrent()) return;
+
+      switch (resolved.kind) {
+        case "managed":
+          localSlide.set({
+            kind: "upgraded_workspace",
+            image: {
+              attachment: resolved.attachment,
+              live: resolved.live,
+              filePath: resolved.filePath,
+              mime: resolved.mime,
+              tool: true,
+              threadId: resolved.threadId,
+              ticketUrl: resolved.ticketUrl,
+              ticketExpiresAt: resolved.ticketExpiresAt,
+            },
+          });
+          return;
+        case "local_bytes": {
+          const blobUrl = URL.createObjectURL(new Blob([resolved.bytes], { type: resolved.mime }));
+          let transferred = false;
+          try {
+            if (!stillCurrent()) return;
+            slideBlobUrl = blobUrl;
+            registerBlobUrl(blobUrl);
+            transferred = true;
+            localSlide.set({
+              kind: "ready_external",
+              blobUrl,
+              absolutePath: resolved.absolutePath,
+              resolvedPath: resolved.resolvedPath,
+              size: resolved.size,
+            });
+          } finally {
+            if (!transferred) URL.revokeObjectURL(blobUrl);
+          }
+          return;
+        }
+        case "degraded":
+          localSlide.set({
+            kind: "error",
+            reason:
+              resolved.reasonKind === "too_large"
+                ? t("images.tooLargeCannotPreview", { maxMb })
+                : t("images.unsupportedCannotPreview"),
+            openWithSystemPath: resolved.canOpenWithSystem ? resolved.absolutePath : undefined,
+            menuPath: hasLocalReadSession() ? resolved.absolutePath : undefined,
+          });
+          return;
+        case "ambiguous":
+          localSlide.set({ kind: "error", reason: t("message.multipleFilesFound") });
+          return;
+        case "error":
+          localSlide.set({ kind: "error", reason: resolved.message, canRetry: resolved.canRetry });
+          return;
+      }
+    })();
+  });
+
+  const effectiveCurrent = (): ResolvedPreviewImage | null => {
+    const image = current();
+    if (!isLazyPreviewImage(image)) return image;
+    const slide = localSlide();
+    if (slide?.kind === "upgraded_workspace") return slide.image;
+    if (slide?.kind === "ready_external") return { src: slide.blobUrl, name: image.name };
+    return null;
+  };
+  const { url, reusableUrl, failure, onImageError, mountImage } = imageSource(effectiveCurrent);
+  const clipboard = imageCopy(
+    () => (effectiveCurrent() ? pictureKey() : null),
+    () => effectiveCurrent() ?? undefined,
+    "button",
+  );
   const localSizes = signal<ReadonlyMap<string, Size>>(
     new Map(initialOrigin ? [[initialOrigin.key, initialOrigin.size]] : []),
   );
@@ -1326,6 +1607,7 @@ function PreviewBody(props: {
   let alive = true;
   let closeTimer: ReturnType<typeof setTimeout> | undefined;
   const finishClose = () => {
+    invalidatePreviewIntents();
     if (untracked(preview)?.id === sessionId) preview.set(null);
   };
   cleanup(() => {
@@ -1343,7 +1625,7 @@ function PreviewBody(props: {
     return p.kind === "closing-fly" || p.kind === "closing-measure" || (p.kind === "open" && p.paired);
   };
   effect(() => {
-    hiddenThumb.set(paired() && failure() === null ? props.session().origin : null);
+    hiddenThumb.set(paired() && activeError() === null ? props.session().origin : null);
   });
   const enterOpenWithoutFlight = () => phase.set({ kind: "open", paired: false });
   const showImage = (nextImages: readonly PreviewImage[], nextIndex: number) => {
@@ -1358,9 +1640,10 @@ function PreviewBody(props: {
     closeTimer = setTimeout(finishClose, PREVIEW_FADE_OUT_MS + CLOSE_UNMOUNT_MARGIN_MS);
   };
   // Shared frames exclude zoom and pan transforms. A return from a transformed image would jump.
-  const atFit = () => checkAtFitZoom?.() === true && untracked(failure) === null && untracked(drawn) !== null;
+  const atFit = () => checkAtFitZoom?.() === true && untracked(activeError) === null && untracked(drawn) !== null;
   const requestClose = (mode: "auto" | "fade" = "auto") => {
     if (untracked(closeLocked)) return;
+    invalidatePreviewIntents();
     if (untracked(infoOpen)) infoOpen.set(false);
     if (untracked(phase).kind === "arming" || untracked(reduceMotion)) return finishClose();
     const origin = untracked(() => props.session().origin);
@@ -1401,8 +1684,91 @@ function PreviewBody(props: {
     if (next >= 0 && next < list.length) showImage(list, next);
   };
   const managedImage = () => {
-    const image = current();
-    return "attachment" in image && !image.localUrl && !image.remove ? image : null;
+    const image = effectiveCurrent();
+    return image && "attachment" in image && !image.localUrl && !image.remove ? image : null;
+  };
+  const externalMenu = () => {
+    if (managedImage() || !hasLocalReadSession()) return null;
+    const slide = isLazyPreviewImage(current()) ? localSlide() : null;
+    if (slide?.kind === "ready_external") {
+      return {
+        path: slide.absolutePath,
+        canOpenDefault: canOpenImageWithSystem(slide.absolutePath, undefined, slide.resolvedPath),
+      };
+    }
+    if (slide?.kind === "error" && slide.menuPath) {
+      return { path: slide.menuPath, canOpenDefault: Boolean(slide.openWithSystemPath) };
+    }
+    return null;
+  };
+  const activeError = () => {
+    const slide = isLazyPreviewImage(current()) ? localSlide() : null;
+    if (slide?.kind === "error") {
+      return {
+        message: slide.reason,
+        canRetry: slide.canRetry === true,
+        openWithSystemPath: slide.openWithSystemPath,
+      };
+    }
+    const fail = failure();
+    if (fail !== null) {
+      const openPath =
+        slide?.kind === "ready_external" &&
+        hasLocalReadSession() &&
+        canOpenImageWithSystem(slide.absolutePath, undefined, slide.resolvedPath)
+          ? slide.absolutePath
+          : undefined;
+      return {
+        message: failureText(fail),
+        canRetry: true,
+        openWithSystemPath: openPath,
+      };
+    }
+    return null;
+  };
+  const openExternalImageWithProbe = (absolutePath: string) => {
+    if (untracked(closeLocked)) return;
+    if (!hasLocalReadSession()) {
+      showToast(t("resources.openFailed", { reason: t("resources.reasons.remote_environment") }), { tone: "error" });
+      return;
+    }
+    const sessionIdentity = connection.resourceSession()?.identity;
+    const valid = deviceCache.capture();
+    void (async () => {
+      try {
+        const probe = await probeLocalImageOpenTarget(absolutePath);
+        if (
+          !alive ||
+          !valid() ||
+          connection.resourceSession()?.identity !== sessionIdentity ||
+          !hasLocalReadSession()
+        ) {
+          return;
+        }
+        if (!probe.ok) {
+          showToast(t("resources.openFailed", { reason: probe.reason }), { tone: "error" });
+          return;
+        }
+        openWithSystem(absolutePath);
+      } catch (error) {
+        if (alive && valid()) {
+          showToast(t("resources.openFailed", { reason: describeFailure(error) }), { tone: "error" });
+        }
+      }
+    })();
+  };
+  const retryCurrent = () => {
+    const cur = current();
+    const slide = isLazyPreviewImage(cur) ? localSlide() : null;
+    if (isLazyPreviewImage(cur) && slide?.kind !== "upgraded_workspace") {
+      failures.set(clearImageFailure(failures(), url()));
+      const slideKey = pictureKey();
+      const prev = untracked(localRetry);
+      localRetry.set({ key: slideKey, count: prev.key === slideKey ? prev.count + 1 : 1 });
+      return;
+    }
+    const resolved = effectiveCurrent();
+    if (resolved) retry(resolved, url());
   };
   const removable = () => {
     const image = current();
@@ -1450,7 +1816,7 @@ function PreviewBody(props: {
   effect(() => {
     if (phase().kind !== "arming" || measuredRoom() === undefined) return;
     const rect = openOriginRect();
-    if (rect === null || failure() !== null || reduceMotion()) enterOpenWithoutFlight();
+    if (rect === null || activeError() !== null || reduceMotion()) enterOpenWithoutFlight();
     else if (rect && anchorLaidOut()) phase.set({ kind: "open", paired: drawn() !== null });
   });
   // onOpen can precede the final window layout. A resize between the two must not leave the dialog transparent.
@@ -1465,14 +1831,16 @@ function PreviewBody(props: {
     }, PREVIEW_ARM_FALLBACK_MS);
     cleanup(() => clearTimeout(timer));
   });
-  /** What the info button shows: the image's size in pixels once loaded, and in bytes for an attachment. */
+  /** What the info button shows: the image's size in pixels once loaded, and in bytes when known. */
   const info = () => {
     const size = naturalOf(key());
-    const image = current();
-    return [
-      size ? `${size.width} × ${size.height}` : null,
-      "attachment" in image ? sizeText(image.attachment.size) : null,
-    ].filter((line) => line !== null);
+    const image = effectiveCurrent();
+    const slide = isLazyPreviewImage(current()) ? localSlide() : null;
+    const bytes =
+      image && "attachment" in image ? image.attachment.size : slide?.kind === "ready_external" ? slide.size : null;
+    return [size ? `${size.width} × ${size.height}` : null, bytes !== null ? sizeText(bytes) : null].filter(
+      (line) => line !== null,
+    );
   };
   // The fade-only exit uses the same duration on all three layers.
   const fadeDuration = (enterMs: number, returnMs = enterMs) => {
@@ -1518,7 +1886,10 @@ function PreviewBody(props: {
             onPress={() => {
               if (untracked(closeLocked)) return;
               const image = managedImage();
-              if (image?.threadId && openAttachment(image.threadId, image.attachment, true, image.tool)) {
+              if (
+                image?.threadId &&
+                openAttachment(image.threadId, image.attachment, true, image.tool, image.live?.revision)
+              ) {
                 requestClose("fade");
               }
             }}
@@ -1560,7 +1931,7 @@ function PreviewBody(props: {
         >
           <If when={phase().kind !== "closing-fly"}>
             <If
-              when={failure() === null ? null : failureText(failure()!)}
+              when={activeError()}
               else={
                 <PreviewPicture
                   pictureKey={pictureKey()}
@@ -1586,16 +1957,33 @@ function PreviewBody(props: {
             >
               {(error) => (
                 <View class="items-center gap-3" onPress={() => {}}>
-                  <Text class={`${uiText("sm")} text-white/80`}>{error()}</Text>
-                  <BaseButton
-                    accessibilityLabel={t("common.retry")}
-                    onPress={() => {
-                      if (!untracked(closeLocked)) retry(current(), url());
-                    }}
-                    class={`${RADIUS.lg} border border-white/30 px-3 py-1.5 hover:bg-white/15`}
-                  >
-                    <Text class={`${uiText("sm")} text-white`}>{t("common.retry")}</Text>
-                  </BaseButton>
+                  <Text class={`${uiText("sm")} text-white/80`}>{error().message}</Text>
+                  <If when={error().openWithSystemPath || error().canRetry}>
+                    <View class="flex-row items-center gap-2">
+                      <If when={error().openWithSystemPath}>
+                        {(path) => (
+                          <BaseButton
+                            accessibilityLabel={t("images.openWithDefaultApp")}
+                            onPress={() => openExternalImageWithProbe(path())}
+                            class={`${RADIUS.lg} border border-white/30 px-3 py-1.5 hover:bg-white/15`}
+                          >
+                            <Text class={`${uiText("sm")} text-white`}>{t("images.openWithDefaultApp")}</Text>
+                          </BaseButton>
+                        )}
+                      </If>
+                      <If when={error().canRetry}>
+                        <BaseButton
+                          accessibilityLabel={t("common.retry")}
+                          onPress={() => {
+                            if (!untracked(closeLocked)) retryCurrent();
+                          }}
+                          class={`${RADIUS.lg} border border-white/30 px-3 py-1.5 hover:bg-white/15`}
+                        >
+                          <Text class={`${uiText("sm")} text-white`}>{t("common.retry")}</Text>
+                        </BaseButton>
+                      </If>
+                    </View>
+                  </If>
                 </View>
               )}
             </If>
@@ -1651,6 +2039,40 @@ function PreviewBody(props: {
                 live={image().live}
                 surface={image().tool ? "tool_image" : "image_preview"}
               />
+            )}
+          </Each>
+          <Each of={externalMenu() ? [externalMenu()!] : []} key={(m) => m.path}>
+            {(menu) => (
+              <IconMenuButton
+                label={t("resources.moreActions")}
+                icon="more"
+                tooltip
+                size="md"
+                align="end"
+                placement="top"
+                class="text-white hover:bg-white/15 hover:text-white"
+                openClass="bg-white/15 text-white"
+              >
+                <If when={platform.name === "macos"}>
+                  <MenuRow
+                    label={t("resources.action.reveal_in_finder")}
+                    icon="finder"
+                    onSelect={() => void revealInFinder(menu().path)}
+                  />
+                </If>
+                <If when={menu().canOpenDefault}>
+                  <MenuRow
+                    label={t("images.openWithDefaultApp")}
+                    icon="openExternal"
+                    onSelect={() => openExternalImageWithProbe(menu().path)}
+                  />
+                </If>
+                <MenuRow
+                  label={t("resources.action.copy_path")}
+                  icon="copy"
+                  onSelect={() => copyPathWithToast(menu().path, false)}
+                />
+              </IconMenuButton>
             )}
           </Each>
         </View>
@@ -1883,6 +2305,8 @@ registerManagedCache({
   name: "session.images",
   estimatedBytes: () => (attempts.size + recentGrants.size() + untracked(sizes).size + untracked(failures).size) * 128,
   onClear() {
+    invalidatePreviewIntents();
+    for (const id of unclaimedPreloaded.keys()) revokeUnclaimedSession(id);
     batch(() => {
       hiddenThumb.set(null);
       preview.set(null);

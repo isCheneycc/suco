@@ -38,6 +38,8 @@ export interface AssetRequest {
 }
 export interface ClientAssetPort {
   resolve(input: AssetRequest): Promise<ResolvedAssetItem | null>;
+  /** Synchronously reads a previously cached resolution without issuing any RPC (used for streaming gallery peeks). */
+  peek(input: AssetRequest): ResolvedAssetItem | null;
   clear(): void;
 }
 function localPath(locator: AssetLocator, workspacePath?: string | null) {
@@ -158,6 +160,25 @@ export function classifyAssetRpcError(error: unknown): {
   return { reason: "resource_io_error", retryable: true };
 }
 
+function assetLookupKey(input: AssetRequest, loc: AssetLocator): { id: string; target: string; key: string } | null {
+  const path = localPath(loc, input.workspacePath);
+  const forwardTilde =
+    loc.kind === "host_path_candidate" &&
+    !path &&
+    loc.path.startsWith("~/") &&
+    !loc.path.split("/").includes("..") &&
+    !input.assetWorkspaceId;
+  if (loc.kind === "host_path_candidate" && !path && !forwardTilde) return null;
+  const target =
+    path && input.assetWorkspaceId
+      ? workspaceAssetUri(input.assetWorkspaceId, path)
+      : path && loc.kind === "host_path_candidate"
+        ? path.split("/").map(encodeURIComponent).join("/")
+        : input.raw;
+  const id = JSON.stringify([input.threadId, input.turnId, input.accessVersion]);
+  return { id, target, key: JSON.stringify([id, target]) };
+}
+
 export function createClientAssets(
   request: (p: RpcParams<"assets.resolve">) => Promise<ResolvedAssetItem[]>,
   delay = 180,
@@ -270,6 +291,28 @@ export function createClientAssets(
       }
       pendingRetries.clear();
     },
+    peek(input) {
+      const loc = parseAssetLocator(input.raw, { streaming: input.streaming });
+      if (loc.kind === "incomplete_stream") return null;
+      const sync = resolveAssetSync(input, loc);
+      if (sync) return sync;
+      if (input.recordedOnly || loc.kind === "anchor") return null;
+      const lookup = assetLookupKey(input, loc);
+      if (!lookup) return null;
+      const cached = cache.get(lookup.key);
+      if (cached?.kind !== "resolved") return null;
+      if (!cached.grant || cached.grant.expiresAt > Date.now() + 1000) return cached;
+      // Preserve immutable ref/mime identity for streaming gallery peeks even if a short-lived ticket expired.
+      if (!cached.revision) {
+        return {
+          kind: "resolved",
+          ref: cached.ref,
+          mime: cached.mime,
+          ...(cached.filePath ? { filePath: cached.filePath } : {}),
+        };
+      }
+      return null;
+    },
     async resolve(input) {
       const { raw, streaming, threadId, turnId } = input;
       const loc = parseAssetLocator(raw, { streaming });
@@ -283,23 +326,9 @@ export function createClientAssets(
         return { kind: "error", reason: "resource_missing" };
       }
       if (loc.kind === "anchor") return { kind: "error", reason: "outside_scope" };
-      const path = localPath(loc, input.workspacePath);
-      const forwardTilde =
-        loc.kind === "host_path_candidate" &&
-        !path &&
-        loc.path.startsWith("~/") &&
-        !loc.path.split("/").includes("..") &&
-        !input.assetWorkspaceId;
-      if (loc.kind === "host_path_candidate" && !path && !forwardTilde)
-        return { kind: "error", reason: "outside_scope" };
-      const target =
-        path && input.assetWorkspaceId
-          ? workspaceAssetUri(input.assetWorkspaceId, path)
-          : path && loc.kind === "host_path_candidate"
-            ? path.split("/").map(encodeURIComponent).join("/")
-            : raw;
-      const id = JSON.stringify([threadId, turnId, input.accessVersion]);
-      const key = JSON.stringify([id, target]);
+      const lookup = assetLookupKey(input, loc);
+      if (!lookup) return { kind: "error", reason: "outside_scope" };
+      const { id, target, key } = lookup;
       const cached = cache.get(key);
       if (cached?.kind === "resolved" && (!cached.grant || cached.grant.expiresAt > Date.now() + 1000)) {
         cache.delete(key);

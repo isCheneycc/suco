@@ -292,7 +292,7 @@ function plainInlineTextWithImages(content: readonly DocInline[]): string {
 
 type NonBodyBlockKind = "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "table" | "th";
 
-function makeUserImageChip(url: string, label: string, blockKind?: NonBodyBlockKind): DocInline {
+function makeUserImageChip(url: string, label: string, blockKind?: NonBodyBlockKind, media = true): DocInline {
   const text = label.trim() || fileNameFromUrl(url) || url;
   if (url.startsWith("suco://")) {
     return {
@@ -303,7 +303,7 @@ function makeUserImageChip(url: string, label: string, blockKind?: NonBodyBlockK
     };
   }
   const target = linkTarget(url);
-  if (target) return makeFileRefNode(text, target, url, true);
+  if (target) return makeFileRefNode(text, target, url, media);
   if (isExternalWebUrl(url)) {
     return withWebIcon({ type: "link", url, content: [{ type: "text", text }] }, blockKind);
   }
@@ -348,18 +348,19 @@ function transformInlines(
         return stampInlineBlock(node, blockKind);
       case "image": {
         if (!inlineFileLinks) return node;
-        return stampInlineBlock(makeUserImageChip(node.src, node.alt ?? "", blockKind), blockKind);
+        return stampInlineBlock(makeUserImageChip(node.src, node.alt ?? "", blockKind, true), blockKind);
       }
       case "link": {
         // Bare autolinks can be recognised before the last digit of a port arrives.
         if (end?.endsWith(node.url) && plainInlineText(node.content) === node.url)
           return { type: "text", text: node.url };
-        // Pure image links (`[![shot](a.png)](b.png)` or `[![shot](a.png)](https://...)`):
-        // replies keep them untouched; user bubbles render them as compact inline chips or external links.
+        // Pure image links (`[![shot](a.png)](b.png)` or `[![shot](a.png)](source.ts)`):
+        // replies keep them untouched; user bubbles render them as compact inline chips or external links
+        // without marking the outer link target as Markdown image syntax (`media`).
         if (isImageOnlyContent(node.content)) {
           if (!inlineFileLinks) return node;
           const label = plainInlineTextWithImages(node.content);
-          return stampInlineBlock(makeUserImageChip(node.url, label, blockKind), blockKind);
+          return stampInlineBlock(makeUserImageChip(node.url, label, blockKind, false), blockKind);
         }
 
         if (files && !containsImage(node.content)) {
@@ -438,7 +439,7 @@ function transformInlines(
 
 // Characters that already provide visual separation before a model chip (opening brackets/quotes and fullwidth
 // CJK punctuation with built-in trailing whitespace).
-const NO_GAP_LEFT_CHARS = new Set("([{\"'‘“（【「『《〈〔，。、：；！？—…·");
+export const NO_GAP_LEFT_CHARS: ReadonlySet<string> = new Set("([{\"'‘“（【「『《〈〔，。、：；！？—…·");
 // Characters that already provide visual separation after a model chip (closing brackets/quotes, punctuation, and
 // fullwidth opening brackets/quotes with built-in leading whitespace).
 const NO_GAP_RIGHT_CHARS = new Set(")]}'\"’”）】」』》〉〕,.;:!?，。、：；！？—…·（【「『《〈〔“‘");

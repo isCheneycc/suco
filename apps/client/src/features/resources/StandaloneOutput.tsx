@@ -33,6 +33,8 @@ export function StandaloneOutput(props: {
   /** When set, renders a supported image as a fixed-aspect responsive grid tile instead of a standalone proportional card. */
   imageAspectRatio?: number;
   onImagePress?: (origin?: PreviewOrigin) => void;
+  /** Optional ordinary-click override for unsupported workspace image files (e.g. toast + openWithSystem). */
+  onFilePress?: () => void;
 }) {
   const title = () => props.title?.trim() || resourceName(props.resource);
   const metaPath = () => resourceMetaPath(props.resource, props.filePath);
@@ -60,8 +62,13 @@ export function StandaloneOutput(props: {
             tooltip={<TooltipText text={`${title()} · ${subtitle()}`} />}
             class="h-full min-w-0 shrink flex-row items-center gap-1.5 hover:bg-transparent"
             onPress={(e) => {
-              if (!e.modifiers.shift || !e.clickCount)
+              if (!e.modifiers.shift || !e.clickCount) {
+                if (!e.modifiers.shift && props.onFilePress) {
+                  props.onFilePress();
+                  return;
+                }
                 openAttachment(props.threadId, props.resource, e.modifiers.shift, false, props.live?.revision);
+              }
             }}
           >
             <OutputLabel title={title()} path={metaPath()} mime={mime()} version={version()} />

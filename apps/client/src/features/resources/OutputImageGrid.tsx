@@ -25,6 +25,7 @@ export function OutputImageGrid(props: {
   threadId: string;
   imageThreadId: string | undefined;
   gallery?: readonly ResourceRef[];
+  onOpenImage?: (clicked: ResourceRef, origin?: PreviewOrigin) => void;
 }) {
   const singleItem = computed(() => (props.images.length === 1 ? props.images[0]! : null));
   const columns = computed(() => gridColumnsFor(props.images.length));
@@ -45,6 +46,10 @@ export function OutputImageGrid(props: {
   const openAt = (clicked: ResourceRef, origin?: PreviewOrigin) => {
     const clickedKey = imageAssetKey(clicked);
     if (!showsAsImage(clicked) || !props.images.some((item) => imageAssetKey(item.attachment) === clickedKey)) {
+      return;
+    }
+    if (props.onOpenImage) {
+      props.onOpenImage(clicked, origin);
       return;
     }
     openOutputGallery(

@@ -322,6 +322,10 @@ test("inlineFileLinks mode (UserMessage) converts handwritten images and local f
           { type: "text", text: " " },
           { type: "link", url: "large.png", content: [{ type: "image", src: "small.png", alt: "大图" }] },
           { type: "text", text: " " },
+          { type: "link", url: "source.ts", content: [{ type: "image", src: "small.png", alt: "源码" }] },
+          { type: "text", text: " " },
+          { type: "image", src: "source.ts", alt: "伪图" },
+          { type: "text", text: " " },
           { type: "link", url: "https://example.com", content: [{ type: "image", src: "small.png", alt: "外链图" }] },
           { type: "text", text: " " },
           { type: "code", code: "src/app.ts:12" },
@@ -362,7 +366,25 @@ test("inlineFileLinks mode (UserMessage) converts handwritten images and local f
   const b2 = out.blocks[2];
   assert.equal(b2?.type, "paragraph");
   if (b2?.type === "paragraph") {
-    const [imgLocal, , imgNoAlt, , imgNoExt, , imgExt, , linkedLocal, , linkedExt, , codeSpan] = b2.content;
+    const [
+      imgLocal,
+      ,
+      imgNoAlt,
+      ,
+      imgNoExt,
+      ,
+      imgExt,
+      ,
+      linkedLocal,
+      ,
+      linkedCode,
+      ,
+      imgCode,
+      ,
+      linkedExt,
+      ,
+      codeSpan,
+    ] = b2.content;
     assert.equal(imgLocal?.type, "custom");
     if (imgLocal?.type === "custom") {
       assert.equal(imgLocal.name, FILE_REF_NODE);
@@ -394,7 +416,21 @@ test("inlineFileLinks mode (UserMessage) converts handwritten images and local f
       assert.equal(linkedLocal.name, FILE_REF_NODE);
       assert.equal(linkedLocal.text, "大图");
       assert.equal(linkedLocal.attributes?.path, "large.png");
-      assert.equal(linkedLocal.attributes?.media, "1");
+      assert.equal(linkedLocal.attributes?.media, undefined);
+    }
+    assert.equal(linkedCode?.type, "custom");
+    if (linkedCode?.type === "custom") {
+      assert.equal(linkedCode.name, FILE_REF_NODE);
+      assert.equal(linkedCode.text, "源码");
+      assert.equal(linkedCode.attributes?.path, "source.ts");
+      assert.equal(linkedCode.attributes?.media, undefined);
+    }
+    assert.equal(imgCode?.type, "custom");
+    if (imgCode?.type === "custom") {
+      assert.equal(imgCode.name, FILE_REF_NODE);
+      assert.equal(imgCode.text, "伪图");
+      assert.equal(imgCode.attributes?.path, "source.ts");
+      assert.equal(imgCode.attributes?.media, "1");
     }
     assert.equal(linkedExt?.type, "link");
     if (linkedExt?.type === "link") {

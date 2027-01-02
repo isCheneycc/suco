@@ -43,10 +43,21 @@ import { commandIn, SKILL_NODE, withoutProvider } from "../../stores/mentions.ts
 import { providerDisplayName } from "../../stores/providerMeta.ts";
 import { showToast } from "../../stores/toast.ts";
 import type { UiBlockActionPort } from "../../stores/uiActions.ts";
-import { isImageUrl, openPreview, previewable } from "../session/Images.tsx";
+import { isImageUrl, previewable, type PreviewOrigin } from "../session/Images.tsx";
+import {
+  openLocalImagePreview,
+  openMessageUrlImage,
+  type OpenMessageImageTarget,
+} from "../session/localImagePreview.ts";
+import {
+  isLocalFileRefImageCandidate,
+  isNonImageMediaTarget,
+  resolveBoundMessageImageLink,
+  type MessageGallerySlot,
+} from "../../stores/messageImages.ts";
 import { OutputImageGrid } from "../resources/OutputImageGrid.tsx";
 import { resolveAssetFileSource } from "../../stores/fileContextMenu.ts";
-import { openInlineFileContextMenu } from "../workbench/fileMenu.ts";
+import { openInlineFileContextMenu, openReadOnlyCopyMenu } from "../workbench/fileMenu.ts";
 import { openResolvedFile } from "../workbench/openFile.ts";
 import { LocalPortLink } from "../localServices/LocalPortLink.tsx";
 import { IMAGE_GROUP_INDEX_ATTR, IMAGE_GROUP_NODE, type MarkdownImageGroupItem } from "./imageGroups.ts";
@@ -95,6 +106,10 @@ export interface MarkdownNodeContext {
   /** Original message, before the live Markdown parser adjusts incomplete syntax. */
   readonly fenceSource?: () => MarkdownFenceSource;
   readonly external?: (url: string) => void;
+  /** Lazily collects the owning message's reading-order image gallery (zero render-time work). */
+  readonly collectImageGallery?: () => readonly MessageGallerySlot[];
+  /** Opens a resolved image inside the owning message's unified reading-order gallery. */
+  readonly openMessageImage?: (target: OpenMessageImageTarget, origin?: PreviewOrigin) => void;
   /** Claims a 0-based sequential occurrence index for streaming fenced blocks lacking AST-stamped attributes. */
   readonly claimOccurrenceIndex?: (language: string, code: string, maxOccurrences?: number) => MarkdownOccurrenceClaim;
 }
@@ -144,6 +159,10 @@ function FileRefNodeView(props: {
   inBubble?: boolean;
   block?: InlineBlockKind;
   maxWidth?: () => number;
+  assetContext?: () => MarkdownContext;
+  pendingDelivery?: () => boolean;
+  collectImageGallery?: () => readonly MessageGallerySlot[];
+  openMessageImage?: (target: OpenMessageImageTarget, origin?: PreviewOrigin) => void;
 }) {
   const active = contentVisible();
   let mounted = true;
@@ -159,12 +178,63 @@ function FileRefNodeView(props: {
   const displayLabel = props.node.text ?? path;
   const copyPath = formatFileTargetPath(line !== undefined ? { path, line } : { path });
   const widthCap = () => props.maxWidth?.() ?? (props.inBubble ? INLINE_REF_BUBBLE_MAX_WIDTH : INLINE_REF_MAX_WIDTH);
+  const isImageCandidate = isLocalFileRefImageCandidate(path, line, attrs.media === "1");
+  const isNonImageMedia = isNonImageMediaTarget(path, line, attrs.media === "1");
+  const resolveAccess = () => {
+    const assetCtx = props.assetContext?.();
+    const binding = assetCtx ? resolveAssetFileSource(assetCtx) : null;
+    const readOnlySnapshot = assetCtx?.recordedOnly === true || (binding !== null && !binding.resolveThreadId);
+    const tid = binding ? binding.resolveThreadId : props.threadId();
+    return { assetCtx, binding, readOnlySnapshot, tid };
+  };
   const open = (event?: PressEvent, pinned = false) => {
     if (rawUrl && isImageUrl(rawUrl) && previewable(rawUrl)) {
-      openPreview([{ src: rawUrl, name: fileNameOf(rawUrl) }], 0);
+      openMessageUrlImage(props.collectImageGallery, rawUrl, fileNameOf(rawUrl));
       return;
     }
-    const tid = props.threadId();
+    const { assetCtx, binding, readOnlySnapshot, tid } = resolveAccess();
+    if (
+      assetCtx &&
+      !props.pendingDelivery?.() &&
+      props.openMessageImage &&
+      line === undefined &&
+      !pinned &&
+      !event?.modifiers.alt &&
+      !event?.modifiers.shift
+    ) {
+      const bound = resolveBoundMessageImageLink(assetCtx, rawUrl ?? path);
+      if (bound) {
+        props.openMessageImage({
+          attachment: bound.ref,
+          rawUrl: rawUrl ?? path,
+          filePath: bound.filePath,
+          mime: bound.mime,
+          threadId: binding?.previewThreadId || props.threadId(),
+          tool: true,
+        });
+        return;
+      }
+    }
+    if (readOnlySnapshot) {
+      showToast(t("resources.reasons.workspace_unavailable"), { tone: "error" });
+      return;
+    }
+    if (isNonImageMedia && !pinned && !event?.modifiers.alt && !event?.modifiers.shift) {
+      showToast(t("images.unsupportedCannotPreview"), { tone: "error" });
+      return;
+    }
+    if (isImageCandidate && !pinned && !event?.modifiers.alt && !event?.modifiers.shift) {
+      void openLocalImagePreview({
+        threadId: tid,
+        previewThreadId: binding?.previewThreadId || props.threadId(),
+        turnId: assetCtx?.turnId,
+        rawUrl: rawUrl ?? path,
+        rawPath: path,
+        name: displayLabel.trim() || fileNameOf(rawUrl ?? path),
+        collectGallery: props.collectImageGallery,
+      });
+      return;
+    }
     if (tid) {
       void openResolvedFile(tid, path, { event, line, pinned });
       return;
@@ -172,15 +242,21 @@ function FileRefNodeView(props: {
     if (connection.resourceSession()?.sameMachine) void openInEditor(path, props.folder(), line);
     else showToast(t("message.cannotLocateWorkspace"), { tone: "error" });
   };
-  const openContextMenu = (pagePosition: { x: number; y: number }) =>
-    openInlineFileContextMenu({
+  const openContextMenu = (pagePosition: { x: number; y: number }) => {
+    const { readOnlySnapshot, tid } = resolveAccess();
+    if (readOnlySnapshot) {
+      openReadOnlyCopyMenu({ path, line, folder: null, pagePosition });
+      return;
+    }
+    return openInlineFileContextMenu({
       path,
       line,
       folder: props.folder(),
-      threadId: props.threadId(),
+      threadId: tid,
       pagePosition,
       isCurrent: () => mounted && active(),
     });
+  };
   return (
     <View
       focusable
@@ -546,6 +622,10 @@ registerMarkdownCustomNode(FILE_REF_NODE, (node, ctx) => (
     inBubble={ctx.inBubble}
     block={blockOf(node)}
     maxWidth={ctx.inlineMaxWidth}
+    assetContext={ctx.assetContext}
+    pendingDelivery={ctx.pendingDelivery}
+    collectImageGallery={ctx.collectImageGallery}
+    openMessageImage={ctx.openMessageImage}
   />
 ));
 
@@ -560,6 +640,8 @@ registerMarkdownCustomNode(ASSET_CARD_NODE, (node, ctx) => {
         label={node.text}
         context={getContext()}
         external={openExternal}
+        collectImageGallery={ctx.collectImageGallery}
+        openMessageImage={ctx.openMessageImage}
       />
     </View>
   );
@@ -580,6 +662,8 @@ registerMarkdownCustomNode(ASSET_CHIP_NODE, (node, ctx) => {
         maxWidth={ctx.inlineMaxWidth}
         context={getContext()}
         external={openExternal}
+        collectImageGallery={ctx.collectImageGallery}
+        openMessageImage={ctx.openMessageImage}
       />
     </If>
   );
@@ -592,6 +676,7 @@ registerMarkdownCustomNode(IMAGE_GROUP_NODE, (node, ctx) => {
   const index = Number(rawIndex);
   const getGroup = ctx.imageGroup;
   const getContext = ctx.assetContext;
+  const openMessageImage = ctx.openMessageImage;
   return (
     <If when={getGroup(index)}>
       {(group) => (
@@ -601,6 +686,20 @@ registerMarkdownCustomNode(IMAGE_GROUP_NODE, (node, ctx) => {
             threadId={resolveAssetFileSource(getContext()).previewThreadId}
             imageThreadId={getContext().threadId}
             gallery={getContext().galleryResources ?? getContext().resources}
+            onOpenImage={
+              openMessageImage
+                ? (clicked, origin) =>
+                    openMessageImage(
+                      {
+                        attachment: clicked,
+                        threadId: resolveAssetFileSource(getContext()).previewThreadId,
+                        tool: true,
+                        mime: clicked.mime,
+                      },
+                      origin,
+                    )
+                : undefined
+            }
           />
         </View>
       )}
