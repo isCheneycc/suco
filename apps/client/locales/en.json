@@ -1606,6 +1606,10 @@
     "deliverablesTruncatedNamed": "#%{number}: showing first %{shown} of %{total} deliverables"
   },
   "tools": {
+    "imageCount": {
+      "one": "%{count} image",
+      "other": "%{count} images"
+    },
     "computer": {
       "viewing": "Viewing",
       "viewed": "Viewed",

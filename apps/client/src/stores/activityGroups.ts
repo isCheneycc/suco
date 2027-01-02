@@ -4,14 +4,16 @@ import type { Item, RuntimeRequestRecord } from "@suco/protocol/client";
 import type { ConversationRow, ConversationState } from "./conversation.ts";
 import { tr, trPlural } from "./i18n.ts";
 import { isPendingBlockingRequest } from "./requestSpecs.ts";
-import { isComputerUse, toolLabel } from "./toolDisplay.ts";
+import { isComputerUse, isImageView, toolHasExpandableDetails, toolLabel } from "./toolDisplay.ts";
 import { callStatus } from "./toolGroups.ts";
 
 type Call = Extract<Item, { kind: "tool_call" }>;
 type CallRow = Extract<ConversationRow, { kind: "item" }> & { item: Call };
 
 function isActivityCall(row: ConversationRow): row is CallRow {
-  return row.kind === "item" && row.item.kind === "tool_call" && isComputerUse(row.item.tool);
+  return (
+    row.kind === "item" && row.item.kind === "tool_call" && (isComputerUse(row.item.tool) || isImageView(row.item.tool))
+  );
 }
 
 function computerApproval({ request }: RuntimeRequestRecord) {
@@ -23,14 +25,18 @@ function deliveredApproval(record: RuntimeRequestRecord) {
   return record.status === "answered" && record.answer?.kind === "approve" && record.deliveryStatus === "delivered";
 }
 
-function bridgesActivity(row: ConversationRow, turnId: string) {
-  if (row.kind === "request") {
+function bridgesActivity(row: ConversationRow, turnId: string, imageView: boolean) {
+  if (!imageView && row.kind === "request") {
     return row.request.turnId === turnId && computerApproval(row.request) && deliveredApproval(row.request);
   }
   return (
     (row.kind === "item" && row.item.kind === "reasoning" && row.item.turnId === turnId) ||
     (row.kind === "live" && row.live.kind === "reasoning" && row.live.turnId === turnId)
   );
+}
+
+function hasOnlyImages({ resources }: Call): boolean {
+  return !!resources?.length && resources.every((ref) => ref.mime.startsWith("image/"));
 }
 
 export function groupActivities(
@@ -54,42 +60,57 @@ export function groupActivities(
       i++;
       continue;
     }
+    const imageView = isImageView(first.item.tool);
     const { turnId } = first.item;
+    const turn = state.turns.get(turnId);
+    const active =
+      turn !== undefined &&
+      (turn.status === "running" || turn.status === "pending") &&
+      turn.interruptRequestedAt === null;
+    const canGroupLiveImages = imageView && active && !state.hasNewer && !blocked.has(turnId);
     const calls: Call[] = [];
     let cursor = i;
     let last = i;
     let running = false;
     while (cursor < rows.length) {
       const row = rows[cursor]!;
-      if (bridgesActivity(row, turnId)) {
+      if (bridgesActivity(row, turnId, imageView)) {
         cursor++;
         continue;
       }
-      if (!isActivityCall(row) || row.item.turnId !== turnId) break;
-      // Same-name decisions may have already been attached to the tool by conversationRows.
-      if (row.approval && !deliveredApproval(row.approval)) break;
+      if (!isActivityCall(row) || row.item.turnId !== turnId || isImageView(row.item.tool) !== imageView) break;
       const status = callStatus(row);
       if (status !== "completed" && status !== "running") break;
+      if (imageView) {
+        if (row.approval || toolHasExpandableDetails(row.item, row.liveOutput)) break;
+        if (status === "completed" && !hasOnlyImages(row.item)) break;
+        if (status === "running" && !canGroupLiveImages) break;
+      } else {
+        // Same-name decisions may have already been attached to the tool by conversationRows.
+        if (row.approval && !deliveredApproval(row.approval)) break;
+      }
       running ||= status === "running";
       calls.push(row.item);
       last = ++cursor;
     }
     if (!calls.length) {
-      // Keep the original tool row, including output and approval details, outside both folds.
-      out.push({ ...first, standalone: true });
+      // Ineligible image views follow the ordinary tool path. CUA keeps its standalone approval/error row.
+      out.push(imageView ? first : { ...first, standalone: true });
       i++;
       continue;
     }
-    const turn = state.turns.get(turnId);
-    const active =
-      turn !== undefined &&
-      (turn.status === "running" || turn.status === "pending") &&
-      turn.interruptRequestedAt === null;
-    const atTail = cursor === rows.length && active;
+    const atTail = cursor === rows.length && (imageView ? canGroupLiveImages : active);
+    // Start the group at the first live view so later images keep the same shimmer.
+    // A confirmed singleton returns to the original tool row.
+    if (imageView && calls.length === 1 && !atTail) {
+      out.push(first);
+      i++;
+      continue;
+    }
+    const waiting = !imageView && running && awaitingApproval.has(turnId);
+    const live = active && (running ? !waiting : atTail && !blocked.has(turnId));
     // Bridge trailing reasoning only while the activity is still the live frontier.
     const end = atTail ? cursor : last;
-    const waiting = running && awaitingApproval.has(turnId);
-    const live = active && (running ? !waiting : atTail && !blocked.has(turnId));
     const images = calls.flatMap((call) =>
       (call.resources ?? []).map((ref, index) => ({ key: call.id + ":" + index, ref })),
     );
@@ -98,13 +119,20 @@ export function groupActivities(
       key: first.key,
       turnId,
       live,
+      ...(imageView ? { imageView: true as const } : {}),
       innerKeys: rows.slice(i, end).map((r) => r.key),
       ordinal: calls.at(-1)!.ordinal,
       title: waiting ? tr("tools.computer.waiting") : live ? tr("tools.computer.viewing") : tr("tools.computer.viewed"),
-      count: images.length ? trPlural("tools.computer.images.one", "tools.computer.images.other", images.length) : "",
-      recent: calls
-        .slice(-3)
-        .map((call) => ({ key: call.id, label: toolLabel(call.tool), image: !!call.resources?.length })),
+      count: images.length
+        ? imageView
+          ? trPlural("tools.imageCount.one", "tools.imageCount.other", images.length)
+          : trPlural("tools.computer.images.one", "tools.computer.images.other", images.length)
+        : "",
+      recent: imageView
+        ? []
+        : calls
+            .slice(-3)
+            .map((call) => ({ key: call.id, label: toolLabel(call.tool), image: !!call.resources?.length })),
       images,
     });
     i = end;

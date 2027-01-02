@@ -217,6 +217,10 @@ export function isComputerUse(tool: ToolCall): boolean {
   return tool.kind === "mcp" && tool.server === "cua_repl" && tool.tool === "js";
 }
 
+export function isImageView(tool: ToolCall): boolean {
+  return tool.kind === "other" && tool.name === "view_image";
+}
+
 /** `text` cut to `max` characters, with an ellipsis when cut. */
 export function clip(text: string, max = MAX_PART): string {
   const chars = [...text];
@@ -713,7 +717,7 @@ function describeOtherTool(tool: Extract<ToolCall, { kind: "other" }>): ToolSema
   const trustedTitle = rawTitle && !isGenericNativeToolTitle(rawTitle, name) ? rawTitle : null;
 
   // Image viewing always shows clean "查看图片" / "View image" without path suffix and uses the media icon.
-  if (name === "view_image") {
+  if (isImageView(tool)) {
     return {
       activity: ACTIVITIES.imageView,
       icon: "fileMedia",

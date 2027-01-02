@@ -1606,6 +1606,10 @@
     "deliverablesTruncatedNamed": "#%{number} 已显示前 %{shown} 项产物，共 %{total} 项"
   },
   "tools": {
+    "imageCount": {
+      "one": "%{count} 张",
+      "other": "%{count} 张"
+    },
     "computer": {
       "viewing": "正在查看",
       "viewed": "已查看",

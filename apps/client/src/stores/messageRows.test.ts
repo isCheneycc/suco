@@ -1055,6 +1055,51 @@ describe("computer activity in conversation history", () => {
     assert.equal(rows.find((r) => r.kind === "activity")?.live, false);
     assert.ok(rows.some((r) => r.kind === "episode" && r.episodeId === "steer" && r.spinning));
   });
+  test("view_image groups preserve order and leave single calls, missing images and diagnostics accessible", () => {
+    const view = (n: number, patch: Partial<Call> = {}): Call => ({
+      ...base("v" + n, "a", n),
+      kind: "tool_call",
+      tool: { kind: "other", name: "view_image", input: { path: `/tmp/shot-${n}.png` }, category: "image" },
+      output: null,
+      status: "completed",
+      resources: [shot],
+      ...patch,
+    });
+    const rows = buildRows(
+      activityInputs([
+        call(2, "capture", { resources: [shot] }),
+        view(3),
+        { ...base("r4", "a", 4), kind: "reasoning", text: "compare" },
+        view(5),
+        command("cmd6", "a", 6, "completed"),
+        view(7),
+        view(8, { resources: undefined }),
+        view(9, { outputDeferred: true }),
+        view(10),
+        view(11),
+        view(12, { output: "diagnostic" }),
+        reply("end", "a", 13),
+      ]),
+      [],
+    );
+    const activities = rows.filter((r) => r.kind === "activity");
+    assert.deepEqual(
+      activities.map((a) => ({
+        key: a.key,
+        imageView: Boolean(a.imageView),
+        recent: a.recent.length,
+        images: a.images.map((i) => i.key),
+      })),
+      [
+        { key: "c2", imageView: false, recent: 1, images: ["c2:0"] },
+        { key: "v3", imageView: true, recent: 0, images: ["v3:0", "v5:0"] },
+        { key: "v10", imageView: true, recent: 0, images: ["v10:0", "v11:0"] },
+      ],
+    );
+    for (const id of ["v7", "v8", "v9", "v12"]) {
+      assert.ok(rows.some((r) => r.kind !== "activity" && rowContainsKey(r, id)));
+    }
+  });
 });
 
 describe("pane-scoped message row cache", () => {

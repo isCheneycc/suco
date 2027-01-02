@@ -1329,7 +1329,7 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
       size: 64,
     };
 
-    // (a) Completed reasoning R -> view_image running -> view_image completes with image resource (moved to outsideAfter).
+    // (a) A generic MCP capture moves to outsideAfter. view_image and CUA own separate activity rows.
     const reasonDone: Item = {
       id: "rPrev",
       threadId: "t1",
@@ -1348,7 +1348,7 @@ describe("liveActivity (Scheme B stable header + 3-row preview + identity motion
       createdAt: 1_300,
       updatedAt: 1_300,
       kind: "tool_call",
-      tool: { kind: "other", name: "view_image", input: { path: "shot.png" }, category: "image" },
+      tool: { kind: "mcp", server: "browser", tool: "capture", input: {} },
       status: "running",
       output: null,
     };
