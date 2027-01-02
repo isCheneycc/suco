@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { statSync, realpathSync, mkdirSync, chmodSync, rmSync, writeFileSync } from "node:fs";
+import { statSync, realpathSync, mkdirSync, chmodSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer, get, type Server } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
+  ATTACHMENT_MAX_BYTES,
   ArtifactUpload,
   PAIR_PATH,
   PREVIEW_MESSAGE_MAX_BYTES,
@@ -1120,6 +1121,20 @@ test("assets.resolve expands ~/ workspace paths and requires exact relative path
       { kind: "error", reason: "outside_scope" },
     ]);
   }
+
+  // Oversized workspace files (> ATTACHMENT_MAX_BYTES) return outside_scope cleanly without throwing ZodError or logging onError.
+  const hugePath = join(workspace.path, "huge.png");
+  writeFileSync(hugePath, png);
+  truncateSync(hugePath, ATTACHMENT_MAX_BYTES + 1);
+  const errors: unknown[] = [];
+  assert.deepEqual(
+    host.resources.assets.resolve("huge.png", {
+      threadId: "t",
+      onError: (err) => errors.push(err),
+    }),
+    { kind: "error", reason: "outside_scope" },
+  );
+  assert.equal(errors.length, 0);
 });
 
 test("websocket disconnect immediately revokes active previews for that connection only", async (t) => {

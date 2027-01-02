@@ -9,10 +9,10 @@ import {
   CommandScopes,
   ComposerStash,
   cutText,
+  cutTextTail,
   decodeOrchestrationEvent,
   formatShortRefHandle,
   InternalCommand,
-  isWellFormedText,
   LiveSession,
   MESSAGE_QUESTION_ANSWER_MAX_LENGTH,
   MESSAGE_QUESTION_OPTION_MAX_LENGTH,
@@ -71,13 +71,44 @@ test("clients cannot use the Host's internal commandId prefix", () => {
   assert.equal(CommandEnvelope.safeParse({ commandId: "client-1", command }).success, true);
 });
 
-test("cutText never ends in half a surrogate pair, and counts the ellipsis toward the limit", () => {
+test("cutText never ends in half a surrogate pair, counts the ellipsis toward the limit, and handles tiny budgets", () => {
   assert.equal(cutText("abc", 5, "…"), "abc");
   assert.equal(cutText("abcdef", 4, "…"), "abc…");
-  // "a😀" is three units: a cut after two would keep a lone high surrogate.
+  // "a😀" is three units: a cut after two would keep a lone high surrogate; three keeps the whole pair.
   assert.equal(cutText("a😀b", 2), "a");
+  assert.equal(cutText("a😀b", 3), "a😀");
+  assert.equal(cutText("😀", 1), "");
   assert.equal(cutText(`${"a".repeat(498)}😀tail`, 500, "…"), `${"a".repeat(498)}…`);
-  assert.ok(isWellFormedText(cutText("😀😀😀", 3)));
+  assert.equal(cutText("😀😀😀", 3), "😀");
+  // Tiny, fractional, and special numeric budgets never exceed `max` or split surrogate pairs in the ellipsis.
+  assert.equal(cutText("abc", 0, "…"), "");
+  assert.equal(cutText("abc", -2, "…"), "");
+  assert.equal(cutText("abc", 1, "…"), "…");
+  assert.equal(cutText("abc", 1, "🚀"), "");
+  assert.equal(cutText("abc", 2, "..."), "..");
+  assert.equal(cutText("abcdef", 2, "a🚀"), "a");
+  assert.equal(cutText("abc", 1.5), "a");
+  assert.equal(cutText("🚀ab", 1.5), "");
+  assert.equal(cutText("abc", Infinity, "…"), "abc");
+  assert.equal(cutText("abc", Number.NaN, "…"), "");
+});
+
+test("cutTextTail never starts in half a surrogate pair and handles tiny and fractional budgets", () => {
+  assert.equal(cutTextTail("abc", 5), "abc");
+  assert.equal(cutTextTail("abc", 3), "abc");
+  assert.equal(cutTextTail("abcdef", 4), "cdef");
+  // "a😀b" is four units: a tail of two starts on the low surrogate of 😀 and skips it; three keeps the whole pair.
+  assert.equal(cutTextTail("a😀b", 2), "b");
+  assert.equal(cutTextTail("a😀b", 3), "😀b");
+  assert.equal(cutTextTail("😀", 1), "");
+  assert.equal(cutTextTail("😀😀😀", 3), "😀");
+  // Tiny, fractional, and special numeric budgets floor cleanly and stay well-defined.
+  assert.equal(cutTextTail("abc", 0), "");
+  assert.equal(cutTextTail("abc", -2), "");
+  assert.equal(cutTextTail("abc", 1.5), "c");
+  assert.equal(cutTextTail("ab🚀", 1.5), "");
+  assert.equal(cutTextTail("abc", Infinity), "abc");
+  assert.equal(cutTextTail("abc", Number.NaN), "");
 });
 
 test("v21 user_input request/answer schemas and request.pauseAutoResolve enforce limits and safety invariants", () => {

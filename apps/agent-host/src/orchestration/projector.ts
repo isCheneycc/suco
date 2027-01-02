@@ -11,6 +11,7 @@ import {
   ResourceRef,
   resourceKey,
   SETTINGS_SCHEMA_VERSION,
+  toWellFormedText,
   type Item,
   type NativeCut,
   type OrchestrationEvent,
@@ -1141,7 +1142,7 @@ function copyRunningTurn(
       i.updated_at as number,
     );
   }
-  const partial = running.partial?.trim() ?? "";
+  const partial = running.partial ? toWellFormedText(running.partial).trim() : "";
   if (partial === "") return;
   const { last } = db
     .prepare(

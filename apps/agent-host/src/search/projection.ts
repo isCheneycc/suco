@@ -8,6 +8,7 @@ import {
   resourceName,
   SessionContext,
   shownText,
+  toWellFormedText,
 } from "@suco/protocol";
 import { projectAssistantSearchText } from "@suco/shared";
 import { projectOpenUiInitialVisibleText } from "../ui/openuiProjector.ts";
@@ -28,11 +29,12 @@ export function shownMessageText(kind: string, content: unknown): string | null 
   const c = content as Record<string, unknown>;
   if (kind === "assistant_message") {
     const rawText = typeof c.text === "string" ? c.text : "";
+    const normalizedText = c.partialSnapshot === true ? toWellFormedText(rawText) : rawText;
     const blocks = Array.isArray(c.blocks)
       ? (c.blocks.filter((entry) => isContentBlockEnvelope(entry)) as ContentBlockEnvelope[])
       : undefined;
-    if (rawText === "" && (!blocks || blocks.length === 0)) return null;
-    return projectAssistantSearchText(shownText(rawText, []), blocks, {
+    if (normalizedText === "" && (!blocks || blocks.length === 0)) return null;
+    return projectAssistantSearchText(shownText(normalizedText, []), blocks, {
       projectOpenUi: (code) => projectOpenUiInitialVisibleText(code),
     });
   }

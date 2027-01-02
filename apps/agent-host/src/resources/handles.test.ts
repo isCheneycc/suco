@@ -288,7 +288,10 @@ test("ResourceCatalog read-only handle helpers format memberPath without implici
   const outputs = catalog.outputs("t1");
   assert.equal(outputs.length, 1);
   assert.equal(outputs[0]?.ref.artifactId, ref.artifactId);
-  assert.deepEqual(outputs[0]?.revisionIds, [ref.revisionId]);
+  assert.deepEqual(
+    outputs[0]?.revisions.map((r) => r.ref),
+    [outputs[0]?.ref],
+  );
 });
 
 test("ResourceCatalog.turnDeliveries folds revisions per (turn, artifact), excludes captures/prose/incomplete tools, orders by deliveryOrdinal, and caps at 64 with accurate total", (t) => {

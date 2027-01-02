@@ -231,7 +231,7 @@ export class ResourceCatalog {
     const rows = this.db
       .prepare(`
       WITH delivered AS (
-        SELECT r.artifact_id, r.id, r.rowid AS revision_order,
+        SELECT r.artifact_id, r.rowid AS revision_order,
           max(i.updated_at) AS delivered_at, max(i.ordinal) AS ordinal
         FROM resource_pins p
         JOIN items i ON i.id=p.owner_id AND i.thread_id=p.thread_id
@@ -246,32 +246,36 @@ export class ResourceCatalog {
             OR (i.kind='tool_call' AND json_extract(i.content,'$.status')='completed')
           )
         GROUP BY r.rowid
-      ), outputs AS (
-        SELECT artifact_id, max(revision_order) AS latest,
-          json_group_array(id ORDER BY revision_order) AS history,
-          max(delivered_at) AS updatedAt, max(ordinal) AS ordinal
-        FROM delivered GROUP BY artifact_id
       )
-      SELECT o.history, o.updatedAt, a.id artifactId, a.environment_id environmentId,
+      SELECT max(d.delivered_at) OVER output AS updatedAt, r.created_at createdAt,
+        a.id artifactId, a.environment_id environmentId,
         a.title, a.kind artifactKind, r.id revisionId, m.id manifestId,
         m.entry_path entryPath, e.size, e.mime, e.blob_digest digest
-      FROM outputs o
-      JOIN artifact_revisions r ON r.rowid=o.latest
-      JOIN artifacts a ON a.id=o.artifact_id
+      FROM delivered d
+      JOIN artifact_revisions r ON r.rowid=d.revision_order
+      JOIN artifacts a ON a.id=d.artifact_id
       JOIN manifests m ON m.id=r.manifest_id
       JOIN manifest_entries e ON e.manifest_id=m.id AND e.path=m.entry_path
-      ORDER BY o.updatedAt DESC, o.ordinal DESC, o.latest DESC
+      WINDOW output AS (PARTITION BY d.artifact_id)
+      ORDER BY updatedAt DESC, max(d.ordinal) OVER output DESC,
+        max(d.revision_order) OVER output DESC, d.revision_order
     `)
       .all(this.environmentId, threadId);
-    return rows.map(({ history, updatedAt, digest, ...entry }) => ({
-      ref: ArtifactRef.parse({
+    const outputs = new Map<string, RpcResult<"artifacts.outputs">[number]>();
+    for (const { updatedAt, createdAt, digest, ...entry } of rows) {
+      const ref = ArtifactRef.parse({
         ...entry,
         kind: "artifact_revision",
         ...(String(entry.mime).startsWith("image/") ? { blobDigest: digest } : {}),
-      }),
-      updatedAt: Number(updatedAt),
-      revisionIds: JSON.parse(String(history)),
-    }));
+      });
+      const revision = { ref, createdAt: Number(createdAt) };
+      const output = outputs.get(ref.artifactId);
+      if (output) {
+        output.ref = ref;
+        output.revisions.push(revision);
+      } else outputs.set(ref.artifactId, { ref, updatedAt: Number(updatedAt), revisions: [revision] });
+    }
+    return [...outputs.values()];
   }
   /**
    * Batch read projection of formal per-turn deliverables (`artifact_delivery` items and completed

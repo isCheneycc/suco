@@ -24,7 +24,7 @@ import {
   type RestoreRecordSource,
   toPeerCaptureEvidence,
 } from "../checkpoints/fileEvidence.ts";
-import { displayReferences, shownText } from "@suco/protocol";
+import { displayReferences, isWellFormedText, shownText, toWellFormedText } from "@suco/protocol";
 import { legacyWorkspaceId } from "../workspaces/binding.ts";
 import type {
   ArtifactRef,
@@ -451,7 +451,9 @@ const toItem = (r: ItemRow): Item => {
   const content: ItemContent =
     parsed.kind === "user_message" && "skills" in parsed && parsed.skills !== undefined
       ? { ...parsed, skills: normalizePersistedSkillMentions(parsed.skills) }
-      : parsed;
+      : parsed.kind === "assistant_message" && parsed.partialSnapshot === true && !isWellFormedText(parsed.text)
+        ? { ...parsed, text: toWellFormedText(parsed.text) }
+        : parsed;
   return {
     id: r.id,
     threadId: r.thread_id,

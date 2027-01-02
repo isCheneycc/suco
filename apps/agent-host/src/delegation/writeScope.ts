@@ -3,10 +3,12 @@
 // blocks a write elsewhere (Codex's writable roots are untested below the project).
 import {
   type Command,
+  cutText,
   type OrchestrationEvent,
   SCOPE_PATHS_MAX,
   type ScopeCheck,
   type Task,
+  toWellFormedText,
   type Turn,
   WRITE_SCOPE_MAX,
 } from "@suco/protocol";
@@ -81,7 +83,7 @@ export async function checkTurn(
     return { paths: outside.slice(0, SCOPE_PATHS_MAX), more: outside.length > SCOPE_PATHS_MAX, error: null };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return { paths: [], more: false, error: message.slice(0, 2000) };
+    return { paths: [], more: false, error: cutText(toWellFormedText(message), 2000) };
   }
 }
 

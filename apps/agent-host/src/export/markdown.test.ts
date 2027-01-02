@@ -49,6 +49,18 @@ test("file names drop characters file systems refuse", () => {
   assert.equal(fileName(thread), "a_b_c__d_e___-abcdef123456.md");
 });
 
+test("file names never split surrogate pairs at the 60 UTF-16 code unit boundary", () => {
+  const cases = [
+    { prefix: 58, expected: `${"文".repeat(58)}🚀-t1.md` },
+    { prefix: 59, expected: `${"文".repeat(59)}-t1.md` },
+    { prefix: 60, expected: `${"文".repeat(60)}-t1.md` },
+  ];
+  for (const { prefix, expected } of cases) {
+    const name = fileName({ id: "t1", title: `${"文".repeat(prefix)}🚀总结` } as never);
+    assert.equal(name, expected);
+  }
+});
+
 test("same titles and id prefixes get files of their own; a second export the same minute gets a new folder", async () => {
   const db = openDatabase(":memory:");
   const o = new Orchestrator(db);

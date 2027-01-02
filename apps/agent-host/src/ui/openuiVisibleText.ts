@@ -1,6 +1,7 @@
 // Extracts deterministic initially visible text from an evaluated OpenUI `ProjectedElement` tree,
 // matching Swift component visibility rules (`Select`, `Chart`, `Table`, `Quote`, `Popover`, `Flashcard`,
 // `FileRef`, `SubmitButton`) and enforcing the final 32 KiB output budget.
+import { cutText, toWellFormedText } from "@suco/protocol";
 import {
   type EvalVal,
   INDETERMINATE,
@@ -61,7 +62,11 @@ export function collectVisibleText(rootVal: EvalVal): string {
     const cleaned = cleanInlineText(raw);
     if (cleaned === "") return;
     const remaining = OPENUI_PROJECTOR_MAX_OUTPUT_CHARS - charCount;
-    const slice = cleaned.length > remaining ? cleaned.slice(0, remaining) : cleaned;
+    const slice = cutText(cleaned, remaining);
+    if (slice === "") {
+      charCount = OPENUI_PROJECTOR_MAX_OUTPUT_CHARS;
+      return;
+    }
     chunks.push(slice);
     charCount += slice.length + 1;
   };
@@ -285,5 +290,5 @@ export function collectVisibleText(rootVal: EvalVal): string {
   };
 
   walkVal(rootVal, 0);
-  return chunks.join("\n");
+  return toWellFormedText(chunks.join("\n"));
 }

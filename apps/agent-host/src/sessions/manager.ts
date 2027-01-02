@@ -14,6 +14,7 @@ import {
   CONTENT_BLOCKS_MAX_PER_MESSAGE,
   type ContentBlockEnvelope,
   cutText,
+  cutTextTail,
   type Effort,
   type EffortSource,
   formatAssetUri,
@@ -4956,9 +4957,8 @@ const TRUNCATED_START = "[truncated]…\n";
 /** What streamed into a live item, for its record: one that kept only its end (over the limit) says so first. */
 function streamedText(item: LiveItem): string {
   if (!item.truncated) return capText(item.text);
-  return (
-    TRUNCATED_START + capText(item.text.slice(TRUNCATED_START.length), ITEM_TEXT_MAX_LENGTH - TRUNCATED_START.length)
-  );
+  const budget = ITEM_TEXT_MAX_LENGTH - TRUNCATED_START.length;
+  return TRUNCATED_START + capText(cutTextTail(item.text, budget), budget);
 }
 
 const CAP_BLOCK_MAX_DEPTH = 33; // 1 for ContentBlockEnvelope root + 32 for protocol payload depth limit

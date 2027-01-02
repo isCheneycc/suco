@@ -2,6 +2,7 @@ import { basename, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
 import { ZodError } from "zod";
 import {
+  ATTACHMENT_MAX_BYTES,
   parseAssetLocator,
   ResourceRef,
   ResourcePath,
@@ -464,6 +465,7 @@ export class AssetResolutionPipeline {
       const stat = files.stat(path);
       if (!stat.exists) return missingResource;
       if (stat.kind !== "file") return refused;
+      if (stat.size > ATTACHMENT_MAX_BYTES) return refused;
       const ref = ResourceRef.parse({
         kind: "workspace_file",
         workspaceId,

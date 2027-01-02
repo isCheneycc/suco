@@ -1,6 +1,12 @@
 import type { Command, NativeCut, SideAnchor, Thread } from "@suco/protocol";
 import { createHash } from "node:crypto";
-import { ACTIVE_TASK_STATUSES, ACTIVE_TURN_STATUSES, isQuestionReplyEntry } from "@suco/protocol";
+import {
+  ACTIVE_TASK_STATUSES,
+  ACTIVE_TURN_STATUSES,
+  cutTextTail,
+  isQuestionReplyEntry,
+  toWellFormedText,
+} from "@suco/protocol";
 import type { DecideContext } from "./decider.ts";
 import type { ReadModel } from "./readModel.ts";
 import { CommandRejected, type EventDraft } from "./types.ts";
@@ -68,7 +74,7 @@ export function openSide(command: Of<"side.open">, ctx: DecideContext): EventDra
 export const SIDE_ANCHOR_TEXT_CHARS = 4000;
 
 /** Clips a running turn's combined reply text to the tail stored in `SideAnchor.mainRunningPartial`. */
-export const clipSidePartial = (reply: string): string | null => reply.slice(-SIDE_ANCHOR_TEXT_CHARS) || null;
+export const clipSidePartial = (reply: string): string | null => cutTextTail(reply, SIDE_ANCHOR_TEXT_CHARS) || null;
 
 /**
  * Whether the main conversation `ownerId` moved on since `anchor`: another turn finished, another one runs, new
@@ -109,7 +115,7 @@ export function promotionRunning(read: ReadModel, side: Thread, through: ReturnT
         turnId: runningTurn.id,
         throughOrdinal: anchor.throughOrdinal,
         openedAt: side.createdAt,
-        partial: anchor.mainRunningPartial,
+        partial: anchor.mainRunningPartial === null ? null : toWellFormedText(anchor.mainRunningPartial),
       }
     : null;
 }

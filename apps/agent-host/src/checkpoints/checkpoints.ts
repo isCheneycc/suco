@@ -3,7 +3,7 @@
 // with a temporary index so the user's staging area, branch and history stay as they are. "Undo this turn"
 // puts the files back as they were then: changed and deleted files are restored, files the turn added are removed.
 // Ignored files are never touched.
-import type { TurnChangeSet, TurnFileChange } from "@suco/protocol";
+import { cutTextTail, type TurnChangeSet, type TurnFileChange } from "@suco/protocol";
 import { parseDelta, repoPaths } from "./delta.ts";
 import type { GitCheckout } from "../git/checkout.ts";
 import { gitEnvironment } from "../git/environment.ts";
@@ -580,7 +580,7 @@ export class Checkpoints {
     const result = await this.#run(cwd, args, env, maxOutputBytes);
     if (result.code !== 0 || result.timedOut) {
       const why = result.timedOut ? "timed out" : `exited with ${result.code}`;
-      throw new Error(`git ${args[0]} ${why}: ${result.stderr.trim().slice(-500)}`);
+      throw new Error(`git ${args[0]} ${why}: ${cutTextTail(result.stderr.trim(), 500)}`);
     }
     if (maxOutputBytes === undefined && result.stdout.length >= OUTPUT_LIMIT) {
       throw new CheckpointUnavailable("incomplete Git output");

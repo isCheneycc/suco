@@ -34,7 +34,7 @@ import type {
   ToolStatus,
   WorkspaceTrustState,
 } from "@suco/protocol";
-import { isLightweightModel, TOOL_IMAGES_MAX } from "@suco/protocol";
+import { cutTextTail, isLightweightModel, TOOL_IMAGES_MAX } from "@suco/protocol";
 import { isSupportedImageMime } from "@suco/shared";
 import type { InputPart, SkillDiscovery } from "../skills/contract.ts";
 
@@ -669,7 +669,7 @@ export type HarnessGoal = Omit<ThreadGoal, "provider">;
 /** Output kept on a tool call (last 2000 characters). */
 export const TOOL_OUTPUT_LIMIT = 2000;
 export const tail = (text: string, limit = TOOL_OUTPUT_LIMIT) =>
-  text.length > limit ? `…${text.slice(text.length - limit)}` : text;
+  text.length > limit ? `…${cutTextTail(text, limit)}` : text;
 
 /** Parsed read-only command actions (`read` / `list` / `search`), excluding `unknown`. */
 export type ReadOnlyCommandAction = Exclude<CommandAction, { type: "unknown" }>;

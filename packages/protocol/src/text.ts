@@ -19,11 +19,25 @@ export function toWellFormedText(value: string): string {
  * toward `max`). Text cut with `slice` alone can end in a lone surrogate, which the Host's schemas refuse.
  */
 export function cutText(value: string, max: number, ellipsis = ""): string {
-  if (value.length <= max) return value;
-  let end = Math.max(0, max - ellipsis.length);
+  const limit = Math.floor(max);
+  if (!(limit > 0)) return "";
+  if (value.length <= limit) return value;
+  if (ellipsis.length >= limit) return cutText(ellipsis, limit);
+  let end = limit - ellipsis.length;
   const last = value.charCodeAt(end - 1);
   if (last >= 0xd800 && last <= 0xdbff) end -= 1;
   return `${value.slice(0, end)}${ellipsis}`;
+}
+
+/** At most `max` UTF-16 units from the end of `value`, never starting in half a surrogate pair. */
+export function cutTextTail(value: string, max: number): string {
+  const limit = Math.floor(max);
+  if (!(limit > 0)) return "";
+  if (value.length <= limit) return value;
+  let start = value.length - limit;
+  const first = value.charCodeAt(start);
+  if (first >= 0xdc00 && first <= 0xdfff) start += 1;
+  return value.slice(start);
 }
 
 /** A string schema that refuses lone surrogates. */

@@ -1,11 +1,12 @@
 // Side chats ("旁聊", `/side`): what a side chat's session is told before its first message. Pure.
+import { cutText, cutTextTail, toWellFormedText } from "@suco/protocol";
 
 /** How much of the main turn's request and of its reply so far go along. */
 const PROMPT_CHARS = 1000;
 const PARTIAL_CHARS = 2000;
 
-const head = (text: string, limit: number) => (text.length > limit ? `${text.slice(0, limit)}…` : text);
-const tail = (text: string, limit: number) => (text.length > limit ? `…${text.slice(text.length - limit)}` : text);
+const head = (text: string, limit: number) => (text.length > limit ? `${cutText(text, limit)}…` : text);
+const tail = (text: string, limit: number) => (text.length > limit ? `…${cutTextTail(text, limit)}` : text);
 
 /**
  * The preface of a side chat's first message in a new session: what a side chat is, read-only while it is, and while
@@ -28,13 +29,14 @@ export function sidePreface(input: {
   }
   const running = input.running;
   if (running) {
-    const asked = running.prompt?.trim() ? ` (the user asked: """${head(running.prompt.trim(), PROMPT_CHARS)}""")` : "";
+    const prompt = running.prompt === null ? "" : toWellFormedText(running.prompt).trim();
+    const asked = prompt ? ` (the user asked: """${head(prompt, PROMPT_CHARS)}""")` : "";
     lines.push(
       `The main conversation's turn was still running when this side chat opened${asked}. Tool calls in progress ` +
         'there may show here as interrupted, with no result or "No response requested."; they were not interrupted, ' +
         "they went on running in the main conversation.",
     );
-    const partial = running.partial.trim();
+    const partial = toWellFormedText(running.partial).trim();
     if (partial !== "") {
       lines.push(`What it had replied by then (still being written):\n"""\n${tail(partial, PARTIAL_CHARS)}\n"""`);
     }

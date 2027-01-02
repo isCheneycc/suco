@@ -2175,8 +2175,8 @@ test("capture artifacts refuse revision and cross-thread outputs stay stable acr
     content: { kind: "assistant_message", text: "shared", resources: [rawShot] },
   });
   assert.deepEqual(
-    (await rpc["artifacts.outputs"]({ threadId })).map((row) => ({ ref: row.ref, revisionIds: row.revisionIds })),
-    [{ ref: generated, revisionIds: [generated.revisionId] }],
+    (await rpc["artifacts.outputs"]({ threadId })).map((row) => row.revisions.map((r) => r.ref)),
+    [[generated]],
   );
   run({ type: "turn.markCompleted", threadId, turnId, status: "completed", error: null, usage: null });
 
@@ -2334,14 +2334,14 @@ test("outputs order by delivery, keep the newest delivered revision and follow r
   assert.deepEqual(s.outputs(threadId)[0], {
     ref: next,
     updatedAt: o.readModel.item("compare")!.updatedAt,
-    revisionIds: [first.revisionId, next.revisionId],
+    revisions: [first, next].map((ref) => ({ ref, createdAt: s.revision(ref.artifactId, ref.revisionId).createdAt })),
   });
   run({ type: "thread.rollBack", threadId, fromTurnId: nextTurn, scope: null, conversations: [] });
   assert.deepEqual(s.outputs(threadId), [
     {
       ref: first,
       updatedAt: o.readModel.item("member")!.updatedAt,
-      revisionIds: [first.revisionId],
+      revisions: [{ ref: first, createdAt: s.revision(first.artifactId, first.revisionId).createdAt }],
     },
   ]);
 });
@@ -2350,7 +2350,7 @@ test("outputs in another thread never follow unshared edits or count attached in
   const { run, o, rpc, create, part } = setup(t);
   const shared = await create("public");
   const input = await create("context");
-  await rpc["artifacts.revise"]({
+  const newer = await rpc["artifacts.revise"]({
     commandId: randomUUID(),
     artifactId: shared.artifactId,
     expectedHeadRevisionId: shared.revisionId,
@@ -2373,7 +2373,36 @@ test("outputs in another thread never follow unshared edits or count attached in
     rows.map((row) => row.ref),
     [shared],
   );
-  assert.deepEqual(rows[0]!.revisionIds, [shared.revisionId]);
+  assert.deepEqual(
+    rows[0]!.revisions.map((r) => r.ref),
+    [shared],
+  );
+  // Sharing a newer revision first and an older revision later still orders revisions by the revision chain.
+  const outOfOrderThread = "out-of-order";
+  run({ type: "thread.create", threadId: outOfOrderThread, projectId: null, title: "", ...THREAD_DEFAULTS });
+  run({ type: "thread.sendMessage", threadId: outOfOrderThread, messageId: "m1", text: "share" });
+  const t1 = o.readModel.activeTurn(outOfOrderThread)!.id;
+  run({ type: "turn.markStarted", threadId: outOfOrderThread, turnId: t1, nativeTurnId: "n1", conversation: "c1" });
+  run({
+    type: "item.record",
+    threadId: outOfOrderThread,
+    turnId: t1,
+    itemId: "share-newer",
+    content: { kind: "assistant_message", text: "newer", resources: [newer] },
+  });
+  run({
+    type: "item.record",
+    threadId: outOfOrderThread,
+    turnId: t1,
+    itemId: "share-older",
+    content: { kind: "assistant_message", text: "older", resources: [shared] },
+  });
+  const ordered = await rpc["artifacts.outputs"]({ threadId: outOfOrderThread });
+  assert.deepEqual(ordered[0]!.ref, newer);
+  assert.deepEqual(
+    ordered[0]!.revisions.map((r) => r.ref),
+    [shared, newer],
+  );
 });
 
 test("P2 & P3: user_input and workspace_snapshot allocate handles, enforce unified thread isolation across managed and materialized paths, and recordInlineAssets/recordAssets flag truncation", async (t) => {

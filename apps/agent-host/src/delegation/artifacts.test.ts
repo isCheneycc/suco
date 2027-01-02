@@ -12,7 +12,14 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { formatAssetUri, parseAssetLocator, type ArtifactRef, type Command, type ModelSelection } from "@suco/protocol";
+import {
+  Artifact,
+  formatAssetUri,
+  parseAssetLocator,
+  type ArtifactRef,
+  type Command,
+  type ModelSelection,
+} from "@suco/protocol";
 import { finishClear } from "../api/rpc.ts";
 import { resolveWorkspaceFile } from "../files/resolveFile.ts";
 import { ProviderRegistry } from "../harnesses/registry.ts";
@@ -25,6 +32,7 @@ import {
   INLINE_ARTIFACT_MAX_BYTES,
   MAX_DIR_SCAN_ENTRIES,
   MAX_SINGLE_DIR_ENTRIES,
+  prepareArtifactPayload,
 } from "../resources/artifactImport.ts";
 import { ResourceIntegrityError } from "../resources/files.ts";
 import { recordPendingResourceRemovals } from "../resources/sweep.ts";
@@ -1455,5 +1463,42 @@ describe("Suco MCP artifact tools & session drafts", () => {
     assert.equal(revReplayRolledBack.ref, rev1.ref);
     assert.equal(revReplayRolledBack.delivered, false);
     assert.equal(revReplayRolledBack.replayed, true);
+  });
+
+  test("publish_artifact preserves 255-code-point emoji titles, truncates overlong titles safely, and read_artifact never splits surrogate pairs", async (t) => {
+    const f = createFixture(t);
+    f.startTurn("t1", "emoji artifact boundaries");
+
+    // 254 ASCII + 1 astral emoji = 255 Unicode code points (256 UTF-16 code units): kept intact & valid under Artifact schema.
+    const exact255 = `${"a".repeat(254)}🚀`;
+    const exactPub = (await f.tools.call("t1", "publish_artifact", {
+      title: exact255,
+      entryPath: "exact.txt",
+      content: `${"文".repeat(5)}🚀tail`,
+    })) as { ref: string };
+    const exactRef = f.resolveRef(exactPub.ref);
+    const exactArtifact = Artifact.parse(f.orchestrator.resources.list("t1").find((a) => a.id === exactRef.artifactId));
+    assert.equal(exactArtifact.title, exact255);
+
+    // Over-255-code-point titles with astral emoji at/around the boundary truncate cleanly in `prepareArtifactPayload`.
+    const thread = f.orchestrator.readModel.thread("t1")!;
+    const overCases = [
+      { input: `${"b".repeat(254)}🚀多余`, expected: `${"b".repeat(254)}🚀` },
+      { input: `${"c".repeat(255)}🚀多余`, expected: "c".repeat(255) },
+      { input: "🚀".repeat(260), expected: "🚀".repeat(255) },
+    ];
+    for (const { input, expected } of overCases) {
+      const prepared = prepareArtifactPayload(f.orchestrator, thread, { title: input, content: "ok" });
+      assert.equal(prepared.title, expected);
+      assert.equal(Artifact.shape.title.parse(prepared.title), expected);
+    }
+
+    // read_artifact maxChars hitting the middle of a surrogate pair truncates safely.
+    const read = (await f.tools.call("t1", "read_artifact", {
+      ref: exactPub.ref,
+      maxChars: 6,
+    })) as { content: string; truncated: boolean };
+    assert.equal(read.truncated, true);
+    assert.equal(read.content, "文".repeat(5));
   });
 });

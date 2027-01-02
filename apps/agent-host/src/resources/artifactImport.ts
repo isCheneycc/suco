@@ -5,6 +5,7 @@ import {
   ATTACHMENT_MAX_BYTES,
   ArtifactRef,
   ResourcePath,
+  toWellFormedText,
   type Artifact,
   type ArtifactUpload,
   type PublicationIntent,
@@ -722,7 +723,8 @@ export function prepareArtifactPayload(
 
   const entry = entries.find((e) => e.path === entryPath)!;
   const kind = inferArtifactKind(entry, entries.length, input.kind);
-  const title = (input.title?.trim() || options.fallbackTitle || defaultTitle || basename(entryPath)).slice(0, 255);
+  const rawTitle = input.title?.trim() || options.fallbackTitle || defaultTitle || basename(entryPath);
+  const title = [...toWellFormedText(rawTitle)].slice(0, 255).join("");
   if (!title) throw new ArtifactImportError("artifact title must not be empty");
   return { title, kind, entryPath, entries };
 }

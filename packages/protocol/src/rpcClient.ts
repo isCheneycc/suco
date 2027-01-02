@@ -472,7 +472,15 @@ export const rpcResultFactories = {
   "preview.revokeSession": () => z.strictObject({}),
   "preview.bridgeAction": () => PreviewBridgeResponse,
   "artifacts.outputs": () =>
-    z.array(z.strictObject({ ref: ArtifactRef, updatedAt: Timestamp, revisionIds: z.array(z.uuid()) })),
+    z.array(
+      z.strictObject({
+        /** The newest delivered revision. */
+        ref: ArtifactRef,
+        updatedAt: Timestamp,
+        /** Every delivered revision in revision-chain order, oldest first. The last one is `ref`. */
+        revisions: z.array(z.strictObject({ ref: ArtifactRef, createdAt: Timestamp })),
+      }),
+    ),
   "artifacts.list": () => z.array(Artifact),
   "artifacts.get": () =>
     z.object({

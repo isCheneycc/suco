@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { ITEM_TEXT_MAX_LENGTH, requestTarget, resourceKey } from "@suco/protocol";
+import { isWellFormedText, ITEM_TEXT_MAX_LENGTH, requestTarget, resourceKey } from "@suco/protocol";
 import { LiveItem } from "@suco/protocol/client";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -812,15 +812,23 @@ describe("session manager", () => {
     await h.send("m2");
     h.run({ type: "queue.sendNow", threadId: "t1", messageId: "m2" });
     await h.sessions.idle();
-    h.session().emit({ type: "message.delta", turnId, itemId: ids[0]!, text: `START${"X".repeat(1_000_000)}` });
+    // Place a surrogate pair across the `TRUNCATED_START.length` (13) cut point in the 1M-unit tail.
+    const cutPrefixLen = "[truncated]…\n".length - 1;
+    h.session().emit({
+      type: "message.delta",
+      turnId,
+      itemId: ids[0]!,
+      text: `START${"A".repeat(cutPrefixLen)}🚀${"X".repeat(ITEM_TEXT_MAX_LENGTH - cutPrefixLen - 2)}`,
+    });
     h.session().emit({ type: "message.delta", turnId, itemId: ids[1]!, text: "after" });
     for (const id of ids) h.session().emit({ type: "message.completed", turnId, itemId: id, text: "ignored" });
     await h.sessions.idle();
     const replies = h.items().flatMap((i) => (i.kind === "assistant_message" ? [i.text] : []));
     assert.equal(replies.length, 4);
     assert.deepEqual(replies.slice(0, 2), ["before", "before"]);
-    assert.ok(replies[2]!.startsWith("[truncated]…\n") && !replies[2]!.includes("START"));
-    assert.ok(replies[2]!.length <= 1_000_000);
+    assert.ok(replies[2]!.startsWith("[truncated]…\nX") && !replies[2]!.includes("START"));
+    assert.ok(replies[2]!.length <= ITEM_TEXT_MAX_LENGTH);
+    assert.equal(isWellFormedText(replies[2]!), true);
     assert.equal(replies[3], "after");
   });
 

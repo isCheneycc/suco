@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { extractAuthorizedOpenUiSubmitActions } from "./openuiAst.ts";
-import { projectOpenUiInitialVisibleText } from "./openuiProjector.ts";
+import { OPENUI_PROJECTOR_MAX_OUTPUT_CHARS, projectOpenUiInitialVisibleText } from "./openuiProjector.ts";
 
 describe("OpenUI spec, strict AST action validator, and bounded deterministic search projector", () => {
   test("strict AST analyzer authorizes unique static SubmitButton IDs and rejects dynamic, repeated, duplicate, or unclosed declarations", () => {
@@ -426,5 +426,21 @@ root = Col([
 ])
     `;
     assert.deepEqual([...extractAuthorizedOpenUiSubmitActions(setStrTargetOk).authorizedActionIds], ["str_target_ok"]);
+  });
+
+  test("projector keeps output well-formed when budget cuts mid-surrogate or @Slice splits a surrogate pair", () => {
+    // 1. Output budget cut point lands directly between the high and low surrogate of 🚀.
+    const prefix = "a".repeat(OPENUI_PROJECTOR_MAX_OUTPUT_CHARS - 1);
+    const budgetSplitOut = projectOpenUiInitialVisibleText(`root = Col([Text("${prefix}🚀tail")])`);
+    assert.equal(budgetSplitOut, prefix);
+
+    // 2. Remaining budget of 1 UTF-16 unit before 🚀 does not emit a lone surrogate or trailing blank line.
+    const first = "a".repeat(OPENUI_PROJECTOR_MAX_OUTPUT_CHARS - 2);
+    const tightTailOut = projectOpenUiInitialVisibleText(`root = Col([Text("${first}"), Text("🚀tail")])`);
+    assert.equal(tightTailOut, first);
+
+    // 3. `@Slice("🚀", 0, 1)` produces a lone surrogate inside evaluation; projector normalizes it at output exit.
+    const sliceOut = projectOpenUiInitialVisibleText('root = Col([Text(@Slice("🚀", 0, 1)), Text("OK")])');
+    assert.equal(sliceOut, "\uFFFD\nOK");
   });
 });

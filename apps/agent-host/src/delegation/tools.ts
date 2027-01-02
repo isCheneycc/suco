@@ -1366,7 +1366,7 @@ export class SucoTools {
       isBinary: false,
       truncated,
       ...(decoded.truncated ? {} : { totalChars: decoded.text.length }),
-      content: decoded.text.length > limit ? decoded.text.slice(0, limit) : decoded.text,
+      content: cutText(decoded.text, limit),
     };
   }
 

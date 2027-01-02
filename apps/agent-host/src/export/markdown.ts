@@ -1,6 +1,7 @@
 import {
   type ContentBlockEnvelope,
   type ContextCompactionStatus,
+  cutText,
   HOST_TURN_ERROR_CODES,
   parseHostTurnError,
   formatAssetUri,
@@ -545,9 +546,7 @@ const unsafe = (text: string) => text.replace(/[/\\:*?"<>|]/g, "_").replace(/\p{
 /** A name safe on every file system: the title, short, then the whole id (unique: titles repeat, id prefixes too). */
 export function fileName(thread: Thread, locale?: ExportLocale): string {
   const fallback = exportStrings(locale).untitledSession;
-  const title = unsafe(thread.title || fallback)
-    .slice(0, 60)
-    .trim();
+  const title = cutText(unsafe(thread.title || fallback), 60).trim();
   return `${title || fallback}-${unsafe(thread.id)}.md`;
 }
 

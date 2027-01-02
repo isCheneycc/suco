@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { rmSync } from "node:fs";
 import { afterEach, describe, test } from "node:test";
-import type { Command, Item, ModelSelection } from "@suco/protocol";
+import { isWellFormedText, RpcMethods, type Command, type Item, type ModelSelection } from "@suco/protocol";
 import { makeTempDir } from "../temp.ts";
 import { createRpcHandlers } from "../api/rpc.ts";
 import { ResumeUnavailable } from "../harnesses/contract.ts";
@@ -805,6 +805,137 @@ describe("side chats (旁聊)", () => {
     assert.equal(fallbackSession.input.side?.mainNativeId, null);
     assert.match(handedOff(fallbackSession) ?? "", /PIONEER-7/, "pre-/clear main history stays in fallback");
     await h.reply(fallbackSession);
+  });
+
+  test("surrogate boundaries at 4000-unit side anchors and 1000/2000-unit preface limits stay well-formed through open and promote", async () => {
+    const h = await setup({ fork: { renumber: true } });
+    await h.exchange("t1", "m1");
+    const prompt = `${"问".repeat(999)}🚀${"问".repeat(2998)}🚀tail`;
+    const partial = `${"前".repeat(10)}🚀${"答".repeat(1998)}🚀${"答".repeat(1999)}`;
+    const expectedPartial = `${"答".repeat(1998)}🚀${"答".repeat(1999)}`;
+
+    h.run({ type: "thread.sendMessage", threadId: "t1", messageId: "m-long-surrogate", text: prompt });
+    await h.sessions.idle();
+    const main = h.claude.sessions[0]!;
+    main.emit({ type: "message.delta", turnId: main.turnId!, itemId: "stream-surrogate", text: partial });
+    const sideId = await h.open();
+
+    const anchor = h.read.sideAnchor(sideId)!;
+    assert.equal(anchor.mainRunningPrompt, `${"问".repeat(999)}🚀${"问".repeat(2998)}`);
+    assert.equal(anchor.mainRunningPartial, expectedPartial);
+
+    const fork = h.claude.sessions[1]!;
+    const preface = fork.input.side?.preface ?? "";
+    assert.equal(isWellFormedText(preface), true);
+    assert.ok(preface.includes(`${"问".repeat(999)}…`));
+    assert.ok(preface.includes(`…${"答".repeat(1999)}`));
+
+    await h.exchange(sideId, "q1");
+    await h.reply(main);
+
+    const { threadId: childId } = await h.rpc["thread.side.promote"]({
+      commandId: randomUUID(),
+      sideThreadId: sideId,
+    });
+    await h.sessions.idle();
+
+    const history = await h.rpc["thread.history"]({ threadId: childId, beforeOrdinal: null, limit: 100 });
+    const parsedHistory = RpcMethods["thread.history"].result.parse(history);
+    const snapshotItem = parsedHistory.items.find(
+      (i): i is Extract<Item, { kind: "assistant_message" }> =>
+        i.kind === "assistant_message" && i.partialSnapshot === true,
+    );
+    assert.ok(snapshotItem, "promoted child has partialSnapshot assistant_message");
+    assert.equal(snapshotItem.text, expectedPartial);
+  });
+
+  test("legacy corrupted side_anchor and partialSnapshot rows stay normalized across events, promote, history, and search", async () => {
+    const h = await setup({ fork: { renumber: true } });
+    await h.exchange("t1", "m1");
+    await h.send("t1", "running prompt");
+    const main = h.claude.sessions[0]!;
+    main.emit({ type: "message.delta", turnId: main.turnId!, itemId: "legacy-stream", text: "running reply" });
+    const sideId = await h.open();
+    const anchor = h.read.sideAnchor(sideId)!;
+
+    // Corrupt the persisted JSON anchor directly in SQLite (JSON escapes preserve lone surrogates).
+    h.db.prepare("UPDATE threads SET side_anchor = ? WHERE id = ?").run(
+      JSON.stringify({
+        ...anchor,
+        mainRunningPrompt: "legacyPrompt\uD83D",
+        mainRunningPartial: "\uDE80legacyPartial",
+      }),
+      sideId,
+    );
+    await h.sessions.closeIdleProviderSessions("claude");
+    await h.sessions.idle();
+
+    // Rebuilding the side preface from the legacy anchor sanitizes lone surrogates before sending to the provider.
+    await h.send(sideId, "legacy?");
+    const rebuilt = h.claude.sessions.at(-1)!;
+    const preface = rebuilt.input.side?.preface ?? "";
+    assert.equal(isWellFormedText(preface), true);
+    assert.ok(preface.includes("legacyPrompt\uFFFD"));
+    assert.ok(preface.includes("\uFFFDlegacyPartial"));
+    await h.reply(rebuilt);
+    await h.reply(main);
+
+    // Promoting from the legacy anchor normalizes both the emitted `thread.sidePromoted` event and the new snapshot item.
+    const { threadId: childId } = await h.rpc["thread.side.promote"]({
+      commandId: randomUUID(),
+      sideThreadId: sideId,
+    });
+    await h.sessions.idle();
+
+    const promotedEventRow = h.db
+      .prepare("SELECT payload FROM events WHERE type = 'thread.sidePromoted' ORDER BY sequence DESC LIMIT 1")
+      .get() as { payload: string } | undefined;
+    assert.ok(promotedEventRow, "expected thread.sidePromoted event");
+    const promotedPayload = JSON.parse(promotedEventRow.payload) as {
+      running: { partial: string | null } | null;
+    };
+    assert.equal(promotedPayload.running?.partial, "\uFFFDlegacyPartial");
+
+    const promotedHistory = RpcMethods["thread.history"].result.parse(
+      await h.rpc["thread.history"]({ threadId: childId, beforeOrdinal: null, limit: 100 }),
+    );
+    const promotedSnapshot = promotedHistory.items.find(
+      (i): i is Extract<Item, { kind: "assistant_message" }> =>
+        i.kind === "assistant_message" && i.partialSnapshot === true,
+    );
+    assert.ok(promotedSnapshot);
+    assert.equal(promotedSnapshot.text, "\uFFFDlegacyPartial");
+    const rawPromotedRow = h.db.prepare("SELECT content FROM items WHERE id = ?").get(promotedSnapshot.id) as {
+      content: string;
+    };
+    assert.equal((JSON.parse(rawPromotedRow.content) as { text: string }).text, "\uFFFDlegacyPartial");
+
+    // Simulate an already-persisted historical corrupted `partialSnapshot: true` row in SQLite.
+    h.db
+      .prepare("UPDATE items SET content = ? WHERE id = ?")
+      .run(
+        JSON.stringify({ kind: "assistant_message", text: "\uDE80storedCorrupt", partialSnapshot: true }),
+        promotedSnapshot.id,
+      );
+    const readBack = RpcMethods["thread.history"].result.parse(
+      await h.rpc["thread.history"]({ threadId: childId, beforeOrdinal: null, limit: 100 }),
+    );
+    const healed = readBack.items.find((i) => i.id === promotedSnapshot.id);
+    assert.ok(healed && healed.kind === "assistant_message");
+    assert.equal(healed.text, "\uFFFDstoredCorrupt");
+
+    // Both global search (⌘K) and in-thread search (⌘F) normalize historical corrupted partialSnapshot text.
+    const globalSearch = h.read.searchMessages("storedCorrupt");
+    const globalHit = globalSearch.hits.find((hit) => hit.itemId === promotedSnapshot.id);
+    assert.ok(globalHit, "global search hits historical partialSnapshot row");
+    assert.equal(isWellFormedText(globalHit.snippet), true);
+    assert.ok(globalHit.snippet.includes("\uFFFDstoredCorrupt"));
+
+    const threadSearch = h.read.searchThreadMessages(childId, "storedCorrupt");
+    const threadHit = threadSearch.hits.find((hit) => hit.itemId === promotedSnapshot.id);
+    assert.ok(threadHit, "in-thread search hits historical partialSnapshot row");
+    assert.equal(isWellFormedText(threadHit.snippet), true);
+    assert.ok(threadHit.snippet.includes("\uFFFDstoredCorrupt"));
   });
 });
 
