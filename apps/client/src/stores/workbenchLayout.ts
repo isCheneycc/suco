@@ -1,4 +1,4 @@
-import { isHtmlArtifactResource } from "./surfaceSpecs.ts";
+import { isHtmlArtifactTab } from "./surfaceSpecs.ts";
 import { visibleTab, type Workbench } from "./workbench.ts";
 
 export const MAIN_MIN = 360;
@@ -22,7 +22,7 @@ export function workbenchLayout(
   const expanded = s?.mode === "workbench";
   const maximized = expanded && s.maximized;
   const tab = visibleTab(s);
-  const htmlPreview = !!tab && "key" in tab && isHtmlArtifactResource(tab.key.resource);
+  const htmlPreview = !!tab && isHtmlArtifactTab(tab);
   const compact = windowWidth < DRAWER_BELOW;
   const overviewFloats = compact || expanded;
   const dockedOverview = !overviewFloats && (mode === "inherit" ? overviewOpen : mode === "overview");

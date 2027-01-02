@@ -10,6 +10,7 @@ import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { Drawer, IconButton, ToastHost } from "../components/index.ts";
 import { AddProjectDialog } from "../features/projects/AddProjectDialog.tsx";
 import { openSettings } from "../features/settings/actions.ts";
+import { outputsOf, watchOutputTabs } from "../features/resources/outputs.ts";
 import { ImagePreview } from "../features/session/Images.tsx";
 import { SettingsDialog } from "../features/settings/SettingsDialog.tsx";
 import { GroupDialog } from "../features/threads/GroupDialog.tsx";
@@ -28,6 +29,8 @@ import { connection } from "../services/host.ts";
 import { showToast } from "../stores/toast.ts";
 import { drawers, layout, mainView, openHome, SIDEBAR, updateLayout } from "../stores/ui.ts";
 import { WorkbenchPanel } from "../features/workbench/WorkbenchPanel.tsx";
+import { PreviewViews } from "../features/workbench/previewViews.tsx";
+import { isHtmlArtifactResource } from "../stores/surfaceSpecs.ts";
 import { recordRightPanelResize, visibleConversation } from "../stores/workbenchState.ts";
 import { MAIN_MIN, WORKBENCH } from "../stores/workbenchLayout.ts";
 import { watchLocalServices } from "../features/localServices/data.ts";
@@ -114,6 +117,23 @@ const keptOverviewMounted = computed<boolean>((previous) => {
   return !compact() && (previous ?? false) && keptRightDocked();
 });
 
+/** Stable key for the current conversation's HTML outputs; changes only on thread switch or HTML revision updates. */
+const previewable = computed<string | null>(() => {
+  const thread = currentThread();
+  if (!thread) return null;
+  const load = outputsOf(thread.id);
+  if (load?.status !== "ready") return null;
+  const htmlRevisions: string[] = [];
+  for (const output of load.items) {
+    for (const { ref } of output.revisions) {
+      if (isHtmlArtifactResource(ref)) htmlRevisions.push(`${ref.artifactId}:${ref.revisionId}`);
+    }
+  }
+  if (htmlRevisions.length === 0) return null;
+  htmlRevisions.sort();
+  return `${thread.id}\0${htmlRevisions.join("\0")}`;
+});
+
 const expandSidebar = () => (
   <If when={!sidebarShown()}>
     {/* With the sidebar away the top bar starts at the window's edge, under the traffic lights. */}
@@ -146,6 +166,7 @@ export function AppShell() {
   // Esc, the permission key and find go to the conversation with the focus (the main one or the side panel's).
   bindPaneKeys();
   watchWorkbench();
+  watchOutputTabs();
   watchLocalServices(() => [currentThread()?.id, visibleConversation()?.threadId, overviewPinnedThreadId()]);
   // Single app-wide listener for MCP OAuth completion: avoids duplicate toasts when docked and floating overviews
   // coexist, and still notifies if the user closes the floating overview while signing in from the browser.
@@ -387,6 +408,7 @@ export function AppShell() {
       >
         <If when={panel().drawer ? currentThread() : null}>{(thread) => <WorkbenchPanel thread={thread()} />}</If>
       </Drawer>
+      <PreviewViews warmFor={previewable()} />
       {/* While the floating overview shows, Esc closes it, never reaching the conversation (stop). */}
       <If when={overviewPopoverOpen()}>
         <ModalMark onClose={() => overviewPopoverOpen.set(false)} />

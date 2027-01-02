@@ -35,6 +35,8 @@ type ResourceDestination<K extends ResourceKind = ResourceKind> = K extends Reso
       mode?: FileMode;
       manualMode?: FileMode;
       tool?: boolean;
+      /** Whether an artifact tab moves on with new deliveries. Unset until the delivered versions are known. */
+      followsLatest?: boolean;
     }
   : never;
 
@@ -55,6 +57,26 @@ export type Tab = TabRequest & {
 };
 export type TabOf<K extends Tab["kind"]> = Extract<Tab, { kind: K }>;
 export type TabRequestOf<K extends TabRequest["kind"]> = Extract<TabRequest, { kind: K }>;
+
+/** An artifact's own document, as opposed to a member file inside its bundle. */
+export function isArtifactEntry(resource: ResourceRef | null | undefined): resource is ArtifactRef {
+  if (!resource || resource.kind !== "artifact_revision") return false;
+  return resource.memberPath === undefined || resource.memberPath === resource.entryPath;
+}
+
+/** An artifact keeps one tab across its versions. Everything else is matched by its exact resource. */
+function tabIdentity(key: ResourceKey): string {
+  const r = key.resource;
+  if (!isArtifactEntry(r)) return resourceIdentity(key);
+  return JSON.stringify([key.environmentId, key.workspaceId, key.checkoutId, r.environmentId, r.kind, r.artifactId]);
+}
+
+/** A tab showing an artifact's own document. */
+export type ArtifactTab = TabOf<"file" | "image" | "pdf"> & { key: { resource: ArtifactRef } };
+
+export function isArtifactTab(tab: Tab): tab is ArtifactTab {
+  return "key" in tab && isArtifactEntry(tab.key.resource);
+}
 
 export const SHARED_FILE_SLOT = "workspace-file";
 export const SHARED_DELEGATIONS_SLOT = "delegations";
@@ -99,9 +121,11 @@ export function tableDelimiterFor(name: string, mime?: string | null): "\t" | ",
  * Ordinary workspace `.html`/`.htm` files NEVER satisfy this predicate and always render as read-only source text.
  */
 export function isHtmlArtifactResource(resource: ResourceRef | null | undefined): resource is ArtifactRef {
-  if (!resource || resource.kind !== "artifact_revision") return false;
-  if (resource.memberPath !== undefined && resource.memberPath !== resource.entryPath) return false;
-  return normalizeMime(resource.mime) === "text/html";
+  return isArtifactEntry(resource) && normalizeMime(resource.mime) === "text/html";
+}
+
+export function isHtmlArtifactTab(tab: Tab): tab is ArtifactTab {
+  return "key" in tab && isHtmlArtifactResource(tab.key.resource);
 }
 
 export interface PreviewClassifyInput {
@@ -232,6 +256,11 @@ export function isLiveWorkspaceFileTab(tab: Tab | TabRequest): boolean {
 }
 
 function uniqueSlotKey(ownerId: string, tab: Tab, convId: string | null): string {
+  // `HtmlSandboxSurface` loads another version in place. The other viewers read their resource once.
+  const mountedRevision =
+    "key" in tab && tab.key.resource.kind === "artifact_revision" && !isHtmlArtifactTab(tab)
+      ? tab.key.resource.revisionId
+      : null;
   return JSON.stringify([
     ownerId,
     tab.id,
@@ -240,7 +269,7 @@ function uniqueSlotKey(ownerId: string, tab: Tab, convId: string | null): string
     "key" in tab ? tab.line : null,
     "key" in tab ? tab.mode : null,
     "liveRevision" in tab ? (tab.liveRevision ?? null) : null,
-    "key" in tab && tab.key.resource.kind === "artifact_revision" ? tab.key.resource.revisionId : null,
+    mountedRevision,
   ]);
 }
 
@@ -290,7 +319,7 @@ export const SURFACE_SPECS = {
     supportsFileMode: true,
     keepsFileTree: true,
     allowsPreviewTab: true,
-    matchesRequest: (existing, request) => resourceIdentity(existing.key) === resourceIdentity(request.key),
+    matchesRequest: (existing, request) => tabIdentity(existing.key) === tabIdentity(request.key),
     canReuseInstance: () => true,
     pruneTargetThreadId: (tab) => tab.sourceThreadId,
     resetOnPrune: false,
@@ -304,7 +333,7 @@ export const SURFACE_SPECS = {
     supportsFileMode: true,
     keepsFileTree: false,
     allowsPreviewTab: true,
-    matchesRequest: (existing, request) => resourceIdentity(existing.key) === resourceIdentity(request.key),
+    matchesRequest: (existing, request) => tabIdentity(existing.key) === tabIdentity(request.key),
     canReuseInstance: () => true,
     pruneTargetThreadId: (tab) => tab.sourceThreadId,
     resetOnPrune: false,
@@ -318,7 +347,7 @@ export const SURFACE_SPECS = {
     supportsFileMode: true,
     keepsFileTree: false,
     allowsPreviewTab: true,
-    matchesRequest: (existing, request) => resourceIdentity(existing.key) === resourceIdentity(request.key),
+    matchesRequest: (existing, request) => tabIdentity(existing.key) === tabIdentity(request.key),
     canReuseInstance: () => true,
     pruneTargetThreadId: (tab) => tab.sourceThreadId,
     resetOnPrune: false,

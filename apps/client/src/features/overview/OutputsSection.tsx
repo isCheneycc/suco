@@ -51,7 +51,7 @@ export function OutputsSection(props: { threadId: string; onNavigate?: () => voi
           {(item) => {
             const now = useRelativeTimeNow();
             const resource = () => item().ref;
-            const version = () => item().revisionIds.length;
+            const version = () => item().revisions.length;
             return (
               <View class="group -mx-1.5 min-h-7 flex-row items-center gap-2 rounded-md px-1.5 hover:bg-accent">
                 <PressSurface

@@ -1,8 +1,9 @@
 // One local stack per main conversation. No mounted views, loaded documents or answers live here.
-import type { Thread } from "@suco/protocol/client";
+import type { ArtifactRef, Thread } from "@suco/protocol/client";
 import { initialTree, revealFile, type TreeView } from "./fileTree.ts";
 import type { DelegationView } from "./delegations.ts";
 import {
+  isArtifactTab,
   isLiveWorkspaceFileTab,
   resourceIdentity,
   surfaceAllowsPreviewTab,
@@ -89,6 +90,48 @@ export function saveFileMode(s: Workbench, id: number, mode: FileMode): Workbenc
   return {
     ...s,
     tabs: s.tabs.map((t) => (t.id === id && surfaceSupportsFileMode(t) ? { ...t, manualMode: mode } : t)),
+  };
+}
+
+interface DeliveredArtifact {
+  /** The newest delivered version. */
+  readonly ref: ArtifactRef;
+  readonly revisions: readonly { readonly ref: ArtifactRef }[];
+}
+
+/**
+ * Keeps artifact tabs on a delivered version. A tab showing the newest one moves on with the next delivery,
+ * an older one stays, and a version that a rollback removed gives way to the newest one left.
+ */
+export function followVersions(
+  s: Workbench,
+  deliveredIn: (threadId: string) => readonly DeliveredArtifact[] | undefined,
+): Workbench {
+  let changed = false;
+  const tabs = s.tabs.map((tab) => {
+    if (!isArtifactTab(tab)) return tab;
+    const shown = tab.key.resource;
+    const artifact = deliveredIn(tab.sourceThreadId)?.find((a) => a.ref.artifactId === shown.artifactId);
+    if (!artifact) return tab;
+    const delivered = artifact.revisions.some((r) => r.ref.revisionId === shown.revisionId);
+    // Opened ahead of the list, or not among this conversation's deliveries.
+    if (!delivered && tab.followsLatest === undefined) return tab;
+    const resource = tab.followsLatest || !delivered ? artifact.ref : shown;
+    const followsLatest = resource.revisionId === artifact.ref.revisionId;
+    if (resource.revisionId === shown.revisionId && followsLatest === tab.followsLatest) return tab;
+    changed = true;
+    return { ...tab, key: { ...tab.key, resource }, followsLatest };
+  });
+  return changed ? { ...s, tabs } : s;
+}
+
+/** Shows another version of an artifact in its tab. `followVersions` then works out whether it is the newest. */
+export function showVersion(s: Workbench, id: number, resource: ArtifactRef): Workbench {
+  return {
+    ...s,
+    tabs: s.tabs.map((t) =>
+      t.id === id && isArtifactTab(t) ? { ...t, key: { ...t.key, resource }, followsLatest: undefined } : t,
+    ),
   };
 }
 

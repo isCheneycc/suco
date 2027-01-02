@@ -36,6 +36,7 @@ import { pinTab, saveFileMode, type Tab } from "../../stores/workbench.ts";
 import {
   classifyTabPreviewContent,
   fileModeSegments,
+  isArtifactTab,
   isHtmlArtifactResource,
   isRichTextPreviewKind,
 } from "../../stores/surfaceSpecs.ts";
@@ -50,7 +51,9 @@ import { ownerId as activeOwnerId, updateWorkbench } from "../../stores/workbenc
 import { readFailure } from "../changes/data.ts";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
 import { QuoteCapsule, RichTextViewer, type Selection } from "./FileViewers.tsx";
+import { LoadingHint } from "./LoadingHint.tsx";
 import { revokeFile } from "./openFile.ts";
+import { VersionMenu } from "./VersionMenu.tsx";
 import { WorkbenchSegmentedControl, WorkbenchSubBar } from "./WorkbenchSubBar.tsx";
 
 type Grant = NonNullable<RpcResult<"preview.openFile">>;
@@ -238,8 +241,11 @@ export function MediaViewer(props: Props) {
     <View class="flex-1">
       <If when={props.standalone}>
         <WorkbenchSubBar class="gap-1.5">
-          <View class="min-w-0 flex-1" tooltip={<TooltipText text={title()} />}>
-            <Text class="line-clamp-1 text-xs text-muted-foreground">{title()}</Text>
+          <View class="min-w-0 flex-1 flex-row items-center gap-1">
+            <View class="min-w-0 shrink" tooltip={<TooltipText text={title()} />}>
+              <Text class="line-clamp-1 text-xs text-muted-foreground">{title()}</Text>
+            </View>
+            <If when={isArtifactTab(tab) ? tab : null}>{(shown) => <VersionMenu ownerId={owner} tab={shown()} />}</If>
           </View>
           <If when={grant()?.kind === "text" && richText()}>
             <WorkbenchSegmentedControl
@@ -287,7 +293,9 @@ export function MediaViewer(props: Props) {
         )}
       </If>
       <If when={!grant() && !error()}>
-        <Hint class="py-6 text-center" text={restarting() ? t("workbench.previewRestarting") : t("common.loading")} />
+        <If when={restarting()} else={<LoadingHint class="py-6 text-center" />}>
+          <Hint class="py-6 text-center" text={t("workbench.previewRestarting")} />
+        </If>
       </If>
       <Each of={grant() ? [grant()!] : []} key={(g) => g.id}>
         {(item) => {
@@ -463,7 +471,7 @@ function ImageViewer(props: {
           </If>
         </Scroll>
         <If when={!size().width}>
-          <Hint class="absolute inset-0 py-6 text-center" text={t("common.loading")} />
+          <LoadingHint class="absolute inset-0 py-6 text-center" />
         </If>
       </View>
     </View>
@@ -615,8 +623,15 @@ function PdfViewer(props: {
           </View>
         )}
       </If>
-      <If when={loading() || empty()}>
-        <Hint text={empty() ? t("workbench.fileEmpty") : t("common.loading")} class="text-center" />
+      <If
+        when={empty()}
+        else={
+          <If when={loading()}>
+            <LoadingHint class="text-center" />
+          </If>
+        }
+      >
+        <Hint text={t("workbench.fileEmpty")} class="text-center" />
       </If>
       <WebView
         class="flex-1"

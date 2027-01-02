@@ -24,10 +24,11 @@ import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 import { pinTab, saveFileMode, type Tab } from "../../stores/workbench.ts";
 import { fileTreePlacement } from "../../stores/workbenchLayout.ts";
 import {
+  type ArtifactTab,
   classifyPreviewContent,
   defaultFileModeForKind,
   fileModeSegments,
-  isHtmlArtifactResource,
+  isHtmlArtifactTab,
   isLiveWorkspaceFileTab,
   isMediaPreviewKind,
 } from "../../stores/surfaceSpecs.ts";
@@ -324,8 +325,13 @@ export function renderFileArea({ tab, owner }: ViewContext) {
         source={{ kind: "external", previewSessionId: initial.previewSessionId }}
       />
     );
-  if ("key" in initial && isHtmlArtifactResource(initial.key.resource)) {
-    return <HtmlSandboxSurface ownerId={initialOwnerId} tab={initial} resource={initial.key.resource} />;
+  if (isHtmlArtifactTab(initial)) {
+    // Its other versions stay in this slot. Any other resource gets a slot of its own.
+    const current = computed<ArtifactTab>((previous) => {
+      const next = tab();
+      return isHtmlArtifactTab(next) ? next : (previous ?? initial);
+    });
+    return <HtmlSandboxSurface ownerId={initialOwnerId} tab={current()} />;
   }
   if (
     "key" in initial &&

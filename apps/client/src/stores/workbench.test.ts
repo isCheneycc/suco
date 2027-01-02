@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import type { RuntimeRequestRecord, Task } from "@suco/protocol";
+import type { ArtifactRef, RuntimeRequestRecord, Task } from "@suco/protocol";
 import { EMPTY_STATE } from "./orchestrationState.ts";
 import { thread, workspace } from "./testFixtures.ts";
 import { defaultFileModeForKind } from "./surfaceSpecs.ts";
@@ -9,6 +9,7 @@ import {
   sideOwner,
   matchesSide,
   draftDestination,
+  followVersions,
   activeTab,
   closeTab,
   collapse,
@@ -19,6 +20,7 @@ import {
   pruneWorkbench,
   revealActiveFile,
   saveFileMode,
+  showVersion,
   toggleMaximized,
   type ResourceKey,
   type TabRequest,
@@ -55,6 +57,29 @@ function file(repoPath: string, patch: Partial<ResourceKey> = {}): TabRequest {
     },
   };
 }
+
+const version = (revisionId: string, patch: Partial<ArtifactRef> = {}): ArtifactRef => ({
+  kind: "artifact_revision",
+  environmentId: workspace.environmentId,
+  artifactId: "report",
+  revisionId,
+  manifestId: "m",
+  entryPath: "a.html",
+  title: "a.html",
+  artifactKind: "html",
+  mime: "text/html",
+  size: 1,
+  ...patch,
+});
+const artifact = (revisionId: string, patch?: Partial<ArtifactRef>) =>
+  file("", { resource: version(revisionId, patch) });
+/** What the artifact tabs show, in order. */
+const shownVersions = (s: typeof start) =>
+  s.tabs.map((t) => ("key" in t && t.key.resource.kind === "artifact_revision" ? t.key.resource.revisionId : null));
+const deliver = (s: typeof start, ...revisionIds: string[]) =>
+  followVersions(s, () => [
+    { ref: version(revisionIds.at(-1)!), revisions: revisionIds.map((id) => ({ ref: version(id) })) },
+  ]);
 
 describe("local workbench", () => {
   test("owner, source and target are independent. Rebinding the singleton side tab retires its old instance", () => {
@@ -154,32 +179,47 @@ describe("local workbench", () => {
     assert.equal(pinned.previewTabId, null);
     assert.equal(pinned.activeTabId, transient);
   });
-  test("resources are scoped to environment, workspace, checkout and immutable revision", () => {
+  test("resources are scoped to environment, workspace and checkout", () => {
     let s = openTab(start, file("a"));
     for (const key of [{ environmentId: "remote" }, { workspaceId: "other" }, { checkoutId: "checkout" }]) {
       s = openTab(s, file("a", key));
     }
     assert.equal(s.tabs.length, 4);
-    for (const revisionId of ["v1", "v2", "v2"]) {
-      s = openTab(
-        s,
-        file("a", {
-          resource: {
-            kind: "artifact_revision",
-            environmentId: workspace.environmentId,
-            artifactId: "a",
-            revisionId,
-            manifestId: "m",
-            entryPath: "a",
-            title: "a",
-            artifactKind: "file",
-            mime: "text/plain",
-            size: 1,
-          },
-        }),
-      );
-    }
-    assert.equal(s.tabs.length, 6);
+  });
+  test("an artifact's versions share one tab, its member files and other artifacts do not", () => {
+    let s = openTab(openTab(openTab(start, artifact("v1")), changes), artifact("v2"));
+    assert.deepEqual(shownVersions(s), ["v2", null]);
+    assert.equal(s.activeTabId, s.tabs[0]?.id);
+    s = openTab(s, artifact("v1", { memberPath: "data.json", mime: "application/json" }));
+    s = openTab(s, artifact("v2", { memberPath: "data.json", mime: "application/json" }));
+    s = openTab(s, artifact("v2", { artifactId: "other" }));
+    assert.deepEqual(shownVersions(s), ["v2", null, "v1", "v2", "v2"]);
+  });
+  test("a tab on the newest version moves on with a delivery and one on an older version stays", () => {
+    let s = deliver(openTab(start, artifact("v2")), "v1", "v2");
+    assert.equal(deliver(s, "v1", "v2"), s);
+    s = deliver(s, "v1", "v2", "v3");
+    assert.deepEqual(shownVersions(s), ["v3"]);
+
+    const older = deliver(showVersion(s, s.activeTabId!, version("v1")), "v1", "v2", "v3");
+    assert.deepEqual(shownVersions(deliver(older, "v1", "v2", "v3", "v4")), ["v1"]);
+
+    const back = deliver(showVersion(older, older.activeTabId!, version("v3")), "v1", "v2", "v3");
+    assert.deepEqual(shownVersions(deliver(back, "v1", "v2", "v3", "v4")), ["v4"]);
+  });
+  test("a rolled back version gives way to the newest one left, which the tab follows again", () => {
+    const s = deliver(deliver(openTab(start, artifact("v3")), "v1", "v2", "v3"), "v1", "v2");
+    assert.deepEqual(shownVersions(s), ["v2"]);
+    assert.deepEqual(shownVersions(deliver(s, "v1", "v2", "v4")), ["v4"]);
+  });
+  test("a version the list does not know yet stays until it arrives", () => {
+    const opened = openTab(start, artifact("v3"));
+    assert.equal(
+      followVersions(opened, () => undefined),
+      opened,
+    );
+    assert.equal(deliver(opened, "v1", "v2"), opened);
+    assert.deepEqual(shownVersions(deliver(deliver(opened, "v1", "v2", "v3"), "v1", "v2", "v3", "v4")), ["v4"]);
   });
   test("deleting a hidden conversation prunes its tab or returns to the list without reopening", () => {
     const a = collapse(openTab(openTab(openTab(start, side), inspect("a")), child("b")));

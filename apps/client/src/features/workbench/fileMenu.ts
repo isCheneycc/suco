@@ -1,8 +1,9 @@
 import { Clipboard, platform, untracked } from "nsh";
 import { Menu as DesktopMenu } from "nsh/desktop";
-import { openInEditor, revealInFinder } from "../../platform/editor.ts";
+import { openInEditor, openWithSystem, revealInFinder } from "../../platform/editor.ts";
 import { t } from "../../platform/i18n.ts";
 import { connection, describeFailure } from "../../services/host.ts";
+import { probeLocalImageOpenTarget } from "../session/resolvePreviewImage.ts";
 import {
   buildFileTreeMenu,
   buildInlineFileMenu,
@@ -84,7 +85,7 @@ function activeThreadWorkspace(threadId: string) {
 }
 
 async function executeVerifiedOutsideAction(
-  kind: "reveal" | "open_editor",
+  kind: "reveal" | "open_editor" | "open_system",
   absolutePath: string,
   line: number | undefined,
   guard: LocalMenuSessionGuard,
@@ -128,8 +129,33 @@ async function executeVerifiedOutsideAction(
       return;
     }
   }
-  if (kind === "reveal") void revealInFinder(absolutePath);
-  else void openInEditor(absolutePath, null, line);
+  if (kind === "reveal") {
+    void revealInFinder(absolutePath);
+    return;
+  }
+  if (kind === "open_system") {
+    try {
+      const probe = await probeLocalImageOpenTarget(absolutePath);
+      const postProbeDenial = verifyLocalMenuSession(guard, false);
+      if (postProbeDenial) {
+        fail(t(`resources.reasons.${postProbeDenial}`));
+        return;
+      }
+      if (threadId && !activeThreadWorkspace(threadId)) {
+        fail(t("resources.reasons.workspace_unavailable"));
+        return;
+      }
+      if (!probe.ok) {
+        fail(probe.reason);
+        return;
+      }
+      openWithSystem(absolutePath);
+    } catch (error) {
+      if (guard.valid()) fail(describeFailure(error));
+    }
+    return;
+  }
+  void openInEditor(absolutePath, null, line);
 }
 
 function executeInlineAction(action: InlineFileMenuAction | null, guard: LocalMenuSessionGuard, threadId?: string) {
@@ -167,6 +193,9 @@ function executeInlineAction(action: InlineFileMenuAction | null, guard: LocalMe
       return;
     case "open_editor":
       void executeVerifiedOutsideAction("open_editor", action.absolutePath, action.line, guard, threadId);
+      return;
+    case "open_system":
+      void executeVerifiedOutsideAction("open_system", action.absolutePath, undefined, guard, threadId);
       return;
     case "copy_path":
       copyPathWithToast(action.text, action.relative);
