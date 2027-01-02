@@ -1945,7 +1945,7 @@ function ComposerEditorSlot(props: {
           ) {
             sent = true;
             // Read further up, the user sees where the message went (yields to active turn anchor when already positioned).
-            scrollPaneToEnd(pane, thread.id, { reason: "send", messageId, steer: isSteer });
+            scrollPaneToEnd(pane, thread.id, { reason: "send", messageId });
             // Only what this send was: a recall made while it was on its way stays, draft and all.
             if (browsing === recalled) {
               setBrowsing(null);

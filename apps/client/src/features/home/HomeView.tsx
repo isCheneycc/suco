@@ -1,7 +1,7 @@
 // The new-conversation page: greeting, the composer that starts a conversation, recent sessions.
 import { uiText } from "../../platform/fonts.ts";
 import { activeLocale, t } from "../../platform/i18n.ts";
-import { computed, Text, View } from "nsh";
+import { computed, Scroll, signal, Text, View, windowSize, type ViewProps } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Icon, SucoMark } from "../../components/index.ts";
 import { prefetchConversation } from "../../stores/conversations.ts";
@@ -26,14 +26,36 @@ const showConnectBanner = computed(() =>
   needsHomeProviderConnect(providers(), orchestration().settings.disabledProviders),
 );
 
+// Center the empty home layout. Draft content only extends below this baseline.
+const EMPTY_COMPOSER_HEIGHT = 166; // Card, toolbar footer and bottom padding.
+const SECTION_GAP = 32;
+const BOTTOM_BIAS = 64;
+
 export function HomeView() {
+  const viewport = signal(windowSize().height - 48);
+  const greeting = signal(44);
+  const banner = signal(46);
+  const measureGreeting: ViewProps["onLayout"] = ({ bounds }) => greeting.set(bounds.size.height);
+  const topInset = computed(() => {
+    const count = recent().length;
+    const recentHeight = count ? SECTION_GAP + 20 + count * rowDensity("list").itemSize : 0;
+    const bannerHeight = showConnectBanner() ? banner() + 12 : 0;
+    const blankHeight = greeting() + SECTION_GAP + bannerHeight + EMPTY_COMPOSER_HEIGHT + recentHeight;
+    return Math.max(24, Math.round((viewport() - BOTTOM_BIAS - blankHeight) / 2));
+  });
+
   return (
-    <View class="flex-1 items-center justify-center pb-16">
+    <Scroll
+      class="min-h-0 flex-1"
+      contentClass="items-center pb-8"
+      contentStyle={{ paddingTop: topInset() }}
+      onLayout={({ bounds }) => viewport.set(bounds.size.height)}
+    >
       <View class={`w-full ${conversationWidthClass()} gap-8`}>
         <If
           when={activeLocale() === "en"}
           else={
-            <View class="flex-row items-center justify-center gap-3.5 px-6">
+            <View onLayout={measureGreeting} class="flex-row items-center justify-center gap-3.5 px-6">
               <SucoMark height={30} />
               {/* Keep both clauses in one text run so the first comma retains its full advance. */}
               <Text class={`min-w-0 shrink text-center ${uiText(34)} text-foreground`}>
@@ -42,7 +64,7 @@ export function HomeView() {
             </View>
           }
         >
-          <View class="flex-row flex-wrap items-center justify-center gap-y-1 gap-x-2 px-6">
+          <View onLayout={measureGreeting} class="flex-row flex-wrap items-center justify-center gap-y-1 gap-x-2 px-6">
             <View class="flex-row items-center gap-3.5">
               <SucoMark height={34} />
               <Text class={`${uiText(38)} text-foreground`}>{t(homeGreeting().greeting)}</Text>
@@ -54,7 +76,7 @@ export function HomeView() {
         </If>
         <View class="gap-3">
           <If when={showConnectBanner()}>
-            <View class="px-6">
+            <View class="px-6" onLayout={({ bounds }) => banner.set(bounds.size.height)}>
               <View class="flex-row items-center justify-between gap-3 rounded-xl corner-squircle border border-primary/25 bg-primary/10 px-3.5 py-2.5">
                 <View class="min-w-0 flex-1 flex-row items-center gap-2">
                   <Icon name="terminal" size={16} class="text-primary" />
@@ -101,6 +123,6 @@ export function HomeView() {
           </View>
         </If>
       </View>
-    </View>
+    </Scroll>
   );
 }

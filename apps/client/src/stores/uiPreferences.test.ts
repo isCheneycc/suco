@@ -48,7 +48,7 @@ test("ordinary device state saves only the touched layout fields and no product 
   assert.deepEqual(preferences, UI_DEFAULTS);
   assert.deepEqual(saved(overrides), { schemaVersion: 1 });
   const sidebarOpen = !DEFAULT_LAYOUT.sidebarOpen;
-  const layout = changeLayout(runtime.layout, { sidebarOpen, rightWidth: DEFAULT_LAYOUT.rightWidth });
+  const layout = changeLayout(runtime.layout, { sidebarOpen, sidebarWidth: DEFAULT_LAYOUT.sidebarWidth });
   const state = {
     ...runtime,
     layout,
@@ -71,10 +71,10 @@ test("ordinary device state saves only the touched layout fields and no product 
   const restored = parseUiState(json, next);
   assert.deepEqual(restored.runtime, state);
   assert.deepEqual(restored.preferences, next);
-  assert.deepEqual(resolveLayout(restored.runtime.layout, { ...DEFAULT_LAYOUT, rightWidth: 530 }), {
+  assert.deepEqual(resolveLayout(restored.runtime.layout, { ...DEFAULT_LAYOUT, sidebarWidth: 300 }), {
     ...DEFAULT_LAYOUT,
     sidebarOpen,
-    rightWidth: 530,
+    sidebarWidth: 300,
   });
 });
 
@@ -116,30 +116,30 @@ test("model picker honors explicit tabs across sessions, falling back only while
   assert.equal(resolve("codex", []), null);
 });
 
-test("the device default accepts a legacy workbench drag", () => {
-  const legacy = parseUiState({ layout: { sideWidth: 417 } }).runtime.layout;
-  const both = parseUiState({ layout: { rightWidth: 510, sideWidth: 417 } }).runtime.layout;
-  const wide = parseUiState({ layout: { rightWidth: 850 } }).runtime.layout;
-  const tooNarrow = parseUiState({ layout: { rightWidth: 120 } }).runtime.layout;
-  assert.deepEqual(legacy, { rightWidth: 417 });
-  assert.deepEqual(both, { rightWidth: 510 });
-  assert.deepEqual(wide, { rightWidth: 850 });
-  assert.deepEqual(tooNarrow, { rightWidth: 360 });
+test("legacy device widths do not override the default or a saved session width", () => {
+  const { runtime } = parseUiState({
+    layout: { rightWidth: 548, sideWidth: 417, rightOpen: false, sidebarWidth: 280 },
+    sessionLayouts: { existing: { rightWidth: 625 } },
+  });
+  const device = resolveLayout(runtime.layout);
+  assert.equal(resolveSessionLayout(device, runtime.sessionLayouts, "new").rightWidth, DEFAULT_LAYOUT.rightWidth);
+  assert.equal(resolveSessionLayout(device, runtime.sessionLayouts, "existing").rightWidth, 625);
+  assert.deepEqual(JSON.parse(serializeUiState({}, runtime)).layout, { rightOpen: false, sidebarWidth: 280 });
 });
 
 test("session preferences survive restarts and leave the device layout and other sessions alone", () => {
-  const runtime = parseUiState({ layout: { sideWidth: 510, sidebarWidth: 280 } }).runtime;
+  const runtime = parseUiState({ layout: { sidebarWidth: 280 } }).runtime;
   const device = resolveLayout(runtime.layout);
   const a = changeSessionLayout(device, runtime.sessionLayouts, "a", { rightWidth: 800 });
   const both = changeSessionLayout(device, a, "b", { rightWidth: 410 });
-  assert.equal(resolveSessionLayout(device, a, "b").rightWidth, 510);
+  assert.equal(resolveSessionLayout(device, a, "b").rightWidth, DEFAULT_LAYOUT.rightWidth);
   const raw = serializeUiState({}, { ...runtime, sessionLayouts: both });
   const restored = parseUiStorage(raw).runtime;
   const resized = resolveLayout({ ...restored.layout, sidebarWidth: 340 });
   const forSession = (id: string | null) => resolveSessionLayout(resized, restored.sessionLayouts, id);
   assert.deepEqual(forSession("a"), { ...resized, rightWidth: 800 });
   assert.equal(forSession("b").rightWidth, 410);
-  assert.equal(forSession("new").rightWidth, 510);
+  assert.equal(forSession("new").rightWidth, DEFAULT_LAYOUT.rightWidth);
   assert.equal(forSession(null), resized);
 });
 
@@ -283,7 +283,7 @@ test("invalid fields never become explicit defaults on the next save", () => {
       density: { sidebar: "dense", tree: "default", foo: "compact" },
       conversationWidth: "default",
       messageBubbleStyle: "classic",
-      layout: { rightOpen: "true", sidebarWidth: 1, sideWidth: 9999, rightWidth: NaN },
+      layout: { rightOpen: "true", sidebarWidth: 1 },
       collapsedGroups: ["g", 0],
       expandedThreads: null,
     },
@@ -294,7 +294,7 @@ test("invalid fields never become explicit defaults on the next save", () => {
   assert.deepEqual(JSON.parse(serializeUiState(state.overrides, state.runtime)), {
     schemaVersion: 1,
     typography: { code: { size: 12 } },
-    layout: { sidebarWidth: 240, rightWidth: 9999 },
+    layout: { sidebarWidth: 240 },
     collapsedGroups: ["g"],
   });
 });

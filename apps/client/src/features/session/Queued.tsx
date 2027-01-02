@@ -1,6 +1,6 @@
 // Queued messages, invitations and system notices at the end of the conversation.
 import { uiText } from "../../platform/fonts.ts";
-import { signal, Text, untracked, View } from "nsh";
+import { computed, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { canSteerInto, displayReferences, isQuestionReplyEntry, type QueueEntry } from "@suco/protocol/client";
 import { HOVER_REVEAL, Icon, IconButton, ProviderIcon, TooltipText } from "../../components/index.ts";
@@ -173,6 +173,7 @@ export function QueuedMessage(props: { flightRow?: FlightRow; entry: QueueEntry;
 
 function QueuedBubble(props: { flightRow?: FlightRow; entry: QueueEntry; status: QueuedStatus }) {
   const entry = () => props.entry;
+  const inFlight = computed(() => props.flightRow?.scope.match(entry().threadId, entry().id, true) != null);
   /** Sent to another model for one turn ("本轮 → X"). */
   const guestModel = () => (entry().guest?.invitedBy === "user" ? entry().guest!.model : null);
   const mine = () => entry().origin === "user";
@@ -216,7 +217,15 @@ function QueuedBubble(props: { flightRow?: FlightRow; entry: QueueEntry; status:
         provider={guestModel()?.provider ?? threadProvider()}
         waiting
       />
-      <View class="w-full min-w-0 min-h-[26px] flex-row flex-wrap items-center justify-end gap-1.5 pr-1">
+      <View
+        class={`w-full min-w-0 min-h-[26px] flex-row flex-wrap items-center justify-end gap-1.5 pr-1 ${
+          inFlight()
+            ? "pointer-events-none opacity-0"
+            : "opacity-100 transition-opacity duration-120 ease-out-strong motion-reduce:transition-none"
+        }`}
+        disabled={inFlight()}
+        accessibilityElementsHidden={inFlight()}
+      >
         <If when={entry().session?.kind === "incoming" && !archived()}>
           <If when={entry().pauseReason === "awaiting_release"}>
             <BaseButton

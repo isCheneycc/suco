@@ -232,9 +232,7 @@ function parseLayout(value: unknown): Partial<Layout> {
   if (typeof saved.sidebarWidth === "number" && Number.isFinite(saved.sidebarWidth)) {
     layout.sidebarWidth = Math.min(SIDEBAR.max, Math.max(SIDEBAR.min, saved.sidebarWidth));
   }
-  // Older builds stored a separate workbench width. Prefer the overview drag when both exist.
-  const rightWidth = rightPanelWidth(saved.rightWidth) ?? rightPanelWidth(saved.sideWidth);
-  if (rightWidth !== undefined) layout.rightWidth = rightWidth;
+  // Width is session-only. Ignore legacy device rightWidth and sideWidth so new sessions use the product default.
   return layout;
 }
 

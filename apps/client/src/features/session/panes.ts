@@ -16,7 +16,6 @@ export interface ScrollToEndOptions {
   /** `"send"` yields to an already-active live turn anchor; `"manual"` (default) always jumps to the real bottom. */
   readonly reason?: "manual" | "send";
   readonly messageId?: string;
-  readonly steer?: boolean;
 }
 
 /** What a pane's message list does for the keys: its find bar. */
